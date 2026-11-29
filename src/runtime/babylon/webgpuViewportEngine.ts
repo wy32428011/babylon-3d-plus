@@ -1,3 +1,5 @@
+import '@babylonjs/core/Engines/WebGPU/Extensions/engine.multiRender.js';
+import '@babylonjs/core/Engines/WebGPU/Extensions/engine.rawTexture.js';
 import { AbstractEngine } from '@babylonjs/core/Engines/abstractEngine.js';
 import { _CommonDispose } from '@babylonjs/core/Engines/engine.common.js';
 import { WebGPUEngine } from '@babylonjs/core/Engines/webgpuEngine.js';

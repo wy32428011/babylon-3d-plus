@@ -1,3 +1,5 @@
+import '@babylonjs/core/Engines/Extensions/engine.multiRender.js';
+import '@babylonjs/core/Engines/Extensions/engine.rawTexture.js';
 import { SSAO2RenderingPipeline } from '@babylonjs/core/PostProcesses/RenderPipeline/Pipelines/ssao2RenderingPipeline.js';
 import type { AbstractEngine, Camera, Observer, Scene } from '@babylonjs/core';
 import type { SceneSsaoMode } from '../../../electron/shared/sceneLightingConfig.ts';
@@ -60,6 +62,11 @@ const SSAO_PROFILES: Record<Exclude<SceneSsaoMode, 'off'>, SsaoProfile> = {
   },
 };
 
+function isEngineMethodReady(method: unknown): boolean {
+  return typeof method === 'function'
+    && (method as { __isSideEffectStub?: boolean }).__isSideEffectStub !== true;
+}
+
 function isSsaoHardwareSupported(scene: Scene): boolean {
   const engine = scene.getEngine() as AbstractEngine & {
     _features?: { supportSSAO2?: boolean };
@@ -67,6 +74,9 @@ function isSsaoHardwareSupported(scene: Scene): boolean {
   };
   if (engine._features?.supportSSAO2 !== true) return false;
   if (typeof engine.webGLVersion === 'number' && engine.webGLVersion < 2) return false;
+  if (engine.getCaps?.().drawBuffersExtension !== true) return false;
+  if (!isEngineMethodReady(engine.createMultipleRenderTarget)) return false;
+  if (!isEngineMethodReady(engine.createRawTexture)) return false;
   return SSAO2RenderingPipeline.IsSupported;
 }
 
@@ -189,12 +199,13 @@ export class SceneSsaoRuntime {
       this.contextObserver = null;
     }
     if (this.cameraObserver) {
-      this.scene.onBeforeRenderObservable.remove(this.cameraObserver);
+      this.cameraObserver.remove();
       this.cameraObserver = null;
     }
     if (this.pipeline) {
       this.pipeline.dispose();
       this.pipeline = null;
+      this.scene.prePassRenderer?.markAsDirty();
     }
     this.pipelineMode = null;
     this.attachedCamera = null;

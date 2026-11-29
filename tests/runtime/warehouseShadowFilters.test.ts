@@ -39,6 +39,23 @@ const { MobileBlobShadowRuntime } = await import('../../src/runtime/babylon/Mobi
 const { normalizeSceneAppearanceConfig, normalizeSceneLightingConfig } = await import('../../electron/shared/sceneLightingConfig.ts');
 hooks.deregister();
 
+const { ThinEngine } = await import('@babylonjs/core/Engines/thinEngine.js');
+const ssaoRequiredEngineMethods = [
+  'createMultipleRenderTarget',
+  'bindAttachments',
+  'buildTextureLayout',
+  'createRawTexture',
+] as const;
+const sideEffectsBeforeBarrel = Object.fromEntries(
+  ssaoRequiredEngineMethods.map((methodName) => {
+    const fn = (ThinEngine.prototype as unknown as Record<
+      string,
+      ((...args: unknown[]) => unknown) & { __isSideEffectStub?: boolean }
+    >)[methodName];
+    return [methodName, { isFunction: typeof fn === 'function', isStub: fn?.__isSideEffectStub === true }];
+  }),
+);
+
 const { ArcRotateCamera, MeshBuilder, NullEngine, Scene, TransformNode, Vector3 } = await import('@babylonjs/core');
 
 function makeSource(
@@ -299,4 +316,14 @@ test('MobileBlobShadowRuntime 仅跟踪移动设备并在关闭或释放后彻�
   runtime.sync(false, () => models as never);
   assert.equal(scene.meshes.length, initialMeshes);
   assert.equal(scene.onBeforeRenderObservable.observers.length, initialObservers);
+});
+
+test('SceneSsaoRuntime 与 MobileBlobShadowRuntime 在未导入核心汇总包前已注册 MRT 和原始纹理扩展', () => {
+  for (const methodName of ssaoRequiredEngineMethods) {
+    assert.deepEqual(
+      sideEffectsBeforeBarrel[methodName],
+      { isFunction: true, isStub: false },
+      `${methodName} 必须在导入 SceneSsaoRuntime / MobileBlobShadowRuntime 时完成真实注册`,
+    );
+  }
 });
