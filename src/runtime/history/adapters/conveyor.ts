@@ -134,7 +134,12 @@ function unsubscribe(ctx: LogisticsContext, actor: Conveyor, task: string, direc
   }
 }
 function registerTask(ctx: LogisticsContext, actor: Conveyor, task: string): void {
-  const state = actor.state; if (!task || task === state.lastTask) return;
+  const state = actor.state;
+  if (!task) {
+    if (actor.spec.cargoOriginDevice) state.lastTask = null;
+    return;
+  }
+  if (task === state.lastTask) return;
   const waiting = state.waitingTask, previous = state.lastTask; state.lastTask = task;
   if (state.transitedTasks.includes(task)) return;
   if (waiting !== null) unsubscribe(ctx, actor, waiting, conveyorFlow(actor));
