@@ -106,6 +106,15 @@ test('智慧仓储预设关闭离线烘焙、开启自动阴影与ACSE调色，�
     assert.equal((applied.lighting as Record<string, unknown>).customField, 'keep');
     assert.equal((applied.appearance as Record<string, unknown>).customAppearance, 42);
   }
+  const bright = applyWarehouseLightingPreset(baseLighting, baseAppearance, 'warehouse-bright');
+  const dark = applyWarehouseLightingPreset(baseLighting, baseAppearance, 'warehouse-dark-screen');
+  const outdoor = applyWarehouseLightingPreset(baseLighting, baseAppearance, 'warehouse-outdoor');
+  assert.equal(bright.lighting.shadows.distanceMeters, 0, '单图 balanced 预设使用自动深度拟合，避免裁剪原点后方阴影');
+  assert.equal(dark.lighting.shadows.distanceMeters, 0, '暗黑大屏单图 balanced 预设使用自动深度拟合');
+  assert.equal(outdoor.lighting.shadows.distanceMeters, 160, '室外 CSM 级联阴影保留 160m 相机空间距离');
+  assert.ok(bright.lighting.main.intensity >= 1.8 && bright.lighting.shadows.darkness <= 0.25);
+  assert.ok(dark.lighting.main.intensity >= 1.5 && dark.lighting.shadows.darkness <= 0.25);
+  assert.ok(outdoor.lighting.main.intensity >= 2.0 && outdoor.lighting.shadows.darkness <= 0.2);
 });
 
 test('仓储三档画质切换与反向识别一致，且保持原有光源风格', () => {
@@ -120,8 +129,14 @@ test('仓储三档画质切换与反向识别一致，且保持原有光源风�
 
   const perf = applyWarehouseQualityTier(lighting, appearance, 'performance');
   assert.equal(perf.lighting.shadows.receiverScope, 'ground-only');
+  assert.equal(perf.lighting.shadows.distanceMeters, 0);
   assert.equal(perf.lighting.shadows.mobileBlobShadows, true);
   assert.equal(perf.appearance.ssaoMode, undefined);
+
+  const std = applyWarehouseQualityTier(lighting, appearance, 'standard');
+  assert.equal(std.lighting.shadows.distanceMeters, 0);
+  const high = applyWarehouseQualityTier(lighting, appearance, 'high');
+  assert.equal(high.lighting.shadows.distanceMeters, 120);
 
   const custom = { ...perf, lighting: { ...perf.lighting, shadows: { ...perf.lighting.shadows, darkness: 0.25 } } };
   assert.equal(detectWarehouseQualityTier(custom.lighting, custom.appearance), 'performance');

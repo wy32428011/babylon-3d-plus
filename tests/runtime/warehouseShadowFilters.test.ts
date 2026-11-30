@@ -40,21 +40,30 @@ const { normalizeSceneAppearanceConfig, normalizeSceneLightingConfig } = await i
 hooks.deregister();
 
 const { ThinEngine } = await import('@babylonjs/core/Engines/thinEngine.js');
+const { AbstractEngine } = await import('@babylonjs/core/Engines/abstractEngine.js');
+const { Effect } = await import('@babylonjs/core/Materials/effect.js');
 const ssaoRequiredEngineMethods = [
   'createMultipleRenderTarget',
   'bindAttachments',
   'buildTextureLayout',
   'createRawTexture',
 ] as const;
-const sideEffectsBeforeBarrel = Object.fromEntries(
-  ssaoRequiredEngineMethods.map((methodName) => {
-    const fn = (ThinEngine.prototype as unknown as Record<
+const ssaoRequiredPostProcessMethods = [
+  'setTextureFromPostProcess',
+  'setTextureFromPostProcessOutput',
+] as const;
+const readProtoSnapshot = (proto: unknown, methods: readonly string[]) => Object.fromEntries(
+  methods.map((methodName) => {
+    const fn = (proto as Record<
       string,
       ((...args: unknown[]) => unknown) & { __isSideEffectStub?: boolean }
     >)[methodName];
     return [methodName, { isFunction: typeof fn === 'function', isStub: fn?.__isSideEffectStub === true }];
   }),
 );
+const sideEffectsBeforeBarrel = readProtoSnapshot(ThinEngine.prototype, ssaoRequiredEngineMethods);
+const enginePostProcessBeforeBarrel = readProtoSnapshot(AbstractEngine.prototype, ssaoRequiredPostProcessMethods);
+const effectPostProcessBeforeBarrel = readProtoSnapshot(Effect.prototype, ssaoRequiredPostProcessMethods);
 
 const { ArcRotateCamera, MeshBuilder, NullEngine, Scene, TransformNode, Vector3 } = await import('@babylonjs/core');
 
@@ -318,7 +327,7 @@ test('MobileBlobShadowRuntime 仅跟踪移动设备并在关闭或释放后彻�
   assert.equal(scene.onBeforeRenderObservable.observers.length, initialObservers);
 });
 
-test('SceneSsaoRuntime 与 MobileBlobShadowRuntime 在未导入核心汇总包前已注册 MRT 和原始纹理扩展', () => {
+test('SceneSsaoRuntime 与 MobileBlobShadowRuntime 在未导入核心汇总包前已注册 MRT、原始纹理和后处理绑定扩展', () => {
   for (const methodName of ssaoRequiredEngineMethods) {
     assert.deepEqual(
       sideEffectsBeforeBarrel[methodName],
@@ -326,4 +335,32 @@ test('SceneSsaoRuntime 与 MobileBlobShadowRuntime 在未导入核心汇总包�
       `${methodName} 必须在导入 SceneSsaoRuntime / MobileBlobShadowRuntime 时完成真实注册`,
     );
   }
+  for (const methodName of ssaoRequiredPostProcessMethods) {
+    assert.deepEqual(
+      enginePostProcessBeforeBarrel[methodName],
+      { isFunction: true, isStub: false },
+      `AbstractEngine.${methodName} 必须在导入 SceneSsaoRuntime 时完成真实注册`,
+    );
+    assert.deepEqual(
+      effectPostProcessBeforeBarrel[methodName],
+      { isFunction: true, isStub: false },
+      `Effect.${methodName} 必须在导入 SceneSsaoRuntime 时完成真实注册`,
+    );
+  }
+});
+
+test('内置地面图元 plane 在 ground-only 模式下也被识别为地面阴影接收面', t => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  t.after(() => {
+    scene.dispose();
+    engine.dispose();
+  });
+  const planeMesh = MeshBuilder.CreateGround('editor-plane', { width: 20, height: 20 }, scene);
+  planeMesh.metadata = { editorMeshKind: 'plane' };
+  const planeSource = makeSource(planeMesh, { entityId: 'plane-entity', automaticShadowMobility: 'static' });
+  const shadows = normalizeSceneLightingConfig({
+    shadows: { enabled: true, managementMode: 'automatic', receiverScope: 'ground-only' },
+  }).shadows;
+  assert.equal(resolveAutomaticShadowRole(planeSource as never, shadows).receiveShadows, true);
 });
