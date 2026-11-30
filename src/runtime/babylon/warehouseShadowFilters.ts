@@ -24,7 +24,9 @@ export function isMobileEquipmentDeviceType(deviceType?: string | null): boolean
 export function isEnvironmentShadowReceiverSource(source: LightingRuntimeSource): boolean {
   if (source.entry.entityId === '$environment' || source.entry.deviceType === 'environment') return true;
   const metadata = source.mesh.metadata as Record<string, unknown> | null | undefined;
-  return metadata?.editorEnvironmentMesh === true || metadata?.editorShadowReceiver === true;
+  return metadata?.editorEnvironmentMesh === true
+    || metadata?.editorShadowReceiver === true
+    || metadata?.editorMeshKind === 'plane';
 }
 
 export function isGeneratedCargoSource(source: LightingRuntimeSource): boolean {

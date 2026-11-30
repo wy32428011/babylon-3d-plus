@@ -1,5 +1,8 @@
 import '@babylonjs/core/Engines/Extensions/engine.multiRender.js';
 import '@babylonjs/core/Engines/Extensions/engine.rawTexture.js';
+import '@babylonjs/core/PostProcesses/passPostProcess.js';
+import '@babylonjs/core/PostProcesses/postProcess.js';
+import { Effect } from '@babylonjs/core/Materials/effect.js';
 import { SSAO2RenderingPipeline } from '@babylonjs/core/PostProcesses/RenderPipeline/Pipelines/ssao2RenderingPipeline.js';
 import type { AbstractEngine, Camera, Observer, Scene } from '@babylonjs/core';
 import type { SceneSsaoMode } from '../../../electron/shared/sceneLightingConfig.ts';
@@ -77,6 +80,8 @@ function isSsaoHardwareSupported(scene: Scene): boolean {
   if (engine.getCaps?.().drawBuffersExtension !== true) return false;
   if (!isEngineMethodReady(engine.createMultipleRenderTarget)) return false;
   if (!isEngineMethodReady(engine.createRawTexture)) return false;
+  if (!isEngineMethodReady(engine.setTextureFromPostProcessOutput)) return false;
+  if (!isEngineMethodReady(Effect.prototype.setTextureFromPostProcessOutput)) return false;
   return SSAO2RenderingPipeline.IsSupported;
 }
 

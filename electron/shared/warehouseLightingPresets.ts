@@ -55,19 +55,19 @@ export function applyWarehouseLightingPreset(
     return {
       lighting: normalizeSceneLightingConfig({
         ...lighting,
-        main: { ...lighting.main, source: 'managed', enabled: true, color: '#ffffff', azimuthDegrees: 42, elevationDegrees: 62, intensity: 1.15 },
-        fill: { ...lighting.fill, intensity: 0.55, color: '#f0f5fa', groundColor: '#7a838e' },
-        environmentIntensity: 0.9,
+        main: { ...lighting.main, source: 'managed', enabled: true, color: '#fffdf8', azimuthDegrees: 325, elevationDegrees: 50, intensity: 2.2 },
+        fill: { ...lighting.fill, intensity: 0.25, color: '#e8f1fa', groundColor: '#5a6370' },
+        environmentIntensity: 0.45,
         environment: { ...lighting.environment, source: 'sandbox', preset: 'warehouse-bright', rotationDegrees: 0 },
-        shadows: { ...commonShadows, quality: 'balanced', darkness: 0.42, distanceMeters: 100 },
+        shadows: { ...commonShadows, quality: 'balanced', darkness: 0.18, distanceMeters: 0 },
         bake: { ...lighting.bake, enabled: false },
       }),
       appearance: normalizeSceneAppearanceConfig({
         ...appearance,
         backgroundColor: '#e3eaf1',
         skyboxVisible: false,
-        exposure: 1.0,
-        contrast: 1.05,
+        exposure: 1.05,
+        contrast: 1.08,
         toneMappingEnabled: true,
         glowIntensity: 0.4,
         bloomEnabled: false,
@@ -81,19 +81,19 @@ export function applyWarehouseLightingPreset(
     return {
       lighting: normalizeSceneLightingConfig({
         ...lighting,
-        main: { ...lighting.main, source: 'managed', enabled: true, color: '#c8defa', azimuthDegrees: 315, elevationDegrees: 52, intensity: 0.8 },
-        fill: { ...lighting.fill, intensity: 0.45, color: '#7d9ac4', groundColor: '#243247' },
-        environmentIntensity: 0.55,
+        main: { ...lighting.main, source: 'managed', enabled: true, color: '#c8e0ff', azimuthDegrees: 315, elevationDegrees: 48, intensity: 1.85 },
+        fill: { ...lighting.fill, intensity: 0.22, color: '#5c7ca8', groundColor: '#162235' },
+        environmentIntensity: 0.35,
         environment: { ...lighting.environment, source: 'sandbox', preset: 'warehouse-dark', rotationDegrees: 0 },
-        shadows: { ...commonShadows, quality: 'balanced', darkness: 0.52, distanceMeters: 100 },
+        shadows: { ...commonShadows, quality: 'balanced', darkness: 0.15, distanceMeters: 0 },
         bake: { ...lighting.bake, enabled: false },
       }),
       appearance: normalizeSceneAppearanceConfig({
         ...appearance,
         backgroundColor: '#0c1624',
         skyboxVisible: false,
-        exposure: 1.05,
-        contrast: 1.1,
+        exposure: 1.08,
+        contrast: 1.12,
         toneMappingEnabled: true,
         glowIntensity: 0.65,
         bloomEnabled: false,
@@ -109,19 +109,19 @@ export function applyWarehouseLightingPreset(
   return {
     lighting: normalizeSceneLightingConfig({
       ...lighting,
-      main: { ...lighting.main, source: 'managed', enabled: true, color: '#fff6e8', azimuthDegrees: 52, elevationDegrees: 56, intensity: 1.35 },
-      fill: { ...lighting.fill, intensity: 0.5, color: '#d8e9ff', groundColor: '#6f7378' },
-      environmentIntensity: 1.0,
+      main: { ...lighting.main, source: 'managed', enabled: true, color: '#fff4e0', azimuthDegrees: 52, elevationDegrees: 46, intensity: 2.8 },
+      fill: { ...lighting.fill, intensity: 0.28, color: '#cfe3ff', groundColor: '#565b63' },
+      environmentIntensity: 0.5,
       environment: { ...lighting.environment, source: 'sandbox', preset: 'warehouse-bright', rotationDegrees: 25 },
-      shadows: { ...commonShadows, quality: 'quality', darkness: 0.35, distanceMeters: 160 },
+      shadows: { ...commonShadows, quality: 'quality', darkness: 0.12, distanceMeters: 160 },
       bake: { ...lighting.bake, enabled: false },
     }),
     appearance: normalizeSceneAppearanceConfig({
       ...appearance,
       backgroundColor: '#d9e6f2',
       skyboxVisible: true,
-      exposure: 1.0,
-      contrast: 1.05,
+      exposure: 1.05,
+      contrast: 1.08,
       toneMappingEnabled: true,
       glowIntensity: 0.35,
       bloomEnabled: false,
@@ -151,6 +151,7 @@ export function applyWarehouseQualityTier(
   if (tier === 'performance') {
     nextShadows.quality = 'performance';
     nextShadows.receiverScope = 'ground-only';
+    nextShadows.distanceMeters = 0;
     nextShadows.skipSmallCastersMeters = 0.8;
     nextShadows.mobileBlobShadows = true;
     delete nextAppearance.ssaoMode;
@@ -158,7 +159,7 @@ export function applyWarehouseQualityTier(
   } else if (tier === 'standard') {
     nextShadows.quality = 'balanced';
     delete nextShadows.receiverScope;
-    nextShadows.distanceMeters = 100;
+    nextShadows.distanceMeters = 0;
     nextShadows.skipSmallCastersMeters = 0.8;
     delete nextShadows.mobileBlobShadows;
     nextAppearance.ssaoMode = 'balanced';
@@ -189,6 +190,7 @@ export function detectWarehouseQualityTier(
   if (
     shadows.quality === 'performance'
     && shadows.receiverScope === 'ground-only'
+    && shadows.distanceMeters === 0
     && shadows.skipSmallCastersMeters === 0.8
     && shadows.mobileBlobShadows === true
     && !appearance.ssaoMode
@@ -199,7 +201,7 @@ export function detectWarehouseQualityTier(
   if (
     shadows.quality === 'balanced'
     && !shadows.receiverScope
-    && shadows.distanceMeters === 100
+    && shadows.distanceMeters === 0
     && shadows.skipSmallCastersMeters === 0.8
     && !shadows.mobileBlobShadows
     && appearance.ssaoMode === 'balanced'

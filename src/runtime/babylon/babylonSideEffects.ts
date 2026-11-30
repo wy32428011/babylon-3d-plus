@@ -17,6 +17,9 @@ import '@babylonjs/core/Meshes/instancedMesh.js';
 import '@babylonjs/core/Meshes/linesMesh.js';
 import '@babylonjs/core/Meshes/subMesh.project.js';
 import '@babylonjs/core/Meshes/thinInstanceMesh.js';
+// SSAO2RenderingPipeline 等后处理管线依赖 PostProcess 纹理绑定扩展。
+import '@babylonjs/core/PostProcesses/passPostProcess.js';
+import '@babylonjs/core/PostProcesses/postProcess.js';
 import '@babylonjs/core/PostProcesses/RenderPipeline/postProcessRenderPipelineManagerSceneComponent.js';
 import '@babylonjs/core/Rendering/boundingBoxRenderer.js';
 import '@babylonjs/core/Rendering/depthRendererSceneComponent.js';
