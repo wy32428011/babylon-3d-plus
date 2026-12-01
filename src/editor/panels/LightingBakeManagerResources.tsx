@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import type { LightingManagerDiagnostic } from './lightingBakeManagerModel';
 import { LightingBakeManagerDiagnostics, type LightingManagerDiagnosticActions } from './LightingBakeManagerDiagnostics';
 import type { SceneLightingBakeSnapshot } from '../../../electron/shared/sceneLightingBakeContract';
+import { isLightingLightmapMipEncoding } from '../../../electron/shared/sceneLightingLightmapMips';
 import { LightingManagerBadge, LightingManagerIcon, LIGHTING_MANAGER_PHASE_LABELS, formatLightingBytes } from './LightingBakeManagerWidgets';
 
 type TaskStatus = { phase: string; message: string | null; progress?: number; source?: 'runtime' };
@@ -37,7 +38,7 @@ export function LightingBakeManagerResources({ result, status, resultLabel, busy
         <div className="lighting-manager-asset-scroll"><table className="lighting-manager-table">
           <thead><tr><th>资产</th><th>类型</th><th>磁盘大小</th><th>校验记录</th></tr></thead>
           <tbody>{result.assets.map((asset, index) => <tr key={asset.id}><td title={asset.url}>{asset.kind === 'lightmap' ? '光照图集' : asset.kind === 'geometry' ? '派生几何' : '间接光探针'} {index + 1}</td>
-            <td>{asset.kind === 'lightmap' ? 'PNG' : 'JSON'}</td><td>{formatLightingBytes(asset.byteLength)}</td><td>{asset.sha256 ? '已记录摘要' : '无摘要'}</td></tr>)}</tbody>
+            <td>{asset.kind === 'lightmap' ? (isLightingLightmapMipEncoding(asset.encoding) ? 'Mip BIN' : 'PNG') : asset.kind === 'geometry' && asset.encoding === 'binary-v1' ? 'BIN' : 'JSON'}</td><td>{formatLightingBytes(asset.byteLength)}</td><td>{asset.sha256 ? '已记录摘要' : '无摘要'}</td></tr>)}</tbody>
         </table></div>
         <div className="lighting-manager-resource-actions"><p className="lighting-manager-note">清除只解除关联，保留独立资产以支持撤销及其他场景引用。</p>
           <button type="button" disabled={disabled || dirty || busy} onClick={onClear}>清除烘焙结果</button></div>

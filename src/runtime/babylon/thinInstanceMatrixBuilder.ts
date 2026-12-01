@@ -171,7 +171,7 @@ export function prepareBatchMesh(
   // clone() 会复制源批次的用户 thinInstance 顶点缓冲；新分片必须从空选择缓冲开始。
   batchMesh.thinInstanceSetBuffer(INSTANCE_SELECTION_ID_BUFFER, null);
   batchMesh.thinInstanceSetBuffer('matrix', null);
-  syncBatchSourcePresentation(batch);
+  syncBatchSourcePresentation(batch, true);
 
   batchMesh.metadata = metadata ? { ...metadata } : null;
   batchMesh.actionManager = null;
@@ -223,7 +223,7 @@ export function applyBatchOrientation(
 }
 
 /** 让批次持续共享源 Mesh 的最终视觉资源，而不复制脚本或实体状态。 */
-export function syncBatchSourcePresentation(batch: EntityArrayMatrixBatch): void {
+export function syncBatchSourcePresentation(batch: EntityArrayMatrixBatch, syncReceiveShadows = false): void {
   const { mesh, sourceMesh, batchSource } = batch;
   const sourceMaterial = sourceMesh.material;
   const materialSideOrientation = sourceMaterial?.sideOrientation;
@@ -241,7 +241,7 @@ export function syncBatchSourcePresentation(batch: EntityArrayMatrixBatch): void
   mesh.renderingGroupId = sourceMesh.renderingGroupId;
   mesh.alphaIndex = sourceMesh.alphaIndex;
   mesh.layerMask = batch.layerMask ?? sourceMesh.layerMask;
-  mesh.receiveShadows = sourceMesh.receiveShadows;
+  if (syncReceiveShadows) mesh.receiveShadows = sourceMesh.receiveShadows;
   mesh.hasVertexAlpha = sourceMesh.hasVertexAlpha;
   mesh.useVertexColors = sourceMesh.useVertexColors;
   mesh.computeBonesUsingShaders = sourceMesh.computeBonesUsingShaders;

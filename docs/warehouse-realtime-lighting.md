@@ -1,6 +1,6 @@
 # 智慧仓储零 Blender 实时光影方案
 
-更新日期：2026-11-27。
+更新日期：2026-11-30。
 
 面向**智慧仓储数字孪生**场景，编辑器提供了一套**无需安装 Blender、改图即见效**的纯实时光影方案，涵盖一键氛围预设、三档性能画质、实时屏幕空间接触暗影（SSAO2）、仓储分层阴影过滤与移动设备底盘软影，并保持对历史场景与离线 Cycles 烘焙的完全兼容。
 
@@ -49,11 +49,12 @@
 
 | 配置字段 | 作用 |
 | --- | --- |
-| `receiverScope: 'ground-only'` | 仅环境底座与地面接收阴影，货架/料箱表面不再逐像素采样阴影贴图 |
+| `receiverScope: 'ground-only'` | 仅环境底座、地面及多层大跨度水平楼板接收阴影，货架/料箱表面不再逐像素采样阴影贴图 |
+| `excludeEnvironmentShellCasters: true` | 排除环境建筑外壳、平铺地面及多层建筑大面积水平楼板/屋顶投射阴影（仍保留接收阴影），防止室内屋顶或上层楼板挡住下层光线；室内预设默认开启，室外预设默认关闭 |
 | `skipGeneratedCargoCasters: true` | 跳过运行期动态生成的货物/托盘投影，保留 AGV、堆垛机、主货架投影 |
 | `skipSmallCastersMeters: 0.8` | 忽略最大边长小于阈值（米）的静态细小零件投影，消除远景细碎锯齿 |
-| `respectEntityShadowOverrides: true` | 允许在自动阴影模式下保留个别对象/部件的显式 `投射阴影` / `接收阴影` 例外 |
-| `mobileBlobShadows: true` | 由 `MobileBlobShadowRuntime` 在 AGV/RGV/穿梭车/叉车/堆垛机底盘下方绘制轻量径向软影贴片 |
+| `respectEntityShadowOverrides: true` | 允许在自动阴影模式下保留个别对象、部件及显式分类规则的 `投射阴影` / `接收阴影` 例外 |
+| `mobileBlobShadows: true` | 由 `MobileBlobShadowRuntime` 在 AGV/RGV/穿梭车/叉车/堆垛机底盘下方按设备所在楼层高度绘制轻量径向软影贴片 |
 
 ### 4. 美术 `.glb` 导出推荐规范
 

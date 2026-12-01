@@ -206,7 +206,12 @@ export class EnvironmentAndSkyboxController {
   syncLighting(document: SceneDocument): void {
     if (this.updatesStopped) return;
     this.dependencies.document.shadowDocument = document;
-    void this.syncLightingPresentation(document).catch(error => {
+    void this.syncLightingPresentation(document).then(() => {
+      if (this.updatesStopped) return;
+      if (this.environmentRuntime.getLightingSurfaces().length > 0) {
+        this.lightingRuntime.markDirty('environment-lighting-sync');
+      }
+    }).catch(error => {
       Reflect.apply(this.context.pushLog, this.context.callbackReceiver, ['环境光照显示失败：' + (error instanceof Error ? error.message : String(error))]);
     });
     this.lightingRuntime.sync(document);
@@ -587,10 +592,33 @@ export class EnvironmentAndSkyboxController {
     });
   }
 
+  private async waitForSkyboxEnvironmentReady(signal: AbortSignal, timeoutMs = 15_000): Promise<void> {
+    signal.throwIfAborted();
+    if (this.skyboxRuntime.getReadiness().phase !== 'loading') return;
+    const deadline = Date.now() + timeoutMs;
+    while (!this.updatesStopped && this.skyboxRuntime.getReadiness().phase === 'loading') {
+      signal.throwIfAborted();
+      if (Date.now() >= deadline) return;
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(() => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, 16);
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+    signal.throwIfAborted();
+  }
+
   /** 按原构造顺序连接此领域的资源与回调。 */
   initializeLightingRuntime(): void {
     this.lightingRuntime = new SceneLightingRuntime(this.context.scene, {
       environmentBatching: this.lightingOptimizationOptions.environmentBatching,
+      waitForEnvironmentReady: signal => this.waitForSkyboxEnvironmentReady(signal),
       canDeferPreparationClassification: () => this.context.canDeferPreparationClassification?.() === true
         && this.dependencies.readiness.loadDiagnostics.hasPendingAssetWork(),
       getSources: () => {

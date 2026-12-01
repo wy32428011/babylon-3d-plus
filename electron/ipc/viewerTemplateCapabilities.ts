@@ -148,6 +148,7 @@ async function checkTemplate(
     || lighting?.shadows.skipSmallCastersMeters
     || lighting?.shadows.skipGeneratedCargoCasters
     || lighting?.shadows.respectEntityShadowOverrides
+    || lighting?.shadows.excludeEnvironmentShellCasters
     || lighting?.shadows.mobileBlobShadows,
   );
   const needsSsao = appearance?.ssaoMode === 'balanced' || appearance?.ssaoMode === 'high';

@@ -37,6 +37,7 @@ test('旧默认配置与新增可选字段的缺省省略行为保持零漂移',
   assert.equal(Object.hasOwn(lighting.shadows, 'skipSmallCastersMeters'), false);
   assert.equal(Object.hasOwn(lighting.shadows, 'skipGeneratedCargoCasters'), false);
   assert.equal(Object.hasOwn(lighting.shadows, 'respectEntityShadowOverrides'), false);
+  assert.equal(Object.hasOwn(lighting.shadows, 'excludeEnvironmentShellCasters'), false);
   assert.equal(Object.hasOwn(lighting.shadows, 'mobileBlobShadows'), false);
   assert.equal(Object.hasOwn(editorDefault.environment ?? {}, 'preset'), false);
 
@@ -47,6 +48,7 @@ test('旧默认配置与新增可选字段的缺省省略行为保持零漂移',
       skipSmallCastersMeters: 0,
       skipGeneratedCargoCasters: false,
       respectEntityShadowOverrides: false,
+      excludeEnvironmentShellCasters: false,
       mobileBlobShadows: false,
     },
   });
@@ -55,6 +57,7 @@ test('旧默认配置与新增可选字段的缺省省略行为保持零漂移',
   assert.equal(Object.hasOwn(normalizedFalse.shadows, 'skipSmallCastersMeters'), false);
   assert.equal(Object.hasOwn(normalizedFalse.shadows, 'skipGeneratedCargoCasters'), false);
   assert.equal(Object.hasOwn(normalizedFalse.shadows, 'respectEntityShadowOverrides'), false);
+  assert.equal(Object.hasOwn(normalizedFalse.shadows, 'excludeEnvironmentShellCasters'), false);
   assert.equal(Object.hasOwn(normalizedFalse.shadows, 'mobileBlobShadows'), false);
 
   const clamped = normalizeSceneLightingConfig({
@@ -64,6 +67,7 @@ test('旧默认配置与新增可选字段的缺省省略行为保持零漂移',
       skipSmallCastersMeters: 99,
       skipGeneratedCargoCasters: true,
       respectEntityShadowOverrides: true,
+      excludeEnvironmentShellCasters: true,
       mobileBlobShadows: true,
     },
   });
@@ -72,6 +76,7 @@ test('旧默认配置与新增可选字段的缺省省略行为保持零漂移',
   assert.equal(clamped.shadows.skipSmallCastersMeters, 10);
   assert.equal(clamped.shadows.skipGeneratedCargoCasters, true);
   assert.equal(clamped.shadows.respectEntityShadowOverrides, true);
+  assert.equal(clamped.shadows.excludeEnvironmentShellCasters, true);
   assert.equal(clamped.shadows.mobileBlobShadows, true);
 
   const ssaoOff = normalizeSceneAppearanceConfig({ ssaoMode: 'off' });
@@ -112,6 +117,10 @@ test('智慧仓储预设关闭离线烘焙、开启自动阴影与ACSE调色，�
   assert.equal(bright.lighting.shadows.distanceMeters, 0, '单图 balanced 预设使用自动深度拟合，避免裁剪原点后方阴影');
   assert.equal(dark.lighting.shadows.distanceMeters, 0, '暗黑大屏单图 balanced 预设使用自动深度拟合');
   assert.equal(outdoor.lighting.shadows.distanceMeters, 160, '室外 CSM 级联阴影保留 160m 相机空间距离');
+  assert.equal(bright.lighting.shadows.excludeEnvironmentShellCasters, true, '室内明亮仓默认开启防屋顶/楼板挡光');
+  assert.equal(dark.lighting.shadows.excludeEnvironmentShellCasters, true, '室内暗黑仓默认开启防屋顶/楼板挡光');
+  assert.equal(Object.hasOwn(outdoor.lighting.shadows, 'excludeEnvironmentShellCasters'), false, '室外物流园区默认保留建筑外墙投影');
+  assert.ok(bright.lighting.shadows.bias <= 0.001 && dark.lighting.shadows.bias <= 0.001);
   assert.ok(bright.lighting.main.intensity >= 1.8 && bright.lighting.shadows.darkness <= 0.25);
   assert.ok(dark.lighting.main.intensity >= 1.5 && dark.lighting.shadows.darkness <= 0.25);
   assert.ok(outdoor.lighting.main.intensity >= 2.0 && outdoor.lighting.shadows.darkness <= 0.2);
@@ -170,6 +179,7 @@ test('SSAO与仓储阴影过滤不影响GI签名，而不同内置仓储环境�
           skipSmallCastersMeters: 0.8,
           skipGeneratedCargoCasters: true,
           respectEntityShadowOverrides: true,
+          excludeEnvironmentShellCasters: true,
           mobileBlobShadows: true,
         },
       }),

@@ -25,6 +25,8 @@ export type SceneLightingConfig = {
     skipGeneratedCargoCasters?: boolean;
     /** 自动模式下是否仍尊重实体/部件显式设置的投射与接收阴影例外。 */
     respectEntityShadowOverrides?: boolean;
+    /** 仅自动模式生效：排除环境建筑外壳及大面积水平楼板/屋顶投射阴影，避免室内屋顶或上层楼板挡住下层光线。 */
+    excludeEnvironmentShellCasters?: boolean;
     /** 为移动设备（AGV/叉车/堆垛机等）叠加轻量地面接触软影贴片。 */
     mobileBlobShadows?: boolean };
   bake: SceneLightingBakeSettings;
@@ -139,7 +141,7 @@ export function normalizeSceneLightingConfig(value: unknown): SceneLightingConfi
         ? { preset: object(raw.environment).preset as 'warehouse-bright' | 'warehouse-dark' } : {}),
     } } : {}),
     allowDayNightCycle: boolean(raw.allowDayNightCycle, true),
-    shadows: { ...without(shadows, ['managementMode', 'receiverScope', 'skipSmallCastersMeters', 'skipGeneratedCargoCasters', 'respectEntityShadowOverrides', 'mobileBlobShadows']),
+    shadows: { ...without(shadows, ['managementMode', 'receiverScope', 'skipSmallCastersMeters', 'skipGeneratedCargoCasters', 'respectEntityShadowOverrides', 'excludeEnvironmentShellCasters', 'mobileBlobShadows']),
       enabled: boolean(shadows.enabled, d.shadows.enabled),
       ...(shadows.managementMode === 'automatic' || shadows.managementMode === 'rules' ? { managementMode: shadows.managementMode } : {}),
       ...(shadows.receiverScope === 'ground-only' ? { receiverScope: 'ground-only' as const } : {}),
@@ -147,6 +149,7 @@ export function normalizeSceneLightingConfig(value: unknown): SceneLightingConfi
         ? { skipSmallCastersMeters: Math.min(10, Math.round(shadows.skipSmallCastersMeters * 100) / 100) } : {}),
       ...(shadows.skipGeneratedCargoCasters === true ? { skipGeneratedCargoCasters: true } : {}),
       ...(shadows.respectEntityShadowOverrides === true ? { respectEntityShadowOverrides: true } : {}),
+      ...(shadows.excludeEnvironmentShellCasters === true ? { excludeEnvironmentShellCasters: true } : {}),
       ...(shadows.mobileBlobShadows === true ? { mobileBlobShadows: true } : {}),
       quality: shadows.quality === 'performance' || shadows.quality === 'quality' ? shadows.quality : 'balanced',
       darkness: finite(shadows.darkness, d.shadows.darkness, 0, .85), distanceMeters: finite(shadows.distanceMeters, d.shadows.distanceMeters, 0, 800),

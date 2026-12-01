@@ -36,6 +36,11 @@ const { resolveAutomaticShadowRole } = await import('../../src/runtime/babylon/w
 const { SceneSsaoRuntime } = await import('../../src/runtime/babylon/SceneSsaoRuntime.ts');
 const { SceneAppearanceRuntime } = await import('../../src/runtime/babylon/SceneAppearanceRuntime.ts');
 const { MobileBlobShadowRuntime } = await import('../../src/runtime/babylon/MobileBlobShadowRuntime.ts');
+const { LightingShadowInstanceRuntime } = await import('../../src/runtime/babylon/LightingShadowInstanceRuntime.ts');
+const { SceneShadowRuntime } = await import('../../src/runtime/babylon/SceneShadowRuntime.ts');
+const { SceneLightingRuntime } = await import('../../src/runtime/babylon/SceneLightingRuntime.ts');
+const { syncBatchSourcePresentation } = await import('../../src/runtime/babylon/thinInstanceMatrixBuilder.ts');
+const { getSceneLightingBakeSignature } = await import('../../electron/shared/sceneLightingBakeContract.ts');
 const { normalizeSceneAppearanceConfig, normalizeSceneLightingConfig } = await import('../../electron/shared/sceneLightingConfig.ts');
 hooks.deregister();
 
@@ -65,7 +70,7 @@ const sideEffectsBeforeBarrel = readProtoSnapshot(ThinEngine.prototype, ssaoRequ
 const enginePostProcessBeforeBarrel = readProtoSnapshot(AbstractEngine.prototype, ssaoRequiredPostProcessMethods);
 const effectPostProcessBeforeBarrel = readProtoSnapshot(Effect.prototype, ssaoRequiredPostProcessMethods);
 
-const { ArcRotateCamera, MeshBuilder, NullEngine, Scene, TransformNode, Vector3 } = await import('@babylonjs/core');
+const { ArcRotateCamera, AssetContainer, Color3, DirectionalLight, MeshBuilder, NullEngine, PBRMaterial, Scene, SphericalPolynomial, Texture, TransformNode, Vector3 } = await import('@babylonjs/core');
 
 function makeSource(
   mesh: InstanceType<typeof MeshBuilder['CreateBox']> extends infer M ? M : never,
@@ -363,4 +368,301 @@ test('内置地面图元 plane 在 ground-only 模式下也被识别为地面阴
     shadows: { enabled: true, managementMode: 'automatic', receiverScope: 'ground-only' },
   }).shadows;
   assert.equal(resolveAutomaticShadowRole(planeSource as never, shadows).receiveShadows, true);
+});
+
+test('多层建筑（1F/2F 楼板 + 屋顶 + 显式规则）在防屋顶挡光与 ground-only 下每层均正常接收阴影且不被上层挡黑', t => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const blobRuntime = new MobileBlobShadowRuntime(scene);
+  t.after(() => {
+    blobRuntime.dispose();
+    scene.dispose();
+    engine.dispose();
+  });
+
+  const floor1F = MeshBuilder.CreateGround('floor-1f', { width: 80, height: 40 }, scene);
+  floor1F.metadata = { editorEnvironmentMesh: true };
+  const floor2F = MeshBuilder.CreateBox('floor-2f-slab', { width: 80, height: 0.3, depth: 40 }, scene);
+  floor2F.position.y = 6;
+  const roofSlab = MeshBuilder.CreateBox('roof-slab', { width: 82, height: 0.4, depth: 42 }, scene);
+  roofSlab.position.y = 12;
+  const rack1F = MeshBuilder.CreateBox('rack-1f', { width: 2.4, height: 4.5, depth: 1.2 }, scene);
+  rack1F.position.y = 2.25;
+  const rack2F = MeshBuilder.CreateBox('rack-2f', { width: 2.4, height: 4.5, depth: 1.2 }, scene);
+  rack2F.position.y = 8.25;
+  const envColumn = MeshBuilder.CreateBox('env-column', { width: 0.8, height: 6, depth: 0.8 }, scene);
+  envColumn.metadata = { editorEnvironmentMesh: true };
+
+  const floor1Source = makeSource(floor1F, { entityId: '$environment', deviceType: 'environment' });
+  const floor2Source = makeSource(floor2F, { entityId: 'floor-2f-entity', deviceType: 'model' });
+  const roofSource = makeSource(roofSlab, { entityId: 'roof-entity', deviceType: 'model' });
+  const rack1Source = makeSource(rack1F, { entityId: 'rack-1f', deviceType: 'model' });
+  const rack2Source = makeSource(rack2F, { entityId: 'rack-2f', deviceType: 'model' });
+  const envColumnRuleSource = makeSource(envColumn, {
+    entityId: '$environment',
+    deviceType: 'environment',
+    castShadows: true,
+    fieldSources: {
+      castShadows: { kind: 'rule', label: '分类规则', value: true },
+    },
+  });
+
+  const indoorStandard = normalizeSceneLightingConfig({
+    shadows: {
+      enabled: true,
+      managementMode: 'automatic',
+      excludeEnvironmentShellCasters: true,
+      respectEntityShadowOverrides: true,
+      skipSmallCastersMeters: 0.8,
+    },
+  }).shadows;
+  assert.deepEqual(resolveAutomaticShadowRole(floor1Source as never, indoorStandard), {
+    mobility: 'static',
+    castShadows: false,
+    receiveShadows: true,
+  });
+  assert.deepEqual(resolveAutomaticShadowRole(floor2Source as never, indoorStandard), {
+    mobility: 'static',
+    castShadows: false,
+    receiveShadows: true,
+  });
+  assert.deepEqual(resolveAutomaticShadowRole(roofSource as never, indoorStandard), {
+    mobility: 'static',
+    castShadows: false,
+    receiveShadows: true,
+  });
+  assert.equal(resolveAutomaticShadowRole(rack1Source as never, indoorStandard).castShadows, true);
+  assert.equal(resolveAutomaticShadowRole(rack2Source as never, indoorStandard).castShadows, true);
+  assert.equal(
+    resolveAutomaticShadowRole(envColumnRuleSource as never, indoorStandard).castShadows,
+    true,
+    'automatic 模式下 $environment 显式分类规则应优先于默认排壳开关',
+  );
+
+  const indoorPerformance = normalizeSceneLightingConfig({
+    shadows: {
+      enabled: true,
+      managementMode: 'automatic',
+      receiverScope: 'ground-only',
+      excludeEnvironmentShellCasters: true,
+    },
+  }).shadows;
+  assert.equal(resolveAutomaticShadowRole(floor1Source as never, indoorPerformance).receiveShadows, true);
+  assert.equal(
+    resolveAutomaticShadowRole(floor2Source as never, indoorPerformance).receiveShadows,
+    true,
+    'ground-only 流畅档下 2F 水平楼板同样接收阴影',
+  );
+  assert.equal(resolveAutomaticShadowRole(rack2Source as never, indoorPerformance).receiveShadows, false);
+
+  // 2F 上的 AGV 底盘软影贴片停留在 2F 楼板高度（Y≈6.15+0.012），而非掉到 1F（Y=0）
+  const agv2FRoot = new TransformNode('agv-2f-root', scene);
+  agv2FRoot.position.set(3, 6.15, -2);
+  const agv2FBody = MeshBuilder.CreateBox('agv-2f-body', { width: 1.2, height: 0.4, depth: 1.6 }, scene);
+  agv2FBody.parent = agv2FRoot;
+  agv2FBody.position.y = 0.2;
+  blobRuntime.sync(true, () => [{
+    root: agv2FRoot,
+    contentRoot: agv2FRoot,
+    meshes: [agv2FBody],
+    rgvCapable: false,
+    stackerCapable: false,
+    telemetryBinding: { deviceType: 'agv' },
+    entitySnapshot: null,
+  }] as never);
+  const blobMesh = scene.meshes.find(mesh => mesh.name === '__MobileBlobShadow');
+  assert.ok(blobMesh);
+  assert.ok(Math.abs(blobMesh.position.y - 6.162) < 0.02, `2F AGV 软影应在 2F 高度，实际 Y=${blobMesh.position.y}`);
+});
+
+test('离场共享实例模板不发生无谓代理拆散且正常同步 receiveShadows', t => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const shadowRuntime = new SceneShadowRuntime(scene);
+  const shadowInstances = new LightingShadowInstanceRuntime(scene, () => undefined);
+  const container = new AssetContainer(scene);
+  t.after(() => {
+    shadowInstances.clear();
+    shadowRuntime.dispose();
+    container.dispose();
+    scene.dispose();
+    engine.dispose();
+  });
+
+  const light = new DirectionalLight('sun', new Vector3(-0.4, -1, -0.3), scene);
+  shadowRuntime.setManagedLight(light);
+
+  const tmpl = MeshBuilder.CreateBox('detached-rack', { width: 0.4, height: 0.4, depth: 0.4 }, scene);
+  const mat = new PBRMaterial('detached-rack-mat', scene);
+  tmpl.material = mat;
+  scene.removeMesh(tmpl);
+  container.meshes.push(tmpl);
+
+  const instances = Array.from({ length: 20 }, (_, i) => {
+    const inst = container.instantiateModelsToScene(name => `${name}_${i}`, false, { doNotInstantiate: false });
+    const mesh = inst.rootNodes[0] as unknown as InstanceType<typeof MeshBuilder['CreateBox']>;
+    mesh.position.set(i * 2, 0.2, 0);
+    return mesh;
+  });
+
+  const sameRoleSources = instances.map((mesh, i) =>
+    makeSource(mesh, { entityId: `rack-${i}`, castShadows: false, receiveShadows: true }),
+  );
+  shadowInstances.sync(sameRoleSources as never, true);
+  assert.equal(shadowInstances.records.length, 0, '离场模板全同角色实例不得拆散为独立代理');
+
+  const conflictingSources = sameRoleSources.map((src, i) =>
+    i === 0 ? { ...src, entry: { ...src.entry, castShadows: true } } : src,
+  );
+  shadowInstances.sync(conflictingSources as never, true);
+  assert.equal(shadowInstances.records.length, 20, '仅当同组实例彼此角色冲突时才拆分代理');
+  shadowInstances.clear();
+
+  shadowRuntime.applySettings({
+    enabled: true,
+    mode: 'hybrid',
+    quality: 'balanced',
+    darkness: 0.2,
+    catcherEnabled: false,
+    sunAzimuthDegrees: 325,
+    sunElevationDegrees: 52,
+    sunIntensity: 2.0,
+    distanceMeters: 0,
+    bias: 0.0006,
+    normalBias: 0.018,
+    fillIntensity: 0.25,
+    iblIntensityMax: 0.45,
+  });
+  assert.equal(tmpl.receiveShadows, true, '开启实时阴影后离场模板 sourceMesh 必须同步打开 receiveShadows');
+  assert.equal(instances[0].receiveShadows, true);
+
+  shadowRuntime.applySettings({
+    enabled: false,
+    mode: 'hybrid',
+    quality: 'balanced',
+    darkness: 0.2,
+    catcherEnabled: false,
+    sunAzimuthDegrees: 325,
+    sunElevationDegrees: 52,
+    sunIntensity: 2.0,
+    distanceMeters: 0,
+    bias: 0.0006,
+    normalBias: 0.018,
+    fillIntensity: 0.25,
+    iblIntensityMax: 0.45,
+  });
+  assert.equal(tmpl.receiveShadows, false, '关闭实时阴影后离场模板 receiveShadows 应同步复位');
+});
+
+test('syncBatchSourcePresentation 默认不覆写阵列批次的 receiveShadows', t => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  t.after(() => {
+    scene.dispose();
+    engine.dispose();
+  });
+
+  const sourceMesh = MeshBuilder.CreateBox('array-source', { size: 1 }, scene);
+  sourceMesh.receiveShadows = false;
+  const batchMesh = MeshBuilder.CreateBox('array-batch', { size: 1 }, scene);
+  batchMesh.receiveShadows = true;
+
+  syncBatchSourcePresentation({ mesh: batchMesh, sourceMesh, batchSource: sourceMesh } as never);
+  assert.equal(batchMesh.receiveShadows, true, '矩阵更新同步不应把已有 receiveShadows 覆写回 false');
+
+  syncBatchSourcePresentation({ mesh: batchMesh, sourceMesh, batchSource: sourceMesh } as never, true);
+  assert.equal(batchMesh.receiveShadows, false, '初次准备显式传 true 时才复制源网格 receiveShadows');
+});
+
+test('SceneLightingRuntime.applySnapshot 等待异步环境贴图就绪后再锁定 lightSignature，避免打开即误失效', async t => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const floor = MeshBuilder.CreateGround('bake-floor', { width: 10, height: 10 }, scene);
+  const floorMat = new PBRMaterial('bake-floor-mat', scene);
+  floorMat.albedoColor = new Color3(0.7, 0.7, 0.7);
+  floor.material = floorMat;
+
+  let resolveEnv!: () => void;
+  const envReady = new Promise<void>(resolve => { resolveEnv = resolve; });
+
+  const document = {
+    name: 'async-env-bake-test',
+    entityIds: ['floor-1'],
+    entities: {
+      'floor-1': {
+        id: 'floor-1',
+        name: 'floor',
+        parentId: null,
+        isFolder: false,
+        visible: true,
+        locked: false,
+        components: {
+          transform: { position: { x: 0, y: 0, z: 0 }, rotation: { x: 0, y: 0, z: 0 }, scale: { x: 1, y: 1, z: 1 } },
+          meshRenderer: { meshKind: 'plane', color: '#b3b3b3' },
+        },
+      },
+    },
+    sceneSettings: {
+      lighting: normalizeSceneLightingConfig({
+        environment: { source: 'sandbox', preset: 'warehouse-bright', rotationDegrees: 0 },
+        environmentIntensity: 0.45,
+        bake: { enabled: true },
+      }),
+      appearance: normalizeSceneAppearanceConfig(undefined),
+    },
+  };
+  const signature = getSceneLightingBakeSignature(document);
+  const positions = Array.from(floor.getVerticesData('position') ?? []);
+  const normals = Array.from(floor.getVerticesData('normal') ?? []);
+  const indices = Array.from(floor.getIndices() ?? []);
+  const uvs = Array.from(floor.getVerticesData('uv') ?? []);
+  const snapshot = {
+    version: 1 as const,
+    signature,
+    createdAt: '2026-11-30T00:00:00.000Z',
+    engineVersion: '4.2.0',
+    assets: [
+      { id: 'lm-0', kind: 'lightmap' as const, url: 'Assets/LightingBakes/t/lm.png', byteLength: 64, rgbmRange: 2 },
+      { id: 'geo-0', kind: 'geometry' as const, url: 'Assets/LightingBakes/t/g.json', byteLength: 64 },
+      { id: 'probes', kind: 'probes' as const, url: 'Assets/LightingBakes/t/p.json', byteLength: 64 },
+    ],
+    surfaces: [{ key: 'floor-1/$mesh/primitive:0', entityId: 'floor-1', nodeKey: '$mesh', geometryAssetId: 'geo-0', lightmapAssetId: 'lm-0' }],
+    probeAssetId: 'probes',
+    statistics: { meshCount: 1, triangleCount: indices.length / 3, atlasCount: 1, probeCount: 1, textureBytes: 64, durationMs: 10 },
+  };
+  document.sceneSettings.lighting = normalizeSceneLightingConfig({ ...document.sceneSettings.lighting, result: snapshot });
+
+  const runtime = new SceneLightingRuntime(scene, {
+    getSources: () => [makeSource(floor, { entityId: 'floor-1', deviceType: 'mesh:plane' })] as never,
+    setShadowRoles: () => undefined,
+    pushLog: () => undefined,
+    waitForEnvironmentReady: async () => envReady,
+    loadResources: async () => ({
+      geometries: new Map([['geo-0', { version: 1 as const, positions, normals, indices, uvs, bakeUvs: uvs }]]),
+      textures: new Map([['lm-0', new Texture('', scene)]]),
+      probes: { sample: () => Array(18).fill(0.5) } as never,
+      dispose() { /* test stub */ },
+    }),
+  });
+  t.after(() => {
+    runtime.dispose();
+    scene.dispose();
+    engine.dispose();
+  });
+
+  runtime.sync(document as never);
+  // 模拟内置 warehouseBright.env 延迟异步加载完成并绑定到 scene.environmentTexture
+  const fakeEnvTex = new Texture('', scene) as unknown as { sphericalPolynomial: InstanceType<typeof SphericalPolynomial>; dispose(): void };
+  const poly = new SphericalPolynomial();
+  poly.xx.set(0.72, 0.74, 0.76);
+  poly.yy.set(0.72, 0.74, 0.76);
+  poly.zz.set(0.72, 0.74, 0.76);
+  fakeEnvTex.sphericalPolynomial = poly;
+  scene.environmentTexture = fakeEnvTex as never;
+  resolveEnv();
+
+  await runtime.whenReady();
+  scene.onBeforeRenderObservable.notifyObservers(scene);
+  scene.onBeforeRenderObservable.notifyObservers(scene);
+  assert.equal(runtime.getError(), null, '异步内置环境就绪后再激活离线烘焙，后续帧不得误触发环境变化失效');
 });

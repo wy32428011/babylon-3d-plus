@@ -21,12 +21,87 @@ export function isMobileEquipmentDeviceType(deviceType?: string | null): boolean
   return MOBILE_EQUIPMENT_EXACT_TYPES.has(normalized) || normalized.startsWith('agv_');
 }
 
+function getSourceWorldSpans(source: LightingRuntimeSource): { spanX: number; spanY: number; spanZ: number } | null {
+  const target: AbstractMesh = source.logicalMesh ?? source.mesh;
+  if (target.isDisposed?.()) return null;
+  const boundingBox = target.getBoundingInfo?.()?.boundingBox;
+  if (!boundingBox) return null;
+  const min = boundingBox.minimum;
+  const max = boundingBox.maximum;
+  const matrix = source.getWorldMatrix();
+  if (min && max && matrix) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let maxZ = -Infinity;
+    const corner = new Vector3();
+    for (let ix = 0; ix < 2; ix++) {
+      const cx = ix === 0 ? min.x : max.x;
+      for (let iy = 0; iy < 2; iy++) {
+        const cy = iy === 0 ? min.y : max.y;
+        for (let iz = 0; iz < 2; iz++) {
+          const cz = iz === 0 ? min.z : max.z;
+          corner.set(cx, cy, cz);
+          const world = Vector3.TransformCoordinates(corner, matrix);
+          if (world.x < minX) minX = world.x;
+          if (world.y < minY) minY = world.y;
+          if (world.z < minZ) minZ = world.z;
+          if (world.x > maxX) maxX = world.x;
+          if (world.y > maxY) maxY = world.y;
+          if (world.z > maxZ) maxZ = world.z;
+        }
+      }
+    }
+    const spanX = maxX - minX;
+    const spanY = maxY - minY;
+    const spanZ = maxZ - minZ;
+    if (Number.isFinite(spanX) && Number.isFinite(spanY) && Number.isFinite(spanZ)) {
+      return { spanX, spanY, spanZ };
+    }
+  }
+  const worldHalf: Vector3 | undefined = boundingBox.extendSizeWorld;
+  if (!worldHalf) return null;
+  const spanX = worldHalf.x * 2;
+  const spanY = worldHalf.y * 2;
+  const spanZ = worldHalf.z * 2;
+  return Number.isFinite(spanX) && Number.isFinite(spanY) && Number.isFinite(spanZ)
+    ? { spanX, spanY, spanZ }
+    : null;
+}
+
+/** 识别 1层/2层/3层大跨度水平楼板、夹层平台或屋顶板，避免多层建筑下层丢失阴影接收或被上层楼板挡黑。 */
+export function isHorizontalFloorOrDeckSurface(source: LightingRuntimeSource): boolean {
+  const spans = getSourceWorldSpans(source);
+  if (!spans) return false;
+  const { spanX, spanY, spanZ } = spans;
+  return spanX >= 6 && spanZ >= 6 && spanY <= 1.5 && spanY <= Math.min(spanX, spanZ) * 0.2;
+}
+
 export function isEnvironmentShadowReceiverSource(source: LightingRuntimeSource): boolean {
   if (source.entry.entityId === '$environment' || source.entry.deviceType === 'environment') return true;
   const metadata = source.mesh.metadata as Record<string, unknown> | null | undefined;
-  return metadata?.editorEnvironmentMesh === true
+  if (
+    metadata?.editorEnvironmentMesh === true
     || metadata?.editorShadowReceiver === true
-    || metadata?.editorMeshKind === 'plane';
+    || metadata?.editorMeshKind === 'plane'
+  ) {
+    return true;
+  }
+  return !isMobileEquipmentDeviceType(source.entry.deviceType)
+    && !isGeneratedCargoSource(source)
+    && isHorizontalFloorOrDeckSurface(source);
+}
+
+/** 识别室内厂房环境外壳、平铺地面及多层建筑的水平楼板/屋顶板，供防屋顶挡光开关排除投影。 */
+export function isEnvironmentShellCasterSource(source: LightingRuntimeSource): boolean {
+  if (source.entry.entityId === '$environment' || source.entry.deviceType === 'environment') return true;
+  const metadata = source.mesh.metadata as Record<string, unknown> | null | undefined;
+  if (metadata?.editorEnvironmentMesh === true || metadata?.editorMeshKind === 'plane') return true;
+  return !isMobileEquipmentDeviceType(source.entry.deviceType)
+    && !isGeneratedCargoSource(source)
+    && isHorizontalFloorOrDeckSurface(source);
 }
 
 export function isGeneratedCargoSource(source: LightingRuntimeSource): boolean {
@@ -69,7 +144,7 @@ function readExplicitEntityShadowOverride(
   field: 'castShadows' | 'receiveShadows',
 ): boolean | undefined {
   const fieldSource = source.entry.fieldSources?.[field];
-  if (fieldSource && (fieldSource.kind === 'entity' || fieldSource.kind === 'node-override')) {
+  if (fieldSource && (fieldSource.kind === 'entity' || fieldSource.kind === 'node-override' || fieldSource.kind === 'rule')) {
     return typeof fieldSource.value === 'boolean' ? fieldSource.value : undefined;
   }
   const entityLighting = source.entry.policyContext?.entityLighting as Partial<EntityLightingSettings> | undefined;
@@ -98,6 +173,10 @@ export function resolveAutomaticShadowRole(
   let receiveShadows = shadows.receiverScope === 'ground-only'
     ? isEnvironmentShadowReceiverSource(source)
     : true;
+
+  if (shadows.excludeEnvironmentShellCasters === true && isEnvironmentShellCasterSource(source)) {
+    castShadows = false;
+  }
 
   if (shadows.skipGeneratedCargoCasters === true && isGeneratedCargoSource(source)) {
     castShadows = false;

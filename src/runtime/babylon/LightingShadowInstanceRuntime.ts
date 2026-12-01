@@ -141,8 +141,14 @@ export class LightingShadowInstanceRuntime {
       if (group.some(source => !same(source.entry, group[0].entry))) selected.push(...group);
     }
     for (const [carrier, group] of nativeGroups) {
-      const carrierRole = byMesh.get(carrier)?.entry ?? { castShadows: true, receiveShadows: true };
-      if (group.some(source => !same(source.entry, carrierRole))) selected.push(...group);
+      const carrierEntry = byMesh.get(carrier)?.entry;
+      if (carrierEntry) {
+        if (group.some(source => !same(source.entry, carrierEntry))) selected.push(...group);
+      } else if (group.length > 1) {
+        // 离场模板（SharedModelAssetCache）自身不直接渲染；仅当同组实例彼此角色不一致时才拆分成独立代理。
+        const baseline = group[0].entry;
+        if (group.some(source => !same(source.entry, baseline))) selected.push(...group);
+      }
     }
     return selected;
   }

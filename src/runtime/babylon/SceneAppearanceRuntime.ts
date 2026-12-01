@@ -42,18 +42,23 @@ export class SceneAppearanceRuntime {
     image.exposure = appearance.exposure; image.contrast = appearance.contrast;
     image.toneMappingEnabled = appearance.toneMappingEnabled;
     image.toneMappingType = ImageProcessingConfiguration.TONEMAPPING_ACES;
+    const ssaoRecreated = this.ssaoRuntime.sync(appearance.ssaoMode ?? 'off');
     if (appearance.bloomEnabled) {
       if (!this.pipeline) {
         // 材质阶段已处理曝光和色调，泛光读取最终颜色，避免重复变换。
+        // 阈值 0.95 避免明亮背景与浅色地坪被误提取造成大面积纯白过曝，仅保留真实高亮泛光。
         this.pipeline = new DefaultRenderingPipeline('sceneAppearanceBloom', false, this.scene, []);
-        this.pipeline.bloomEnabled = true; this.pipeline.bloomThreshold = 0.85;
+        this.pipeline.bloomEnabled = true; this.pipeline.bloomThreshold = 0.95;
         this.pipeline.bloomKernel = 32; this.pipeline.fxaaEnabled = true;
         this.cameraObserver = this.scene.onBeforeRenderObservable.add(() => this.syncCamera());
+      } else if (ssaoRecreated && this.pipelineCamera) {
+        // SSAO2 重建后重挂 Bloom，确保后处理链始终保持 SSAO2 -> Bloom -> FXAA 顺序。
+        this.pipeline.removeCamera(this.pipelineCamera);
+        this.pipeline.addCamera(this.pipelineCamera);
       }
       this.pipeline.bloomWeight = appearance.bloomWeight; this.syncCamera();
       this.syncBloomMsaa(appearance.bloomMsaaEnabled === true);
     } else this.disposePipeline();
-    this.ssaoRuntime.sync(appearance.ssaoMode ?? 'off');
     if (previousImage !== this.imageSignature()) refreshSceneLightingMaterialDrawCaches(this.scene);
   }
 
@@ -63,6 +68,7 @@ export class SceneAppearanceRuntime {
     this.bloomMsaaRequested = enabled;
     if (!enabled) {
       if (this.bloomMsaaOwnedSamples !== null && this.pipeline.samples === this.bloomMsaaOwnedSamples) this.pipeline.samples = 1;
+      this.ssaoRuntime.setSamples(1);
       this.bloomMsaaContextObserver?.remove(); this.bloomMsaaContextObserver = null;
       this.bloomMsaaOwnedSamples = null; this.bloomMsaaReason = 'disabled';
       return;
@@ -73,6 +79,7 @@ export class SceneAppearanceRuntime {
     });
     const samples = resolveBloomMsaaSamples(true, engine._features.supportMSAA === true, engine.getCaps().maxMSAASamples);
     if (this.pipeline.samples !== samples) this.pipeline.samples = samples;
+    this.ssaoRuntime.setSamples(samples);
     this.bloomMsaaOwnedSamples = samples;
     this.bloomMsaaReason = samples > 1 ? 'configured' : 'unsupported-hardware';
   }
@@ -107,6 +114,7 @@ export class SceneAppearanceRuntime {
       this.pipeline.dispose();
       this.scene.imageProcessingConfiguration.applyByPostProcess = this.baseline?.applyByPostProcess ?? false;
     }
+    this.ssaoRuntime.setSamples(1);
     this.pipeline = null; this.pipelineCamera = null;
     this.bloomMsaaOwnedSamples = null; this.bloomMsaaRequested = false; this.bloomMsaaReason = 'inactive';
   }

@@ -14,11 +14,13 @@ export const LIGHTING_UV_ATTRIBUTE = 'lightingBakeUV';
 /** 只替换环境漫反射分量；直接光仍由原生光照/阴影处理，镜面反射与自发光保持原路径。 */
 export class BakedLightingMaterialPlugin extends MaterialPluginBase {
   private readonly binding: (mesh: AbstractMesh) => BakedLightingBinding;
+  private readonly ownedTextures: ReadonlySet<BaseTexture>;
 
   constructor(material: PBRMaterial | StandardMaterial, binding: (mesh: AbstractMesh) => BakedLightingBinding,
-    private readonly ownedTextures: ReadonlySet<BaseTexture> = noOwnedTextures) {
+    ownedTextures: ReadonlySet<BaseTexture> = noOwnedTextures) {
     super(material, 'BakedIndirectLighting', 180, { BAKED_INDIRECT: true, BAKED_INDIRECT_MAP: false, BAKED_INDIRECT_GAMMA: false, BAKED_INDIRECT_MIPS: false }, true, false);
     this.binding = binding;
+    this.ownedTextures = ownedTextures;
     pluginsByMaterial.set(material, this);
     this.registerForExtraEvents = true; this.doNotSerialize = true; this._enable(true);
   }

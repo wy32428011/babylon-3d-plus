@@ -65,6 +65,8 @@ type RuntimeOptions = {
   canDeferPreparationClassification?: () => boolean;
   /** 运行期候选开关，不写入场景或改变既有烘焙资产。 */
   environmentBatching?: boolean;
+  /** 激活离线烘焙前等待内置/天空盒环境贴图就绪，避免首次签名在空环境时采集导致随后误失效。 */
+  waitForEnvironmentReady?: (signal: AbortSignal) => Promise<void>;
 };
 /** 合并窗口 = max(最小窗口, 上次收集耗时 × 倍数)，把帧内分类的占空比限制在约 1/(1+倍数)。 */
 const CLASSIFICATION_COALESCE_MIN_MS = 250;
@@ -471,7 +473,12 @@ export class SceneLightingRuntime {
           resources = await loadResources(snapshot, this.scene, controller.signal, { maxTextureBytes: requestedBake.maxTextureMiB * 1048576,
             previousSnapshot: this.state?.snapshot,
             onRestoreError: error => { if (!this.disposed && this.state?.resources === resources) this.reportError(error); } });
-          check(); this.refreshSources('snapshot');
+          check();
+          if (this.options.waitForEnvironmentReady) {
+            await this.options.waitForEnvironmentReady(controller.signal);
+            check();
+          }
+          this.refreshSources('snapshot');
           if (getLightingGeometrySignature(this.sources) !== geometrySignature) throw new Error('加载光照期间静态几何已经变化，候选结果未提交。');
           preparedStructureRevision = this.structureRevision;
           candidate = this.prepareState(snapshot, resources);

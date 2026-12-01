@@ -97,6 +97,7 @@ export class SceneSsaoRuntime {
   private cameraObserver: Observer<Scene> | null = null;
   private contextObserver: Observer<AbstractEngine> | null = null;
   private requestedMode: SceneSsaoMode = 'off';
+  private requestedSamples = 1;
   private reason: SceneSsaoState['reason'] = 'disabled';
   private disposed = false;
 
@@ -104,26 +105,37 @@ export class SceneSsaoRuntime {
     this.scene = scene;
   }
 
-  sync(mode: SceneSsaoMode): void {
-    if (this.disposed) return;
+  /** 返回 true 表示本次新建或重建了 SSAO2 管线，便于调用方重排后续 Bloom 管线顺序。 */
+  sync(mode: SceneSsaoMode): boolean {
+    if (this.disposed) return false;
     this.requestedMode = mode;
     if (mode === 'off') {
       this.disposePipeline();
       this.reason = 'disabled';
-      return;
+      return false;
     }
     if (!isSsaoHardwareSupported(this.scene)) {
       this.disposePipeline();
       this.reason = 'unsupported-hardware';
-      return;
+      return false;
     }
     if (this.pipeline && this.pipelineMode === mode) {
       this.syncCamera();
       this.reason = 'active';
-      return;
+      return false;
     }
     this.disposePipeline();
     this.createPipeline(mode);
+    return true;
+  }
+
+  /** 与 Bloom MSAA 管线协调采样数，避免前后处理管线采样数不一致导致异常。 */
+  setSamples(samples: number): void {
+    const normalized = Number.isFinite(samples) && samples > 1 ? Math.round(samples) : 1;
+    this.requestedSamples = normalized;
+    if (this.pipeline && this.pipeline.samples !== normalized) {
+      this.pipeline.samples = normalized;
+    }
   }
 
   getState(): SceneSsaoState {
@@ -164,6 +176,7 @@ export class SceneSsaoRuntime {
     pipeline.bilateralSamples = profile.bilateralSamples;
     pipeline.bilateralSoften = profile.bilateralSoften;
     pipeline.bilateralTolerance = profile.bilateralTolerance;
+    if (this.requestedSamples > 1) pipeline.samples = this.requestedSamples;
 
     this.pipeline = pipeline;
     this.pipelineMode = mode;

@@ -40,8 +40,14 @@ export function LightingBakeSettingsPanel({ readOnly = false }: { readOnly?: boo
   const { shadows, main } = lighting;
   const ssaoEnabled = appearance.ssaoMode === 'balanced' || appearance.ssaoMode === 'high';
   const groundOnly = shadows.managementMode === 'automatic' && shadows.receiverScope === 'ground-only';
+  const excludeEnvironmentShell = shadows.managementMode === 'automatic' && shadows.excludeEnvironmentShellCasters === true;
   const skipCargoAndSmall = Boolean(shadows.skipGeneratedCargoCasters || (shadows.skipSmallCastersMeters ?? 0) > 0);
   const darknessPercent = Math.round((1 - shadows.darkness) * 100);
+  const mainLightInactive = shadows.enabled && main.source === 'managed' && (!main.enabled || main.intensity <= 0);
+  const hasSavedDisabledBake = Boolean(result && !lighting.bake.enabled);
+  const hasActiveBakeIssue = Boolean(
+    lighting.bake.enabled && (status.phase === 'error' || (result && result.signature !== signature)),
+  );
 
   return (
     <CollapsibleFieldset title="光照与阴影" className="lighting-manager-summary lighting-quick-panel">
@@ -136,6 +142,30 @@ export function LightingBakeSettingsPanel({ readOnly = false }: { readOnly?: boo
             }}
           />
           <span>接触暗影（SSAO）</span>
+        </label>
+
+        <label
+          className="lighting-quick-check"
+          title="避免室内屋顶或上层楼板遮挡下层光线；1层/2层地坪仍正常接收货架与设备阴影"
+        >
+          <input
+            type="checkbox"
+            checked={excludeEnvironmentShell}
+            disabled={disabled || !shadows.enabled}
+            onChange={event => {
+              const checked = event.target.checked;
+              applyQuickLightingUpdate(checked ? '排除环境建筑投影' : '恢复环境建筑投影', ({ lighting: current }) => {
+                const nextShadows = {
+                  ...current.shadows,
+                  ...(checked ? { managementMode: 'automatic' as const, respectEntityShadowOverrides: true } : {}),
+                };
+                if (checked) nextShadows.excludeEnvironmentShellCasters = true;
+                else delete nextShadows.excludeEnvironmentShellCasters;
+                return { lighting: { ...current, shadows: nextShadows } };
+              });
+            }}
+          />
+          <span>排除环境建筑投影（防屋顶/楼板挡光）</span>
         </label>
 
         <label className="lighting-quick-check">
@@ -286,6 +316,50 @@ export function LightingBakeSettingsPanel({ readOnly = false }: { readOnly?: boo
           <output>{appearance.exposure.toFixed(2)}</output>
         </label>
       </div>
+
+      {(mainLightInactive || hasSavedDisabledBake || hasActiveBakeIssue) && (
+        <div className="lighting-quick-alerts">
+          {mainLightInactive && (
+            <div className="lighting-quick-alert is-warning" role="status">
+              <span>主方向光未启用，当前不会产生主阴影。</span>
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => applyQuickLightingUpdate('开启主方向光', ({ lighting: current }) => ({
+                  lighting: {
+                    ...current,
+                    main: { ...current.main, enabled: true, intensity: Math.max(1.8, current.main.intensity) },
+                  },
+                }))}
+              >
+                开启主光
+              </button>
+            </div>
+          )}
+          {hasSavedDisabledBake && (
+            <div className="lighting-quick-alert" role="status">
+              <span>已有离线烘焙结果（当前为实时模式）。</span>
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => applyQuickLightingUpdate('启用已有离线烘焙', ({ lighting: current }) => ({
+                  lighting: { ...current, bake: { ...current.bake, enabled: true } },
+                }))}
+              >
+                启用烘焙
+              </button>
+            </div>
+          )}
+          {hasActiveBakeIssue && (
+            <div className="lighting-quick-alert is-warning" role="alert">
+              <span>{status.phase === 'error' && status.message ? status.message : '场景已变化，离线烘焙已过期。'}</span>
+              <button type="button" onClick={() => open({ tab: 'resources' })}>
+                查看诊断
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       <button type="button" className="lighting-manager-open-button" onClick={() => open({ tab: 'overview' })}>
         高级光照与离线烘焙（Blender）…

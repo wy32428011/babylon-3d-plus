@@ -22,6 +22,7 @@ import {
 } from './HybridShadowCache.ts';
 import type { LightingSamplerDiagnostic, LightingShadowLightCost, LightingShadowMetrics } from './lightingShadowCosts.ts';
 import type { HybridShadowFallbackReason, HybridShadowInvalidationMode } from './hybridShadowInvalidation.ts';
+import { refreshDetachedSourceMeshes } from './refreshDetachedInstanceSourceMaterials.ts';
 
 export const SCENE_SHADOW_SUN_NAME = '__SceneShadowSun';
 export const SCENE_SHADOW_CATCHER_NAME = '__SceneShadowCatcher';
@@ -197,6 +198,7 @@ export class SceneShadowRuntime {
   };
   private receiverLightBindings = new Map<Light, ShadowGenerator | null>();
   private readonly knownMeshes = new Set<AbstractMesh>();
+  private readonly detachedInstanceSources = new Set<Mesh>();
   private renderSuppressedMeshes = new Set<AbstractMesh>();
   private readonly meshTransformObservers = new Map<AbstractMesh, Observer<TransformNode>>();
   private readonly meshSyncObserver: Nullable<Observer<Scene>>;
@@ -445,7 +447,24 @@ export class SceneShadowRuntime {
       this.refreshReceiverLightDefines();
       for (const [mesh, observer] of this.meshTransformObservers) mesh.onAfterWorldMatrixUpdateObservable.remove(observer);
       this.meshTransformObservers.clear();
-      for (const mesh of this.knownMeshes) applyReceiveShadows(mesh, false);
+      const changedDetached = new Set<Mesh>();
+      for (const mesh of this.knownMeshes) {
+        if (mesh instanceof InstancedMesh) {
+          const source = mesh.sourceMesh;
+          if (!source.isDisposed() && !this.knownMeshes.has(source)) this.detachedInstanceSources.add(source);
+          continue;
+        }
+        applyReceiveShadows(mesh, false);
+      }
+      for (const source of this.detachedInstanceSources) {
+        if (source.isDisposed()) continue;
+        if (source.receiveShadows) {
+          applyReceiveShadows(source, false);
+          changedDetached.add(source);
+        }
+      }
+      this.detachedInstanceSources.clear();
+      if (changedDetached.size > 0) refreshDetachedSourceMeshes(this.scene, changedDetached);
       this.knownMeshes.clear();
       this.clearHybridMaterialObservers();
       this.hybridMaterialsDirty = true;
@@ -520,6 +539,7 @@ export class SceneShadowRuntime {
     }
     this.meshTransformObservers.clear();
     this.knownMeshes.clear();
+    this.detachedInstanceSources.clear();
     this.renderSuppressedMeshes.clear();
     this.clearHybridMaterialObservers();
   }
@@ -568,10 +588,35 @@ export class SceneShadowRuntime {
     if (this.isHybrid() && this.hybridCaches.size > 0) {
       this.hybridMeshState.setMeshes(meshes.filter(mesh => !this.renderSuppressedMeshes.has(mesh) && isShadowCaster(mesh)), this.hybridMeshRoles);
     }
+    const detachedReceiveDesired = new Map<Mesh, boolean>();
     for (const mesh of meshes) {
       this.knownMeshes.add(mesh);
       this.registerMesh(mesh);
+      if (mesh instanceof InstancedMesh && !this.renderSuppressedMeshes.has(mesh)) {
+        const source = mesh.sourceMesh;
+        if (!source.isDisposed() && !currentMeshes.has(source)) {
+          const role = this.hybridMeshRoles.get(mesh);
+          const wantsReceive = this.isHybrid()
+            ? isShadowReceiver(mesh, true) && role?.receiveShadows !== false
+            : isShadowReceiver(mesh, !this.isCachedProfile() || this.localGenerators.size > 0);
+          detachedReceiveDesired.set(source, (detachedReceiveDesired.get(source) ?? false) || wantsReceive);
+        }
+      }
     }
+    const changedDetached = new Set<Mesh>();
+    for (const [source, desired] of detachedReceiveDesired) {
+      this.detachedInstanceSources.add(source);
+      if (source.receiveShadows !== desired) {
+        applyReceiveShadows(source, desired);
+        changedDetached.add(source);
+      }
+    }
+    for (const source of [...this.detachedInstanceSources]) {
+      if (source.isDisposed() || currentMeshes.has(source) || !detachedReceiveDesired.has(source)) {
+        this.detachedInstanceSources.delete(source);
+      }
+    }
+    if (changedDetached.size > 0) refreshDetachedSourceMeshes(this.scene, changedDetached);
 
     this.updateCatcherBounds();
     this.invalidateCachedShadow();
@@ -646,9 +691,20 @@ export class SceneShadowRuntime {
     this.receiverLightBindings = bindings;
 
     const materials = new Set<Material>();
+    const detachedReceivers = new Set<Mesh>();
+    const registeredMeshes = new Set(this.scene.meshes);
     for (const mesh of this.scene.meshes) {
-      if (!mesh.receiveShadows || mesh.isDisposed()) continue;
-      changedReceivers?.add(mesh instanceof InstancedMesh ? mesh.sourceMesh : mesh);
+      if (mesh.isDisposed()) continue;
+      if (mesh instanceof InstancedMesh) {
+        const source = mesh.sourceMesh;
+        if (source.isDisposed() || !source.receiveShadows) continue;
+        changedReceivers?.add(source);
+        for (const material of collectMeshMaterials(source)) materials.add(material);
+        if (!registeredMeshes.has(source)) detachedReceivers.add(source);
+        continue;
+      }
+      if (!mesh.receiveShadows) continue;
+      changedReceivers?.add(mesh);
       for (const material of collectMeshMaterials(mesh)) materials.add(material);
     }
     // 单图使用矩阵，级联使用矩阵数组。实例共用源网格的 effect，切换时需要一起失效。
@@ -659,6 +715,7 @@ export class SceneShadowRuntime {
       material.markAsDirty(Material.LightDirtyFlag);
       if (wasFrozen) material.freeze();
     }
+    if (detachedReceivers.size > 0) refreshDetachedSourceMeshes(this.scene, detachedReceivers);
   }
 
   private syncLocalGenerators(): boolean {
@@ -899,7 +956,7 @@ export class SceneShadowRuntime {
       for (const material of collectMeshMaterials(mesh)) {
         if (!(material instanceof PBRMaterial || material instanceof StandardMaterial)) continue;
         if (hybrid) {
-          const shadowSamplers = mesh.receiveShadows ? mesh.lightSources.filter(light => light.isEnabled() && light.intensity > 0
+          const shadowSamplers = mesh.receiveShadows ? effectiveLights.filter(light => light.isEnabled() && light.intensity > 0
             && (light.getShadowGenerator(this.scene.activeCamera) ?? light.getShadowGenerator())).length : 0;
           const requiredSamplers = this.getRequiredSamplerCount(mesh, material, shadowSamplers);
           if (samplerLimit > 0 && requiredSamplers > samplerLimit) {
