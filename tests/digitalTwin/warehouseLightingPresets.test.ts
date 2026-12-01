@@ -104,6 +104,11 @@ test('智慧仓储预设与Babylon默认预设关闭离线烘焙、按预期应�
     const applied = applyWarehouseLightingPreset(baseLighting, baseAppearance, preset.id);
     assert.equal(applied.lighting.bake.enabled, false);
     assert.equal(applied.lighting.shadows.enabled, true);
+    assert.ok(applied.lighting.shadows.darkness <= 0.05, `${preset.id} 阴影漏光率应保持低值以确保地面阴影清晰`);
+    assert.ok(applied.lighting.main.intensity >= 2.2, `${preset.id} 主方向光强度应足够以压过 PBR 补光与环境光`);
+    assert.ok(applied.lighting.fill.intensity <= 0.15, `${preset.id} 补光强度应适度克制避免冲淡阴影`);
+    assert.ok(applied.lighting.environmentIntensity <= 0.35, `${preset.id} 环境光强度应与主光保持阴影对比`);
+    assert.ok(applied.lighting.shadows.bias <= 0.001, `${preset.id} 阴影偏移应克制防止地面悬空断影`);
     assert.deepEqual(applied.lighting.policy, policy);
     assert.deepEqual(applied.lighting.disabledLightIds, ['lamp-1']);
     assert.equal((applied.lighting as Record<string, unknown>).customField, 'keep');
@@ -130,7 +135,7 @@ test('智慧仓储预设与Babylon默认预设关闭离线烘焙、按预期应�
   assert.ok(dark.lighting.main.intensity >= 1.5 && dark.lighting.shadows.darkness <= 0.25);
   assert.ok(outdoor.lighting.main.intensity >= 2.0 && outdoor.lighting.shadows.darkness <= 0.2);
 
-  // 从暗黑大屏 + 流畅档切回 Babylon 默认，应完全还原官方默认环境光、主/补光、阴影与外观
+  // 从暗黑大屏 + 流畅档切回 Babylon 默认，应还原官方默认环境光、原始外观并保持清晰的地面阴影对比
   const darkPerf = applyWarehouseQualityTier(dark.lighting, dark.appearance, 'performance');
   const restoredDefault = applyWarehouseLightingPreset(
     darkPerf.lighting,
@@ -143,17 +148,26 @@ test('智慧仓储预设与Babylon默认预设关闭离线烘焙、按预期应�
     GLB_STANDARD_ENVIRONMENT_ROTATION_DEGREES,
   );
   assert.equal(Object.hasOwn(restoredDefault.lighting.environment ?? {}, 'preset'), false);
-  assert.deepEqual(restoredDefault.lighting.main, DEFAULT_SCENE_LIGHTING_CONFIG.main);
-  assert.deepEqual(restoredDefault.lighting.fill, DEFAULT_SCENE_LIGHTING_CONFIG.fill);
-  assert.equal(
-    restoredDefault.lighting.environmentIntensity,
-    DEFAULT_SCENE_LIGHTING_CONFIG.environmentIntensity,
-  );
+  assert.equal(restoredDefault.lighting.main.source, DEFAULT_SCENE_LIGHTING_CONFIG.main.source);
+  assert.equal(restoredDefault.lighting.main.enabled, DEFAULT_SCENE_LIGHTING_CONFIG.main.enabled);
+  assert.equal(restoredDefault.lighting.main.color, DEFAULT_SCENE_LIGHTING_CONFIG.main.color);
+  assert.equal(restoredDefault.lighting.main.azimuthDegrees, DEFAULT_SCENE_LIGHTING_CONFIG.main.azimuthDegrees);
+  assert.equal(restoredDefault.lighting.main.elevationDegrees, DEFAULT_SCENE_LIGHTING_CONFIG.main.elevationDegrees);
+  assert.equal(restoredDefault.lighting.main.intensity, 2.3);
+  assert.equal(restoredDefault.lighting.fill.color, DEFAULT_SCENE_LIGHTING_CONFIG.fill.color);
+  assert.equal(restoredDefault.lighting.fill.groundColor, DEFAULT_SCENE_LIGHTING_CONFIG.fill.groundColor);
+  assert.equal(restoredDefault.lighting.fill.intensity, 0.1);
+  assert.equal(restoredDefault.lighting.environmentIntensity, 0.3);
   assert.equal(
     restoredDefault.lighting.allowDayNightCycle,
     DEFAULT_SCENE_LIGHTING_CONFIG.allowDayNightCycle,
   );
-  assert.deepEqual(restoredDefault.lighting.shadows, DEFAULT_SCENE_LIGHTING_CONFIG.shadows);
+  assert.equal(restoredDefault.lighting.shadows.enabled, true);
+  assert.equal(restoredDefault.lighting.shadows.quality, DEFAULT_SCENE_LIGHTING_CONFIG.shadows.quality);
+  assert.equal(restoredDefault.lighting.shadows.distanceMeters, DEFAULT_SCENE_LIGHTING_CONFIG.shadows.distanceMeters);
+  assert.equal(restoredDefault.lighting.shadows.darkness, 0.02);
+  assert.equal(restoredDefault.lighting.shadows.bias, 0.0006);
+  assert.equal(restoredDefault.lighting.shadows.normalBias, 0.018);
   assert.equal(Object.hasOwn(restoredDefault.lighting.shadows, 'managementMode'), false);
   assert.equal(Object.hasOwn(restoredDefault.lighting.shadows, 'receiverScope'), false);
   assert.equal(Object.hasOwn(restoredDefault.lighting.shadows, 'skipSmallCastersMeters'), false);

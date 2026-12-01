@@ -27,15 +27,15 @@ const BLOB_Y_OFFSET_METERS = 0.012;
 const BLOB_FOOTPRINT_PADDING = 1.18;
 
 function sampleRadialShadowAlpha(normalizedRadius: number): number {
-  if (normalizedRadius <= 0.12) return 0.52;
-  if (normalizedRadius <= 0.52) {
-    return 0.52 + ((normalizedRadius - 0.12) / (0.52 - 0.12)) * (0.28 - 0.52);
+  if (normalizedRadius <= 0.15) return 0.72;
+  if (normalizedRadius <= 0.55) {
+    return 0.72 + ((normalizedRadius - 0.15) / (0.55 - 0.15)) * (0.42 - 0.72);
   }
-  if (normalizedRadius <= 0.82) {
-    return 0.28 + ((normalizedRadius - 0.52) / (0.82 - 0.52)) * (0.08 - 0.28);
+  if (normalizedRadius <= 0.84) {
+    return 0.42 + ((normalizedRadius - 0.55) / (0.84 - 0.55)) * (0.12 - 0.42);
   }
   if (normalizedRadius < 0.96) {
-    return 0.08 * (1 - (normalizedRadius - 0.82) / (0.96 - 0.82));
+    return 0.12 * (1 - (normalizedRadius - 0.84) / (0.96 - 0.84));
   }
   return 0;
 }
