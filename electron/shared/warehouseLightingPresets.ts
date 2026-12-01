@@ -1,11 +1,18 @@
 import {
+  DEFAULT_SCENE_APPEARANCE_CONFIG,
+  DEFAULT_SCENE_LIGHTING_CONFIG,
   normalizeSceneAppearanceConfig,
   normalizeSceneLightingConfig,
   type SceneAppearanceConfig,
   type SceneLightingConfig,
 } from './sceneLightingConfig.ts';
+import { GLB_STANDARD_ENVIRONMENT_ROTATION_DEGREES } from './glbStandardPreview.ts';
 
-export type WarehouseLightingPresetId = 'warehouse-bright' | 'warehouse-dark-screen' | 'warehouse-outdoor';
+export type WarehouseLightingPresetId =
+  | 'warehouse-bright'
+  | 'warehouse-dark-screen'
+  | 'warehouse-outdoor'
+  | 'babylon-default';
 export type WarehouseQualityTier = 'performance' | 'standard' | 'high';
 
 export type WarehouseLightingPresetDefinition = {
@@ -24,6 +31,7 @@ export const WAREHOUSE_LIGHTING_PRESETS: readonly WarehouseLightingPresetDefinit
   Object.freeze({ id: 'warehouse-bright', name: '明亮洁净仓', subtitle: '中性白光 · 清晰地坪 · 默认推荐' }),
   Object.freeze({ id: 'warehouse-dark-screen', name: '科技暗黑大屏', subtitle: '深蓝底色 · 突出告警与轨迹' }),
   Object.freeze({ id: 'warehouse-outdoor', name: '室外物流园区', subtitle: '日光主投 · 远距级联阴影' }),
+  Object.freeze({ id: 'babylon-default', name: 'Babylon 默认', subtitle: '官方默认环境光 · 还原初始光照与阴影' }),
 ]);
 
 export const WAREHOUSE_QUALITY_TIERS: readonly WarehouseQualityTierDefinition[] = Object.freeze([
@@ -32,7 +40,7 @@ export const WAREHOUSE_QUALITY_TIERS: readonly WarehouseQualityTierDefinition[] 
   Object.freeze({ id: 'high', name: '高清', subtitle: '2048 级联阴影 + 高精度 SSAO2，适合独显大屏' }),
 ]);
 
-/** 应用智慧仓储零 Blender 实时预设，保留既有规则、已保存烘焙结果和禁用灯清单。 */
+/** 应用智慧仓储实时预设或还原 Babylon 默认光照，保留既有规则、已保存烘焙结果和禁用灯清单。 */
 export function applyWarehouseLightingPreset(
   currentLighting: SceneLightingConfig | undefined,
   currentAppearance: SceneAppearanceConfig | undefined,
@@ -40,6 +48,48 @@ export function applyWarehouseLightingPreset(
 ): { lighting: SceneLightingConfig; appearance: SceneAppearanceConfig } {
   const lighting = normalizeSceneLightingConfig(currentLighting);
   const appearance = normalizeSceneAppearanceConfig(currentAppearance);
+
+  if (presetId === 'babylon-default') {
+    const nextEnvironment: NonNullable<SceneLightingConfig['environment']> = {
+      ...lighting.environment,
+      source: 'sandbox',
+      rotationDegrees: GLB_STANDARD_ENVIRONMENT_ROTATION_DEGREES,
+    };
+    delete nextEnvironment.preset;
+
+    const nextShadows: SceneLightingConfig['shadows'] = {
+      ...lighting.shadows,
+      ...DEFAULT_SCENE_LIGHTING_CONFIG.shadows,
+    };
+    delete nextShadows.managementMode;
+    delete nextShadows.receiverScope;
+    delete nextShadows.skipSmallCastersMeters;
+    delete nextShadows.skipGeneratedCargoCasters;
+    delete nextShadows.respectEntityShadowOverrides;
+    delete nextShadows.excludeEnvironmentShellCasters;
+    delete nextShadows.mobileBlobShadows;
+
+    const nextAppearance: SceneAppearanceConfig = {
+      ...appearance,
+      ...DEFAULT_SCENE_APPEARANCE_CONFIG,
+    };
+    delete nextAppearance.ssaoMode;
+
+    return {
+      lighting: normalizeSceneLightingConfig({
+        ...lighting,
+        main: { ...lighting.main, ...DEFAULT_SCENE_LIGHTING_CONFIG.main },
+        fill: { ...lighting.fill, ...DEFAULT_SCENE_LIGHTING_CONFIG.fill },
+        environmentIntensity: DEFAULT_SCENE_LIGHTING_CONFIG.environmentIntensity,
+        environment: nextEnvironment,
+        allowDayNightCycle: DEFAULT_SCENE_LIGHTING_CONFIG.allowDayNightCycle,
+        shadows: nextShadows,
+        bake: { ...lighting.bake, enabled: false },
+      }),
+      appearance: normalizeSceneAppearanceConfig(nextAppearance),
+    };
+  }
+
   const commonShadows: SceneLightingConfig['shadows'] = {
     ...lighting.shadows,
     enabled: true,

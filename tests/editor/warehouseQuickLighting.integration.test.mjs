@@ -111,6 +111,25 @@ test('applyQuickLightingUpdate 支持仓储一键预设、画质档切换、持�
   assert.equal(serializeScene(store.getState().scene), before);
   store.getState().redo();
   assert.equal(store.getState().scene.sceneSettings.lighting.environment?.preset, 'warehouse-bright');
+
+  const resetToBabylon = store.getState().applyQuickLightingUpdate(
+    '应用氛围预设：Babylon 默认',
+    ({ lighting, appearance }) => applyWarehouseLightingPreset(lighting, appearance, 'babylon-default'),
+  );
+  assert.equal(resetToBabylon.ok, true);
+  const babylonScene = store.getState().scene;
+  assert.equal(babylonScene.sceneSettings.lighting.environment?.source, 'sandbox');
+  assert.equal(Object.hasOwn(babylonScene.sceneSettings.lighting.environment ?? {}, 'preset'), false);
+  assert.equal(Object.hasOwn(babylonScene.sceneSettings.lighting.shadows, 'managementMode'), false);
+  assert.equal(Object.hasOwn(babylonScene.sceneSettings.appearance, 'ssaoMode'), false);
+  assert.equal(babylonScene.sceneSettings.appearance.toneMappingEnabled, false);
+  const restoredBabylon = deserializeScene(serializeScene(babylonScene));
+  assert.deepEqual(restoredBabylon.sceneSettings.lighting, babylonScene.sceneSettings.lighting);
+  assert.deepEqual(restoredBabylon.sceneSettings.appearance, babylonScene.sceneSettings.appearance);
+
+  store.getState().undo();
+  assert.equal(store.getState().scene.sceneSettings.lighting.environment?.preset, 'warehouse-bright');
+  assert.equal(store.getState().scene.sceneSettings.appearance.ssaoMode, 'balanced');
 });
 
 test('applyQuickLightingUpdate 在运行预览和烘焙进行中拒绝修改', () => {

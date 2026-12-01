@@ -10,7 +10,10 @@ import {
   normalizeSceneAppearanceConfig,
   normalizeSceneLightingConfig,
 } from '../../electron/shared/sceneLightingConfig.ts';
-import { createDefaultEditorLightingConfig } from '../../electron/shared/glbStandardPreview.ts';
+import {
+  createDefaultEditorLightingConfig,
+  GLB_STANDARD_ENVIRONMENT_ROTATION_DEGREES,
+} from '../../electron/shared/glbStandardPreview.ts';
 import { getSceneLightingBakeSignature } from '../../electron/shared/sceneLightingBakeContract.ts';
 import {
   applyWarehouseLightingPreset,
@@ -85,8 +88,8 @@ test('旧默认配置与新增可选字段的缺省省略行为保持零漂移',
   assert.equal(normalizeSceneAppearanceConfig({ ssaoMode: 'high' }).ssaoMode, 'high');
 });
 
-test('智慧仓储预设关闭离线烘焙、开启自动阴影与ACSE调色，并保留规则和扩展字段', () => {
-  assert.equal(WAREHOUSE_LIGHTING_PRESETS.length, 3);
+test('智慧仓储预设与Babylon默认预设关闭离线烘焙、按预期应用阴影与外观，并保留规则和扩展字段', () => {
+  assert.equal(WAREHOUSE_LIGHTING_PRESETS.length, 4);
   assert.equal(WAREHOUSE_QUALITY_TIERS.length, 3);
 
   const policy = { version: 1 as const, defaults: { castShadows: false }, rules: [] };
@@ -101,15 +104,17 @@ test('智慧仓储预设关闭离线烘焙、开启自动阴影与ACSE调色，�
     const applied = applyWarehouseLightingPreset(baseLighting, baseAppearance, preset.id);
     assert.equal(applied.lighting.bake.enabled, false);
     assert.equal(applied.lighting.shadows.enabled, true);
-    assert.equal(applied.lighting.shadows.managementMode, 'automatic');
-    assert.equal(applied.lighting.shadows.respectEntityShadowOverrides, true);
-    assert.equal(applied.lighting.shadows.skipGeneratedCargoCasters, true);
-    assert.equal(applied.appearance.toneMappingEnabled, true);
-    assert.equal(applied.appearance.ssaoMode, 'balanced');
     assert.deepEqual(applied.lighting.policy, policy);
     assert.deepEqual(applied.lighting.disabledLightIds, ['lamp-1']);
     assert.equal((applied.lighting as Record<string, unknown>).customField, 'keep');
     assert.equal((applied.appearance as Record<string, unknown>).customAppearance, 42);
+    if (preset.id !== 'babylon-default') {
+      assert.equal(applied.lighting.shadows.managementMode, 'automatic');
+      assert.equal(applied.lighting.shadows.respectEntityShadowOverrides, true);
+      assert.equal(applied.lighting.shadows.skipGeneratedCargoCasters, true);
+      assert.equal(applied.appearance.toneMappingEnabled, true);
+      assert.equal(applied.appearance.ssaoMode, 'balanced');
+    }
   }
   const bright = applyWarehouseLightingPreset(baseLighting, baseAppearance, 'warehouse-bright');
   const dark = applyWarehouseLightingPreset(baseLighting, baseAppearance, 'warehouse-dark-screen');
@@ -124,6 +129,49 @@ test('智慧仓储预设关闭离线烘焙、开启自动阴影与ACSE调色，�
   assert.ok(bright.lighting.main.intensity >= 1.8 && bright.lighting.shadows.darkness <= 0.25);
   assert.ok(dark.lighting.main.intensity >= 1.5 && dark.lighting.shadows.darkness <= 0.25);
   assert.ok(outdoor.lighting.main.intensity >= 2.0 && outdoor.lighting.shadows.darkness <= 0.2);
+
+  // 从暗黑大屏 + 流畅档切回 Babylon 默认，应完全还原官方默认环境光、主/补光、阴影与外观
+  const darkPerf = applyWarehouseQualityTier(dark.lighting, dark.appearance, 'performance');
+  const restoredDefault = applyWarehouseLightingPreset(
+    darkPerf.lighting,
+    darkPerf.appearance,
+    'babylon-default',
+  );
+  assert.equal(restoredDefault.lighting.environment?.source, 'sandbox');
+  assert.equal(
+    restoredDefault.lighting.environment?.rotationDegrees,
+    GLB_STANDARD_ENVIRONMENT_ROTATION_DEGREES,
+  );
+  assert.equal(Object.hasOwn(restoredDefault.lighting.environment ?? {}, 'preset'), false);
+  assert.deepEqual(restoredDefault.lighting.main, DEFAULT_SCENE_LIGHTING_CONFIG.main);
+  assert.deepEqual(restoredDefault.lighting.fill, DEFAULT_SCENE_LIGHTING_CONFIG.fill);
+  assert.equal(
+    restoredDefault.lighting.environmentIntensity,
+    DEFAULT_SCENE_LIGHTING_CONFIG.environmentIntensity,
+  );
+  assert.equal(
+    restoredDefault.lighting.allowDayNightCycle,
+    DEFAULT_SCENE_LIGHTING_CONFIG.allowDayNightCycle,
+  );
+  assert.deepEqual(restoredDefault.lighting.shadows, DEFAULT_SCENE_LIGHTING_CONFIG.shadows);
+  assert.equal(Object.hasOwn(restoredDefault.lighting.shadows, 'managementMode'), false);
+  assert.equal(Object.hasOwn(restoredDefault.lighting.shadows, 'receiverScope'), false);
+  assert.equal(Object.hasOwn(restoredDefault.lighting.shadows, 'skipSmallCastersMeters'), false);
+  assert.equal(Object.hasOwn(restoredDefault.lighting.shadows, 'skipGeneratedCargoCasters'), false);
+  assert.equal(Object.hasOwn(restoredDefault.lighting.shadows, 'respectEntityShadowOverrides'), false);
+  assert.equal(Object.hasOwn(restoredDefault.lighting.shadows, 'excludeEnvironmentShellCasters'), false);
+  assert.equal(Object.hasOwn(restoredDefault.lighting.shadows, 'mobileBlobShadows'), false);
+  assert.equal(Object.hasOwn(restoredDefault.appearance, 'ssaoMode'), false);
+  assert.equal(restoredDefault.appearance.toneMappingEnabled, false);
+  assert.equal(restoredDefault.appearance.fogEnabled, false);
+  assert.equal(restoredDefault.appearance.backgroundColor, DEFAULT_SCENE_APPEARANCE_CONFIG.backgroundColor);
+  assert.equal(restoredDefault.appearance.skyboxVisible, DEFAULT_SCENE_APPEARANCE_CONFIG.skyboxVisible);
+  assert.equal(restoredDefault.appearance.exposure, DEFAULT_SCENE_APPEARANCE_CONFIG.exposure);
+  assert.equal(restoredDefault.appearance.contrast, DEFAULT_SCENE_APPEARANCE_CONFIG.contrast);
+  assert.deepEqual(restoredDefault.lighting.policy, policy);
+  assert.deepEqual(restoredDefault.lighting.disabledLightIds, ['lamp-1']);
+  assert.equal((restoredDefault.lighting as Record<string, unknown>).customField, 'keep');
+  assert.equal((restoredDefault.appearance as Record<string, unknown>).customAppearance, 42);
 });
 
 test('仓储三档画质切换与反向识别一致，且保持原有光源风格', () => {
@@ -285,5 +333,19 @@ test('Viewer能力清单按需校验SSAO2、仓储阴影过滤与内置仓储环
     manifest.appearanceFeatures?.includes('ssao2-v1'),
     true,
   );
+
+  // Babylon 默认预设不依赖仓储专属环境、SSAO2 或仓储阴影过滤能力
+  const babylonDefault = applyWarehouseLightingPreset(applied.lighting, applied.appearance, 'babylon-default');
+  const babylonDefaultScene = JSON.stringify({
+    version: 7,
+    scene: { sceneSettings: { lighting: babylonDefault.lighting, appearance: babylonDefault.appearance } },
+  });
+  const minimalManifest = structuredClone(manifest);
+  delete minimalManifest.appearanceFeatures;
+  minimalManifest.builtinEnvironments = ['sandbox-default-v1'];
+  minimalManifest.shadowModes = ['automatic-v1'];
+  await add(VIEWER_TEMPLATE_CAPABILITIES_PATH, JSON.stringify(minimalManifest));
+  await assertViewerTemplateSupportsScene(babylonDefaultScene, files, new AbortController().signal);
+
   assert.ok(createHash('sha256').update(entries[0].content).digest('hex'));
 });

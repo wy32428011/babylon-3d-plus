@@ -65,7 +65,7 @@ export function LightingBakeSettingsPanel({ readOnly = false }: { readOnly?: boo
               disabled={disabled}
               className="lighting-quick-preset-btn"
               onClick={() => applyQuickLightingUpdate(
-                `应用仓储预设：${preset.name}`,
+                `应用氛围预设：${preset.name}`,
                 ({ lighting: currentLighting, appearance: currentAppearance }) => applyWarehouseLightingPreset(currentLighting, currentAppearance, preset.id),
               )}
             >
