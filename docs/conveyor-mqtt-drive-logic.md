@@ -57,7 +57,7 @@
 | `cargoCode` | 本机持有的货物身份（'cargo' 或 null） |
 | `currentTask` | 当前 task，刷出/复用时盖到货物上 |
 | `pendingTask` | 已登记待刷出的 task；新 task 边沿当帧消费（刷出/复用/销毁）或转等待（等待期间保留）；被 mode 0 退出/过境标记时一并放弃 |
-| `lastTask` | 边沿判定基准，**不随清线复位**——同 task 重发（含销毁/被交付后）不重刷 |
+| `lastTask` | 边沿判定基准；普通设备**不随清线复位**，起点设备在 `task=0` 时复位，允许下一托重复使用固定占位任务号 |
 | `waitingTask` | 正在等待上游交付的 task；非 null 时不刷出、不走行 |
 | `probeNeighbors` | 探测点邻居缓存 `{forward, reverse}`（各存邻居 assetCode 或 null），按方向各解析一次，reset 时清空重算 |
 | `upstreamLinks` | 上位链路表 `Map<上一跳 assetCode, {task, holderAssetCode, hops, direction}>`：available 通知建立、taken 通知清除；含通知注册进来的非探测上游（侧向触及场景） |
@@ -97,7 +97,7 @@
 - **若 task 不在 `transitedTasks` 中**：此前若在等待旧 task，先沿链退订（unsubscribe 上行传递，§7.3）；然后 `currentTask = pendingTask = task`，`waitingTask = null`（旧等待作废）
 - 若 task 在 `transitedTasks` 中：仅更新 `lastTask`，不登记、不等待、不订阅（货已过机，本机不参与，**自身进行中的 task 状态与链路登记不受影响**）
 
-注意：`task=0` 或缺失不产生边沿；同 task 重发不产生边沿。
+注意：`task=0` 或缺失不产生边沿；普通设备同 task 重发不产生边沿。起点设备收到 `task=0` 会重置 `lastTask`，后续相同占位 task 可再次形成边沿，且其它 conveyor 仍持同占位 task 的上一托货物时也不阻止刷货；外部 stacker/RGV 等同 task 持货保护不变。
 
 ### 5.3 运行方向与流向翻转
 从 `cargo.travel` 配置（fields+actionMap，或 movement_x 缺省映射）读 `movementDirection`；非 0 时记入 `lastMovementDirection`。

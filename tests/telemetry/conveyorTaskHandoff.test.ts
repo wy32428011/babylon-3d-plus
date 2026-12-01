@@ -828,6 +828,44 @@ test('探测点无上游时：起点设备自行创建货箱（movement_x=0 按�
   }
 });
 
+test('起点设备重复占位 task：0 后再次报 1 仍刷新货，4012 覆盖真实任务后交 4013', () => {
+  const h = makeHarness({
+    '4011': { centerX: -4, origin: true },
+    '4012': { centerX: 0, taskPolicy: 'overwrite' },
+    '4013': { centerX: 4 },
+  });
+  try {
+    h.apply('4012', { task: 1, movement_x: 1 });
+    h.apply('4011', { task: 1, movement_x: 1 });
+    const first = onlyCargo(h.state);
+    assert.equal(first.assetCode, '4012');
+    assert.equal(first.task, '1');
+
+    h.apply('4011', { task: 0, movement_x: 0, mode: 2 });
+    h.apply('4011', { task: 1, movement_x: 1 });
+    const second = h.state.conveyorCargoMeshes.get(JSON.stringify(['4011', 'cargo']));
+    assert.ok(second, '上一托仍持有占位 task=1 时，起点在 0→1 后也必须刷出下一托');
+    assert.notStrictEqual(second, first);
+    assert.equal(h.state.conveyorCargoMeshes.size, 2);
+
+    h.apply('4012', { task: 271980, movement_x: 1 });
+    assert.strictEqual(h.state.conveyorCargoMeshes.get(JSON.stringify(['4012', 'cargo'])), first);
+    assert.equal(first.task, '271980', '4012 必须把占位任务覆盖成真实任务');
+    h.apply('4013', { task: 271980, movement_x: 1 });
+    assert.equal(first.assetCode, '4013');
+
+    h.apply('4012', { task: 1, movement_x: 1 });
+    assert.equal(second.assetCode, '4012', '下一托占位货必须继续交给 4012');
+    assert.equal(second.task, '1');
+    h.apply('4012', { task: 271981, movement_x: 1 });
+    h.apply('4013', { task: 271981, movement_x: 1 });
+    assert.equal(second.assetCode, '4013');
+    assert.equal(second.task, '271981');
+  } finally {
+    h.dispose();
+  }
+});
+
 test('起点设备刷货前检查外部持货：RGV 已持有同 task 在途实物时转为等待，推送交付被正常接收', () => {
   const h = makeHarness({ CV1: { centerX: 0, origin: true } });
   try {

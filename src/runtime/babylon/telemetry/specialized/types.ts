@@ -360,7 +360,7 @@ export type ConveyorModelTelemetryState = {
   currentTask: string | null;
   /** 已登记待确认的 task；新 task 边沿当帧进入持货复用/销毁或订阅判定。 */
   pendingTask: string | null;
-  /** 最近接受的 task：边沿判定基准，不随线体清空复位，同 task 重复到达不得重走刷出+走行。 */
+  /** 最近接受的 task：边沿判定基准；普通设备不随线体清空复位，起点设备在 task=0 时复位以允许重复占位任务。 */
   lastTask: string | null;
   /** 正在等待上游交付的 task（归一化字符串）；非 null 时本机不刷出、不走行。 */
   waitingTask: string | null;

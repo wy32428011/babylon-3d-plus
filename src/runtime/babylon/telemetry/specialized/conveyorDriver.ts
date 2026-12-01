@@ -154,7 +154,11 @@ export class ConveyorTelemetryDriver {
 
   private registerTaskEdge(model: ModelRuntimeEntry, task: string, movementDirection: number, mode: number | null): void {
     const state = model.conveyorTelemetry;
-    if (!task || task === state.lastTask) return;
+    if (!task) {
+      if (model.telemetryBinding?.cargoOriginDevice === true) state.lastTask = null;
+      return;
+    }
+    if (task === state.lastTask) return;
     this.trace(`${model.assetCode} 任务边沿 task=${task} 上一=${state.lastTask || '-'} dir=${movementDirection} mode=${mode ?? '-'} 持货=${state.cargoCode ?? '-'} 等待=${state.waitingTask ?? '-'} 过境=${state.transitedTasks.has(task) ? 'Y' : 'N'}`);
     const previousWaitingTask = state.waitingTask;
     const previousLastTask = state.lastTask;
@@ -369,7 +373,8 @@ export class ConveyorTelemetryDriver {
   /**
    * 货物生命周期（task 模式）：快照携带数值 task 字段，仅当 task 相对 lastTask 发生变化才登记 pendingTask（新 task 边沿），
    * 边沿当帧即刷出/订阅判定；movement_x 为 0 时按正转（方向 1）处理。
-   * 同 task 重复到达（含线体清空后的重发）不再触发刷出+走行。匿名模式已移除：无 task 字段不再刷出货箱。
+   * 普通设备同 task 重复到达（含线体清空后的重发）不再触发刷出+走行；起点设备在 task=0 后允许相同占位 task 再次刷出。
+   * 匿名模式已移除：无 task 字段不再刷出货箱。
    *
    * 链路流转协议（每台 conveyor 显式维护上位/下位链路，事件驱动，无帧级全量扫描）：
    * - 探测邻接：轨迹轴向两端各向外延伸一个货箱长度为探测点，落在其他专用设备包围盒内即邻居；
@@ -506,7 +511,8 @@ export class ConveyorTelemetryDriver {
     }
 
     // task 语义：数值 0/缺失为无任务；仅新 task 边沿（相对 lastTask 变化）登记。
-    // lastTask 持久保存：货物销毁/被交付走后同 task 重发不得重走刷出+走行。
+    // 普通设备的 lastTask 持久保存：货物销毁/被交付走后同 task 重发不得重走刷出+走行；
+    // 起点设备收到 task=0 时复位，允许固定占位任务号在下一托继续使用。
     // 已过境 task（transitedTasks）：货已越过本机交付给更下游，仅更新 lastTask，不触发边沿，防止再次向上游订阅。
     const taskValue = readIntegerField(snapshot.fields, 'task');
     const taskMode = taskValue !== null;
@@ -659,11 +665,10 @@ export class ConveyorTelemetryDriver {
           this.trace(`${model.assetCode} 线首站台挂起 task=${state.pendingTask}（等 stacker 放入）`);
           state.waitingTask = state.pendingTask;
         } else if (!hasUpstream && model.telemetryBinding?.cargoOriginDevice === true
-          && !this.hasExternalHolderForTask(state.pendingTask) && !this.hasConveyorCargoForTask(state.pendingTask)) {
+          && !this.hasExternalHolderForTask(state.pendingTask)) {
           // 起点设备：探测点未触及上游且无注册上游时允许自行创建货箱。
-          // 例外：stacker/RGV/其它 conveyor 已持有同 task 实物（静态探测缓存找不到行车中的 RGV、
-          // 首载光电同步已在下游物化）时不得刷幻影货，否则本机 cargoCode 被占用，
-          // 真实货物推送交付时被拒收、停转边沿销毁。
+          // 其它 conveyor 可持有相同占位 task 的上一托货物，不得因此阻止下一托刷出；
+          // stacker/RGV 等外部设备已持有同 task 实物时仍须等待，避免刷出幻影货。
           // 刷出端由运行方向决定：正转刷在轨迹起点向终点移动，反转刷在轨迹终点向起点移动。
           // 刷出瞬间货箱模板尚未加载，按内置长度计算行程；模板就绪后下一帧 clamp 自动收敛到实测端点。
           const plan = this.resolveConveyorTravelPlan(model);

@@ -107,7 +107,7 @@ export type TelemetryBindingComponent = {
   liftMotionArrows?: LiftMotionArrowsConfig;
   /** 输送线专用：停线且光电无货时自动销毁货物；未勾选时货物滞留，等下游订阅推送取走或新 task 复用。缺省关闭。 */
   cargoAutoDispose?: boolean;
-  /** 输送线专用：起点设备——探测点未触及上游设备时允许自行创建货箱；缺省关闭。 */
+  /** 输送线专用：起点设备——探测点未触及上游设备时允许自行创建货箱；task=0 后允许重复占位任务刷货；缺省关闭。 */
   cargoOriginDevice?: boolean;
   /** 输送线专用：首次加载时按前后光电补建机上货箱；缺省开启，显式 false 关闭，只对带 task 的快照生效。 */
   cargoInitialSync?: boolean;
