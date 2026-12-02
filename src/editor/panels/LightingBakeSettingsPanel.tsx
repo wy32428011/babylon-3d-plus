@@ -2,9 +2,11 @@ import { useMemo } from 'react';
 import { getSceneLightingBakeSignatureCached, requiresSceneLightingBake } from '../../../electron/shared/sceneLightingBakeContract';
 import { getSceneAppearanceConfig, getSceneLightingConfig } from '../../../electron/shared/sceneLightingConfig';
 import {
+  applyShadowDepthPercent,
   applyWarehouseLightingPreset,
   applyWarehouseQualityTier,
   detectWarehouseQualityTier,
+  getShadowDepthPercent,
   WAREHOUSE_LIGHTING_PRESETS,
   WAREHOUSE_QUALITY_TIERS,
 } from '../../../electron/shared/warehouseLightingPresets';
@@ -42,7 +44,8 @@ export function LightingBakeSettingsPanel({ readOnly = false }: { readOnly?: boo
   const groundOnly = shadows.managementMode === 'automatic' && shadows.receiverScope === 'ground-only';
   const excludeEnvironmentShell = shadows.managementMode === 'automatic' && shadows.excludeEnvironmentShellCasters === true;
   const skipCargoAndSmall = Boolean(shadows.skipGeneratedCargoCasters || (shadows.skipSmallCastersMeters ?? 0) > 0);
-  const darknessPercent = Math.round((1 - shadows.darkness) * 100);
+  const shadowDepthPercent = getShadowDepthPercent(shadows);
+  const shadowColor = shadows.color ?? '#000000';
   const mainLightInactive = shadows.enabled && main.source === 'managed' && (!main.enabled || main.intensity <= 0);
   const hasSavedDisabledBake = Boolean(result && !lighting.bake.enabled);
   const hasActiveBakeIssue = Boolean(
@@ -275,26 +278,64 @@ export function LightingBakeSettingsPanel({ readOnly = false }: { readOnly?: boo
           <output>{Math.round(main.elevationDegrees)}°</output>
         </label>
 
-        <label className="scene-slider-row">
+        <label
+          className="scene-slider-row"
+          title="0%–50% 调节方向光阴影浓度，50%–100% 同步压暗阴影内的环境光、补光与地坪反射"
+        >
           <span>阴影深浅</span>
           <input
             type="range"
-            min={15}
+            min={0}
             max={100}
             step={1}
             disabled={disabled || !shadows.enabled}
-            value={darknessPercent}
+            value={shadowDepthPercent}
             onChange={event => {
               const percent = Number(event.target.value);
               if (!Number.isFinite(percent)) return;
-              const darkness = Math.round((1 - percent / 100) * 10000) / 10000;
               applyQuickLightingUpdate('调整阴影深浅', ({ lighting: current }) => ({
-                lighting: { ...current, shadows: { ...current.shadows, darkness } },
+                lighting: { ...current, shadows: applyShadowDepthPercent(current.shadows, percent) },
               }));
             }}
           />
-          <output>{darknessPercent}%</output>
+          <output>{shadowDepthPercent}%</output>
         </label>
+
+        <div className="lighting-quick-color-row">
+          <span>阴影颜色</span>
+          <div className="lighting-quick-color-controls">
+            <input
+              type="color"
+              aria-label="阴影颜色"
+              disabled={disabled || !shadows.enabled}
+              value={shadowColor}
+              onChange={event => {
+                const nextColor = event.target.value.toLowerCase();
+                applyQuickLightingUpdate('调整阴影颜色', ({ lighting: current }) => {
+                  const nextShadows = { ...current.shadows };
+                  if (nextColor === '#000000') delete nextShadows.color;
+                  else nextShadows.color = nextColor;
+                  return { lighting: { ...current, shadows: nextShadows } };
+                });
+              }}
+            />
+            <code>{shadowColor}</code>
+            {shadowColor !== '#000000' && (
+              <button
+                type="button"
+                className="lighting-quick-color-reset"
+                disabled={disabled || !shadows.enabled}
+                onClick={() => applyQuickLightingUpdate('重置阴影颜色', ({ lighting: current }) => {
+                  const nextShadows = { ...current.shadows };
+                  delete nextShadows.color;
+                  return { lighting: { ...current, shadows: nextShadows } };
+                })}
+              >
+                重置
+              </button>
+            )}
+          </div>
+        </div>
 
         <label className="scene-slider-row">
           <span>画面亮度</span>

@@ -22,6 +22,7 @@ import { createSceneSkyboxSettingsFromEntity, getSceneSkyboxEntity, getSceneSkyb
 import { SceneSkyboxRuntime } from '../SceneSkyboxRuntime';
 import { SceneShadowRuntime } from '../SceneShadowRuntime';
 import { MobileBlobShadowRuntime } from '../MobileBlobShadowRuntime';
+import { getShadowDepthPercent } from '../../../../electron/shared/warehouseLightingPresets';
 import { SceneEnvironmentRuntime, type SceneEnvironmentApplyOptions } from '../SceneEnvironmentRuntime';
 import { waitForSceneRenderReady } from '../sceneRenderReadiness';
 import type { EnvironmentApplyResult, EnvironmentWorldBounds } from '../../../editor/model/environmentRuntime';
@@ -233,10 +234,15 @@ export class EnvironmentAndSkyboxController {
     this.shadowRuntime.applySettings({ ...lighting.shadows, mode: 'hybrid', catcherEnabled: false,
       sunAzimuthDegrees: lighting.main.azimuthDegrees, sunElevationDegrees: lighting.main.elevationDegrees,
       sunIntensity: lighting.main.intensity, fillIntensity: lighting.fill.intensity, iblIntensityMax: lighting.environmentIntensity });
-    this.mobileBlobShadowRuntime?.sync(lighting.shadows.mobileBlobShadows === true, () => [
-      ...this.dependencies.assets.models.values(),
-      ...this.dependencies.outputs.spawnedDeviceModels.values(),
-    ]);
+    const blobOpacityScale = 0.45 + 0.55 * (getShadowDepthPercent(lighting.shadows) / 100);
+    this.mobileBlobShadowRuntime?.sync(
+      lighting.shadows.mobileBlobShadows === true,
+      () => [
+        ...this.dependencies.assets.models.values(),
+        ...this.dependencies.outputs.spawnedDeviceModels.values(),
+      ],
+      { color: lighting.shadows.color, opacityScale: blobOpacityScale },
+    );
     return this.environmentRuntime.syncLighting(lighting.shadows);
   }
 

@@ -7,7 +7,7 @@ import type { LightingProbeBounds } from '../../../electron/shared/sceneLighting
 import { LightingBakeManagerProbeVolumes } from './LightingBakeManagerProbeVolumes';
 import { LightingBakeManagerAppearance } from './LightingBakeManagerAppearance';
 import { LightingBakeManagerLighting } from './LightingBakeManagerLighting';
-import { LightingManagerBadge, LightingManagerIcon, LightingManagerNumberField, LightingManagerToggle, formatLightingBytes } from './LightingBakeManagerWidgets';
+import { LightingManagerBadge, LightingManagerColorField, LightingManagerIcon, LightingManagerNumberField, LightingManagerToggle, formatLightingBytes } from './LightingBakeManagerWidgets';
 
 export type LightingBakeManagerOverviewProps = {
   scene: SceneDocument;
@@ -150,6 +150,22 @@ export function LightingBakeManagerOverview(props: LightingBakeManagerOverviewPr
           </select></label>
           <LightingManagerNumberField label="阴影浓度" value={Math.round((1 - shadows.darkness) * 100)} unit="%" min={15} max={100}
             disabled={disabled || !shadows.enabled} onChange={value => onShadowChange({ darkness: Math.round((1 - value / 100) * 10000) / 10000 })} />
+          <LightingManagerNumberField label="阴影加深（环境压暗）" value={Math.round((shadows.ambientDarkening ?? 0) * 100)} unit="%" min={0} max={95} step={1}
+            disabled={disabled || !shadows.enabled} onChange={value => {
+              const next = Math.round(Math.max(0, Math.min(95, value)) * 100) / 10000;
+              const nextShadows = { ...shadows };
+              if (next <= 0) delete nextShadows.ambientDarkening;
+              else nextShadows.ambientDarkening = next;
+              onLightingChange({ ...lighting, shadows: nextShadows });
+            }} />
+          <LightingManagerColorField label="阴影颜色" value={shadows.color ?? '#000000'} disabled={disabled || !shadows.enabled}
+            onChange={color => {
+              const normalized = color.toLowerCase();
+              const nextShadows = { ...shadows };
+              if (normalized === '#000000') delete nextShadows.color;
+              else nextShadows.color = normalized;
+              onLightingChange({ ...lighting, shadows: nextShadows });
+            }} />
           <LightingManagerNumberField label="阴影距离" value={shadows.distanceMeters} min={0} max={800} step={10} unit="米"
             disabled={disabled || !shadows.enabled} onChange={distanceMeters => onShadowChange({ distanceMeters })} />
           <LightingManagerNumberField label="阴影偏移" value={shadows.bias} min={0} max={0.02} step={0.001}

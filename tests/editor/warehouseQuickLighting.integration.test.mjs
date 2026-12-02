@@ -29,7 +29,7 @@ await writeFile(entry, [
   "export { createEmptySceneDocument } from '../../src/editor/model/SceneDocument.ts';",
   "export { createCommandHistory } from '../../src/editor/commands/CommandHistory.ts';",
   "export { serializeScene, deserializeScene } from '../../src/editor/project/SceneSerializer.ts';",
-  "export { applyWarehouseLightingPreset, applyWarehouseQualityTier } from '../../electron/shared/warehouseLightingPresets.ts';",
+  "export { applyShadowDepthPercent, applyWarehouseLightingPreset, applyWarehouseQualityTier, getShadowDepthPercent } from '../../electron/shared/warehouseLightingPresets.ts';",
 ].join('\n'));
 
 await build({
@@ -50,8 +50,10 @@ const {
   createCommandHistory,
   serializeScene,
   deserializeScene,
+  applyShadowDepthPercent,
   applyWarehouseLightingPreset,
   applyWarehouseQualityTier,
+  getShadowDepthPercent,
 } = await import(pathToFileURL(path.join(temporaryRoot, 'ssr/modules.mjs')).href);
 
 store = useEditorStore;
@@ -191,6 +193,38 @@ test('updateEntityQuickShadowOverride 在全自动阴影下启用例外尊重、
   assert.equal(reopened.entities[roofId].components.lighting?.castShadows, false);
   assert.equal(reopened.sceneSettings.lighting.shadows.respectEntityShadowOverrides, true);
 
+  store.getState().undo();
+  assert.equal(serializeScene(store.getState().scene), before);
+});
+
+test('applyQuickLightingUpdate 支持调节阴影深浅（0-100%）与阴影颜色，并保留持久化与单步撤销', () => {
+  const before = serializeScene(store.getState().scene);
+
+  const depthResult = store.getState().applyQuickLightingUpdate(
+    '调整阴影深浅',
+    ({ lighting }) => ({ lighting: { ...lighting, shadows: applyShadowDepthPercent(lighting.shadows, 92) } }),
+  );
+  assert.equal(depthResult.ok, true);
+  assert.equal(store.getState().scene.sceneSettings.lighting.shadows.darkness, 0);
+  assert.ok((store.getState().scene.sceneSettings.lighting.shadows.ambientDarkening ?? 0) >= 0.78);
+  assert.equal(getShadowDepthPercent(store.getState().scene.sceneSettings.lighting.shadows), 92);
+
+  const colorResult = store.getState().applyQuickLightingUpdate(
+    '调整阴影颜色',
+    ({ lighting }) => ({ lighting: { ...lighting, shadows: { ...lighting.shadows, color: '#14284a' } } }),
+  );
+  assert.equal(colorResult.ok, true);
+  assert.equal(store.getState().scene.sceneSettings.lighting.shadows.color, '#14284a');
+
+  const reopened = deserializeScene(serializeScene(store.getState().scene));
+  assert.equal(reopened.sceneSettings.lighting.shadows.color, '#14284a');
+  assert.equal(
+    reopened.sceneSettings.lighting.shadows.ambientDarkening,
+    store.getState().scene.sceneSettings.lighting.shadows.ambientDarkening,
+  );
+
+  store.getState().undo();
+  assert.equal(Object.hasOwn(store.getState().scene.sceneSettings.lighting.shadows, 'color'), false);
   store.getState().undo();
   assert.equal(serializeScene(store.getState().scene), before);
 });

@@ -112,6 +112,11 @@ function computeLocalFootprint(model: ModelRuntimeEntry, activeMeshes: readonly 
   };
 }
 
+export type MobileBlobShadowAppearance = {
+  color?: string;
+  opacityScale?: number;
+};
+
 /**
  * 为 AGV、RGV、穿梭车、叉车、堆垛机等移动设备提供极轻量的地面底盘接触软影贴片。
  * 关闭时不保留任何网格、贴图、材质或帧监听。
@@ -123,6 +128,8 @@ export class MobileBlobShadowRuntime {
   private getModels: () => Iterable<ModelRuntimeEntry> = () => [];
   private texture: RawTexture | null = null;
   private material: StandardMaterial | null = null;
+  private appliedColor = '#000000';
+  private appliedOpacityScale = 1;
   private readonly entries = new Map<ModelRuntimeEntry, BlobEntry>();
   private observer: Observer<Scene> | null = null;
 
@@ -130,7 +137,11 @@ export class MobileBlobShadowRuntime {
     this.scene = scene;
   }
 
-  sync(enabled: boolean, getModels: () => Iterable<ModelRuntimeEntry>): void {
+  sync(
+    enabled: boolean,
+    getModels: () => Iterable<ModelRuntimeEntry>,
+    appearance?: MobileBlobShadowAppearance,
+  ): void {
     if (this.disposed) return;
     this.getModels = getModels;
     this.enabled = enabled;
@@ -139,6 +150,7 @@ export class MobileBlobShadowRuntime {
       return;
     }
     this.ensureSharedResources();
+    this.applyAppearance(appearance);
     if (!this.observer) {
       this.observer = this.scene.onBeforeRenderObservable.add(() => this.updateFrame());
     }
@@ -191,6 +203,29 @@ export class MobileBlobShadowRuntime {
       material.zOffset = -2;
       material.freeze();
       this.material = material;
+      this.appliedColor = '#000000';
+      this.appliedOpacityScale = 1;
+    }
+  }
+
+  private applyAppearance(appearance?: MobileBlobShadowAppearance): void {
+    if (!this.material) return;
+    const nextColor = typeof appearance?.color === 'string' && /^#[a-f\d]{6}$/i.test(appearance.color)
+      ? appearance.color.toLowerCase()
+      : '#000000';
+    const nextScale = typeof appearance?.opacityScale === 'number' && Number.isFinite(appearance.opacityScale)
+      ? Math.max(0.15, Math.min(1, appearance.opacityScale))
+      : 1;
+    if (nextColor === this.appliedColor && Math.abs(nextScale - this.appliedOpacityScale) < 1e-4) return;
+    this.appliedColor = nextColor;
+    this.appliedOpacityScale = nextScale;
+    const wasFrozen = this.material.isFrozen;
+    if (wasFrozen) this.material.unfreeze();
+    this.material.emissiveColor = Color3.FromHexString(nextColor);
+    this.material.alpha = nextScale;
+    if (wasFrozen) {
+      this.material.freeze();
+      this.material.markDirty(true);
     }
   }
 

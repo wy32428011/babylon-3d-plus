@@ -38,6 +38,7 @@ const { SceneAppearanceRuntime } = await import('../../src/runtime/babylon/Scene
 const { MobileBlobShadowRuntime } = await import('../../src/runtime/babylon/MobileBlobShadowRuntime.ts');
 const { LightingShadowInstanceRuntime } = await import('../../src/runtime/babylon/LightingShadowInstanceRuntime.ts');
 const { SceneShadowRuntime } = await import('../../src/runtime/babylon/SceneShadowRuntime.ts');
+const { getShadowAppearanceMaterialPlugin } = await import('../../src/runtime/babylon/ShadowAppearanceMaterialPlugin.ts');
 const { SceneLightingRuntime } = await import('../../src/runtime/babylon/SceneLightingRuntime.ts');
 const { syncBatchSourcePresentation } = await import('../../src/runtime/babylon/thinInstanceMatrixBuilder.ts');
 const { getSceneLightingBakeSignature } = await import('../../electron/shared/sceneLightingBakeContract.ts');
@@ -70,7 +71,7 @@ const sideEffectsBeforeBarrel = readProtoSnapshot(ThinEngine.prototype, ssaoRequ
 const enginePostProcessBeforeBarrel = readProtoSnapshot(AbstractEngine.prototype, ssaoRequiredPostProcessMethods);
 const effectPostProcessBeforeBarrel = readProtoSnapshot(Effect.prototype, ssaoRequiredPostProcessMethods);
 
-const { ArcRotateCamera, AssetContainer, Color3, DirectionalLight, MeshBuilder, NullEngine, PBRMaterial, Scene, SphericalPolynomial, Texture, TransformNode, Vector3 } = await import('@babylonjs/core');
+const { ArcRotateCamera, AssetContainer, Color3, DirectionalLight, MeshBuilder, NullEngine, PBRMaterial, Scene, SphericalPolynomial, StandardMaterial, Texture, TransformNode, Vector3 } = await import('@babylonjs/core');
 
 function makeSource(
   mesh: InstanceType<typeof MeshBuilder['CreateBox']> extends infer M ? M : never,
@@ -665,4 +666,89 @@ test('SceneLightingRuntime.applySnapshot 等待异步环境贴图就绪后再锁
   scene.onBeforeRenderObservable.notifyObservers(scene);
   scene.onBeforeRenderObservable.notifyObservers(scene);
   assert.equal(runtime.getError(), null, '异步内置环境就绪后再激活离线烘焙，后续帧不得误触发环境变化失效');
+});
+
+test('SceneShadowRuntime 按需为 PBR、Standard、冻结与离场实例材质挂载和停用阴影外观插件', t => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const sun = new DirectionalLight('sun-appearance', new Vector3(-0.4, -1, -0.3), scene);
+  const shadowRuntime = new SceneShadowRuntime(scene);
+  shadowRuntime.setManagedLight(sun);
+  t.after(() => {
+    shadowRuntime.dispose();
+    scene.dispose();
+    engine.dispose();
+  });
+
+  const pbrFloor = MeshBuilder.CreateGround('pbr-floor', { width: 20, height: 20 }, scene);
+  const pbrMat = new PBRMaterial('pbr-floor-mat', scene);
+  pbrFloor.material = pbrMat;
+  pbrMat.freeze();
+
+  const stdFloor = MeshBuilder.CreateGround('std-floor', { width: 10, height: 10 }, scene);
+  const stdMat = new StandardMaterial('std-floor-mat', scene);
+  stdFloor.material = stdMat;
+
+  const detachedContainer = new AssetContainer(scene);
+  const detachedSrc = MeshBuilder.CreateBox('detached-src', { size: 1 }, scene);
+  const detachedMat = new PBRMaterial('detached-src-mat', scene);
+  detachedSrc.material = detachedMat;
+  scene.removeMesh(detachedSrc);
+  detachedContainer.meshes.push(detachedSrc);
+  const inst = detachedSrc.createInstance('detached-inst');
+  inst.position.set(2, 0.5, 0);
+
+  const baseSettings = {
+    enabled: true,
+    mode: 'hybrid' as const,
+    quality: 'balanced' as const,
+    darkness: 0.32,
+    catcherEnabled: false,
+    sunAzimuthDegrees: 325,
+    sunElevationDegrees: 52,
+    sunIntensity: 2.0,
+    distanceMeters: 0,
+    bias: 0.0006,
+    normalBias: 0.018,
+    fillIntensity: 0.2,
+    iblIntensityMax: 0.4,
+  };
+
+  // 旧场景未开启 ambientDarkening 且未设阴影色时，走零挂载快路径
+  shadowRuntime.applySettings(baseSettings);
+  assert.equal(getShadowAppearanceMaterialPlugin(pbrMat), null);
+  assert.equal(getShadowAppearanceMaterialPlugin(stdMat), null);
+  assert.equal(getShadowAppearanceMaterialPlugin(detachedMat), null);
+  assert.equal(pbrMat.isFrozen, true);
+
+  // 开启环境压暗与阴影颜色后，所有接收阴影材质（含冻结与离场源）均激活插件且保持冻结状态
+  shadowRuntime.applySettings({ ...baseSettings, darkness: 0, ambientDarkening: 0.72, color: '#102448' });
+  assert.equal(getShadowAppearanceMaterialPlugin(pbrMat)?.isActive(), true);
+  assert.equal(getShadowAppearanceMaterialPlugin(stdMat)?.isActive(), true);
+  assert.equal(getShadowAppearanceMaterialPlugin(detachedMat)?.isActive(), true);
+  assert.equal(pbrMat.isFrozen, true, '挂载阴影外观插件后环境材质必须保持冻结状态');
+
+  // 停用环境压暗并重置阴影颜色后，插件自动停用
+  shadowRuntime.applySettings({ ...baseSettings, darkness: 0.2, ambientDarkening: 0, color: '#000000' });
+  assert.equal(getShadowAppearanceMaterialPlugin(pbrMat)?.isActive(), false);
+  assert.equal(getShadowAppearanceMaterialPlugin(stdMat)?.isActive(), false);
+  assert.equal(getShadowAppearanceMaterialPlugin(detachedMat)?.isActive(), false);
+  assert.equal(pbrMat.isFrozen, true);
+
+  // 移动设备底盘软影也同步阴影颜色与透明度缩放
+  const blobRuntime = new MobileBlobShadowRuntime(scene);
+  t.after(() => blobRuntime.dispose());
+  const agvRoot = new TransformNode('agv-color-root', scene);
+  const agvMesh = MeshBuilder.CreateBox('agv-color-body', { width: 1.2, height: 0.6, depth: 1.8 }, scene);
+  agvMesh.parent = agvRoot;
+  blobRuntime.sync(
+    true,
+    () => [{ root: agvRoot, meshes: [agvMesh], telemetryBinding: { deviceType: 'agv' } } as never],
+    { color: '#14284a', opacityScale: 0.9 },
+  );
+  const blobMat = scene.getMaterialByName('__MobileBlobShadowMaterial') as InstanceType<typeof StandardMaterial>;
+  assert.ok(blobMat);
+  assert.equal(blobMat.emissiveColor.toHexString().toLowerCase(), '#14284a');
+  assert.ok(Math.abs(blobMat.alpha - 0.9) < 1e-4);
+  assert.equal(blobMat.isFrozen, true);
 });

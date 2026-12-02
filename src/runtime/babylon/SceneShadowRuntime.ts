@@ -23,6 +23,11 @@ import {
 import type { LightingSamplerDiagnostic, LightingShadowLightCost, LightingShadowMetrics } from './lightingShadowCosts.ts';
 import type { HybridShadowFallbackReason, HybridShadowInvalidationMode } from './hybridShadowInvalidation.ts';
 import { refreshDetachedSourceMeshes } from './refreshDetachedInstanceSourceMaterials.ts';
+import {
+  ensureShadowAppearanceMaterialPlugin,
+  setShadowAppearanceMaterialPluginEnabled,
+  type ShadowAppearanceUniformState,
+} from './ShadowAppearanceMaterialPlugin.ts';
 
 export const SCENE_SHADOW_SUN_NAME = '__SceneShadowSun';
 export const SCENE_SHADOW_CATCHER_NAME = '__SceneShadowCatcher';
@@ -197,6 +202,13 @@ export class SceneShadowRuntime {
     globalFallbackReasons: {} as Partial<Record<HybridShadowFallbackReason, number>>,
   };
   private receiverLightBindings = new Map<Light, ShadowGenerator | null>();
+  private readonly shadowAppearanceState: ShadowAppearanceUniformState = {
+    enabled: false,
+    strength: 0,
+    colorSrgb: Color3.Black(),
+    colorLinear: Color3.Black(),
+  };
+  private readonly shadowAppearanceMaterials = new Set<Material>();
   private readonly knownMeshes = new Set<AbstractMesh>();
   private readonly detachedInstanceSources = new Set<Mesh>();
   private renderSuppressedMeshes = new Set<AbstractMesh>();
@@ -467,6 +479,8 @@ export class SceneShadowRuntime {
       if (changedDetached.size > 0) refreshDetachedSourceMeshes(this.scene, changedDetached);
       this.knownMeshes.clear();
       this.clearHybridMaterialObservers();
+      this.updateShadowAppearanceState();
+      this.syncShadowAppearancePlugins();
       this.hybridMaterialsDirty = true;
       this.meshCollectionSignature = '';
       this.updateHybridMaterialLights();
@@ -498,6 +512,8 @@ export class SceneShadowRuntime {
     } else {
       this.syncSceneMeshes(true);
     }
+    this.updateShadowAppearanceState();
+    this.syncShadowAppearancePlugins();
     this.refreshReceiverLightDefines();
   }
 
@@ -527,6 +543,9 @@ export class SceneShadowRuntime {
     this.disposePrimaryGenerator();
     this.disposeLocalGenerators();
     this.disposeSecondaryDirectionals();
+    this.shadowAppearanceState.enabled = false;
+    this.shadowAppearanceState.strength = 0;
+    this.syncShadowAppearancePlugins();
     this.restoreHybridMaterialLights();
     this.hybridMeshState.dispose();
     this.refreshReceiverLightDefines();
@@ -621,6 +640,7 @@ export class SceneShadowRuntime {
     this.updateCatcherBounds();
     this.invalidateCachedShadow();
     if (this.isHybrid()) { this.hybridMaterialsDirty = true; this.updateHybridMaterialLights(); }
+    if (this.shadowAppearanceState.enabled) this.syncShadowAppearancePlugins();
   }
 
   /** 缓存主光只让环境/地面接收；存在局部投影时受光模型也必须采样局部阴影。 */
@@ -1009,6 +1029,7 @@ export class SceneShadowRuntime {
     const errorSignature = this.hybridValidationErrors.join('\n');
     if (errorSignature && errorSignature !== this.hybridValidationSignature) console.error(errorSignature);
     this.hybridValidationSignature = errorSignature;
+    if (this.shadowAppearanceState.enabled) this.syncShadowAppearancePlugins();
   }
 
   private restoreHybridMaterialLights(): void {
@@ -1112,14 +1133,140 @@ export class SceneShadowRuntime {
     return Math.min(400, Math.max(50, distance));
   }
 
+  private updateShadowAppearanceState(): boolean {
+    const activeShadows = !this.disposed && this.usesRealtimeShadows();
+    const rawAmbient = typeof this.settings.ambientDarkening === 'number' && Number.isFinite(this.settings.ambientDarkening)
+      ? Math.max(0, Math.min(1, this.settings.ambientDarkening))
+      : 0;
+    const rawColor = typeof this.settings.color === 'string' && /^#[a-f\d]{6}$/i.test(this.settings.color)
+      ? this.settings.color.toLowerCase()
+      : '#000000';
+    const hasCustomColor = rawColor !== '#000000';
+    const strength = activeShadows ? (rawAmbient > 0 ? rawAmbient : hasCustomColor ? 0.45 : 0) : 0;
+    const enabled = activeShadows && strength > 0.001;
+    const wasEnabled = this.shadowAppearanceState.enabled;
+    this.shadowAppearanceState.enabled = enabled;
+    this.shadowAppearanceState.strength = strength;
+    const parsed = Color3.FromHexString(rawColor);
+    this.shadowAppearanceState.colorSrgb.copyFrom(parsed);
+    parsed.toLinearSpaceToRef(this.shadowAppearanceState.colorLinear);
+    return wasEnabled !== enabled;
+  }
+
+  private syncShadowAppearancePlugins(): void {
+    const detachedChanged = new Set<Mesh>();
+    if (!this.shadowAppearanceState.enabled) {
+      if (this.shadowAppearanceMaterials.size === 0) return;
+      const disabledMaterials = new Set<Material>();
+      for (const material of this.shadowAppearanceMaterials) {
+        if (setShadowAppearanceMaterialPluginEnabled(material, false)) {
+          disabledMaterials.add(material);
+        }
+      }
+      this.shadowAppearanceMaterials.clear();
+      if (disabledMaterials.size > 0) {
+        for (const source of this.detachedInstanceSources) {
+          if (source.isDisposed()) continue;
+          if (collectMeshMaterials(source).some(material => disabledMaterials.has(material))) {
+            detachedChanged.add(source);
+          }
+        }
+        if (detachedChanged.size > 0) refreshDetachedSourceMeshes(this.scene, detachedChanged);
+      }
+      return;
+    }
+
+    const activeMaterials = new Set<Material>();
+    const detachedMaterials = new Map<Material, Set<Mesh>>();
+    const registeredMeshes = new Set(this.scene.meshes);
+    const collectActive = (mesh: AbstractMesh, detachedSource?: Mesh) => {
+      if (mesh.isDisposed() || !mesh.receiveShadows) return;
+      if (mesh.name === SCENE_SHADOW_CATCHER_NAME) return;
+      const metadata = mesh.metadata as Record<string, unknown> | null | undefined;
+      if (metadata?.editorShadowCatcher === true || metadata?.lightingDerived === true) return;
+      for (const material of collectMeshMaterials(mesh)) {
+        if (!(material instanceof PBRMaterial || material instanceof StandardMaterial)) continue;
+        activeMaterials.add(material);
+        if (detachedSource) {
+          let sources = detachedMaterials.get(material);
+          if (!sources) {
+            sources = new Set<Mesh>();
+            detachedMaterials.set(material, sources);
+          }
+          sources.add(detachedSource);
+        }
+      }
+    };
+
+    for (const mesh of this.scene.meshes) {
+      if (mesh.isDisposed()) continue;
+      if (mesh instanceof InstancedMesh) {
+        const source = mesh.sourceMesh;
+        if (!source.isDisposed() && source.receiveShadows && !registeredMeshes.has(source)) {
+          collectActive(source, source);
+        }
+        continue;
+      }
+      collectActive(mesh);
+    }
+    for (const source of this.detachedInstanceSources) {
+      if (!source.isDisposed() && source.receiveShadows) collectActive(source, source);
+    }
+
+    for (const material of activeMaterials) {
+      const changed = ensureShadowAppearanceMaterialPlugin(material, this.shadowAppearanceState);
+      this.shadowAppearanceMaterials.add(material);
+      if (changed) {
+        const sources = detachedMaterials.get(material);
+        if (sources) for (const source of sources) detachedChanged.add(source);
+      }
+    }
+    for (const material of [...this.shadowAppearanceMaterials]) {
+      if (activeMaterials.has(material)) continue;
+      setShadowAppearanceMaterialPluginEnabled(material, false);
+      this.shadowAppearanceMaterials.delete(material);
+    }
+    if (detachedChanged.size > 0) refreshDetachedSourceMeshes(this.scene, detachedChanged);
+  }
+
+  private markFrozenReceiverMaterialsDirty(): void {
+    const dirtyMaterials = new Set<Material>();
+    const detachedSources = new Set<Mesh>();
+    const markMesh = (mesh: AbstractMesh, isDetached: boolean) => {
+      if (mesh.isDisposed() || !mesh.receiveShadows) return;
+      for (const material of collectMeshMaterials(mesh)) {
+        if (!material.isFrozen || dirtyMaterials.has(material)) continue;
+        dirtyMaterials.add(material);
+        material.markDirty(true);
+        if (isDetached && mesh instanceof Mesh) detachedSources.add(mesh);
+      }
+    };
+    for (const mesh of this.knownMeshes) {
+      if (mesh instanceof InstancedMesh) continue;
+      markMesh(mesh, false);
+    }
+    for (const source of this.detachedInstanceSources) markMesh(source, true);
+    if (detachedSources.size > 0) refreshDetachedSourceMeshes(this.scene, detachedSources);
+  }
+
   private applyGeneratorTuning(): void {
     const generators = [...this.localGenerators.values(), ...this.secondaryDirectionalGenerators.values()];
     if (this.primaryGenerator) generators.push(this.primaryGenerator);
+    let tuningChanged = false;
     for (const generator of generators) {
+      const nextBias = this.resolveGeneratorBias(generator.getLight());
+      if (
+        generator.darkness !== this.settings.darkness
+        || generator.bias !== nextBias
+        || generator.normalBias !== this.settings.normalBias
+      ) {
+        tuningChanged = true;
+      }
       generator.darkness = this.settings.darkness;
-      generator.bias = this.resolveGeneratorBias(generator.getLight());
+      generator.bias = nextBias;
       generator.normalBias = this.settings.normalBias;
     }
+    if (tuningChanged) this.markFrozenReceiverMaterialsDirty();
   }
 
   /** 透视深度在远离 near plane 后高度非线性，直接沿用方向光偏移会吞掉近米级投影。 */

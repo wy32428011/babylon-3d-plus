@@ -28,7 +28,11 @@ export type SceneLightingConfig = {
     /** 仅自动模式生效：排除环境建筑外壳及大面积水平楼板/屋顶投射阴影，避免室内屋顶或上层楼板挡住下层光线。 */
     excludeEnvironmentShellCasters?: boolean;
     /** 为移动设备（AGV/叉车/堆垛机等）叠加轻量地面接触软影贴片。 */
-    mobileBlobShadows?: boolean };
+    mobileBlobShadows?: boolean;
+    /** 阴影内同步压暗环境光/补光/反射的强度（0–1）；省略表示 0，保持旧场景纯方向光阴影行为。 */
+    ambientDarkening?: number;
+    /** 阴影色调颜色（#rrggbb）；省略表示中性纯黑阴影（#000000）。 */
+    color?: string };
   bake: SceneLightingBakeSettings;
   policy?: SceneLightingPolicy;
   result?: SceneLightingBakeSnapshot | null;
@@ -141,7 +145,7 @@ export function normalizeSceneLightingConfig(value: unknown): SceneLightingConfi
         ? { preset: object(raw.environment).preset as 'warehouse-bright' | 'warehouse-dark' } : {}),
     } } : {}),
     allowDayNightCycle: boolean(raw.allowDayNightCycle, true),
-    shadows: { ...without(shadows, ['managementMode', 'receiverScope', 'skipSmallCastersMeters', 'skipGeneratedCargoCasters', 'respectEntityShadowOverrides', 'excludeEnvironmentShellCasters', 'mobileBlobShadows']),
+    shadows: { ...without(shadows, ['managementMode', 'receiverScope', 'skipSmallCastersMeters', 'skipGeneratedCargoCasters', 'respectEntityShadowOverrides', 'excludeEnvironmentShellCasters', 'mobileBlobShadows', 'ambientDarkening', 'color']),
       enabled: boolean(shadows.enabled, d.shadows.enabled),
       ...(shadows.managementMode === 'automatic' || shadows.managementMode === 'rules' ? { managementMode: shadows.managementMode } : {}),
       ...(shadows.receiverScope === 'ground-only' ? { receiverScope: 'ground-only' as const } : {}),
@@ -151,6 +155,10 @@ export function normalizeSceneLightingConfig(value: unknown): SceneLightingConfi
       ...(shadows.respectEntityShadowOverrides === true ? { respectEntityShadowOverrides: true } : {}),
       ...(shadows.excludeEnvironmentShellCasters === true ? { excludeEnvironmentShellCasters: true } : {}),
       ...(shadows.mobileBlobShadows === true ? { mobileBlobShadows: true } : {}),
+      ...(typeof shadows.ambientDarkening === 'number' && Number.isFinite(shadows.ambientDarkening) && shadows.ambientDarkening > 0
+        ? { ambientDarkening: Math.min(1, Math.round(shadows.ambientDarkening * 10000) / 10000) } : {}),
+      ...(typeof shadows.color === 'string' && /^#[a-f\d]{6}$/i.test(shadows.color) && shadows.color.toLowerCase() !== '#000000'
+        ? { color: shadows.color.toLowerCase() } : {}),
       quality: shadows.quality === 'performance' || shadows.quality === 'quality' ? shadows.quality : 'balanced',
       darkness: finite(shadows.darkness, d.shadows.darkness, 0, .85), distanceMeters: finite(shadows.distanceMeters, d.shadows.distanceMeters, 0, 800),
       bias: finite(shadows.bias, d.shadows.bias, 0, .02), normalBias: finite(shadows.normalBias, d.shadows.normalBias, 0, .2) },

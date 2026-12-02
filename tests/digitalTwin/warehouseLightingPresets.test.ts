@@ -16,9 +16,11 @@ import {
 } from '../../electron/shared/glbStandardPreview.ts';
 import { getSceneLightingBakeSignature } from '../../electron/shared/sceneLightingBakeContract.ts';
 import {
+  applyShadowDepthPercent,
   applyWarehouseLightingPreset,
   applyWarehouseQualityTier,
   detectWarehouseQualityTier,
+  getShadowDepthPercent,
   WAREHOUSE_LIGHTING_PRESETS,
   WAREHOUSE_QUALITY_TIERS,
 } from '../../electron/shared/warehouseLightingPresets.ts';
@@ -42,6 +44,8 @@ test('旧默认配置与新增可选字段的缺省省略行为保持零漂移',
   assert.equal(Object.hasOwn(lighting.shadows, 'respectEntityShadowOverrides'), false);
   assert.equal(Object.hasOwn(lighting.shadows, 'excludeEnvironmentShellCasters'), false);
   assert.equal(Object.hasOwn(lighting.shadows, 'mobileBlobShadows'), false);
+  assert.equal(Object.hasOwn(lighting.shadows, 'ambientDarkening'), false);
+  assert.equal(Object.hasOwn(lighting.shadows, 'color'), false);
   assert.equal(Object.hasOwn(editorDefault.environment ?? {}, 'preset'), false);
 
   const normalizedFalse = normalizeSceneLightingConfig({
@@ -53,6 +57,8 @@ test('旧默认配置与新增可选字段的缺省省略行为保持零漂移',
       respectEntityShadowOverrides: false,
       excludeEnvironmentShellCasters: false,
       mobileBlobShadows: false,
+      ambientDarkening: 0,
+      color: '#000000',
     },
   });
   assert.equal(normalizedFalse.environment?.preset, 'warehouse-bright');
@@ -62,6 +68,8 @@ test('旧默认配置与新增可选字段的缺省省略行为保持零漂移',
   assert.equal(Object.hasOwn(normalizedFalse.shadows, 'respectEntityShadowOverrides'), false);
   assert.equal(Object.hasOwn(normalizedFalse.shadows, 'excludeEnvironmentShellCasters'), false);
   assert.equal(Object.hasOwn(normalizedFalse.shadows, 'mobileBlobShadows'), false);
+  assert.equal(Object.hasOwn(normalizedFalse.shadows, 'ambientDarkening'), false);
+  assert.equal(Object.hasOwn(normalizedFalse.shadows, 'color'), false);
 
   const clamped = normalizeSceneLightingConfig({
     environment: { source: 'scene', preset: 'warehouse-bright' },
@@ -72,6 +80,8 @@ test('旧默认配置与新增可选字段的缺省省略行为保持零漂移',
       respectEntityShadowOverrides: true,
       excludeEnvironmentShellCasters: true,
       mobileBlobShadows: true,
+      ambientDarkening: 2.5,
+      color: '#1A2B4C',
     },
   });
   assert.equal(Object.hasOwn(clamped.environment ?? {}, 'preset'), false);
@@ -81,6 +91,8 @@ test('旧默认配置与新增可选字段的缺省省略行为保持零漂移',
   assert.equal(clamped.shadows.respectEntityShadowOverrides, true);
   assert.equal(clamped.shadows.excludeEnvironmentShellCasters, true);
   assert.equal(clamped.shadows.mobileBlobShadows, true);
+  assert.equal(clamped.shadows.ambientDarkening, 1);
+  assert.equal(clamped.shadows.color, '#1a2b4c');
 
   const ssaoOff = normalizeSceneAppearanceConfig({ ssaoMode: 'off' });
   assert.equal(Object.hasOwn(ssaoOff, 'ssaoMode'), false);
@@ -104,7 +116,8 @@ test('智慧仓储预设与Babylon默认预设关闭离线烘焙、按预期应�
     const applied = applyWarehouseLightingPreset(baseLighting, baseAppearance, preset.id);
     assert.equal(applied.lighting.bake.enabled, false);
     assert.equal(applied.lighting.shadows.enabled, true);
-    assert.ok(applied.lighting.shadows.darkness <= 0.05, `${preset.id} 阴影漏光率应保持低值以确保地面阴影清晰`);
+    assert.equal(applied.lighting.shadows.darkness, 0, `${preset.id} 方向光阴影应全遮挡以确保地面阴影清晰`);
+    assert.ok((applied.lighting.shadows.ambientDarkening ?? 0) >= 0.45, `${preset.id} 应启用环境压暗防止 IBL/补光冲淡阴影`);
     assert.ok(applied.lighting.main.intensity >= 2.2, `${preset.id} 主方向光强度应足够以压过 PBR 补光与环境光`);
     assert.ok(applied.lighting.fill.intensity <= 0.15, `${preset.id} 补光强度应适度克制避免冲淡阴影`);
     assert.ok(applied.lighting.environmentIntensity <= 0.35, `${preset.id} 环境光强度应与主光保持阴影对比`);
@@ -153,11 +166,11 @@ test('智慧仓储预设与Babylon默认预设关闭离线烘焙、按预期应�
   assert.equal(restoredDefault.lighting.main.color, DEFAULT_SCENE_LIGHTING_CONFIG.main.color);
   assert.equal(restoredDefault.lighting.main.azimuthDegrees, DEFAULT_SCENE_LIGHTING_CONFIG.main.azimuthDegrees);
   assert.equal(restoredDefault.lighting.main.elevationDegrees, DEFAULT_SCENE_LIGHTING_CONFIG.main.elevationDegrees);
-  assert.equal(restoredDefault.lighting.main.intensity, 2.3);
+  assert.equal(restoredDefault.lighting.main.intensity, 2.2);
   assert.equal(restoredDefault.lighting.fill.color, DEFAULT_SCENE_LIGHTING_CONFIG.fill.color);
   assert.equal(restoredDefault.lighting.fill.groundColor, DEFAULT_SCENE_LIGHTING_CONFIG.fill.groundColor);
-  assert.equal(restoredDefault.lighting.fill.intensity, 0.1);
-  assert.equal(restoredDefault.lighting.environmentIntensity, 0.3);
+  assert.equal(restoredDefault.lighting.fill.intensity, 0.14);
+  assert.equal(restoredDefault.lighting.environmentIntensity, 0.35);
   assert.equal(
     restoredDefault.lighting.allowDayNightCycle,
     DEFAULT_SCENE_LIGHTING_CONFIG.allowDayNightCycle,
@@ -165,7 +178,9 @@ test('智慧仓储预设与Babylon默认预设关闭离线烘焙、按预期应�
   assert.equal(restoredDefault.lighting.shadows.enabled, true);
   assert.equal(restoredDefault.lighting.shadows.quality, DEFAULT_SCENE_LIGHTING_CONFIG.shadows.quality);
   assert.equal(restoredDefault.lighting.shadows.distanceMeters, DEFAULT_SCENE_LIGHTING_CONFIG.shadows.distanceMeters);
-  assert.equal(restoredDefault.lighting.shadows.darkness, 0.02);
+  assert.equal(restoredDefault.lighting.shadows.darkness, 0);
+  assert.equal(restoredDefault.lighting.shadows.ambientDarkening, 0.55);
+  assert.equal(Object.hasOwn(restoredDefault.lighting.shadows, 'color'), false);
   assert.equal(restoredDefault.lighting.shadows.bias, 0.0006);
   assert.equal(restoredDefault.lighting.shadows.normalBias, 0.018);
   assert.equal(Object.hasOwn(restoredDefault.lighting.shadows, 'managementMode'), false);
@@ -186,6 +201,26 @@ test('智慧仓储预设与Babylon默认预设关闭离线烘焙、按预期应�
   assert.deepEqual(restoredDefault.lighting.disabledLightIds, ['lamp-1']);
   assert.equal((restoredDefault.lighting as Record<string, unknown>).customField, 'keep');
   assert.equal((restoredDefault.appearance as Record<string, unknown>).customAppearance, 42);
+});
+
+test('统一阴影深浅百分比与 darkness / ambientDarkening 双向换算一致，且保留阴影颜色', () => {
+  const base = normalizeSceneLightingConfig({ shadows: { color: '#14284a' } }).shadows;
+  assert.equal(getShadowDepthPercent({ darkness: 0.85 }), 0);
+  assert.equal(getShadowDepthPercent({ darkness: 0.32 }), 31);
+  assert.equal(getShadowDepthPercent({ darkness: 0 }), 50);
+  assert.equal(getShadowDepthPercent({ darkness: 0, ambientDarkening: 0.95 }), 100);
+
+  for (const pct of [0, 25, 50, 75, 90, 100]) {
+    const next = applyShadowDepthPercent(base, pct);
+    assert.equal(getShadowDepthPercent(next), pct);
+    assert.equal(next.color, '#14284a');
+    if (pct <= 50) {
+      assert.equal(Object.hasOwn(next, 'ambientDarkening'), false);
+    } else {
+      assert.equal(next.darkness, 0);
+      assert.ok((next.ambientDarkening ?? 0) > 0);
+    }
+  }
 });
 
 test('仓储三档画质切换与反向识别一致，且保持原有光源风格', () => {
@@ -243,6 +278,8 @@ test('SSAO与仓储阴影过滤不影响GI签名，而不同内置仓储环境�
           respectEntityShadowOverrides: true,
           excludeEnvironmentShellCasters: true,
           mobileBlobShadows: true,
+          ambientDarkening: 0.8,
+          color: '#102440',
         },
       }),
       appearance: normalizeSceneAppearanceConfig({
@@ -348,16 +385,24 @@ test('Viewer能力清单按需校验SSAO2、仓储阴影过滤与内置仓储环
     true,
   );
 
-  // Babylon 默认预设不依赖仓储专属环境、SSAO2 或仓储阴影过滤能力
+  // Babylon 默认预设不依赖仓储专属环境、SSAO2 或仓储阴影过滤能力，但依赖 shadow-appearance-v1
   const babylonDefault = applyWarehouseLightingPreset(applied.lighting, applied.appearance, 'babylon-default');
   const babylonDefaultScene = JSON.stringify({
     version: 7,
     scene: { sceneSettings: { lighting: babylonDefault.lighting, appearance: babylonDefault.appearance } },
   });
-  const minimalManifest = structuredClone(manifest);
-  delete minimalManifest.appearanceFeatures;
-  minimalManifest.builtinEnvironments = ['sandbox-default-v1'];
-  minimalManifest.shadowModes = ['automatic-v1'];
+  const missingAppearanceManifest = structuredClone(manifest);
+  delete missingAppearanceManifest.appearanceFeatures;
+  missingAppearanceManifest.builtinEnvironments = ['sandbox-default-v1'];
+  missingAppearanceManifest.shadowModes = ['automatic-v1'];
+  await add(VIEWER_TEMPLATE_CAPABILITIES_PATH, JSON.stringify(missingAppearanceManifest));
+  await assert.rejects(
+    assertViewerTemplateSupportsScene(babylonDefaultScene, files, new AbortController().signal),
+    /阴影颜色与环境压暗/,
+  );
+
+  const minimalManifest = structuredClone(missingAppearanceManifest);
+  minimalManifest.shadowModes = ['automatic-v1', 'shadow-appearance-v1'];
   await add(VIEWER_TEMPLATE_CAPABILITIES_PATH, JSON.stringify(minimalManifest));
   await assertViewerTemplateSupportsScene(babylonDefaultScene, files, new AbortController().signal);
 

@@ -163,6 +163,10 @@ export type SceneShadowSettings = {
   fillIntensity: number;
   /** 阴影开启时天空盒环境光强度上限。 */
   iblIntensityMax: number;
+  /** 阴影内同步压暗环境光/补光/反射的强度（0–1），省略表示 0。 */
+  ambientDarkening?: number;
+  /** 阴影色调颜色（#rrggbb），省略表示中性纯黑阴影（#000000）。 */
+  color?: string;
 };
 
 export const DEFAULT_SCENE_SHADOW_SETTINGS: SceneShadowSettings = {
@@ -429,7 +433,9 @@ export function isSceneShadowSettingsEqual(a: SceneShadowSettings, b: SceneShado
     && a.bias === b.bias
     && a.normalBias === b.normalBias
     && a.fillIntensity === b.fillIntensity
-    && a.iblIntensityMax === b.iblIntensityMax;
+    && a.iblIntensityMax === b.iblIntensityMax
+    && (a.ambientDarkening ?? 0) === (b.ambientDarkening ?? 0)
+    && (a.color ?? '#000000') === (b.color ?? '#000000');
 }
 
 /** 旧场景缺字段时回填默认阴影，非法值落到安全边界。 */

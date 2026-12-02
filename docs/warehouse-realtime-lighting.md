@@ -55,7 +55,9 @@
 | `skipGeneratedCargoCasters: true` | 跳过运行期动态生成的货物/托盘投影，保留 AGV、堆垛机、主货架投影 |
 | `skipSmallCastersMeters: 0.8` | 忽略最大边长小于阈值（米）的静态细小零件投影，消除远景细碎锯齿 |
 | `respectEntityShadowOverrides: true` | 允许在自动阴影模式下保留个别对象、部件及显式分类规则的 `投射阴影` / `接收阴影` 例外 |
-| `mobileBlobShadows: true` | 由 `MobileBlobShadowRuntime` 在 AGV/RGV/穿梭车/叉车/堆垛机底盘下方按设备所在楼层高度绘制轻量径向软影贴片 |
+| `mobileBlobShadows: true` | 由 `MobileBlobShadowRuntime` 在 AGV/RGV/穿梭车/叉车/堆垛机底盘下方按设备所在楼层高度绘制轻量径向软影贴片（同步跟随 `shadows.color` 与阴影深浅） |
+| `ambientDarkening` (`0–1`) | 基于 Babylon 原生 `ShadowGenerator` / `CascadedShadowGenerator` 阴影因子，通过 `ShadowAppearanceMaterialPlugin` 在阴影区域同步压暗环境光 IBL、地坪反射与半球补光；快捷面板「阴影深浅」滑块 `0%–50%` 调节方向光浓度，`50%–100%` 线性加深环境压暗，可突破高反光地坪与明亮天空盒下的淡影上限 |
+| `color` (`#rrggbb`) | 阴影色调颜色（默认 `#000000` 中性暗色，支持在快捷面板与高级管理器中自定义颜色与一键重置） |
 
 ### 4. 美术 `.glb` 导出推荐规范
 

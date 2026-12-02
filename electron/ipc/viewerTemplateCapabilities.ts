@@ -115,7 +115,7 @@ export function createViewerTemplateCapabilities(
     },
     openingPackages: { runtimeApiVersion: 1, renderers: ['reference-huishan', 'timeline', 'prismatic-genesis'], isolatedPlayback: true },
     lightingCodecs: { configVersions: [2, 3], lightmapEncodings: ['rgbm', 'rgbm-gamma', 'rgbm-linear-mips-v1', 'rgbm-gamma-mips-v1'], mipRecipes: [LIGHTING_LIGHTMAP_MIP_RECIPE] },
-    shadowModes: ['automatic-v1', 'warehouse-shadow-filters-v1'],
+    shadowModes: ['automatic-v1', 'warehouse-shadow-filters-v1', 'shadow-appearance-v1'],
     appearanceFeatures: ['ssao2-v1'],
     builtinEnvironments: ['sandbox-default-v1', 'warehouse-bright-v1', 'warehouse-dark-v1'],
   });
@@ -151,6 +151,10 @@ async function checkTemplate(
     || lighting?.shadows.excludeEnvironmentShellCasters
     || lighting?.shadows.mobileBlobShadows,
   );
+  const needsShadowAppearance = Boolean(
+    (lighting?.shadows.ambientDarkening ?? 0) > 0
+    || (lighting?.shadows.color && lighting.shadows.color !== '#000000'),
+  );
   const needsSsao = appearance?.ssaoMode === 'balanced' || appearance?.ssaoMode === 'high';
   const builtinEnvPreset = lighting?.environment?.source === 'sandbox' ? lighting.environment.preset : undefined;
   const requiredBuiltinEnvId = builtinEnvPreset === 'warehouse-bright'
@@ -167,6 +171,7 @@ async function checkTemplate(
     && !needsLightingCodecs
     && !needsAutomaticShadows
     && !needsWarehouseShadowFilters
+    && !needsShadowAppearance
     && !needsSsao
     && !requiredBuiltinEnvId
     && !needsSkybox
@@ -178,7 +183,7 @@ async function checkTemplate(
   const filesByPath = new Map(templateFiles.map(file => [file.destinationRelativePath, file]));
   const manifestFile = filesByPath.get(VIEWER_TEMPLATE_CAPABILITIES_PATH);
   if (!manifestFile && coreOnly) return;
-  if (!manifestFile) throw new Error(`Viewer 模板尚不支持当前${needsSkybox || needsSceneVersion || requiredBuiltinEnvId ? '场景版本或环境资源' : needsAutomaticShadows || needsWarehouseShadowFilters ? '全场景自动阴影' : needsSsao ? '实时接触暗影（SSAO2）' : needsLightingCodecs ? '光照配置或贴图编码' : '开场动画'}。${REBUILD_HINT}`);
+  if (!manifestFile) throw new Error(`Viewer 模板尚不支持当前${needsSkybox || needsSceneVersion || requiredBuiltinEnvId ? '场景版本或环境资源' : needsAutomaticShadows || needsWarehouseShadowFilters || needsShadowAppearance ? '全场景自动阴影' : needsSsao ? '实时接触暗影（SSAO2）' : needsLightingCodecs ? '光照配置或贴图编码' : '开场动画'}。${REBUILD_HINT}`);
   if (manifestFile.size <= 0 || manifestFile.size > MAX_MANIFEST_BYTES) throw invalidManifest();
   let manifest: ViewerTemplateCapabilities;
   try {
@@ -200,6 +205,9 @@ async function checkTemplate(
   }
   if (needsWarehouseShadowFilters && !manifest.shadowModes?.includes('warehouse-shadow-filters-v1')) {
     throw new Error(`Viewer 模板不支持仓储分层阴影过滤配置。${REBUILD_HINT}`);
+  }
+  if (needsShadowAppearance && !manifest.shadowModes?.includes('shadow-appearance-v1')) {
+    throw new Error(`Viewer 模板不支持阴影颜色与环境压暗配置。${REBUILD_HINT}`);
   }
   if (needsSsao && !manifest.appearanceFeatures?.includes('ssao2-v1')) {
     throw new Error(`Viewer 模板不支持实时接触暗影（SSAO2）。${REBUILD_HINT}`);
