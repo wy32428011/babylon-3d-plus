@@ -453,7 +453,15 @@ export function EditorLayout({ onBackToHome, appUpdateState, onCheckForUpdate }:
       <LazyEditorDialog
         load={loadDigitalTwinPublishDialog}
         title="数字孪生发布"
-        dialogProps={{ controller: digitalTwinPublish, onClose: () => setDigitalTwinPublishDialogOpen(false), open: isDigitalTwinPublishDialogOpen }}
+        dialogProps={{
+          controller: digitalTwinPublish,
+          onClose: () => setDigitalTwinPublishDialogOpen(false),
+          onOpenHistoryReplay: () => {
+            setDigitalTwinPublishDialogOpen(false);
+            setHistoryReplaySettingsOpen(true);
+          },
+          open: isDigitalTwinPublishDialogOpen,
+        }}
         onClose={() => setDigitalTwinPublishDialogOpen(false)}
         open={isDigitalTwinPublishDialogOpen}
       />

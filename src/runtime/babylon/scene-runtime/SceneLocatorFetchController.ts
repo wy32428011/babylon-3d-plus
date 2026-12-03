@@ -105,6 +105,38 @@ export class SceneLocatorFetchController {
   private readonly pendingRequests = new Set<AbortController>();
   private operationGeneration = 0;
   private disposed = false;
+  private replayMode = false;
+  private savedLiveFetchConfig: FetchConfig | null = null;
+
+  /** 切换历史回放模式：保留实时配置用于返回实时，同时停用实时定时与在途请求。 */
+  setReplayMode(enabled: boolean): void {
+    this.replayMode = enabled;
+    if (enabled) {
+      if (this.fetchConfigSnapshot) {
+        this.savedLiveFetchConfig = this.fetchConfigSnapshot;
+      }
+      this.stopPreviewRequests();
+    }
+  }
+
+  /** 将历史某时刻的库存快照直接还原到全部 fetch 驱动的定位线框，不发任何网络请求。 */
+  applyHistoricalInventorySnapshot(records: readonly FetchContainerRecord[]): void {
+    if (this.disposed || this.dependencies.document.disposed) return;
+    const targets = this.collectFetchDriveLocators();
+    for (const target of targets) {
+      this.applyFetchRecordsToLocator([...records], target);
+      this.locatorFetchRuntimes.get(target.entityId)?.clearSuppressedCells();
+    }
+  }
+
+  /** 返回实时后恢复定时同步并立即执行一次全量库存刷新。 */
+  async resumeLiveFetch(): Promise<void> {
+    this.replayMode = false;
+    const config = this.savedLiveFetchConfig ?? this.fetchConfigSnapshot;
+    this.savedLiveFetchConfig = null;
+    if (!config || this.disposed || this.dependencies.document.disposed) return;
+    await this.handleFetchDriveEvent(config);
+  }
 
   /** 停止生产新请求，并隔离旧预览的响应和 finally；批次在货物驱动停止后另行清理。 */
   stopPreviewRequests(): void {
@@ -368,7 +400,7 @@ export class SceneLocatorFetchController {
 
   /** 堆垛机放货/取货完成后同步单排库存；同排多台定位线框共享一次请求。 */
   handleFetchRowSync(rowNumber: number): void {
-    if (this.disposed || this.dependencies.document.disposed) return;
+    if (this.replayMode || this.disposed || this.dependencies.document.disposed) return;
     const fetchConfig = this.fetchConfigSnapshot;
     if (!fetchConfig?.url) return;
     const targets = this.collectFetchDriveLocators()

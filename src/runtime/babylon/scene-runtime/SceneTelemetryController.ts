@@ -12,7 +12,8 @@ import { LiftMotionArrowSystem } from '../telemetry/LiftMotionArrowSystem';
 import { LiftMotionArrowRenderer } from '../effects/LiftMotionArrowRenderer';
 import { type ExternalModelScriptRuntimeMode, type ExternalModelScriptTelemetrySnapshot } from '../ExternalModelScriptRuntime';
 import { captureModelTelemetryPreviewBaseline, restoreModelTelemetryPreviewBaseline } from '../telemetry/telemetryPreviewBaseline';
-import { type DeviceTelemetrySnapshot } from '../../mqtt/deviceTelemetry';
+import { deviceTelemetryStore, setActiveTelemetryInputChannel, type DeviceTelemetrySnapshot } from '../../mqtt/deviceTelemetry';
+import { RuntimeClock } from '../../clock/RuntimeClock';
 import { resetConveyorTelemetryState, resetHcliftTelemetryState, resetLiftTelemetryState, resetRgvTelemetryState, resetRgvNlTelemetryState, resetShuttleTelemetryState, resetStackerTelemetryState } from '../telemetry/specialized/specializedModelAssets';
 import { SpecializedTelemetryRuntime } from '../telemetry/specialized/SpecializedTelemetryRuntime';
 import { RobotJointDebugSystem } from '../telemetry/specialized/robotJointDebugSystem';
@@ -80,6 +81,8 @@ export class SceneTelemetryController {
   public readonly controlledMotionObservers = new WeakSet<object>();
   public hostMotionObserversRegistered = false;
   public telemetryPreviewActive = false;
+  public readonly runtimeClock = new RuntimeClock();
+  private replayFrameHook: ((realDeltaSeconds: number) => void) | null = null;
   public telemetryPerformanceTimingEnabled = false;
   public telemetryFrameTimeMs: number | null = null;
   public readonly telemetryOuterStages = { diagnosticsMs: 0, baselineMs: 0, alarmsMs: 0 };
@@ -436,23 +439,65 @@ export class SceneTelemetryController {
     );
   }
 
+  /** 进入历史回放态：切换虚拟时钟、隔离实时遥测输入并把告警切为只读。 */
+  enterHistoryReplay(initialTimeMs: number, onFrameTick: (realDeltaSeconds: number) => void): void {
+    this.runtimeClock.enterReplay(initialTimeMs, true, 1);
+    this.replayFrameHook = onFrameTick;
+    setActiveTelemetryInputChannel('replay');
+    this.dependencies.effects.alarmRuntime.setReadOnlyReplay(true);
+    if (!this.telemetryPreviewActive) {
+      this.beginTelemetryPreview();
+    }
+  }
+
+  /** 退出历史回放态：复位预览基线、恢复实时时钟与实时遥测输入。 */
+  exitHistoryReplay(): void {
+    this.replayFrameHook = null;
+    this.runtimeClock.exitReplay();
+    this.resetTelemetryPreview();
+    deviceTelemetryStore.clear();
+    this.dependencies.effects.alarmRuntime.setReadOnlyReplay(false);
+    setActiveTelemetryInputChannel('live');
+  }
+
+  /** Seek 前清空当前运行时设备位置、动态实体、告警与遥测仓库，准备注入历史关键帧。 */
+  resetHistoryReplayState(): void {
+    this.resetTelemetryPreview();
+    deviceTelemetryStore.clear();
+  }
+
+  /** 以显式虚拟步长推进一帧设备、动态产生器与告警逻辑（用于 60 FPS 回放与无渲染预热快进）。 */
+  stepHistoryReplayFrame(deltaSeconds: number, nowMs: number): void {
+    if (this.updatesStopped || this.dependencies.document.disposed) return;
+    this.captureReadyTelemetryPreviewBaselines();
+    this.specializedTelemetryRuntime.applyFrame(deltaSeconds, nowMs);
+    this.dependencies.outputs.revealDrivenSpawnedDevices();
+    this.dependencies.outputs.deviceSpawnerRuntime.applyFrame(nowMs);
+    for (const id of this.dependencies.effects.alarmManagerIds) this.dependencies.presentation.meshes.get(id)?.setEnabled(false);
+    this.dependencies.effects.alarmRuntime.update(nowMs);
+  }
+
   /** 每帧把最新 MQTT 设备遥测分发到对应设备运行时。 */
   public applyDeviceTelemetryFrame(): void {
     if (!this.telemetryPreviewActive || this.updatesStopped || this.dependencies.document.disposed) return;
     const startedAt = this.telemetryPerformanceTimingEnabled ? performance.now() : null;
     try {
+      const realDeltaSeconds = Math.min(0.25, Math.max(0, this.context.scene.getEngine().getDeltaTime() / 1000));
+      if (this.runtimeClock.isReplay()) {
+        this.replayFrameHook?.(realDeltaSeconds);
+        return;
+      }
       this.specializedTelemetryRuntime.clearInactiveDiagnostics();
       const diagnosticsFinished = startedAt !== null ? performance.now() : null;
       if (diagnosticsFinished !== null) this.telemetryOuterStages.diagnosticsMs = diagnosticsFinished - startedAt!;
       this.captureReadyTelemetryPreviewBaselines();
       if (diagnosticsFinished !== null) this.telemetryOuterStages.baselineMs = performance.now() - diagnosticsFinished;
-      const deltaSeconds = Math.min(0.25, Math.max(0, this.context.scene.getEngine().getDeltaTime() / 1000));
-      this.specializedTelemetryRuntime.applyFrame(deltaSeconds);
+      this.specializedTelemetryRuntime.applyFrame(realDeltaSeconds, Date.now());
       this.dependencies.outputs.revealDrivenSpawnedDevices();
       this.dependencies.outputs.deviceSpawnerRuntime.applyFrame(Date.now());
       const alarmsStarted = startedAt !== null ? performance.now() : null;
       for (const id of this.dependencies.effects.alarmManagerIds) this.dependencies.presentation.meshes.get(id)?.setEnabled(false);
-      this.dependencies.effects.alarmRuntime.update();
+      this.dependencies.effects.alarmRuntime.update(Date.now());
       if (alarmsStarted !== null) this.telemetryOuterStages.alarmsMs = performance.now() - alarmsStarted;
     } finally {
       if (startedAt !== null) {

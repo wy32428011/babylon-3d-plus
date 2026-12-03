@@ -35,6 +35,8 @@ import { Scene } from '@babylonjs/core/scene.js';
 import type { TransformComponent } from '../../editor/model/components';
 import type { Vector3Data } from '../../editor/model/math';
 import { type GroupSpatialInfoResult } from '../../editor/model/groupSpatialInfo';
+import type { FetchContainerRecord } from './LocatorFetchRuntime';
+import type { RuntimeClock } from '../clock/RuntimeClock';
 import { type FetchConfig, type SceneDocument, type SceneEnvironmentSettings } from '../../editor/model/SceneDocument';
 import { type AutoPatrolMarkerPick } from './EditorAutoPatrolRuntime';
 import { type SceneEnvironmentApplyOptions } from './SceneEnvironmentRuntime';
@@ -394,6 +396,30 @@ export class SceneRuntime {
   beginTelemetryPreview(): void { return this.telemetry.beginTelemetryPreview(); }
 
   endTelemetryPreview(): void { return this.telemetry.endTelemetryPreview(); }
+
+  get runtimeClock(): RuntimeClock { return this.telemetry.runtimeClock; }
+
+  enterHistoryReplay(initialTimeMs: number, onFrameTick: (realDeltaSeconds: number) => void): void {
+    this.fetch.setReplayMode(true);
+    this.telemetry.enterHistoryReplay(initialTimeMs, onFrameTick);
+  }
+
+  async exitHistoryReplay(): Promise<void> {
+    this.telemetry.exitHistoryReplay();
+    await this.fetch.resumeLiveFetch();
+  }
+
+  resetHistoryReplayState(): void {
+    this.telemetry.resetHistoryReplayState();
+  }
+
+  stepHistoryReplayFrame(deltaSeconds: number, nowMs: number): void {
+    this.telemetry.stepHistoryReplayFrame(deltaSeconds, nowMs);
+  }
+
+  applyHistoricalInventorySnapshot(records: readonly FetchContainerRecord[]): void {
+    this.fetch.applyHistoricalInventorySnapshot(records);
+  }
 
   disableEditorLightMarkers(): void { return this.presentation.disableEditorLightMarkers(); }
 

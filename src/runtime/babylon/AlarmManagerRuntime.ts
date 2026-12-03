@@ -125,6 +125,13 @@ export class AlarmManagerRuntime {
   private generation = 0;
   private disposed = false;
   private modelEntranceHidden = false;
+  private readOnlyReplay = false;
+
+  /** 回放模式下置为只读：保留告警 3D 高亮与覆盖项展示，但禁止抢占相机或触发外部激活副作用。 */
+  setReadOnlyReplay(readOnly: boolean): void {
+    this.readOnlyReplay = readOnly;
+    this.lastEvaluation = -Infinity;
+  }
 
   constructor(private readonly scene: Scene, private readonly host: Host) {
     this.effects = new PoiEffectRuntime(scene, id => this.host.node?.(id) ?? this.host.meshes(id)[0] ?? null, () => false, true, { getRenderMeshOverrides: host.getRenderMeshOverrides });
@@ -162,7 +169,7 @@ export class AlarmManagerRuntime {
 
   update(now = Date.now()): void {
     if (this.disposed) return;
-    if (now - this.lastEvaluation >= 250) { this.evaluate(now); this.lastEvaluation = now; }
+    if (Math.abs(now - this.lastEvaluation) >= 250) { this.evaluate(now); this.lastEvaluation = now; }
     const phase = Number.isFinite(now) ? (now % ALARM_BREATHING_PERIOD_MS) / ALARM_BREATHING_PERIOD_MS : 0;
     const breathingStrength = STATIC_EMISSIVE_STRENGTH + (1 - STATIC_EMISSIVE_STRENGTH) * (0.5 - 0.5 * Math.cos(phase * Math.PI * 2));
     this.colors.apply(this.desiredColors, this.breathingMeshes, breathingStrength);
@@ -263,7 +270,7 @@ export class AlarmManagerRuntime {
           }
         }
       }
-      if (newTarget) this.host.activate({ managerId: manager.id, targetId: newTarget, focusCamera: c.focusCamera,
+      if (newTarget && !this.readOnlyReplay) this.host.activate({ managerId: manager.id, targetId: newTarget, focusCamera: c.focusCamera,
         theme: newTrigger === 'warehouse' ? c.warehouseTheme ?? c.theme : c.theme });
     }
     for (const [key, entry] of this.active) if (!desired.has(key)) this.removeEntry(key, entry);

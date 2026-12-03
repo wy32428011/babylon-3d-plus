@@ -129,10 +129,24 @@ export function onDeviceTelemetryMessages(handler: DeviceTelemetryMessageHandler
   };
 }
 
+export type TelemetryInputChannel = 'live' | 'replay';
+
+let activeTelemetryInputChannel: TelemetryInputChannel = 'live';
+
+/** 切换遥测写入通道：回放态屏蔽实时 MQTT 消息写入，防止污染历史画面。 */
+export function setActiveTelemetryInputChannel(channel: TelemetryInputChannel): void {
+  activeTelemetryInputChannel = channel;
+}
+
+export function getActiveTelemetryInputChannel(): TelemetryInputChannel {
+  return activeTelemetryInputChannel;
+}
+
 export type IngestDeviceTelemetryMessageOptions = {
   adapter?: TelemetryAdapterConfig;
   store?: DeviceTelemetryStore;
   receivedAt?: number;
+  channel?: TelemetryInputChannel;
 };
 
 /**
@@ -144,6 +158,8 @@ export function ingestDeviceTelemetryMessage(
   payloadText: string,
   options: IngestDeviceTelemetryMessageOptions = {},
 ): DeviceTelemetrySnapshot | null {
+  const channel = options.channel ?? 'live';
+  if (!options.store && channel !== activeTelemetryInputChannel) return null;
   const snapshot = parseDeviceTelemetryMessage(topic, payloadText, options.adapter ?? { kind: 'epv' });
   if (!snapshot) return null;
   const effectiveSnapshot = options.receivedAt === undefined ? snapshot : { ...snapshot, receivedAt: options.receivedAt };

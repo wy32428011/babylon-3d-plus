@@ -1,283 +1,781 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type {
-  HistoryAccessStatus, HistoryEffectiveConfiguration, HistoryJsonObject, HistoryOperationResult,
-  HistoryProjectContext, HistoryPublishedVersion, HistoryServiceCapabilities, HistorySourceDetail, HistorySourceSummary, HistoryValidationResult,
+  HistoryCaptureConfigView,
+  HistoryJsonObject,
+  HistoryProbeResult,
+  HistoryProjectContext,
 } from '../../../electron/shared/historyServiceContract';
 import {
-  HISTORY_REPLAY_SPEEDS, normalizeHistoryReplaySettings, type HistoryReplaySettings,
-  type HistorySourceReference, type HistorySourceRole,
+  HISTORY_REPLAY_SPEEDS,
+  normalizeHistoryReplaySettings,
+  type HistoryReplaySettings,
+  type HistoryReplaySpeed,
 } from '../../runtime/history/historyReplayContract';
 import { useEditorStore } from '../store/editorStore';
-import { createHistoryRequestId, HistoryServiceError, invokeHistoryService, isHistoryRequestCancelled } from './historyServiceClient';
-import { HISTORY_KIND_LABELS, HISTORY_ROLE_LABELS, HistorySourcePanel } from './HistorySourcePanel';
-import { HistoryOperationView } from './HistoryOperationView';
+import {
+  HistoryServiceError,
+  invokeHistoryService,
+  isHistoryRequestCancelled,
+} from './historyServiceClient';
 import './historyReplaySettings.css';
 
-type Tab = 'bindings' | 'sources' | 'activation';
-type ValidationTicket = { value: HistoryValidationResult; settings: string; policyRevision: string; bindingRevision: string; publishedVersionId: string };
-const PHASES = { 'not-configured': '未配置', initializing: '准备中', collecting: '持续采集中', ready: '已就绪', paused: '采集已暂停', failed: '失败' } as const;
-const COMPLETENESS = { uninitialized: '尚无完整基线', incomplete: '存在未恢复缺口', complete: '完整' } as const;
-const ROLES = Object.keys(HISTORY_ROLE_LABELS) as HistorySourceRole[];
-function refKey(ref: HistorySourceReference | null): string { return ref ? JSON.stringify([ref.sourceId, ref.revision]) : ''; }
-function sourceRef(source: HistorySourceSummary): HistorySourceReference { return { sourceId: source.sourceId, revision: source.revision }; }
-function timeLabel(value: number | null): string { return value === null ? '未建立' : new Date(value).toISOString(); }
+const RETENTION_PRESETS = [7, 30, 90, 180, 365] as const;
+const KEYFRAME_INTERVAL_OPTIONS = [30, 60, 120, 300] as const;
+const PRE_ROLL_OPTIONS = [5, 10, 15, 30] as const;
+const RANGE_MINUTES_OPTIONS = [
+  { value: 15, label: '近 15 分钟' },
+  { value: 60, label: '近 1 小时' },
+  { value: 360, label: '近 6 小时' },
+  { value: 1440, label: '近 24 小时' },
+] as const;
+const TIMEZONE_OPTIONS = [
+  { value: '', label: '跟随浏览器本地时区（推荐）' },
+  { value: 'Asia/Shanghai', label: 'Asia/Shanghai (GMT+8)' },
+  { value: 'UTC', label: 'UTC (GMT+0)' },
+  { value: 'Asia/Tokyo', label: 'Asia/Tokyo (GMT+9)' },
+  { value: 'America/New_York', label: 'America/New_York' },
+  { value: 'Europe/London', label: 'Europe/London' },
+] as const;
 
-function SourceReferenceSelect({ label, value, sources, onChange }: {
-  label: string; value: HistorySourceReference | null; sources: readonly HistorySourceSummary[];
-  onChange: (value: HistorySourceReference | null) => void;
-}) {
-  const selectedKey = refKey(value);
-  return <label className="history-settings-field"><span>{label}</span><select value={selectedKey} onChange={event => {
-    const source = sources.find(item => refKey(sourceRef(item)) === event.target.value); onChange(source ? sourceRef(source) : null);
-  }}><option value="">未绑定（可保存草稿）</option>
-    {value && !sources.some(source => refKey(sourceRef(source)) === selectedKey) && <option value={selectedKey}>{value.sourceId} / {value.revision}（保留的精确引用）</option>}
-    {sources.map(source => <option value={refKey(sourceRef(source))} key={refKey(sourceRef(source))} disabled={source.status === 'disabled' || source.status === 'retired'}>{source.name} / {source.revision}</option>)}
-  </select></label>;
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let idx = 0;
+  let value = bytes;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[idx]}`;
 }
 
-/** 场景草稿、服务器来源保存与显式生效是三个独立操作，关闭不会暂停后台采集。 */
+function formatLocalTime(epochMs: number | null | undefined): string {
+  if (!epochMs || epochMs <= 0) return '尚无记录';
+  try {
+    return new Intl.DateTimeFormat('zh-CN', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    })
+      .format(epochMs)
+      .replace(/\//gu, '-');
+  } catch {
+    return new Date(epochMs).toISOString();
+  }
+}
+
+/** 极简 680px 单页 4 卡片时光回溯设置弹窗：场景草稿零密钥、自动继承 MQTT/Fetch、一键启停服务端录制。 */
 export function HistoryReplaySettingsDialog({ onClose }: { onClose: () => void }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const openedSession = useRef(useEditorStore.getState().sceneSessionId);
   const titleId = useId();
-  const [draft, setDraft] = useState(() => normalizeHistoryReplaySettings(useEditorStore.getState().scene.sceneSettings.historyReplay));
-  const [tab, setTab] = useState<Tab>('bindings');
+
+  const scene = useEditorStore((state) => state.scene);
+  const [draft, setDraft] = useState<HistoryReplaySettings>(() =>
+    normalizeHistoryReplaySettings(useEditorStore.getState().scene.sceneSettings.historyReplay),
+  );
   const [context, setContext] = useState<HistoryProjectContext | null>(null);
-  const [access, setAccess] = useState<HistoryAccessStatus | null>(null);
-  const [accessSecret, setAccessSecret] = useState('');
-  const [accessBusy, setAccessBusy] = useState(false);
-  const [sources, setSources] = useState<HistorySourceSummary[]>([]);
-  const [totalSources, setTotalSources] = useState(0);
-  const [capabilities, setCapabilities] = useState<HistoryServiceCapabilities | null>(null);
-  const [effective, setEffective] = useState<HistoryEffectiveConfiguration | null>(null);
-  const [publishedVersionId, setPublishedVersionId] = useState('');
-  const [publishedVersions, setPublishedVersions] = useState<HistoryPublishedVersion[]>([]);
-  const [publicationError, setPublicationError] = useState<string | null>(null);
-  const [publishedVersionTotal, setPublishedVersionTotal] = useState(0);
-  const [recentOperations, setRecentOperations] = useState<HistoryOperationResult[]>([]);
-  const [operationRequestId, setOperationRequestId] = useState('');
-  const [validation, setValidation] = useState<ValidationTicket | null>(null);
-  const [operation, setOperation] = useState<HistoryOperationResult | null>(null);
-  const [confirmed, setConfirmed] = useState(false);
-  const [retentionConfirmed, setRetentionConfirmed] = useState(false);
+  const [remoteConfig, setRemoteConfig] = useState<HistoryCaptureConfigView | null>(null);
+  const [probeResult, setProbeResult] = useState<HistoryProbeResult | null>(null);
+  // 只写服务端凭据：仅发送给中台 AES-256-GCM 加密存储，绝不写入场景文件。
+  const [brokerUsername, setBrokerUsername] = useState('');
+  const [brokerPassword, setBrokerPassword] = useState('');
+  const [inventoryStorageKey, setInventoryStorageKey] = useState('');
+
+  const [pauseConfirmOpen, setPauseConfirmOpen] = useState(false);
+  const [retentionShortenConfirmed, setRetentionShortenConfirmed] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [remoteReady, setRemoteReady] = useState(false);
-  const [inputSourceId, setInputSourceId] = useState('');
   const controllers = useRef(new Set<AbortController>());
-  const pending = useRef(false);
-  const retry = useRef<{ signature: string; requestId: string } | null>(null);
-  const canManage = Boolean(context?.platformOrigin && access?.configured && remoteReady && window.editorApi?.invokeHistoryService);
 
-  const refresh = useCallback(async (project: HistoryProjectContext, signal?: AbortSignal) => {
-    const [directory, state, caps, publications] = await Promise.allSettled([
-      invokeHistoryService(project.projectId, 'querySources', { offset: 0, limit: 100 }, { signal }),
-      invokeHistoryService(project.projectId, 'captureStatus', {}, { signal }),
-      invokeHistoryService(project.projectId, 'capabilities', {}, { signal }),
-      invokeHistoryService(project.projectId, 'queryPublishedVersions', { offset: 0, limit: 100 }, { signal }),
-    ]);
-    if (signal?.aborted) return;
-    if (directory.status !== 'fulfilled') throw directory.reason;
-    if (state.status !== 'fulfilled') throw state.reason;
-    if (caps.status !== 'fulfilled') throw caps.reason;
-    setSources(directory.value.items); setTotalSources(directory.value.total); setEffective(state.value); setCapabilities(caps.value); setRemoteReady(true);
-    setRecentOperations(state.value.operations);
-    setPublishedVersionId(previous => previous || state.value.publishedVersionId || '');
-    if (publications.status === 'fulfilled') { setPublishedVersions(publications.value.items); setPublishedVersionTotal(publications.value.total); setPublicationError(null); }
-    else setPublicationError('暂时无法读取正式发布版本目录；来源草稿仍可管理。');
+  const inheritedBroker = scene.mqttConfig.address.trim() || '（沿用中台项目配置）';
+  const effectiveBrokerPreview = draft.serverBrokerOverride?.trim() || inheritedBroker;
+  const inheritedTopics = scene.mqttConfig.subscriptions;
+  const isRetentionShortened = Boolean(
+    remoteConfig &&
+      remoteConfig.retentionDays > 0 &&
+      draft.recordPolicy.retentionDays < remoteConfig.retentionDays,
+  );
+  const canManageServer = Boolean(context?.platformOrigin && window.editorApi?.invokeHistoryService);
+
+  const loadRemote = useCallback(async (project: HistoryProjectContext, signal: AbortSignal) => {
+    const cfg = await invokeHistoryService(project.projectId, 'getConfig', {}, { signal });
+    if (signal.aborted) return;
+    setRemoteConfig(cfg);
+    if (cfg.inventoryStorageKey) setInventoryStorageKey(cfg.inventoryStorageKey);
   }, []);
 
-  const refreshCurrent = useCallback(() => {
-    if (!context || !access?.configured) return;
-    const controller = new AbortController(); controllers.current.add(controller);
-    void refresh(context, controller.signal).catch(reason => {
-      if (!isHistoryRequestCancelled(reason)) { setError(reason instanceof Error ? reason.message : '无法刷新历史配置。'); setRemoteReady(false); }
-    }).finally(() => controllers.current.delete(controller));
-  }, [context, access?.configured, refresh]);
-
   useEffect(() => {
-    const activeControllers = controllers.current;
-    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const dialog = dialogRef.current;
-    dialog?.showModal();
-    const controller = new AbortController(); activeControllers.add(controller);
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (dialog && !dialog.open) dialog.showModal();
+
+    const activeControllers = controllers.current;
+    const controller = new AbortController();
+    activeControllers.add(controller);
+
     void (async () => {
-      if (!window.editorApi?.getHistoryProjectContext || !window.editorApi.getHistoryAccessStatus) {
-        setNotice('当前为浏览器或离线编辑：可以应用无密钥场景草稿，服务器来源管理不可用。'); return;
+      try {
+        const ctx = (await window.editorApi?.getHistoryProjectContext?.()) ?? null;
+        if (controller.signal.aborted) return;
+        setContext(ctx);
+        if (ctx?.platformOrigin && window.editorApi?.invokeHistoryService) {
+          await loadRemote(ctx, controller.signal);
+        }
+      } catch (reason) {
+        if (!isHistoryRequestCancelled(reason) && !controller.signal.aborted) {
+          setError(
+            reason instanceof HistoryServiceError
+              ? reason.message
+              : '暂未连接到中台历史服务，当前仍可编辑无密钥场景草稿。',
+          );
+        }
+      } finally {
+        activeControllers.delete(controller);
       }
-      const project = await window.editorApi.getHistoryProjectContext();
-      if (controller.signal.aborted) return;
-      setContext(project);
-      if (!project) { setNotice('当前工程未绑定数据中台。可编辑场景草稿；绑定项目后再注册来源和预检。'); return; }
-      if (!project.platformOrigin) { setNotice('项目已绑定，但历史管理需要 HTTPS；本机隔离环境可使用 HTTP。'); return; }
-      const status = await window.editorApi.getHistoryAccessStatus(project.projectId);
-      if (controller.signal.aborted) return;
-      setAccess(status);
-      if (status.configured) await refresh(project, controller.signal);
-    })().catch(reason => {
-      if (!controller.signal.aborted) setError(reason instanceof HistoryServiceError ? reason.message : '未能读取当前项目的历史管理状态，请检查本机凭据和项目绑定。');
-    }).finally(() => activeControllers.delete(controller));
+    })();
+
     return () => {
       for (const item of activeControllers) item.abort();
       activeControllers.clear();
       dialog?.close();
       if (previousFocus?.isConnected) previousFocus.focus();
     };
-  }, [refresh]);
+  }, [loadRemote]);
 
-  useEffect(() => { if (operation?.status === 'succeeded') refreshCurrent(); }, [operation?.operationId, operation?.status, refreshCurrent]);
-
-  function updateDraft(value: HistoryReplaySettings): void { setDraft(value); setValidation(null); setConfirmed(false); setRetentionConfirmed(false); setNotice(null); }
-  function acceptSource(source: HistorySourceDetail): void {
-    setSources(previous => previous.some(item => item.sourceId === source.sourceId) ? previous.map(item => item.sourceId === source.sourceId ? source : item) : [source, ...previous]);
-    setValidation(null); setConfirmed(false);
-    // 精确场景引用不会自动追随来源的新修订。
+  function buildServerConfigPayload(normalized: HistoryReplaySettings): HistoryJsonObject {
+    const brokerUri = normalized.serverBrokerOverride?.trim() || scene.mqttConfig.address.trim() || '';
+    const topics = scene.mqttConfig.subscriptions.map((sub) => ({
+      topic: sub.topic,
+      qos: sub.qos,
+      adapterKind: sub.adapter.kind,
+      ...(sub.adapter.sourceId ? { sourceId: sub.adapter.sourceId } : {}),
+    }));
+    const payload: HistoryJsonObject = {
+      enabled: normalized.enabled,
+      sourceMode: normalized.sourceMode,
+      brokerUri,
+      topics,
+      inventoryStorageKey: inventoryStorageKey.trim() || null,
+      inventoryUrl: scene.fetchConfig.url.trim() || null,
+      retentionDays: normalized.recordPolicy.retentionDays,
+      deduplicateUnchanged: normalized.recordPolicy.deduplicateUnchanged,
+      keyframeIntervalSeconds: normalized.recordPolicy.keyframeIntervalSeconds,
+      preRollSeconds: normalized.recordPolicy.preRollSeconds,
+      publishedVersionId: context?.latestVersionId ?? null,
+    };
+    if (brokerUsername.trim()) payload.brokerUsername = brokerUsername.trim();
+    if (brokerPassword) payload.brokerPassword = brokerPassword;
+    return payload;
   }
+
+  async function syncToServer(): Promise<HistoryCaptureConfigView | null> {
+    if (!context || !canManageServer || busy) return null;
+    if (isRetentionShortened && !retentionShortenConfirmed) {
+      setError('您缩短了历史留存天数，请先勾选下方确认框后再同步到中台。');
+      return null;
+    }
+    const controller = new AbortController();
+    controllers.current.add(controller);
+    setBusy('save');
+    setError(null);
+    setNotice(null);
+    try {
+      const normalized = normalizeHistoryReplaySettings(draft);
+      const saved = await invokeHistoryService(
+        context.projectId,
+        'saveConfig',
+        buildServerConfigPayload(normalized),
+        { signal: controller.signal },
+      );
+      if (controller.signal.aborted) return null;
+      setRemoteConfig(saved);
+      setBrokerPassword('');
+      setRetentionShortenConfirmed(false);
+      setNotice('录制配置已安全同步至数据中台（凭据已服务端加密，未写入场景文件）。');
+      return saved;
+    } catch (reason) {
+      if (!isHistoryRequestCancelled(reason) && !controller.signal.aborted) {
+        setError(reason instanceof Error ? reason.message : '同步配置到中台失败。');
+      }
+      return null;
+    } finally {
+      controllers.current.delete(controller);
+      if (!controller.signal.aborted) setBusy(null);
+    }
+  }
+
+  async function handleToggleCapture(action: 'startCapture' | 'pauseCapture'): Promise<void> {
+    if (!context || !canManageServer || busy) return;
+    const controller = new AbortController();
+    controllers.current.add(controller);
+    setBusy(action);
+    setError(null);
+    setNotice(null);
+    try {
+      if (action === 'startCapture') {
+        const normalized = normalizeHistoryReplaySettings({ ...draft, enabled: true });
+        setDraft(normalized);
+        await invokeHistoryService(
+          context.projectId,
+          'saveConfig',
+          buildServerConfigPayload(normalized),
+          { signal: controller.signal },
+        );
+      }
+      const next = await invokeHistoryService(context.projectId, action, {}, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      setRemoteConfig(next);
+      setPauseConfirmOpen(false);
+      setNotice(
+        action === 'startCapture'
+          ? '服务端后台持续录制已启动，关闭编辑器后仍会持续运行。'
+          : '服务端录制已暂停，已录制历史数据保留，暂停期间将在时间轴标记数据缺口。',
+      );
+    } catch (reason) {
+      if (!isHistoryRequestCancelled(reason) && !controller.signal.aborted) {
+        setError(reason instanceof Error ? reason.message : '操作服务端录制状态失败。');
+      }
+    } finally {
+      controllers.current.delete(controller);
+      if (!controller.signal.aborted) setBusy(null);
+    }
+  }
+
+  async function handleProbe(): Promise<void> {
+    if (!context || !canManageServer || busy) return;
+    const controller = new AbortController();
+    controllers.current.add(controller);
+    setBusy('probe');
+    setError(null);
+    setProbeResult(null);
+    try {
+      const normalized = normalizeHistoryReplaySettings(draft);
+      const result = await invokeHistoryService(
+        context.projectId,
+        'probeCapture',
+        {
+          brokerUri: normalized.serverBrokerOverride?.trim() || scene.mqttConfig.address.trim() || '',
+          inventoryStorageKey: inventoryStorageKey.trim() || null,
+          inventoryUrl: scene.fetchConfig.url.trim() || null,
+          ...(brokerUsername.trim() ? { brokerUsername: brokerUsername.trim() } : {}),
+          ...(brokerPassword ? { brokerPassword } : {}),
+        },
+        { signal: controller.signal },
+      );
+      if (!controller.signal.aborted) setProbeResult(result);
+    } catch (reason) {
+      if (!isHistoryRequestCancelled(reason) && !controller.signal.aborted) {
+        setError(reason instanceof Error ? reason.message : '连通性检测失败。');
+      }
+    } finally {
+      controllers.current.delete(controller);
+      if (!controller.signal.aborted) setBusy(null);
+    }
+  }
+
   function applyToScene(): void {
     try {
       const current = useEditorStore.getState();
-      if (current.sceneSessionId !== openedSession.current || current.runtimeMode === 'preview') throw new Error('场景会话已切换或正在预览，请关闭后重新打开设置。');
-      current.updateHistoryReplaySettings(normalizeHistoryReplaySettings(draft));
-      setNotice('已应用到场景草稿，可一次撤销。尚未写盘；关闭后使用“保存场景”保存。服务器有效配置保持不变。'); setError(null);
-    } catch (reason) { setError(reason instanceof Error ? reason.message : '场景草稿未应用。'); }
-  }
-  async function updateAccess(operation: 'replace' | 'clear'): Promise<void> {
-    if (!context || !window.editorApi?.updateHistoryAccess || accessBusy) return;
-    setAccessBusy(true); setError(null); setRemoteReady(false);
-    const secret = accessSecret; setAccessSecret('');
-    for (const item of controllers.current) item.abort();
-    const controller = new AbortController(); controllers.current.add(controller);
-    try {
-      const result = await window.editorApi.updateHistoryAccess({ projectId: context.projectId, operation, ...(operation === 'replace' ? { secret } : {}) });
-      if (controller.signal.aborted) return;
-      setAccess(result); setValidation(null);
-      if (result.configured) await refresh(context, controller.signal);
-      else { setSources([]); setTotalSources(0); setEffective(null); setNotice('已清除本机管理访问键；未暂停采集，也未撤销服务端授权。'); }
-    } catch (reason) { if (!controller.signal.aborted) setError(reason instanceof HistoryServiceError ? reason.message : '未能保存或使用本机访问键。请检查系统安全存储、项目绑定和密钥格式。'); }
-    finally { controllers.current.delete(controller); if (!controller.signal.aborted) setAccessBusy(false); }
-  }
-
-  async function runControl(action: 'validateConfig' | 'activateProvider' | 'applyCapturePolicy' | 'pauseCapture' | 'resumeCapture'): Promise<void> {
-    if (!context || !effective || !canManage || pending.current) return;
-    pending.current = true; setBusy(action); setError(null);
-    const controller = new AbortController(); controllers.current.add(controller);
-    try {
+      if (current.sceneSessionId !== openedSession.current || current.runtimeMode === 'preview') {
+        throw new Error('场景会话已切换或正在预览，请关闭后重新打开设置。');
+      }
       const normalized = normalizeHistoryReplaySettings(draft);
-      const fingerprint = JSON.stringify(normalized);
-      const revisions = { policyRevision: effective.policyRevision, bindingRevision: effective.bindingRevision };
-      let body: HistoryJsonObject;
-      if (action === 'validateConfig') body = { settings: normalized, ...revisions, ...(publishedVersionId ? { publishedVersionId } : {}) };
-      else if (action === 'pauseCapture' || action === 'resumeCapture') {
-        if (!confirmed) throw new Error('请先确认共享场景影响。');
-        body = { ...revisions, confirmAffected: true };
-      } else {
-        if (!confirmed || !validation || !validation.value.canActivate || validation.settings !== fingerprint
-          || validation.policyRevision !== effective.policyRevision || validation.bindingRevision !== effective.bindingRevision
-          || validation.publishedVersionId !== publishedVersionId || validation.value.expiresAt <= Date.now()
-          || !validation.value.contractId || !validation.value.digest || !publishedVersionId) throw new Error('预检或发布身份已失效，请重新预检后再应用。');
-        body = { validationId: validation.value.validationId, contractId: validation.value.contractId, digest: validation.value.digest, publishedVersionId, ...revisions, ...(retentionConfirmed ? { confirmRetentionReduction: true } : {}) };
-      }
-      const signature = JSON.stringify([action, body]);
-      const requestId = retry.current?.signature === signature ? retry.current.requestId : createHistoryRequestId();
-      retry.current = { signature, requestId };
-      if (action === 'validateConfig') {
-        const value = await invokeHistoryService(context.projectId, action, body, { requestId, signal: controller.signal });
-        setValidation({ value, settings: fingerprint, ...revisions, publishedVersionId }); setConfirmed(false);
-      } else {
-        setOperation(await invokeHistoryService(context.projectId, action, body, { requestId, signal: controller.signal }));
-        setValidation(null); setConfirmed(false);
-      }
-      retry.current = null;
+      current.updateHistoryReplaySettings(normalized);
+      setNotice('已应用到场景草稿（支持一步撤销）；请记得保存场景。');
+      setError(null);
     } catch (reason) {
-      if (!isHistoryRequestCancelled(reason)) setError(`${reason instanceof Error ? reason.message : '管理操作未完成。'}${reason instanceof HistoryServiceError ? ` 请求标识：${reason.requestId}。相同内容重试沿用此标识。` : ''}`);
-    } finally { controllers.current.delete(controller); pending.current = false; setBusy(null); }
+      setError(reason instanceof Error ? reason.message : '应用到场景草稿失败。');
+    }
   }
 
-  const providerSources = sources.filter(source => source.kind === (draft.providerKind === 'platform' ? 'platform' : 'external-http'));
-  const inputSources = sources.filter(source => (source.kind === 'mqtt' || source.kind === 'http') && source.roles.some(role => role !== 'baseline'));
-  const baselineSources = sources.filter(source => source.roles.includes('baseline'));
-  const validTicket = validation?.value.canActivate === true && validation.value.expiresAt > Date.now()
-    && Boolean(validation.value.contractId && validation.value.digest && publishedVersionId)
-    && validation.settings === JSON.stringify(draft) && validation.publishedVersionId === publishedVersionId
-    && validation.policyRevision === effective?.policyRevision && validation.bindingRevision === effective?.bindingRevision;
-  const reducesRetention = effective?.retentionDays != null && draft.requestedPolicy.retentionDays < effective.retentionDays;
+  const estimatedDailyBytes = useMemo(() => {
+    if (remoteConfig && remoteConfig.estimatedDailyBytes > 0) return remoteConfig.estimatedDailyBytes;
+    // 无实测统计时给出透明的经验估算：去重开启 ~120 MB/天，关闭 ~950 MB/天
+    return draft.recordPolicy.deduplicateUnchanged ? 120 * 1024 * 1024 : 950 * 1024 * 1024;
+  }, [remoteConfig, draft.recordPolicy.deduplicateUnchanged]);
 
-  return <dialog ref={dialogRef} className="history-settings-dialog" aria-labelledby={titleId} aria-modal="true" onCancel={event => { event.preventDefault(); onClose(); }} onKeyDown={event => event.stopPropagation()}>
-    <header className="history-settings-header"><div><h2 id={titleId}>时光回溯设置</h2><p>{context ? `${context.projectName} · 项目 ${context.projectId}` : '无密钥场景草稿'}<span>关闭编辑器不会停止已激活的后台采集。</span></p></div><button type="button" onClick={onClose} aria-label="关闭时光回溯设置">×</button></header>
-    <nav className="history-settings-tabs" aria-label="时光回溯设置分类">{([['bindings', '场景引用'], ['sources', '数据源'], ['activation', '预检与生效']] as const).map(([key, label]) => <button type="button" key={key} aria-pressed={tab === key} className={tab === key ? 'active' : undefined} disabled={Boolean(busy)} onClick={() => setTab(key)}>{label}</button>)}</nav>
-    <div className="history-settings-content">
-      {notice && <p role="status" className="history-settings-notice">{notice}</p>}
-      {error && <p role="alert" className="history-settings-error">{error}</p>}
-      {context && <details className="history-settings-access" open={!access?.configured}><summary>项目管理访问：{access?.configured ? '本机已配置' : '未配置'}</summary>
-        <p>访问键只保存在操作系统加密存储，按平台和项目隔离。不使用匿名登录或发布下载票据。</p>
-        <div className="history-settings-row"><input type="password" aria-label="项目历史管理访问键" autoComplete="new-password" value={accessSecret} onChange={event => setAccessSecret(event.target.value)} placeholder="输入管理访问键（不回显）" maxLength={4096} />
-          <button type="button" disabled={accessBusy || !context.platformOrigin || access?.encryptionAvailable === false || accessSecret.length < 16} onClick={() => { void updateAccess('replace'); }}>加密保存访问键</button>
-          <button type="button" disabled={accessBusy || !access?.configured} onClick={() => { void updateAccess('clear'); }}>清除本机访问键</button>
-          <button type="button" disabled={accessBusy || !access?.configured} onClick={refreshCurrent}>重新连接</button>
-        </div>{access?.encryptionAvailable === false && <p className="history-settings-error">当前系统安全存储不可用，不会降级为明文保存。</p>}
-      </details>}
-      <section hidden={tab !== 'bindings'} aria-label="场景来源引用">
-        <label className="history-settings-check history-settings-enable"><input type="checkbox" checked={draft.enabled} onChange={event => updateDraft({ ...draft, enabled: event.target.checked })} />为发布的 Viewer 启用时光回溯</label>
-        <p className="history-settings-note">这里只保存来源 ID、精确修订和展示偏好。启用声明不等于采集或历史已就绪。</p>
-        <div className="history-settings-grid">
-          <label className="history-settings-field"><span>历史提供方</span><select value={draft.providerKind} onChange={event => updateDraft({ ...draft, providerKind: event.target.value as 'platform' | 'external-http', historyProviderRef: null, baselineSourceRef: null, sourceBindingRefs: [] })}><option value="platform">本平台持续采集的历史</option><option value="external-http">外部业务系统历史接口</option></select></label>
-          <SourceReferenceSelect label="提供方来源与修订" value={draft.historyProviderRef} sources={providerSources} onChange={historyProviderRef => updateDraft({ ...draft, historyProviderRef })} />
-          <SourceReferenceSelect label="完整初态 / 基线来源" value={draft.baselineSourceRef} sources={baselineSources} onChange={baselineSourceRef => updateDraft({ ...draft, baselineSourceRef })} />
-          <label className="history-settings-field"><span>请求保留天数</span><input type="number" min={1} max={capabilities?.maxRetentionDays ?? 36500} value={Number.isFinite(draft.requestedPolicy.retentionDays) ? draft.requestedPolicy.retentionDays : ''} onChange={event => updateDraft({ ...draft, requestedPolicy: { retentionDays: event.currentTarget.valueAsNumber } })} /><small>须经服务器预算批准；外部历史仍受上游保留范围限制。</small></label>
+  const estimatedTotalBytes = estimatedDailyBytes * draft.recordPolicy.retentionDays;
+  const meterRatio = Math.max(
+    4,
+    Math.min(100, remoteConfig ? (remoteConfig.storedBytes / Math.max(1, estimatedTotalBytes)) * 100 : 12),
+  );
+
+  const captureStatus = remoteConfig?.status ?? 'STOPPED';
+  const isRunning = captureStatus === 'RUNNING';
+  const isPaused = captureStatus === 'PAUSED';
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="history-settings-dialog"
+      aria-labelledby={titleId}
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+    >
+      <header className="history-ed-head">
+        <div>
+          <h2 id={titleId}>时光回溯设置</h2>
+          <p>
+            {context
+              ? `当前项目：${context.projectName} · 场景草稿零密钥，凭据仅托管在中台`
+              : '未绑定数据中台项目 · 可先配置无密钥场景草稿'}
+          </p>
         </div>
-        {draft.providerKind === 'external-http' && <p className="history-settings-notice">选择外部提供方只改变回放绑定，不会自动暂停或删除已有平台采集。返回实时仍需当前 canonical 全态握手。</p>}
-        {draft.providerKind === 'platform' && <fieldset><legend>持续采集输入（稳定绑定 ID）</legend>
-          {draft.sourceBindingRefs.map(binding => <div key={binding.bindingId} className="history-settings-binding"><strong>{sources.find(source => source.sourceId === binding.sourceRef.sourceId)?.name ?? binding.sourceRef.sourceId}</strong><small>{binding.bindingId} / 修订 {binding.sourceRef.revision}</small>
-            <div className="history-settings-roles">{ROLES.filter(role => role !== 'baseline').map(role => <label key={role}><input type="checkbox" checked={binding.roles.includes(role)} onChange={event => updateDraft({ ...draft, sourceBindingRefs: draft.sourceBindingRefs.map(item => item.bindingId === binding.bindingId ? { ...item, roles: event.target.checked ? [...item.roles, role] : item.roles.filter(value => value !== role) } : item) })} />{HISTORY_ROLE_LABELS[role]}</label>)}</div>
-            <button type="button" onClick={() => updateDraft({ ...draft, sourceBindingRefs: draft.sourceBindingRefs.filter(item => item.bindingId !== binding.bindingId) })}>从草稿移除绑定</button>
-          </div>)}
-          <div className="history-settings-row"><select aria-label="待添加的采集来源" value={inputSourceId} onChange={event => setInputSourceId(event.target.value)}><option value="">选择已注册来源…</option>{inputSources.map(source => <option key={source.sourceId} value={source.sourceId} disabled={source.status === 'disabled' || source.status === 'retired'}>{source.name}（{HISTORY_KIND_LABELS[source.kind]}）</option>)}</select>
-            <button type="button" disabled={!inputSourceId || draft.sourceBindingRefs.length >= (capabilities?.maxSourceBindings ?? 128)} onClick={() => { const source = sources.find(item => item.sourceId === inputSourceId); if (!source) return; const roles = source.roles.filter(role => role !== 'baseline'); updateDraft({ ...draft, sourceBindingRefs: [...draft.sourceBindingRefs, { bindingId: createHistoryRequestId(), sourceRef: sourceRef(source), roles: roles.length ? roles : ['inventory'] }] }); setInputSourceId(''); }}>添加输入绑定</button>
+        <button type="button" className="history-ed-close" aria-label="关闭" onClick={onClose}>
+          ×
+        </button>
+      </header>
+
+      <div className="history-ed-body">
+        {error ? (
+          <div className="history-ed-alert is-error" role="alert">
+            {error}
           </div>
-        </fieldset>}
-        <fieldset><legend>Viewer 默认展示</legend><div className="history-settings-grid">
-          <label className="history-settings-field"><span>默认倍速</span><select value={draft.viewerDefaults.speed} onChange={event => updateDraft({ ...draft, viewerDefaults: { ...draft.viewerDefaults, speed: Number(event.target.value) as HistoryReplaySettings['viewerDefaults']['speed'] } })}>{HISTORY_REPLAY_SPEEDS.map(speed => <option key={speed} value={speed}>{speed}×</option>)}</select></label>
-          <label className="history-settings-field"><span>默认时间窗口（分钟）</span><input type="number" min={1} max={525600} value={Number.isFinite(draft.viewerDefaults.rangeMinutes) ? draft.viewerDefaults.rangeMinutes : ''} onChange={event => updateDraft({ ...draft, viewerDefaults: { ...draft.viewerDefaults, rangeMinutes: event.currentTarget.valueAsNumber } })} /></label>
-        </div><label className="history-settings-check"><input type="checkbox" checked={draft.viewerDefaults.showEvents} onChange={event => updateDraft({ ...draft, viewerDefaults: { ...draft.viewerDefaults, showEvents: event.target.checked } })} />展示关键事件</label></fieldset>
-      </section>
-      <section hidden={tab !== 'sources'}><HistorySourcePanel projectId={context?.projectId ?? null} canManage={canManage} sources={sources} total={totalSources} onRefresh={refreshCurrent} onSaved={acceptSource} onLoadMore={() => {
-        if (!context || !canManage) return;
-        const controller = new AbortController(); controllers.current.add(controller);
-        void invokeHistoryService(context.projectId, 'querySources', { offset: sources.length, limit: 100 }, { signal: controller.signal }).then(value => { setSources(previous => { const ids = new Set(previous.map(item => item.sourceId)); return [...previous, ...value.items.filter(item => !ids.has(item.sourceId))]; }); setTotalSources(value.total); }).catch(reason => { if (!isHistoryRequestCancelled(reason)) setError(reason instanceof Error ? reason.message : '读取目录失败。'); }).finally(() => controllers.current.delete(controller));
-      }} /></section>
-      <section hidden={tab !== 'activation'} aria-label="历史服务预检与生效">
-        <h3>服务器有效状态</h3>
-        {effective ? <dl className="history-settings-status"><dt>阶段 / 完整性</dt><dd>{PHASES[effective.phase]} / {COMPLETENESS[effective.completeness]}</dd><dt>策略 / 绑定修订</dt><dd>{effective.policyRevision} / {effective.bindingRevision}</dd><dt>有效发布版本</dt><dd>{effective.publishedVersionId ?? '未激活'}</dd><dt>有效保留 / 请求保留</dt><dd>{effective.retentionDays ?? '未配置'} / {draft.requestedPolicy.retentionDays} 天</dd><dt>采集到 / 可查询到</dt><dd>{timeLabel(effective.capturedThrough)} / {timeLabel(effective.queryableThrough)}</dd></dl> : <p>尚未取得服务器有效状态；本地草稿不代表后台已启用。</p>}
-        {effective?.message && <p>{effective.message}</p>}
-        <button type="button" onClick={refreshCurrent} disabled={!access?.configured}>刷新有效状态</button>
-        <label className="history-settings-field"><span>正式发布版本</span><select disabled={Boolean(busy)} value={publishedVersionId} onChange={event => { setPublishedVersionId(event.target.value); setValidation(null); setConfirmed(false); }}><option value="">仅预检草稿（尚未选择发布版）</option>{publishedVersionId && !publishedVersions.some(item => item.publishedVersionId === publishedVersionId) && <option value={publishedVersionId}>{publishedVersionId}（当前绑定版本）</option>}{publishedVersions.map(item => <option key={item.publishedVersionId} value={item.publishedVersionId} disabled={!item.historyPackageAvailable}>V{item.versionNumber} / {item.publishedVersionId}{item.historyPackageAvailable ? '' : '（无回溯包）'}</option>)}</select><small>只使用服务器的正式版本记录；激活前还会核对包身份、场景和来源合同。</small></label>
-        {publicationError && <p className="history-settings-error">{publicationError}</p>}
-        {publishedVersions.length < publishedVersionTotal && <button type="button" disabled={!canManage || Boolean(busy)} onClick={() => {
-          if (!context) return;
-          const controller = new AbortController(); controllers.current.add(controller);
-          void invokeHistoryService(context.projectId, 'queryPublishedVersions', { offset: publishedVersions.length, limit: 100 }, { signal: controller.signal }).then(value => {
-            setPublishedVersions(previous => { const ids = new Set(previous.map(item => item.publishedVersionId)); return [...previous, ...value.items.filter(item => !ids.has(item.publishedVersionId))]; }); setPublishedVersionTotal(value.total); setPublicationError(null);
-          }).catch(reason => { if (!isHistoryRequestCancelled(reason)) setPublicationError(reason instanceof Error ? reason.message : '无法读取更多发布版本。'); }).finally(() => controllers.current.delete(controller));
-        }}>加载更多发布版本（{publishedVersions.length}/{publishedVersionTotal}）</button>}
-        <button type="button" className="history-settings-primary" disabled={!canManage || Boolean(busy)} onClick={() => { void runControl('validateConfig'); }}>预检当前草稿</button>
-        {validation && <section className="history-settings-validation" aria-label="来源配置预检结果"><strong>{validation.value.canActivate ? '预检允许申请生效' : '未满足生效条件'}</strong><p>合同：{validation.value.contractId ?? '尚未建立'}；有效期至 {new Date(validation.value.expiresAt).toLocaleString()}</p>
-          <ul>{validation.value.issues.map((issue, index) => <li key={`${issue.code}-${index}`} className={issue.severity === 'error' ? 'history-settings-error' : undefined}>{issue.severity === 'error' ? '阻塞' : '提示'}：{issue.message}</li>)}</ul>
-        </section>}
-        <label className="history-settings-check"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} />已确认共享场景影响；暂停采集会产生缺口，恢复连接不会自动恢复完整性</label>
-        {reducesRetention && <label className="history-settings-check"><input type="checkbox" checked={retentionConfirmed} onChange={event => setRetentionConfirmed(event.target.checked)} />单独确认将留存从 {effective?.retentionDays} 天缩短到 {draft.requestedPolicy.retentionDays} 天；窗口外数据可能无法恢复</label>}
-        <div className="history-settings-row"><button type="button" disabled={!canManage || Boolean(busy) || !validTicket || !confirmed || reducesRetention && !retentionConfirmed} onClick={() => { void runControl('activateProvider'); }}>显式激活已发布提供方</button>
-          {draft.providerKind === 'platform' && <><button type="button" disabled={!canManage || Boolean(busy) || !validTicket || !confirmed || reducesRetention && !retentionConfirmed} onClick={() => { void runControl('applyCapturePolicy'); }}>应用采集策略</button><button type="button" disabled={!canManage || Boolean(busy) || !confirmed || !effective || !['collecting', 'ready'].includes(effective.phase)} onClick={() => { void runControl('pauseCapture'); }}>暂停后台采集</button><button type="button" disabled={!canManage || Boolean(busy) || !confirmed || effective?.phase !== 'paused'} onClick={() => { void runControl('resumeCapture'); }}>恢复后台采集</button></>}
+        ) : null}
+        {notice ? (
+          <div className="history-ed-alert is-notice" role="status">
+            {notice}
+          </div>
+        ) : null}
+
+        {/* 卡片 1：启用开关 + 服务端录制状态 */}
+        <section className="history-ed-card">
+          <div className="history-switch-row">
+            <label className="history-switch-label">
+              <input
+                type="checkbox"
+                checked={draft.enabled}
+                onChange={(event) => {
+                  setDraft((prev) => ({ ...prev, enabled: event.target.checked }));
+                  setNotice(null);
+                }}
+              />
+              <span>在发布的 Web Viewer 中启用时光回溯</span>
+            </label>
+            <span className="history-ed-sub">关闭编辑器不影响中台后台录制</span>
+          </div>
+
+          {canManageServer ? (
+            <>
+              <div
+                className={`history-rec-banner${isRunning ? ' is-running' : isPaused ? ' is-paused' : ''}`}
+              >
+                <span className="history-rec-dot" aria-hidden="true" />
+                <div className="history-rec-info">
+                  <strong>
+                    {isRunning
+                      ? '后台持续录制中'
+                      : isPaused
+                        ? '录制已暂停'
+                        : captureStatus === 'ERROR'
+                          ? '录制异常'
+                          : '尚未启动录制'}
+                  </strong>
+                  <span>
+                    {remoteConfig
+                      ? `已录至 ${formatLocalTime(remoteConfig.capturedThroughMs)} · ${remoteConfig.chunkCount} 分块 · ${remoteConfig.keyframeCount} 关键帧`
+                      : '正在读取中台录制状态…'}
+                  </span>
+                  {remoteConfig?.lastError ? (
+                    <span className="history-rec-err">最近错误：{remoteConfig.lastError}</span>
+                  ) : null}
+                </div>
+                {isRunning ? (
+                  <button
+                    type="button"
+                    className="history-btn-secondary"
+                    disabled={Boolean(busy)}
+                    onClick={() => setPauseConfirmOpen(true)}
+                  >
+                    暂停录制
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="history-btn-primary"
+                    disabled={Boolean(busy)}
+                    onClick={() => void handleToggleCapture('startCapture')}
+                  >
+                    {busy === 'startCapture' ? '启动中…' : isPaused ? '恢复录制' : '开启录制'}
+                  </button>
+                )}
+              </div>
+
+              {pauseConfirmOpen ? (
+                <div className="history-confirm-inline" role="alert">
+                  <span>暂停将在时间轴记为数据缺口，已录制数据不会丢失。确认暂停吗？</span>
+                  <div className="history-confirm-actions">
+                    <button
+                      type="button"
+                      className="history-btn-secondary"
+                      onClick={() => setPauseConfirmOpen(false)}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      className="history-btn-warn"
+                      disabled={busy === 'pauseCapture'}
+                      onClick={() => void handleToggleCapture('pauseCapture')}
+                    >
+                      {busy === 'pauseCapture' ? '暂停中…' : '确认暂停'}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+            </>
+          ) : (
+            <p className="history-ed-offline-note">
+              绑定数据中台项目后，可直接在此查看后台录制状态、测试 Broker 连通性与一键启停录制。
+            </p>
+          )}
+        </section>
+
+        {/* 卡片 2：数据来源（自动继承当前场景） */}
+        <section className="history-ed-card">
+          <div className="history-ed-card-head">
+            <span className="history-ed-card-title">数据来源</span>
+            <div className="history-seg-group" role="radiogroup" aria-label="历史数据来源模式">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={draft.sourceMode === 'inherit'}
+                className={`history-seg-btn${draft.sourceMode === 'inherit' ? ' active' : ''}`}
+                onClick={() => setDraft((prev) => ({ ...prev, sourceMode: 'inherit' }))}
+              >
+                自动继承当前场景
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={draft.sourceMode === 'external-http'}
+                className={`history-seg-btn${draft.sourceMode === 'external-http' ? ' active' : ''}`}
+                onClick={() => setDraft((prev) => ({ ...prev, sourceMode: 'external-http' }))}
+              >
+                外部历史接口
+              </button>
+            </div>
+          </div>
+
+          <div className="history-inherit-list">
+            <div className="history-inherit-row">
+              <div>
+                <strong>MQTT 遥测：{effectiveBrokerPreview}</strong>
+                <small>
+                  已自动继承 {inheritedTopics.length} 个订阅主题
+                  {inheritedTopics[0] ? `（如 ${inheritedTopics[0].topic}）` : ''}
+                </small>
+              </div>
+              <button
+                type="button"
+                className="history-btn-secondary"
+                disabled={!canManageServer || Boolean(busy)}
+                onClick={() => void handleProbe()}
+              >
+                {busy === 'probe' ? '探测中…' : '测试服务端连通'}
+              </button>
+            </div>
+            <div className="history-inherit-row">
+              <div>
+                <strong>
+                  库存快照：{inventoryStorageKey.trim() || scene.fetchConfig.url.trim() || '未配置（仅录 MQTT）'}
+                </strong>
+                <small>优先直读中台 V98 库存最新结果，兼容只读 HTTP 快照接口</small>
+              </div>
+              {probeResult ? (
+                <span className={`history-probe-tag${probeResult.mqttOk ? ' is-ok' : ' is-err'}`}>
+                  {probeResult.mqttOk
+                    ? `MQTT 通畅 ${probeResult.mqttLatencyMs ?? 0}ms`
+                    : probeResult.mqttMessage}
+                </span>
+              ) : null}
+            </div>
+          </div>
+
+          <details className="history-ed-details">
+            <summary>
+              高级：服务端连接覆盖与加密凭据
+              {remoteConfig?.credentialConfigured ? '（服务端已保存加密凭据）' : ''}
+            </summary>
+            <div className="history-ed-grid-2">
+              <label className="history-ed-field">
+                服务端 Broker 覆盖地址（不含账密）
+                <input
+                  type="text"
+                  placeholder="例如 tcp://10.0.0.12:1883"
+                  value={draft.serverBrokerOverride ?? ''}
+                  onChange={(event) =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      serverBrokerOverride: event.target.value.trim() ? event.target.value : null,
+                    }))
+                  }
+                />
+              </label>
+              <label className="history-ed-field">
+                中台库存结果空间键（可选）
+                <input
+                  type="text"
+                  placeholder="如 warehouse_a（直读 V98 结果）"
+                  value={inventoryStorageKey}
+                  onChange={(event) => setInventoryStorageKey(event.target.value)}
+                />
+              </label>
+              <label className="history-ed-field">
+                Broker 用户名（仅存中台加密库）
+                <input
+                  type="text"
+                  autoComplete="off"
+                  placeholder="留空则保持服务端现值"
+                  value={brokerUsername}
+                  onChange={(event) => setBrokerUsername(event.target.value)}
+                />
+              </label>
+              <label className="history-ed-field">
+                Broker 密码（只写，不写入场景）
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder="留空则保持服务端现值"
+                  value={brokerPassword}
+                  onChange={(event) => setBrokerPassword(event.target.value)}
+                />
+              </label>
+            </div>
+          </details>
+        </section>
+
+        {/* 卡片 3：留存与录制策略 */}
+        <section className="history-ed-card">
+          <div className="history-ed-card-head">
+            <span className="history-ed-card-title">留存与录制策略</span>
+            <span className="history-ed-sub">自动保留截止点前最后关键帧，保证边界可完整还原</span>
+          </div>
+
+          <div className="history-retention-pills" role="radiogroup" aria-label="留存天数">
+            {RETENTION_PRESETS.map((days) => (
+              <button
+                key={days}
+                type="button"
+                role="radio"
+                aria-checked={draft.recordPolicy.retentionDays === days}
+                className={`history-r-pill${draft.recordPolicy.retentionDays === days ? ' active' : ''}`}
+                onClick={() => {
+                  setDraft((prev) => ({
+                    ...prev,
+                    recordPolicy: { ...prev.recordPolicy, retentionDays: days },
+                  }));
+                  setRetentionShortenConfirmed(false);
+                }}
+              >
+                {days} 天
+              </button>
+            ))}
+          </div>
+
+          {isRetentionShortened ? (
+            <label className="history-shorten-confirm">
+              <input
+                type="checkbox"
+                checked={retentionShortenConfirmed}
+                onChange={(event) => setRetentionShortenConfirmed(event.target.checked)}
+              />
+              <span>
+                确认将留存期由 {remoteConfig?.retentionDays} 天缩短至{' '}
+                {draft.recordPolicy.retentionDays} 天（超期历史数据将被后台清理任务移除）
+              </span>
+            </label>
+          ) : null}
+
+          <label className="history-check-row">
+            <input
+              type="checkbox"
+              checked={draft.recordPolicy.deduplicateUnchanged}
+              onChange={(event) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  recordPolicy: {
+                    ...prev.recordPolicy,
+                    deduplicateUnchanged: event.target.checked,
+                  },
+                }))
+              }
+            />
+            <span>仅设备状态变化时落盘（字段级去重 + 60s 心跳保底，节省约 85% 磁盘空间）</span>
+          </label>
+
+          <div className="history-ed-grid-2">
+            <label className="history-ed-field">
+              关键帧间隔（影响拖动定位耗时）
+              <select
+                value={draft.recordPolicy.keyframeIntervalSeconds}
+                onChange={(event) =>
+                  setDraft((prev) => ({
+                    ...prev,
+                    recordPolicy: {
+                      ...prev.recordPolicy,
+                      keyframeIntervalSeconds: Number(event.target.value),
+                    },
+                  }))
+                }
+              >
+                {KEYFRAME_INTERVAL_OPTIONS.map((sec) => (
+                  <option key={sec} value={sec}>
+                    每 {sec} 秒
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="history-ed-field">
+              Seek 预热时长（还原在途货物与动态 AGV）
+              <select
+                value={draft.recordPolicy.preRollSeconds}
+                onChange={(event) =>
+                  setDraft((prev) => ({
+                    ...prev,
+                    recordPolicy: {
+                      ...prev.recordPolicy,
+                      preRollSeconds: Number(event.target.value),
+                    },
+                  }))
+                }
+              >
+                {PRE_ROLL_OPTIONS.map((sec) => (
+                  <option key={sec} value={sec}>
+                    提前 {sec} 秒预热
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <div className="history-storage-meter">
+            <div className="history-meter-top">
+              <span>
+                当前已占 <b>{formatBytes(remoteConfig?.storedBytes ?? 0)}</b>
+              </span>
+              <span>
+                {draft.recordPolicy.retentionDays} 天预估上限{' '}
+                <b>约 {formatBytes(estimatedTotalBytes)}</b>
+              </span>
+            </div>
+            <div className="history-meter-bar" aria-hidden="true">
+              <div className="history-meter-fill" style={{ width: `${meterRatio}%` }} />
+            </div>
+          </div>
+        </section>
+
+        {/* 卡片 4：Web Viewer 默认体验 */}
+        <section className="history-ed-card">
+          <div className="history-ed-card-head">
+            <span className="history-ed-card-title">Web Viewer 默认体验</span>
+          </div>
+          <div className="history-ed-grid-2">
+            <label className="history-ed-field">
+              默认回溯跨度
+              <select
+                value={draft.viewerDefaults.rangeMinutes}
+                onChange={(event) =>
+                  setDraft((prev) => ({
+                    ...prev,
+                    viewerDefaults: {
+                      ...prev.viewerDefaults,
+                      rangeMinutes: Number(event.target.value),
+                    },
+                  }))
+                }
+              >
+                {RANGE_MINUTES_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="history-ed-field">
+              默认播放倍速
+              <select
+                value={draft.viewerDefaults.speed}
+                onChange={(event) =>
+                  setDraft((prev) => ({
+                    ...prev,
+                    viewerDefaults: {
+                      ...prev.viewerDefaults,
+                      speed: Number(event.target.value) as HistoryReplaySpeed,
+                    },
+                  }))
+                }
+              >
+                {HISTORY_REPLAY_SPEEDS.map((spd) => (
+                  <option key={spd} value={spd}>
+                    {spd}×
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="history-ed-field">
+              显示时区
+              <select
+                value={draft.viewerDefaults.timeZone}
+                onChange={(event) =>
+                  setDraft((prev) => ({
+                    ...prev,
+                    viewerDefaults: { ...prev.viewerDefaults, timeZone: event.target.value },
+                  }))
+                }
+              >
+                {TIMEZONE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="history-check-row history-align-end">
+              <input
+                type="checkbox"
+                checked={draft.viewerDefaults.showEvents}
+                onChange={(event) =>
+                  setDraft((prev) => ({
+                    ...prev,
+                    viewerDefaults: { ...prev.viewerDefaults, showEvents: event.target.checked },
+                  }))
+                }
+              />
+              <span>默认显示关键事件标记</span>
+            </label>
+          </div>
+        </section>
+      </div>
+
+      <footer className="history-ed-foot">
+        <small>场景草稿零密钥 · 支持一步撤销</small>
+        <div className="history-ed-foot-actions">
+          <button type="button" className="history-btn-secondary" onClick={onClose}>
+            关闭
+          </button>
+          {canManageServer ? (
+            <button
+              type="button"
+              className="history-btn-secondary"
+              disabled={Boolean(busy)}
+              onClick={() => void syncToServer()}
+            >
+              {busy === 'save' ? '同步中…' : '同步至中台'}
+            </button>
+          ) : null}
+          <button type="button" className="history-btn-primary" onClick={applyToScene}>
+            应用到场景草稿
+          </button>
         </div>
-        {busy && <p role="status">正在提交管理请求…</p>}
-        <details><summary>恢复后台任务（最近 20 条）</summary><div className="history-settings-row"><input aria-label="待查询的原请求标识" value={operationRequestId} onChange={event => setOperationRequestId(event.target.value)} maxLength={128} placeholder="输入之前的 requestId" /><button type="button" disabled={!canManage || !operationRequestId || Boolean(busy)} onClick={() => {
-          if (!context) return;
-          const controller = new AbortController(); controllers.current.add(controller);
-          void invokeHistoryService(context.projectId, 'getOperation', { operationRequestId }, { signal: controller.signal }).then(setOperation).catch(reason => { if (!isHistoryRequestCancelled(reason)) setError(reason instanceof Error ? reason.message : '未能找到原任务。'); }).finally(() => controllers.current.delete(controller));
-        }}>按请求标识查询</button></div>{recentOperations.map(item => <button className="history-settings-task-link" type="button" key={item.operationId} onClick={() => setOperation(item)}>{item.requestId} / {item.status}</button>)}</details>
-        {operation && context && <HistoryOperationView projectId={context.projectId} operation={operation} onChange={setOperation} />}
-      </section>
-    </div>
-    <footer className="history-settings-footer"><small>取消未应用的本地编辑不会删除已保存的远端来源；场景撤销不会回滚服务器生效状态。</small><div className="history-settings-row"><button type="button" onClick={onClose}>关闭</button><button type="button" className="history-settings-primary" onClick={applyToScene} disabled={Boolean(busy)}>应用到场景草稿</button></div></footer>
-  </dialog>;
+      </footer>
+    </dialog>
+  );
 }

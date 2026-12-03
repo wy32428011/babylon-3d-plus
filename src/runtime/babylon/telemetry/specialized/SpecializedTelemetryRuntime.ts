@@ -214,13 +214,12 @@ export class SpecializedTelemetryRuntime implements SpecializedTelemetryDriverCo
   }
 
   /** 每帧把最新 MQTT 专用遥测应用到完整主键匹配且无冲突的模型实例；断流设备默认停摆，仅驱动声明 applyWhenStale 的例外（输送线接管自驱）。 */
-  applyFrame(deltaSeconds: number): void {
+  applyFrame(deltaSeconds: number, nowMs = Date.now()): void {
     this.performanceMetrics.frames++;
     if (this.performanceTimingEnabled) {
       this.performanceStages.candidatesMs = this.performanceStages.contextMs = this.performanceStages.driverMs
         = this.performanceStages.arrayRefreshMs = this.performanceStages.externalCargoMs = 0;
     }
-    const nowMs = Date.now();
     this.conveyorDriver.syncLinkTopology();
     this.applyConveyorInitialSensorSync(nowMs);
     for (const driver of this.drivers) {

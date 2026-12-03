@@ -119,6 +119,14 @@ import {
   type PlayerPerformanceSample,
 } from './playerPerformanceDiagnostics';
 import { resolvePublishedFetchConfig, startPublishedFetchDrive } from './publishedFetchDrive';
+import {
+  normalizeHistoryReplaySettings,
+  type HistoryReplaySettings,
+  type HistoryTimeRange,
+} from '../runtime/history/historyReplayContract';
+import type { TelemetryAdapterConfig } from '../runtime/mqtt/deviceTelemetry';
+import { TwinHistoryReadApi } from './history/historyReadClient';
+import { HistoryReplayController } from './history/HistoryReplayController';
 import { HistoryReplayPanel } from './history/HistoryReplayPanel';
 import './player.css';
 
@@ -203,17 +211,22 @@ async function fetchText(url: URL, signal: AbortSignal): Promise<string> {
   return readUtf8ResponseText(response, `文件 ${url.pathname}`);
 }
 
-/** 不安装资源或执行业务代码即可读取发布文档的历史声明；异常声明按阻断处理。 */
-function hasHistoryReplayDeclaration(content: string): boolean {
-  const file: unknown = JSON.parse(content);
-  const object = (value: unknown): value is Record<string, unknown> => Boolean(value && typeof value === 'object' && !Array.isArray(value));
-  if (!object(file) || !object(file.scene) || !object(file.scene.sceneSettings)) return false;
-  const replay = file.scene.sceneSettings.historyReplay;
-  if (replay === undefined || replay === null) return false;
-  if (!object(replay)) throw new Error('时光回溯声明无效，不能确定只读边界。');
-  if (replay.enabled === undefined) return false;
-  if (typeof replay.enabled !== 'boolean') throw new Error('时光回溯声明无效，不能确定只读边界。');
-  return replay.enabled;
+/** 解析 URL 参数中的起止时间（毫秒时间戳），否则按默认回溯跨度构建范围。 */
+function resolveInitialHistoryRange(search: string, defaultRangeMinutes: number): HistoryTimeRange {
+  const params = new URLSearchParams(search);
+  const rawFrom = Number(params.get('from'));
+  const rawTo = Number(params.get('to'));
+  if (
+    Number.isSafeInteger(rawFrom) &&
+    Number.isSafeInteger(rawTo) &&
+    rawFrom > 0 &&
+    rawTo > rawFrom
+  ) {
+    return { from: rawFrom, to: rawTo };
+  }
+  const to = Date.now();
+  const spanMs = Math.max(5, Math.min(43_200, defaultRangeMinutes || 60)) * 60_000;
+  return { from: to - spanMs, to };
 }
 
 /** 把 #RRGGBB 同步到 Babylon 清屏色。 */
@@ -253,7 +266,18 @@ export function PlayerApp() {
   /** 发布场景是否包含手动漫游 POI；无出生点时不渲染漫游面板、不创建漫游运行时。 */
   const [hasManualRoamSpawn, setHasManualRoamSpawn] = useState(false);
   const [message, setMessage] = useState('场景加载中...');
-  const [historyUnavailable, setHistoryUnavailable] = useState<string | null>(null);
+  const [isHistoryUrlMode] = useState(() =>
+    new URL(window.location.href).searchParams.getAll('mode').includes('history'),
+  );
+  const [twinHistoryConfig, setTwinHistoryConfig] = useState<{
+    settings: HistoryReplaySettings;
+    projectId: string;
+    apiBaseUrl: string | null;
+    mqttAdapter: TelemetryAdapterConfig;
+  } | null>(null);
+  const twinHistoryControllerRef = useRef<HistoryReplayController | null>(null);
+  const [twinHistoryController, setTwinHistoryController] = useState<HistoryReplayController | null>(null);
+  const twinHistoryAutoOpenedRef = useRef(false);
   const [runtimeMessage, setRuntimeMessage] = useState<string | null>(null);
   const [lightingRuntimeStatus, setLightingRuntimeStatus] = useState<string | null>(null);
   const [chartMarkerError, setChartMarkerError] = useState('');
@@ -599,25 +623,14 @@ export function PlayerApp() {
     /** 按部署契约顺序启动 Viewer，manifest 必须先于场景反序列化安装。 */
     const start = async (): Promise<void> => {
       try {
-        // 在读取任何发布配置或启动旧链路前分流，缺少只读宿主时也不能误入普通 Viewer。
-        if (new URL(window.location.href).searchParams.getAll('mode').includes('history')) {
-          const reason = '历史兼容 Viewer 缺少可信发布身份与只读场景渲染接入；已阻断 MQTT、Fetch 与业务脚本。';
-          setHistoryUnavailable(reason);
-          throw new Error(reason);
-        }
         const runtimeConfigUrl = new URL('./runtime-config.json', document.baseURI);
         const baseConfig = parsePlayerRuntimeConfig(await fetchJson(runtimeConfigUrl, abortController.signal));
         // 保留原发布缓存读取与一致性保护，再读取静态文档声明，不执行场景运行时代码。
         publishedCache = await installPublishedViewerCache(baseConfig, new URL('./', document.baseURI).href, abortController.signal,
           state => { if (!disposed) setReleaseCacheState(state); });
         if (disposed || initialLoadFailed) { publishedCache?.dispose(); publishedCache = null; return; }
-        startupStage = '检查场景历史声明';
+        startupStage = '读取场景文件';
         const sceneContent = await fetchText(new URL(baseConfig.paths.scene, document.baseURI), abortController.signal);
-        if (hasHistoryReplayDeclaration(sceneContent)) {
-          const reason = '此发布版启用了时光回溯，但历史查询、只读授权、版本握手或全态渲染尚未就绪；已阻断 MQTT、Fetch 与业务脚本。';
-          setHistoryUnavailable(reason);
-          throw new Error(reason);
-        }
         startupStage = '读取项目运行配置';
         const projectRuntimeConfig = await fetchDigitalTwinRuntimeConfig(baseConfig, abortController.signal);
         const parsedConfig = applyDigitalTwinRuntimeConfig(baseConfig, projectRuntimeConfig);
@@ -674,15 +687,22 @@ export function PlayerApp() {
 
         startupStage = '读取场景文档';
         const sceneDocument = deserializeScene(sceneContent);
-        if (sceneDocument.sceneSettings.historyReplay?.enabled) {
-          // SceneRuntime.sync 会安装业务脚本和旧遥测驱动；在全态渲染及 canonical 接续就绪前必须阻断。
-          const reason = '此发布版启用了时光回溯，但当前 Viewer 尚未接入版本握手、只读全态渲染和 canonical 续传；已阻断 MQTT、Fetch 与业务脚本，未回退到旧实时链路。';
-          setHistoryUnavailable(reason);
-          throw new Error(reason);
-        }
+        const resolvedApiBaseUrl = resolveEffectDataServiceBaseUrl(parsedConfig, projectRuntimeConfig, document.baseURI);
         configureEffectDataTransport({
-          apiBaseUrl: resolveEffectDataServiceBaseUrl(parsedConfig, projectRuntimeConfig, document.baseURI),
+          apiBaseUrl: resolvedApiBaseUrl,
         });
+        const historySettings = normalizeHistoryReplaySettings(sceneDocument.sceneSettings.historyReplay);
+        if (historySettings.enabled || isHistoryUrlMode) {
+          const urlProjectId = new URL(window.location.href).searchParams.get('projectId')?.trim();
+          setTwinHistoryConfig({
+            settings: historySettings,
+            projectId: parsedConfig.digitalTwin?.projectId || urlProjectId || sceneDocument.id,
+            apiBaseUrl: resolvedApiBaseUrl,
+            mqttAdapter: parsedConfig.mqtt.subscriptions[0]?.adapter ?? { kind: 'epv' },
+          });
+        } else {
+          setTwinHistoryConfig(null);
+        }
         sceneOpeningSettings = resolvePackageOpeningSettings(sceneDocument.sceneSettings.openingAnimation);
         sceneModelEntranceSettings = normalizeSceneModelEntranceSettings(sceneDocument.sceneSettings.modelEntrance);
         setOpeningSettings(sceneOpeningSettings);
@@ -1085,7 +1105,7 @@ export function PlayerApp() {
         }
 
         const autoStartRoute = findAutoStartPatrolRoute(patrolRoutes);
-        if (autoStartRoute) {
+        if (autoStartRoute && !isHistoryUrlMode) {
           autoPatrolStartGate.request(() => {
             if (disposed || !autoPatrolPlayback) return;
             const result = autoPatrolPlayback.start(autoStartRoute.entityId);
@@ -1259,7 +1279,10 @@ export function PlayerApp() {
         if (initialLoadMonitorRef.current === checkInitialLoad) {
           initialLoadMonitorRef.current = null;
         }
-        mqttClient?.dispose();
+        twinHistoryControllerRef.current?.dispose();
+      twinHistoryControllerRef.current = null;
+      setTwinHistoryController(null);
+      mqttClient?.dispose();
         unsubscribeManualRoamSnapshot?.();
         manualRoam?.dispose();
         manualRoamRef.current = null;
@@ -1314,6 +1337,9 @@ export function PlayerApp() {
       if (initialLoadMonitorRef.current === checkInitialLoad) {
         initialLoadMonitorRef.current = null;
       }
+      twinHistoryControllerRef.current?.dispose();
+      twinHistoryControllerRef.current = null;
+      setTwinHistoryController(null);
       mqttClient?.dispose();
       unsubscribeManualRoamSnapshot?.();
       manualRoam?.dispose();
@@ -1338,7 +1364,7 @@ export function PlayerApp() {
       clearDeploymentAssetManifest();
       publishedCache?.dispose();
     };
-  }, [pauseHistoryReplay, updateOpenedDigitalTwinFloatingControl, replaceCanvas]);
+  }, [isHistoryUrlMode, pauseHistoryReplay, updateOpenedDigitalTwinFloatingControl, replaceCanvas]);
 
   const isDigitalTwin = Boolean(config?.digitalTwin);
   function handleAutoPatrolAction(
@@ -1576,10 +1602,98 @@ export function PlayerApp() {
     return () => window.removeEventListener('keydown', handleWindowKeyDown, true);
   }, [sceneFullscreen]);
 
+  const openTwinHistoryReplay = useCallback(() => {
+    const runtime = runtimeRef.current;
+    if (!runtime || !twinHistoryConfig || twinHistoryControllerRef.current) return;
+    cancelOpeningForCommandRef.current();
+    autoPatrolStartGateRef.current?.cancelPending();
+    autoPatrolPlaybackRef.current?.stop();
+    pauseHistoryReplay();
+
+    const controller = new HistoryReplayController({
+      api: new TwinHistoryReadApi({ apiBaseUrl: twinHistoryConfig.apiBaseUrl }),
+      host: runtime,
+      projectId: twinHistoryConfig.projectId,
+      preRollSeconds: twinHistoryConfig.settings.recordPolicy.preRollSeconds,
+      initialSpeed: twinHistoryConfig.settings.viewerDefaults.speed,
+      mqttAdapter: twinHistoryConfig.mqttAdapter,
+      onExitLive: () => {
+        if (twinHistoryControllerRef.current === controller) {
+          controller.dispose();
+          twinHistoryControllerRef.current = null;
+          setTwinHistoryController(null);
+        }
+      },
+    });
+    twinHistoryControllerRef.current = controller;
+    setTwinHistoryController(controller);
+    const initialRange = resolveInitialHistoryRange(
+      window.location.search,
+      twinHistoryConfig.settings.viewerDefaults.rangeMinutes,
+    );
+    void controller.openRange(initialRange);
+  }, [pauseHistoryReplay, twinHistoryConfig]);
+
+  const toggleTwinHistoryReplay = useCallback(() => {
+    const active = twinHistoryControllerRef.current;
+    if (active) {
+      void active.returnLive();
+      return;
+    }
+    openTwinHistoryReplay();
+  }, [openTwinHistoryReplay]);
+
+  useEffect(() => {
+    if (
+      !isHistoryUrlMode ||
+      phase !== 'ready' ||
+      !initialLoadCompleted ||
+      !twinHistoryConfig ||
+      twinHistoryAutoOpenedRef.current
+    ) {
+      return;
+    }
+    twinHistoryAutoOpenedRef.current = true;
+    openTwinHistoryReplay();
+  }, [isHistoryUrlMode, phase, initialLoadCompleted, twinHistoryConfig, openTwinHistoryReplay]);
+
+  const hasRightFloatingPanel = Boolean(
+    phase === 'ready' &&
+      ((manualRoamControlsVisible && config?.viewer.allowCameraControl && hasManualRoamSpawn) ||
+        (autoPatrolControlsVisible &&
+          (autoPatrolRoutes.length > 0 || Boolean(autoPatrolHistory?.records.length)) &&
+          !manualRoamSnapshot.enabled)),
+  );
+
   return (
     <main className={`player-root${isDigitalTwin ? ' is-digital-twin' : ''}${openingActive ? ' opening-presentation-active' : ''}`} ref={playerRootRef} style={{ backgroundColor }}>
       <canvas key={canvasRevision} aria-label="Babylon 3D 场景" className="player-canvas" ref={attachCanvas} />
-      {phase === 'blocked' && historyUnavailable ? <HistoryReplayPanel session={null} unavailableReason={historyUnavailable} onUnavailableRetry={() => window.location.reload()} /> : null}
+      {phase === 'ready' && initialLoadCompleted && twinHistoryConfig ? (
+        <button
+          type="button"
+          className={`player-history-entry-btn${twinHistoryController ? ' is-active' : ''}`}
+          data-has-opening={openingSettings.enabled}
+          aria-pressed={Boolean(twinHistoryController)}
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation();
+            toggleTwinHistoryReplay();
+          }}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="M3 11a9 9 0 1 1 3 7M3 5v6h6M12 7v6l4 2" />
+          </svg>
+          <span>{twinHistoryController ? '退出回溯' : '时光回溯'}</span>
+        </button>
+      ) : null}
+      {phase === 'ready' && twinHistoryController && twinHistoryConfig ? (
+        <HistoryReplayPanel
+          controller={twinHistoryController}
+          configuredTimeZone={twinHistoryConfig.settings.viewerDefaults.timeZone}
+          showEvents={twinHistoryConfig.settings.viewerDefaults.showEvents}
+          avoidRightPanel={hasRightFloatingPanel}
+        />
+      ) : null}
       {phase === 'ready' && initialLoadCompleted && openingSettings.enabled ? <OpeningReplayButton onReplay={() => replayOpeningRef.current()} /> : null}
       {openingActive && initialLoadCompleted ? <OpeningAnimationOverlay settings={openingSettings} snapshot={openingSnapshot} onSkip={() => openingPlaybackRef.current?.skip()} /> : null}
       {phase === 'ready' && viewportRef.current && runtimeRef.current ? (
@@ -1678,7 +1792,7 @@ export function PlayerApp() {
           {chartMarkerFallbackUrl ? <p><a href={chartMarkerFallbackUrl} target="_blank" rel="noopener noreferrer">在新窗口打开场景</a></p> : null}
           <button type="button" onClick={() => { setChartMarkerError(''); setChartMarkerFallbackUrl(''); }}>关闭提示</button>
         </section>
-      ) : showOverlay && !(phase === 'blocked' && historyUnavailable) ? (
+      ) : showOverlay ? (
         <section className={`player-status player-status-${phase}`} role={phase === 'blocked' ? 'alert' : 'status'}>
           <strong>{phase === 'loading' ? message : phase === 'blocked' ? '场景已阻断' : '场景运行中'}</strong>
           {phase === 'blocked' ? <><p>{message}</p><button type="button" style={{ pointerEvents: 'auto' }} onClick={() => window.location.reload()}>重新加载场景</button></> : null}

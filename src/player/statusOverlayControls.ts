@@ -6,7 +6,7 @@ export const PLAYER_STATUS_FPS_SAMPLE_INTERVAL_MS = 1_000;
 
 export type PlayerStatusOverlayPhase = 'loading' | 'ready' | 'blocked';
 
-export type PlayerFloatingControl = 'auto-patrol' | 'manual-roam';
+export type PlayerFloatingControl = 'auto-patrol' | 'manual-roam' | 'history-replay';
 
 export type StatusOverlayChordTransition = {
   chordPressed: boolean;

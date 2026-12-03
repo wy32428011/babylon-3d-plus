@@ -12,6 +12,7 @@ export type DigitalTwinPublishDialogProps = {
   open: boolean;
   controller: DigitalTwinPublishController;
   onClose: () => void;
+  onOpenHistoryReplay?: () => void;
 };
 
 /** 展示目标工程、版本与资源修订，并承接覆盖和缺失资源关联二次确认。 */
@@ -362,19 +363,65 @@ export function DigitalTwinPublishDialog(props: DigitalTwinPublishDialogProps) {
           </p>
         </section>
 
-        {scene.sceneSettings.historyReplay?.enabled ? (
-          <section className="deployment-export-dialog-section" aria-label="时光回溯发布状态">
-            <div className="deployment-export-section-heading"><h3>时光回溯</h3><span>已启用草稿</span></div>
-            <p className="deployment-export-resource-detail">
-              提供方：{scene.sceneSettings.historyReplay.providerKind === 'platform' ? '平台采集' : '外部历史'}；
-              输入绑定：{scene.sceneSettings.historyReplay.sourceBindingRefs.length}；申请留存：{scene.sceneSettings.historyReplay.requestedPolicy.retentionDays} 天。
-              发布预检使用当前绑定项目的历史管理授权冻结来源合同，不会自动启用采集。
-            </p>
-            <p className="deployment-export-error" role="status">
-              真实设备逻辑清单与 Viewer 版本握手尚未接入；历史发布会被阻止，不能使用空清单代替。旧 Fetch 凭据须迁移到服务器来源。
-            </p>
-          </section>
-        ) : null}
+        {scene.sceneSettings.historyReplay?.enabled ? (() => {
+          const replay = scene.sceneSettings.historyReplay;
+          const hasLeakedCredential = Boolean(
+            scene.fetchConfig.apiKey.trim() ||
+            scene.mqttConfig.address.includes('@') ||
+            replay.serverBrokerOverride?.includes('@'),
+          );
+          return (
+            <section
+              className={`deployment-export-dialog-section digital-twin-publish-history-card${hasLeakedCredential ? ' is-blocked' : ''}`}
+              aria-label="时光回溯发布状态"
+            >
+              <div className="deployment-export-section-heading">
+                <h3>时光回溯</h3>
+                <span
+                  className={`digital-twin-publish-history-badge${hasLeakedCredential ? ' is-err' : ' is-ok'}`}
+                >
+                  {hasLeakedCredential ? '✕ 检出残留密钥 · 需清理' : '✓ 已就绪 · 无密钥导出'}
+                </span>
+              </div>
+              <div className="digital-twin-publish-history-kv">
+                <span>录制来源</span>
+                <b>
+                  {replay.sourceMode === 'inherit' ? '自动继承场景 MQTT / 库存' : '外部历史接口'}
+                </b>
+                <span>留存策略</span>
+                <b>
+                  {replay.recordPolicy.retentionDays} 天 · 关键帧{' '}
+                  {replay.recordPolicy.keyframeIntervalSeconds}s ·{' '}
+                  {replay.recordPolicy.deduplicateUnchanged ? '字段去重已开启' : '全量落盘'}
+                </b>
+                <span>默认视角</span>
+                <b>
+                  近 {replay.viewerDefaults.rangeMinutes} 分钟 · {replay.viewerDefaults.speed}× ·{' '}
+                  {replay.viewerDefaults.timeZone || '跟随浏览器本地时区'}
+                </b>
+              </div>
+              {hasLeakedCredential ? (
+                <p className="deployment-export-error" role="alert">
+                  当前场景仍残留 Fetch API Key 或地址内嵌账密，发布前请先清空场景密钥并改用中台加密凭据；SOURCE 与 DIST 均不允许携带凭据。
+                </p>
+              ) : (
+                <div className="digital-twin-publish-history-foot">
+                  <span>发布后 Web Viewer 右上角自动提供只读回放入口。</span>
+                  {props.onOpenHistoryReplay ? (
+                    <button
+                      type="button"
+                      className="digital-twin-publish-history-link"
+                      disabled={isBusy}
+                      onClick={props.onOpenHistoryReplay}
+                    >
+                      调整回溯设置
+                    </button>
+                  ) : null}
+                </div>
+              )}
+            </section>
+          );
+        })() : null}
 
         {assetWarningView.requiresConfirmation ? (
           <section className="deployment-export-dialog-section deployment-export-warnings" aria-label="资产编号发布提示">

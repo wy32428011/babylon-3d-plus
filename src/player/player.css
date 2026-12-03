@@ -147,3 +147,63 @@ body,
   font-size: 12px;
   pointer-events: none;
 }
+
+/* 时光回溯右上角低侵入入口胶囊（开场重播启用时自动向左让位，避免叠压） */
+.player-history-entry-btn {
+  position: absolute;
+  top: 14px;
+  right: 16px;
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid rgba(65, 210, 235, 0.45);
+  border-radius: 8px;
+  background: rgba(11, 22, 28, 0.88);
+  color: #7ce6f7;
+  font: 12px/1 "Microsoft YaHei UI", "PingFang SC", "Segoe UI", sans-serif;
+  backdrop-filter: blur(10px);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.3);
+  cursor: pointer;
+  pointer-events: auto;
+}
+.player-history-entry-btn[data-has-opening="true"] {
+  right: 52px;
+}
+.player-history-entry-btn:hover {
+  border-color: #41d2eb;
+  background: #142b35;
+  color: #eefcff;
+}
+.player-history-entry-btn.is-active {
+  background: rgba(65, 210, 235, 0.18);
+  border-color: #41d2eb;
+  color: #eefcff;
+}
+.player-history-entry-btn:focus-visible {
+  outline: 2px solid #41d2eb;
+  outline-offset: 2px;
+}
+.player-history-entry-btn svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: none;
+}
+@media (max-width: 520px) {
+  .player-history-entry-btn {
+    top: 8px;
+    right: 10px;
+    height: 30px;
+    padding: 0 10px;
+  }
+  .player-history-entry-btn[data-has-opening="true"] {
+    right: 44px;
+  }
+}
