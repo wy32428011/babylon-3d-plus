@@ -17,6 +17,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from '
 import { deserializeScene } from '../editor/project/SceneSerializer';
 import { clearDeploymentAssetManifest, installDeploymentAssetManifest } from '../runtime/assets/editorAssetUrl';
 import { fetchRuntimeAsset } from '../runtime/assets/runtimeAssetFetch';
+import { clearCompositionCache } from '../runtime/babylon/composition/compositionCargoCache';
 import type { PublishedReleaseCacheState } from './publishedReleasePrefetch';
 import { PublishedCacheStatus } from './PublishedCacheStatus';
 import { getPublishedAssetLoadDiagnostics, installPublishedViewerCache } from './publishedBabylonCache';
@@ -1308,6 +1309,7 @@ export function PlayerApp() {
         runtime?.dispose();
         viewport?.dispose();
         clearDeploymentAssetManifest();
+        clearCompositionCache();
         publishedCache?.dispose();
       configureEffectDataTransport(null);
       }
@@ -1362,6 +1364,7 @@ export function PlayerApp() {
       runtime?.dispose();
       viewport?.dispose();
       clearDeploymentAssetManifest();
+      clearCompositionCache();
       publishedCache?.dispose();
     };
   }, [isHistoryUrlMode, pauseHistoryReplay, updateOpenedDigitalTwinFloatingControl, replaceCanvas]);

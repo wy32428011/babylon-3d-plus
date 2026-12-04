@@ -41,7 +41,9 @@ import {
   updateDataPlatformBinding,
 } from './dataPlatformBindingStore.js';
 import { buildDigitalTwinDistPackage } from './digitalTwinDistPackage.js';
-import { assertSnapshotModelVersions, collectDigitalTwinResourceIds } from './digitalTwinPublishProtocol.js';
+import { assertSnapshotModelVersions, collectDigitalTwinResourceIds, type DigitalTwinResourceIds, type GeneratorCompositionProtocolInfo } from './digitalTwinPublishProtocol.js';
+import { readCompositionRevisionMetadata } from './compositionPackage.js';
+import { normalizeDataPlatformSourceUrl } from './dataPlatformEnvironmentContract.js';
 import { listIndexedDataPlatformEnvironments, readDataPlatformEnvironmentIndex } from './dataPlatformEnvironmentIndex.js';
 import { executeDataPlatformEnvironmentSync } from './dataPlatformEnvironmentSync.js';
 import { buildDigitalTwinSourcePackage, type DigitalTwinSourcePackageResult } from './digitalTwinSourcePackage.js';
@@ -170,6 +172,50 @@ async function synchronizeInspectionSnapshots(scenes: PublishSceneSnapshot[], ba
   for (let index = 0; index < scenes.length; index++) scenes[index].sceneContent = JSON.stringify(parsed[index]);
 }
 
+async function resolvePublishDigitalTwinResourceIds(
+  sceneContents: readonly string[],
+  roots: readonly (string | null | undefined)[],
+  baseUrl: string,
+): Promise<DigitalTwinResourceIds> {
+  const uniqueRefs = new Map<string, { libraryId: string; revision: string }>();
+  for (const content of sceneContents) {
+    if (typeof content !== 'string' || !content) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(content) as unknown;
+    } catch {
+      continue;
+    }
+    if (!isPlainObject(parsed) || !isPlainObject(parsed.scene)) continue;
+    for (const ref of collectSceneResourceReferences(parsed.scene, 'tolerant').generatorCompositions) {
+      uniqueRefs.set(`${ref.libraryId}:${ref.revision}`, { libraryId: ref.libraryId, revision: ref.revision });
+    }
+  }
+  if (uniqueRefs.size === 0) return collectDigitalTwinResourceIds(sceneContents);
+
+  let expectedSourceKey: string | undefined;
+  if (baseUrl) {
+    try {
+      expectedSourceKey = createHash('sha256').update(normalizeDataPlatformSourceUrl(baseUrl)).digest('hex');
+    } catch {
+      expectedSourceKey = undefined;
+    }
+  }
+  const resolvedMetadata = new Map<string, GeneratorCompositionProtocolInfo>();
+  for (const [key, { libraryId, revision }] of uniqueRefs) {
+    const summary = await readCompositionRevisionMetadata(roots, libraryId, revision).catch(() => null);
+    if (!summary?.resourceId) continue;
+    if (expectedSourceKey && summary.sourceKey && summary.sourceKey !== expectedSourceKey) continue;
+    resolvedMetadata.set(key, {
+      resourceId: summary.resourceId,
+      contentSha256: summary.contentSha256,
+    });
+  }
+  return collectDigitalTwinResourceIds(sceneContents, {
+    resolveGeneratorComposition: (libraryId, revision) => resolvedMetadata.get(`${libraryId}:${revision}`),
+  });
+}
+
 /** 捕获全部 SOURCE 场景与中台资源基线，之后由 renderer 执行统一替换和实际运行时烘焙。 */
 export async function prepareDigitalTwinPublishSceneSnapshots(request: DigitalTwinPublishScenePreparationRequest,
   signal: AbortSignal): Promise<DigitalTwinPublishScenePreparationResult> {
@@ -181,7 +227,13 @@ export async function prepareDigitalTwinPublishSceneSnapshots(request: DigitalTw
   let resourceRevision: string;
   let resourceSnapshotToken: string | undefined;
   let resourceSnapshot: DigitalTwinResourceSnapshot | undefined;
-  const requestedResources = collectDigitalTwinResourceIds(scenes.map(s => s.sceneContent));
+  const sharedRootForPreparation = resolveDataPlatformBindingSharedResourcesRoot(target.projectRoot, target.metadata);
+  const workspaceRootForPreparation = resolveDataPlatformBindingWorkspaceRoot(target.projectRoot, target.metadata);
+  const requestedResources = await resolvePublishDigitalTwinResourceIds(
+    scenes.map(s => s.sceneContent),
+    [sharedRootForPreparation, target.projectRoot, workspaceRootForPreparation],
+    target.metadata.baseUrl,
+  );
   try {
     const snapshot = await client.captureResourceSnapshot(target.metadata.projectId, requestedResources, signal);
     assertSnapshotModelVersions(requestedResources.modelVersions ?? [], snapshot);
@@ -229,7 +281,16 @@ async function validatePublishScenePreparation(request: DigitalTwinPublishReques
   const overlays = await validatePreparedPublishScenes(preparation.scenes, request.preparedScenes, target.projectRoot,
     entry.sourcePath ?? path.join(target.projectRoot, 'Scenes', '__entry_prepared__.scene.json'), signal);
   const contents = [...overlays.values()];
-  if (JSON.stringify(collectDigitalTwinResourceIds(contents)) !== JSON.stringify(collectDigitalTwinResourceIds(preparation.scenes.map(s => s.sceneContent)))) throw new Error('发布准备期间模型资源身份集合发生变化，请重新准备。');
+  const preparationRoots = [
+    resolveDataPlatformBindingSharedResourcesRoot(target.projectRoot, target.metadata),
+    target.projectRoot,
+    resolveDataPlatformBindingWorkspaceRoot(target.projectRoot, target.metadata),
+  ];
+  const [preparedIds, originalIds] = await Promise.all([
+    resolvePublishDigitalTwinResourceIds(contents, preparationRoots, target.metadata.baseUrl),
+    resolvePublishDigitalTwinResourceIds(preparation.scenes.map(s => s.sceneContent), preparationRoots, target.metadata.baseUrl),
+  ]);
+  if (JSON.stringify(preparedIds) !== JSON.stringify(originalIds)) throw new Error('发布准备期间模型资源身份集合发生变化，请重新准备。');
   for (let index = 0; index < contents.length; index++) {
     if (JSON.stringify(inspectionModelFingerprints(contents[index])) !== JSON.stringify(inspectionModelFingerprints(preparation.scenes[index].sceneContent))) {
       throw new Error('发布准备期间巡检高模固定版本或路径发生变化，请重新准备。');
@@ -630,7 +691,11 @@ export async function publishDigitalTwin(
     });
     appendUniqueWarnings(warnings, distPackage.warnings);
     await assertPublishResourceIdentities(sourcePackage.sceneContents, current.metadata.baseUrl, signal);
-    const resourceIds = collectDigitalTwinResourceIds(sourcePackage.sceneContents);
+    const resourceIds = await resolvePublishDigitalTwinResourceIds(
+      sourcePackage.sceneContents,
+      [sharedResourcesRoot, current.projectRoot, workspaceRoot],
+      current.metadata.baseUrl,
+    );
     if (resourceIds.modelVersions?.length) {
       if (!prepared?.preparation.resourceSnapshotToken || !prepared.preparation.resourceSnapshot) {
         throw new Error('巡检高模固定版本发布必须先捕获数据中台资源快照。');

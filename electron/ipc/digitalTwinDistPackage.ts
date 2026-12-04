@@ -14,6 +14,7 @@ import {
 } from './deploymentExportFileSystem.js';
 import { createAssetManifestContent, prepareDeploymentExport, type DeploymentSourceAssetContext } from './deploymentExportScene.js';
 import { precompressDeploymentFiles, type DeploymentPrecompressionResult } from './deploymentPrecompression.js';
+import { writeGeneratedDeploymentCompositions } from './deploymentCompositions.ts';
 import { writePrecompiledDeploymentScripts } from './deploymentPrecompiledScripts.js';
 import { createDeploymentReleaseCacheManifest, RELEASE_CACHE_MANIFEST_PATH } from './deploymentReleaseCacheManifest.js';
 import type { DeploymentSkyboxCacheContext, DeploymentSkyboxValidationCache } from './deploymentSkyboxCache.js';
@@ -121,6 +122,7 @@ export async function buildDigitalTwinDistPackage(
     );
 
     copiedAssets.push(...await writePrecompiledDeploymentScripts(stagingRoot, prepared.precompiledScripts, copiedAssets, options.signal));
+    copiedAssets.push(...await writeGeneratedDeploymentCompositions(stagingRoot, prepared.generatedCompositions, copiedAssets, options.signal));
     options.onProgress?.('正在生成项目级运行配置入口…', 80);
     const cacheRevision = await writeGeneratedFiles(stagingRoot, prepared, copiedAssets, options.projectId, options.signal);
     options.onProgress?.('正在生成发布资源缓存清单…', 83);

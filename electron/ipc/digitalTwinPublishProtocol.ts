@@ -1,3 +1,5 @@
+import { collectSceneResourceReferences } from '../shared/sceneResourceTraversal.ts';
+
 const RESOURCE_SEGMENT_PATTERN = /(?:^|\/)(model|env|combo)-(\d{1,64})(?:-|\/|$)/i;
 const RESOURCE_REFERENCE_KEYS = new Set([
   'sourcePath',
@@ -26,6 +28,18 @@ export type DigitalTwinResourceIds = {
   comboModelIds: string[];
 };
 
+export type GeneratorCompositionProtocolInfo = {
+  resourceId?: string;
+  contentSha256?: string;
+};
+
+export type CollectDigitalTwinResourceIdsOptions = {
+  resolveGeneratorComposition?: (
+    libraryId: string,
+    revision: string,
+  ) => GeneratorCompositionProtocolInfo | null | undefined;
+};
+
 /** 从本地资源路径或 editor-asset URL 提取稳定的“资源类型 + 业务 ID”。 */
 export function parseDataPlatformResourceKey(value: string): DigitalTwinResourceKey | null {
   if (typeof value !== 'string' || !value.trim()) return null;
@@ -50,7 +64,10 @@ export function parseDataPlatformResourceKey(value: string): DigitalTwinResource
 }
 
 /** 扫描一个或多个场景文件，收集发布接口所需的三类共享资源 ID。 */
-export function collectDigitalTwinResourceIds(sceneContents: readonly string[]): DigitalTwinResourceIds {
+export function collectDigitalTwinResourceIds(
+  sceneContents: readonly string[],
+  options: CollectDigitalTwinResourceIdsOptions = {},
+): DigitalTwinResourceIds {
   const compositionVersions = new Map<string, { id: string; revision: string; contentSha256: string }>();
   const modelVersions = new Map<string, DigitalTwinModelVersion & { sourceKey: string; contentSha256: string }>();
   const modelIds = new Set<string>();
@@ -127,6 +144,35 @@ export function collectDigitalTwinResourceIds(sceneContents: readonly string[]):
       throw new Error('工程场景文件不是有效 JSON。');
     }
     visit(parsed, null);
+    if (isPlainObject(parsed) && isPlainObject(parsed.scene)) {
+      for (const reference of collectSceneResourceReferences(parsed.scene, 'tolerant').generatorCompositions) {
+        const resolved = options.resolveGeneratorComposition?.(reference.libraryId, reference.revision);
+        const rawResourceId = typeof reference.target.resourceId === 'string' && reference.target.resourceId.trim()
+          ? reference.target.resourceId.trim()
+          : typeof resolved?.resourceId === 'string' && resolved.resourceId.trim()
+            ? resolved.resourceId.trim()
+            : '';
+        // 兼容未同步中台的纯本地旧组合生成目标；已同步中台时并入既有 compositionVersions 契约。
+        if (!rawResourceId) continue;
+        if (!/^[1-9]\d{0,19}$/.test(rawResourceId) || !/^[A-Za-z0-9-]{1,100}$/.test(reference.revision)) {
+          throw new Error('组合尚未同步中台，请先同步组合库后发布。');
+        }
+        const contentSha256 = typeof reference.target.contentSha256 === 'string' && reference.target.contentSha256.trim()
+          ? reference.target.contentSha256.trim()
+          : typeof resolved?.contentSha256 === 'string' && resolved.contentSha256.trim()
+            ? resolved.contentSha256.trim()
+            : '';
+        if (!/^[a-f0-9]{64}$/.test(contentSha256)) {
+          throw new Error('组合缺少固定版本内容摘要，请重新保存组合。');
+        }
+        const key = `${rawResourceId}:${reference.revision}`;
+        const previous = compositionVersions.get(key);
+        if (previous && previous.contentSha256 !== contentSha256) {
+          throw new Error('同一组合版本的内容摘要不一致。');
+        }
+        compositionVersions.set(key, { id: rawResourceId, revision: reference.revision, contentSha256 });
+      }
+    }
   }
 
   const sortIds = (values: Set<string>): string[] => [...values].sort(compareDecimalStrings);

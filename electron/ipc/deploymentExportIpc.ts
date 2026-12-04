@@ -41,6 +41,7 @@ import {
   createAssetManifestContent,
   prepareDeploymentExport,
 } from './deploymentExportScene.js';
+import { writeGeneratedDeploymentCompositions } from './deploymentCompositions.ts';
 import { writePrecompiledDeploymentScripts } from './deploymentPrecompiledScripts.js';
 import { assertViewerCoreIntegrity, assertViewerTemplateSupportsScene, selectRuntimeTemplateFiles } from './viewerTemplateCapabilities.js';
 
@@ -234,6 +235,7 @@ async function runDeploymentExport(
     );
 
     copiedAssets.push(...await writePrecompiledDeploymentScripts(destination.stagingPath, prepared.precompiledScripts, copiedAssets, signal));
+    copiedAssets.push(...await writeGeneratedDeploymentCompositions(destination.stagingPath, prepared.generatedCompositions, copiedAssets, signal));
     totalFiles = templateFiles.length + copiedAssets.length;
     totalBytes = sumFileBytes([...templateFiles, ...copiedAssets]);
     emitProgress('write-metadata', '正在生成场景、运行配置和资产清单…', 80, totalFiles, totalFiles, totalBytes, totalBytes);

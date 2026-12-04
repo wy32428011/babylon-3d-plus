@@ -106,14 +106,23 @@ function registerModelAsset(
   }
 }
 
-/** 把模型生成器目标中的模型模板登记到场景资源摘要。 */
+/** 把模型生成器目标中的模型或组合模板登记到场景资源摘要。 */
 function registerGeneratorTarget(
   target: ModelGeneratorTarget | null,
   modelResources: Set<string>,
   scriptResources: Set<string>,
 ): void {
-  if (target?.kind !== 'model') return;
-  registerModelAsset(target.modelAsset, modelResources, scriptResources);
+  if (target?.kind === 'model') {
+    registerModelAsset(target.modelAsset, modelResources, scriptResources);
+    return;
+  }
+  if (target?.kind === 'composition') {
+    const libraryId = target.libraryId.trim();
+    const revision = target.revision.trim();
+    if (libraryId && revision) {
+      modelResources.add(`composition:${libraryId}:${revision}`);
+    }
+  }
 }
 
 /** 统计场景实体及各类唯一资源引用，供导出前确认和结果核对。 */

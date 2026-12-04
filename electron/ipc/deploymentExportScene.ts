@@ -1,7 +1,16 @@
 import { verifySkyboxEnvironmentFile } from './skyboxEnvironmentResources.ts';
 import type { SkyboxEnvironmentResource } from '../shared/sceneSkyboxContract.ts';
 import { replaceAsciiControlCharacters } from '../shared/asciiControlCharacters.ts';
-import { collectSceneResourceReferences, collectSceneSkyboxReferences, collectLightingPolicyResourceModels, type SceneModelReference } from '../shared/sceneResourceTraversal.js';
+import { collectSceneResourceReferences, collectSceneSkyboxReferences, collectLightingPolicyResourceModels, type SceneGeneratorCompositionReference, type SceneModelReference } from '../shared/sceneResourceTraversal.js';
+import type { CompositionDefinition, CompositionLibraryEntry } from '../shared/compositionTypes.js';
+import { validateComposition } from '../shared/compositionValidation.js';
+import {
+  DEPLOYMENT_COMPOSITION_SCHEMA_VERSION,
+  createDeploymentCompositionRelativePath,
+  createDeploymentCompositionUrl,
+  type DeploymentCompositionDocument,
+} from '../shared/deploymentCompositionUrl.ts';
+import type { GeneratedDeploymentComposition } from './deploymentCompositions.ts';
 import type { PrecompiledDeploymentScript } from './deploymentPrecompiledScripts.js';
 import { serializePrecompiledModelScript } from '../shared/modelScriptCompilation.js';
 import { precompileModelScriptFile } from './modelScriptCompiler.js';
@@ -9,7 +18,7 @@ import { CURRENT_SCENE_FILE_VERSION, isSupportedSceneFileVersion } from '../shar
 import { normalizeEffectDeploymentReferences } from '../shared/effectDeploymentReferences.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { getClickEventModelEffectiveResourceKey, getClickEventModelResourceKey, getLocalModelPathSha256, getPortableLocalModelPathSha256, isCompositionMemberAsset, matchesClickEventModelIdentity, resolveCompositionOriginModelIdentity } from '../shared/clickEventModelIdentity.js';
-import { resolveLegacyCompositionMemberOriginModels } from './compositionPackage.js';
+import { loadCompositionRevisionPackage, resolveLegacyCompositionMemberOriginModels } from './compositionPackage.js';
 import { migrateSceneLightingDocument } from '../shared/sceneLightingConfig.js';
 import { getSceneLightingBakeError } from '../shared/sceneLightingBakeContract.js';
 import { captureSceneLightingBakeRelocation, restoreSceneLightingBakeAfterMappedRewrite, stripLightingPolicyIdentityLocationHints } from '../shared/sceneLightingBakeRelocation.js';
@@ -140,10 +149,24 @@ type ResolvedCadReference = MutableCadReference & {
   bundle: ResourceBundle;
 };
 
+type ResolvedCompositionMemberModel = {
+  modelAsset: PlainObject;
+  sourcePath: string;
+  bundle: ResourceBundle;
+  textureImagePaths: Map<string, string>;
+};
+
+type ResolvedGeneratorComposition = {
+  entry: CompositionLibraryEntry;
+  definition: CompositionDefinition;
+  memberModels: ResolvedCompositionMemberModel[];
+};
+
 /** 主进程从 SOURCE 快照传入，不随本地场景打开后的全局资源库切换而变化。 */
 export type DeploymentSourceAssetContext = {
   projectRoot: string;
   sharedResourcesRoot: string;
+  legacyWorkspaceRoot?: string;
   platformImagePaths: ReadonlyMap<string, string>;
 };
 
@@ -162,6 +185,7 @@ export type PreparedDeploymentExport = {
   readmeContent: string;
   assetFiles: DeploymentCopyFile[];
   precompiledScripts: PrecompiledDeploymentScript[];
+  generatedCompositions: GeneratedDeploymentComposition[];
   externalAssetCount: number;
   warnings: string[];
 };
@@ -242,6 +266,14 @@ export async function prepareDeploymentExport(
   for (const reference of references.models) {
     resolvedModels.push(await resolveModelReference(reference, projectContext, bundles, signal));
   }
+
+  const resolvedGeneratorCompositions = await resolveGeneratorCompositionReferences(
+    references.generatorCompositions,
+    projectContext,
+    options.sourceAssetContext,
+    bundles,
+    signal,
+  );
 
   const resolvedClickEventBindings = await resolveClickEventBindingReferences(
     references.clickEventBindings, resolvedModels, projectContext, bundles, signal,
@@ -367,6 +399,7 @@ export async function prepareDeploymentExport(
   }
   normalizeEffectDeploymentReferences(scene, sourceUrlMap);
   const precompiledScripts = await rewriteModelReferences([...resolvedModels, ...resolvedInspections.map(item => item.reference)], sourceUrlMap, signal);
+  const generatedCompositions = buildGeneratedDeploymentCompositions(resolvedGeneratorCompositions, sourceUrlMap);
   for (const { reference, metaPath } of resolvedInspections) {
     const metaUrl = requireMappedUrl(sourceUrlMap, metaPath, '巡检高模元数据');
     reference.asset.metaPath = metaUrl;
@@ -403,6 +436,7 @@ export async function prepareDeploymentExport(
     readmeContent: createDeploymentReadme(exportName),
     assetFiles,
     precompiledScripts,
+    generatedCompositions,
     externalAssetCount,
     warnings,
   };
@@ -960,6 +994,209 @@ function replaceParameterValueStrings(value: unknown, original: string, replacem
     if (child === original) value[childKey] = replacement;
     else if (typeof child === 'object' && child !== null) replaceParameterValueStrings(child, original, replacement);
   }
+}
+
+/** 解析模型生成器引用的所有组合包，登记成员模型与参数贴图（不打包无关成员脚本）。 */
+async function resolveGeneratorCompositionReferences(
+  references: readonly SceneGeneratorCompositionReference[],
+  projectContext: ProjectAssetContext | null,
+  sourceAssetContext: DeploymentSourceAssetContext | undefined,
+  bundles: Map<string, ResourceBundle>,
+  signal: AbortSignal,
+): Promise<ResolvedGeneratorComposition[]> {
+  if (references.length === 0) return [];
+  const candidateRoots = sourceAssetContext
+    ? [sourceAssetContext.sharedResourcesRoot, sourceAssetContext.projectRoot, sourceAssetContext.legacyWorkspaceRoot]
+    : [projectContext?.sharedResourcesRoot ?? getSharedProjectAssetRoot(), projectContext?.projectRoot];
+  const assetIndexRoots = candidateRoots.filter((item): item is string => Boolean(item));
+  const seen = new Set<string>();
+  const resolved: ResolvedGeneratorComposition[] = [];
+
+  for (const reference of references) {
+    throwIfDeploymentExportAborted(signal);
+    const dedupeKey = `${reference.libraryId}:${reference.revision}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    const entry = await loadCompositionRevisionPackage(
+      candidateRoots,
+      reference.libraryId,
+      reference.revision,
+      assetIndexRoots,
+    );
+    const definition = structuredClone(entry.definition);
+    const memberModels: ResolvedCompositionMemberModel[] = [];
+
+    for (const node of definition.nodes) {
+      throwIfDeploymentExportAborted(signal);
+      const rawModelAsset = node.components.modelAsset;
+      if (!isPlainObject(rawModelAsset)) continue;
+
+      const label = `组合「${entry.name}」成员「${node.name}」模型资源`;
+      const sourcePath = resolveLocalAssetPath(rawModelAsset.sourcePath, rawModelAsset.sourceUrl, label);
+      assertModelFileExtension(sourcePath, label);
+      if (!isPathInsideOrEqual(entry.packagePath, sourcePath)) {
+        throw new Error(`${label}路径逃逸组合包根目录。`);
+      }
+
+      // 组合货物运行时不执行成员脚本，按显式文件模式仅收集模型、glTF 依赖和贴图。
+      const bundle = getOrCreateBundle(bundles, 'models', path.dirname(sourcePath), false);
+      await addModelFileAndDependencies(bundle, sourcePath, signal);
+
+      const textureImagePaths = await collectModelTextureImagePaths(rawModelAsset, projectContext, signal);
+      await collectCompositionMemberPackageTextures(
+        rawModelAsset,
+        entry.packagePath,
+        sourcePath,
+        bundle,
+        textureImagePaths,
+        signal,
+      );
+      for (const imagePath of new Set(textureImagePaths.values())) {
+        const imageBundle = getOrCreateBundle(bundles, 'images', path.dirname(imagePath), false);
+        if (!isPathInsideOrEqual(imageBundle.sourceRoot, imagePath)) {
+          throw new Error(`贴图文件路径逃逸资源根目录：${imagePath}`);
+        }
+        addExplicitFileToBundle(imageBundle, imagePath);
+      }
+
+      memberModels.push({ modelAsset: rawModelAsset, sourcePath, bundle, textureImagePaths });
+    }
+
+    resolved.push({ entry, definition, memberModels });
+  }
+  return resolved;
+}
+
+/** 补充收集组合成员参数中指向组合包内部或模型同目录相对路径的贴图文件。 */
+async function collectCompositionMemberPackageTextures(
+  modelAsset: PlainObject,
+  packagePath: string,
+  modelSourcePath: string,
+  modelBundle: ResourceBundle,
+  textureImagePaths: Map<string, string>,
+  signal: AbortSignal,
+): Promise<void> {
+  const parameterValues = modelAsset.parameterValues;
+  if (!isPlainObject(parameterValues)) return;
+  const modelDir = path.dirname(modelSourcePath);
+  const pending: unknown[] = Object.values(parameterValues);
+
+  while (pending.length > 0) {
+    throwIfDeploymentExportAborted(signal);
+    const current = pending.pop();
+    if (typeof current === 'string') {
+      if (textureImagePaths.has(current)) continue;
+      const trimmed = current.trim();
+      if (!trimmed) continue;
+
+      if (trimmed.startsWith(EDITOR_ASSET_URL_PREFIX)) {
+        let decoded: string;
+        try {
+          decoded = decodeAssetUrl(trimmed);
+        } catch {
+          continue;
+        }
+        if (!isPathInsideOrEqual(packagePath, decoded)) continue;
+        const stat = await lstatIfExists(decoded);
+        if (!stat || stat.isSymbolicLink() || !stat.isFile()) {
+          throw new Error(`组合成员参数贴图不存在或不是安全文件：${path.basename(decoded)}`);
+        }
+        textureImagePaths.set(current, path.resolve(decoded));
+        continue;
+      }
+
+      if (
+        !trimmed.includes('..')
+        && !/^(?:[a-z][a-z\d+.-]*:|\/|\\)/i.test(trimmed)
+        && /\.(?:png|jpe?g|webp)$/i.test(trimmed)
+      ) {
+        const candidate = path.resolve(modelDir, trimmed);
+        if (!isPathInsideOrEqual(packagePath, candidate) || !isPathInsideOrEqual(modelBundle.sourceRoot, candidate)) {
+          continue;
+        }
+        const stat = await lstatIfExists(candidate);
+        if (stat && !stat.isSymbolicLink() && stat.isFile()) {
+          addExplicitFileToBundle(modelBundle, candidate);
+        }
+      }
+      continue;
+    }
+    if (Array.isArray(current)) {
+      for (const item of current) pending.push(item);
+      continue;
+    }
+    if (isPlainObject(current)) {
+      for (const child of Object.values(current)) pending.push(child);
+    }
+  }
+}
+
+/** 改写组合成员资产为部署虚拟 URL、剥离本机路径与成员脚本，并生成脱敏部署组合 JSON。 */
+function buildGeneratedDeploymentCompositions(
+  resolvedCompositions: readonly ResolvedGeneratorComposition[],
+  sourceUrlMap: Map<string, string>,
+): GeneratedDeploymentComposition[] {
+  const generated: GeneratedDeploymentComposition[] = [];
+  for (const { entry, definition, memberModels } of resolvedCompositions) {
+    for (const member of memberModels) {
+      const modelUrl = requireMappedUrl(sourceUrlMap, member.sourcePath, '组合成员模型');
+      member.modelAsset.sourcePath = modelUrl;
+      member.modelAsset.sourceUrl = modelUrl;
+      delete member.modelAsset.scriptAssets;
+      delete member.modelAsset.scriptPaths;
+      delete member.modelAsset.inspection;
+      delete member.modelAsset.packagePath;
+      delete member.modelAsset.metadataPath;
+      delete member.modelAsset.metaPath;
+      delete member.modelAsset.metaUrl;
+      delete member.modelAsset.thumbnailPath;
+      delete member.modelAsset.thumbnailUrl;
+      delete member.modelAsset.dataPlatformModel;
+      if (isPlainObject(member.modelAsset.sourceSnapshot)) {
+        delete member.modelAsset.sourceSnapshot.compositionResource;
+      }
+      for (const [originalValue, imagePath] of member.textureImagePaths) {
+        const imageUrl = requireMappedUrl(sourceUrlMap, imagePath, '组合成员贴图资源');
+        replaceParameterValueStrings(member.modelAsset.parameterValues, originalValue, imageUrl);
+      }
+    }
+
+    removeOptionalEditorOnlyUrls(definition);
+    const memberCount = typeof entry.memberCount === 'number'
+      && Number.isInteger(entry.memberCount)
+      && entry.memberCount >= 0
+      ? entry.memberCount
+      : definition.nodes.filter(
+        (node) => !node.isFolder && Boolean(node.components.modelAsset || node.components.meshRenderer),
+      ).length;
+    const document: DeploymentCompositionDocument = {
+      schemaVersion: DEPLOYMENT_COMPOSITION_SCHEMA_VERSION,
+      id: entry.id,
+      name: entry.name,
+      revision: entry.revision,
+      memberCount,
+      definition,
+      updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : '',
+      contentSha256: entry.contentSha256,
+      ...(typeof entry.resourceId === 'string' && entry.resourceId ? { resourceId: entry.resourceId } : {}),
+      ...(entry.resourceType === 'ENV_MODEL' ? { resourceType: 'ENV_MODEL' } : {}),
+      ...(typeof entry.remoteRevision === 'string' && entry.remoteRevision ? { remoteRevision: entry.remoteRevision } : {}),
+      ...(typeof entry.sourceKey === 'string' && entry.sourceKey ? { sourceKey: entry.sourceKey } : {}),
+    };
+    validateComposition(document.definition);
+    assertNoLocalMachinePaths(document, `composition[${entry.id}@${entry.revision}]`);
+
+    generated.push({
+      libraryId: entry.id,
+      revision: entry.revision,
+      destinationRelativePath: createDeploymentCompositionRelativePath(entry.id, entry.revision),
+      logicalUrl: createDeploymentCompositionUrl(entry.id, entry.revision),
+      content: `${JSON.stringify(document, null, 2)}\n`,
+    });
+  }
+  generated.sort((left, right) => left.destinationRelativePath.localeCompare(right.destinationRelativePath, 'en'));
+  return generated;
 }
 
 /** 将普通模型、生成器目标及脚本路径改写为部署虚拟 URL。 */

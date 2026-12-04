@@ -4,6 +4,8 @@
 
 ## 最近完成
 
+- 2026-12-04：修复模型生成器引用组合资源库货物模板（`kind: 'composition'`）时数字孪生发布与独立 Web 导出报错「生成规则 N 类型不受支持」及 Web Viewer 无法加载组合货物的缺陷。① 扩展 `sceneResourceTraversal` 仅在模型生成器（`defaultTarget`/`rules`）放行并收集组合目标引用，保持报警目标白名单不变并修正报错文案分隔；② 补齐 SOURCE 显式打包生成器组合包（不依赖 `thumbnailUrl`）与成员参数贴图、DIST / Web 导出按显式成员资源打包并生成脱敏 `project/assets/compositions/<libraryId>/<revision>/composition.json` 登记进 `asset-manifest.json`（剥离本机路径、成员脚本及编辑器缩略图，并通过 `assertNoLocalMachinePaths` 与 SOURCE 快照完整性绑定）；③ Web Viewer `compositionCargoCache` 在无 `window.editorApi` 时自动回退按部署清单加载脱敏组合定义并在 `PlayerApp` 生命周期同步清理缓存；④ 同步补齐已同步中台组合的 `compositionVersions`/`envModelIds` 发布协议快照（兼容本地无 `resourceId` 旧组合）、异机打开恢复、跨场景剪贴板校验与导出资源摘要统计，同时修复组合包物化时遗漏还原参数内 `composition-file:` 贴图引用的问题。
+
 - 2026-12-01：新增可配置阴影颜色与更深阴影深浅调节能力。① 在 `SceneLightingConfig.shadows` 扩展可选 `ambientDarkening`（0–1，阴影内同步压暗环境光 IBL、地坪反射与半球补光）与 `color`（阴影色调，默认 `#000000` 缺省省略），旧场景保持零漂移；② 新增基于 Babylon.js 原生阴影因子的 `ShadowAppearanceMaterialPlugin`（支持 `PBRMaterial`、`StandardMaterial`、冻结环境材质、离场共享实例源与离线 GI 共存，保留自发光不压暗，零额外阴影贴图与采样器），并同步修复冻结接收材质在原生 `darkness` 变化时的即时刷新；③ 快捷面板「阴影深浅」升级为 `0%–100%` 全量程直观调节并新增「阴影颜色」选色/重置控件，高级管理器同步暴露环境压暗与阴影色设置，移动设备底盘软影与 Viewer 能力清单（`shadow-appearance-v1`）同步联动。
 
 - 2026-11-30：加深四套一键氛围预设（「明亮洁净仓」「科技暗黑大屏」「室外物流园区」「Babylon 默认」）与移动设备底盘软影（`MobileBlobShadowRuntime`）在地面上的阴影显色深度：针对 Babylon.js PBR 方向光漫反射除以 $\pi$ 而补光与环境光不被阴影遮挡的特性，提高主光/环境光能量比并将预设阴影漏光率 `shadows.darkness` 降至 `0.02～0.04`，显著提升地面阴影立体感且无过曝或暗面死黑。

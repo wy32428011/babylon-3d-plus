@@ -167,3 +167,86 @@ test('巡检固定高模在严格和宽容模式独立遍历，元数据参与�
   assert.equal(collectSceneResourceReferences(invalid).inspections.length, 0);
   assert.throws(() => collectSceneResourceReferences(invalid, 'strict'), /inspection 版本无效/);
 });
+
+test('模型生成器组合目标在严格和宽容模式独立收集，报警目标继续拒绝组合类型', () => {
+  const defaultTarget = {
+    kind: 'composition',
+    libraryId: 'comp-default',
+    revision: 'rev-1',
+    displayName: '托盘货物组',
+  };
+  const ruleTarget = {
+    kind: 'composition',
+    libraryId: 'comp-rule',
+    revision: 'rev-2',
+    displayName: '料箱货物组',
+    thumbnailUrl: 'editor-asset://local/Assets%2FCompositions%2Fcomp-rule%2Frev-2%2Fthumbnail.png',
+    memberCount: 2,
+  };
+  const scene = {
+    entities: {
+      gen: {
+        components: {
+          modelGenerator: {
+            defaultTarget,
+            rules: [{ id: 'r1', target: ruleTarget }, { id: 'r2', target: { kind: 'mesh' } }],
+          },
+        },
+      },
+    },
+  };
+  for (const mode of ['strict', 'tolerant'] as const) {
+    const refs = collectSceneResourceReferences(scene, mode);
+    assert.equal(refs.models.length, 0);
+    assert.deepEqual(
+      refs.generatorCompositions.map((item) => [item.entityId, item.libraryId, item.revision, item.target]),
+      [
+        ['gen', 'comp-default', 'rev-1', defaultTarget],
+        ['gen', 'comp-rule', 'rev-2', ruleTarget],
+      ],
+    );
+  }
+
+  assert.throws(
+    () => collectSceneResourceReferences({
+      entities: { a: { components: { modelGenerator: { rules: [{ target: { kind: 'unknown' } }] } } } },
+    }, 'strict'),
+    { message: '实体 a 生成规则 1 目标类型不受支持。' },
+  );
+  assert.throws(
+    () => collectSceneResourceReferences({
+      entities: { a: { components: { modelGenerator: { defaultTarget: { kind: 'composition', libraryId: '', revision: 'rev-1' } } } } },
+    }, 'strict'),
+    { message: '实体 a 默认生成目标缺少有效的组合库标识或版本。' },
+  );
+  assert.throws(
+    () => collectSceneResourceReferences({
+      entities: { a: { components: { modelGenerator: { rules: [{ target: { kind: 'composition', libraryId: '../escape', revision: 'rev-1' } }] } } } },
+    }, 'strict'),
+    { message: '实体 a 生成规则 1 目标缺少有效的组合库标识或版本。' },
+  );
+  assert.equal(
+    collectSceneResourceReferences({
+      entities: { a: { components: { modelGenerator: { rules: [{ target: { kind: 'composition', libraryId: '', revision: 'rev-1' } }] } } } },
+    }, 'tolerant').generatorCompositions.length,
+    0,
+  );
+  assert.throws(
+    () => collectSceneResourceReferences({
+      entities: { a: { components: { alarmManager: { appearanceModel: defaultTarget, targets: [] } } } },
+    }, 'strict'),
+    { message: '报警外观模型类型不受支持。' },
+  );
+  assert.throws(
+    () => collectSceneResourceReferences({
+      entities: { a: { components: { alarmManager: { appearanceModel: null, targets: [{ model: ruleTarget }] } } } },
+    }, 'strict'),
+    { message: '报警目标模型类型不受支持。' },
+  );
+  assert.equal(
+    collectSceneResourceReferences({
+      entities: { a: { components: { alarmManager: { appearanceModel: defaultTarget, targets: [{ model: ruleTarget }] } } } },
+    }, 'tolerant').generatorCompositions.length,
+    0,
+  );
+});

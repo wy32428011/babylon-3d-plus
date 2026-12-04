@@ -26,6 +26,7 @@ import { migrateSceneLightingDocument } from '../shared/sceneLightingConfig.js';
 import { captureSceneLightingBakeRelocation, stripLightingPolicyIdentityLocationHints } from '../shared/sceneLightingBakeRelocation.js';
 import { resolveSceneLightingBakeAssets } from './sceneLightingBakeResources.js';
 import { collectLightingMipArchiveStorePaths, applyLightingMipArchiveStore } from './lightingMipArchiveStore.js';
+import { loadCompositionRevisionPackage } from './compositionPackage.ts';
 import { readModelResourceDependencies } from './modelResourceDependencies.js';
 import { assertInspectionModelSelfContained } from './inspectionModelResource.js';
 
@@ -204,7 +205,7 @@ export async function buildDigitalTwinSourcePackage(
         isAuthorizedFile: file => isPathInsideOrEqual(sharedResourcesRoot, file) || Boolean(legacyWorkspaceRoot && isPathInsideOrEqual(legacyWorkspaceRoot, file)),
       }));
     }
-    const platformImageBundleMap = scenesResult.platformImageBundleMap;
+    const platformImageBundleMap = new Map(scenesResult.platformImageBundleMap);
     const entryScene = scenes.find((scene) => path.resolve(scene.sourcePath) === entrySceneFilePath);
     if (!entryScene) throw new Error('入口场景不在当前项目 Scenes 目录中。');
     const sourceEnvironmentPackages = await prepareSourceSceneEnvironments(
@@ -261,6 +262,25 @@ export async function buildDigitalTwinSourcePackage(
       cadBundleMap,
     );
     candidates.push(...openingSourceBundles(resolvedOpenings, projectRoot));
+    const generatorCompositionBundles = await prepareSourceSceneGeneratorCompositions(
+      scenes.map((scene) => scene.parsed),
+      projectRoot,
+      sharedResourcesRoot,
+      legacyWorkspaceRoot,
+      platformImageBundleMap,
+      options.isPlatformImageReference,
+      options.findSyncedImageForReference,
+      options.signal,
+    );
+    const existingCandidateKeys = new Set(candidates.map(
+      (bundle) => `${createPathKey(bundle.sourcePath)}\n${normalizeResourceDestinationKey(bundle.destinationRelativePath)}`,
+    ));
+    for (const bundle of generatorCompositionBundles) {
+      const key = `${createPathKey(bundle.sourcePath)}\n${normalizeResourceDestinationKey(bundle.destinationRelativePath)}`;
+      if (existingCandidateKeys.has(key)) continue;
+      existingCandidateKeys.add(key);
+      candidates.push(bundle);
+    }
     // 光照文件按显式清单收集，JSON 产物和 PNG 使用同等的内容完整性约束。
     const candidateBySource = new Map(candidates.map(bundle => [createPathKey(bundle.sourcePath), bundle]));
     for (const asset of lightingAssets) {
@@ -406,8 +426,12 @@ export async function buildDigitalTwinSourcePackage(
       warnings,
       omittedResources,
       resourceFiles: resourcePlan.files,
-      sourceAssetContext: { projectRoot, sharedResourcesRoot,
-        platformImagePaths: new Map([...platformImageBundleMap].map(([reference, bundle]) => [reference, bundle.sourcePath])) },
+      sourceAssetContext: {
+        projectRoot,
+        sharedResourcesRoot,
+        ...(legacyWorkspaceRoot ? { legacyWorkspaceRoot } : {}),
+        platformImagePaths: new Map([...platformImageBundleMap].map(([reference, bundle]) => [reference, bundle.sourcePath])),
+      },
       entrySceneContent: JSON.stringify(entryScene.parsed),
     };
   } catch (error) {
@@ -560,6 +584,116 @@ function isPortableImageAssetReference(value: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** 显式校验并收集模型生成器引用的组合包及成员参数贴图，不依赖偶然存在的 thumbnailUrl。 */
+async function prepareSourceSceneGeneratorCompositions(
+  sceneFiles: readonly PlainObject[],
+  projectRoot: string,
+  sharedResourcesRoot: string,
+  legacyWorkspaceRoot: string | null,
+  platformImageBundleMap: Map<string, PlatformImageBundle>,
+  isPlatformImageReference: (value: string) => boolean,
+  findSyncedImageForReference: (editorRoots: readonly string[], reference: string) => Promise<SyncedImageAssetEntry | null>,
+  signal: AbortSignal,
+): Promise<ResourceBundle[]> {
+  const editorRoots = [...new Set([
+    projectRoot,
+    sharedResourcesRoot,
+    ...(legacyWorkspaceRoot ? [legacyWorkspaceRoot] : []),
+  ])];
+  const candidateRoots = [...new Set([
+    sharedResourcesRoot,
+    projectRoot,
+    ...(legacyWorkspaceRoot ? [legacyWorkspaceRoot] : []),
+  ])];
+  const seen = new Set<string>();
+  const bundles: ResourceBundle[] = [];
+
+  for (const sceneFile of sceneFiles) {
+    // 先宽容收集组合引用，保留上游环境/天空盒校验顺序；完整严格校验仍由后续 strict 遍历执行。
+    const references = collectSceneResourceReferences(sceneFile.scene, 'tolerant').generatorCompositions;
+    for (const reference of references) {
+      throwIfAborted(signal);
+      const dedupeKey = `${reference.libraryId}:${reference.revision}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+
+      const entry = await loadCompositionRevisionPackage(
+        candidateRoots,
+        reference.libraryId,
+        reference.revision,
+        candidateRoots,
+      );
+      const insideAllowedRoot = isPathInsideOrEqual(projectRoot, entry.packagePath)
+        || isPathInsideOrEqual(sharedResourcesRoot, entry.packagePath)
+        || Boolean(legacyWorkspaceRoot && isPathInsideOrEqual(path.join(legacyWorkspaceRoot, 'Assets'), entry.packagePath));
+      if (!insideAllowedRoot) {
+        throw new Error(`模型生成器引用的组合包不在允许目录内：${reference.libraryId}（版本 ${reference.revision}）。`);
+      }
+
+      bundles.push({
+        sourcePath: entry.packagePath,
+        destinationRelativePath: `Assets/Compositions/${reference.libraryId}/${reference.revision}`,
+      });
+
+      const imageReferences = new Set<string>();
+      const portableImages = new Set<string>();
+      for (const node of entry.definition.nodes) {
+        const modelAsset = isPlainObject(node.components.modelAsset) ? node.components.modelAsset : null;
+        if (!modelAsset || !isPlainObject(modelAsset.parameterValues)) continue;
+        visitSceneResourceValues(modelAsset.parameterValues, (value) => {
+          if (typeof value !== 'string') return;
+          if (isPlatformImageReference(value)) imageReferences.add(value);
+          else if (isPortableImageAssetReference(value)) portableImages.add(value);
+        });
+      }
+
+      for (const imageReference of [...imageReferences].sort()) {
+        throwIfAborted(signal);
+        if (platformImageBundleMap.has(imageReference)) continue;
+        const synced = await findSyncedImageForReference(editorRoots, imageReference);
+        if (!synced) {
+          throw new Error(`组合「${entry.name}」引用的数据中台图片未同步到当前项目：${imageReference}`);
+        }
+        const imageBundle: PlatformImageBundle = {
+          reference: imageReference,
+          sourcePath: synced.filePath,
+          destinationRelativePath: `Assets/Images/${toPortablePath(synced.fileName)}`,
+        };
+        platformImageBundleMap.set(imageReference, imageBundle);
+        bundles.push(imageBundle);
+      }
+
+      for (const portableImage of [...portableImages].sort()) {
+        throwIfAborted(signal);
+        const normalized = portableImage.trim();
+        let decoded = normalized;
+        if (normalized.startsWith(LOCAL_ASSET_URL_PREFIX)) {
+          try {
+            decoded = decodeURIComponent(new URL(normalized).pathname.slice(1));
+          } catch {
+            continue;
+          }
+        }
+        const rel = decoded.replace(/\\/g, '/');
+        if (!/^assets\/images\//i.test(rel) || rel.split('/').some((seg) => seg === '..')) continue;
+        for (const root of editorRoots) {
+          const candidatePath = path.resolve(root, ...rel.split('/'));
+          if (!isPathInsideOrEqual(path.join(root, 'Assets', 'Images'), candidatePath)) continue;
+          const stat = await fs.lstat(candidatePath).catch(() => null);
+          if (stat && !stat.isSymbolicLink() && stat.isFile()) {
+            bundles.push({
+              sourcePath: candidatePath,
+              destinationRelativePath: `Assets/Images/${toPortablePath(path.relative(path.join(root, 'Assets', 'Images'), candidatePath))}`,
+            });
+            break;
+          }
+        }
+      }
+    }
+  }
+  return bundles;
 }
 
 /** 按稳定 ID 解析 SOURCE 场景中的天空盒，并改写为源工程包内便携引用。 */

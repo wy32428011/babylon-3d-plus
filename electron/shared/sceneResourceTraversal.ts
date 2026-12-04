@@ -1,3 +1,5 @@
+import { isValidDeploymentCompositionSegment } from './deploymentCompositionUrl.ts';
+
 export type SceneResourceObject = Record<string, unknown>;
 export type SceneModelReference = {
   asset: SceneResourceObject;
@@ -5,8 +7,16 @@ export type SceneModelReference = {
   packageOwner?: SceneResourceObject;
   clickTarget: boolean;
 };
+export type SceneGeneratorCompositionReference = {
+  target: SceneResourceObject;
+  libraryId: string;
+  revision: string;
+  entityId: string;
+  label: string;
+};
 export type SceneResourceReferences = {
   models: SceneModelReference[];
+  generatorCompositions: SceneGeneratorCompositionReference[];
   inspections: Array<{ binding: SceneResourceObject; model: SceneResourceObject }>;
   environments: Array<{ environment: SceneResourceObject; variants: SceneResourceObject[] }>;
   skyboxes: Array<{ skybox: SceneResourceObject }>;
@@ -67,7 +77,7 @@ export function collectSceneResourceReferences(
     });
   };
   const result: SceneResourceReferences = {
-    models: [], inspections: [], environments: [], skyboxes: [], cadReferences: [], images: [], entityResources: [], clickEventBindings: [],
+    models: [], generatorCompositions: [], inspections: [], environments: [], skyboxes: [], cadReferences: [], images: [], entityResources: [], clickEventBindings: [],
   };
   // 高模单独登记，不能加入按最新模型 ID 更新和恢复的 models。
   const addInspection = (asset: SceneResourceObject, label: string) => {
@@ -85,10 +95,32 @@ export function collectSceneResourceReferences(
     const asset = readObject(value, label);
     if (asset) { result.models.push({ asset, clickTarget }); addInspection(asset, label); }
   };
-  const addTarget = (value: unknown, packageOwner: SceneResourceObject, label: string, clickTarget = false) => {
+  const addTarget = (
+    value: unknown,
+    packageOwner: SceneResourceObject,
+    label: string,
+    clickTarget = false,
+    compositionContext?: { entityId: string },
+  ) => {
     if (value === null || value === undefined) return;
     const target = readObject(value, label);
     if (!target || target.kind === 'mesh') return;
+    if (target.kind === 'composition' && compositionContext) {
+      const libraryId = typeof target.libraryId === 'string' ? target.libraryId : '';
+      const revision = typeof target.revision === 'string' ? target.revision : '';
+      if (!isValidDeploymentCompositionSegment(libraryId) || !isValidDeploymentCompositionSegment(revision)) {
+        if (strict) throw new Error(`${label}缺少有效的组合库标识或版本。`);
+        return;
+      }
+      result.generatorCompositions.push({
+        target,
+        libraryId,
+        revision,
+        entityId: compositionContext.entityId,
+        label,
+      });
+      return;
+    }
     if (target.kind !== 'model') {
       if (strict) throw new Error(`${label}类型不受支持。`);
       return;
@@ -103,10 +135,10 @@ export function collectSceneResourceReferences(
   const addGenerator = (value: unknown, entityId: string) => {
     const generator = readObject(value, `实体 ${entityId} modelGenerator`);
     if (!generator) return;
-    addTarget(generator.defaultTarget, generator, `实体 ${entityId} 默认生成目标`, true);
+    addTarget(generator.defaultTarget, generator, `实体 ${entityId} 默认生成目标`, true, { entityId });
     if (generator.rules === undefined) return;
     for (const [index, rule] of readArray(generator.rules, `实体 ${entityId} modelGenerator.rules`).entries()) {
-      addTarget(rule.target, rule, `实体 ${entityId} 生成规则 ${index + 1}`, true);
+      addTarget(rule.target, rule, `实体 ${entityId} 生成规则 ${index + 1} 目标`, true, { entityId });
     }
   };
   const addAlarm = (value: unknown, entityId: string) => {
