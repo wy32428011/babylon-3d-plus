@@ -38,12 +38,17 @@ export function createInspectionBindingFromFields(
   let parts: unknown;
   try { parts = JSON.parse(partsText); }
   catch { throw new Error('零件规则不是有效的 JSON。'); }
-  const deviceProvided = Object.values(device).some((value) => value !== '');
+  const trimmedDevice: DeviceDraft = {
+    namespace: device.namespace.trim(),
+    deviceType: device.deviceType.trim(),
+    deviceNo: device.deviceNo.trim(),
+  };
+  const deviceProvided = Object.values(trimmedDevice).some((value) => value !== '');
   return normalizeInspectionBinding({
     schemaVersion: 1,
     model: prepared.model,
     configuration,
-    ...(deviceProvided ? { device } : {}),
+    ...(deviceProvided ? { device: trimmedDevice } : {}),
     parts,
   });
 }
@@ -184,10 +189,15 @@ export function InspectionBindingInspector({ modelAsset, disabled = false }: Pro
   function useCurrentParameters(): void {
     if (!prepared) return;
     setConfiguration({ id: createId('inspection_configuration'), parameters: cloneModelParameterValues(modelAsset.parameterValues ?? {}) });
-    setPartsText(showParts(undefined));
-    setPartsOrigin('missing');
+    const hasExistingParts = partsText.trim() !== '' && partsText.trim() !== '[]';
+    if (!hasExistingParts) {
+      setPartsText(showParts(undefined));
+      setPartsOrigin('missing');
+    } else {
+      setPartsOrigin('unverified');
+    }
     setError('');
-    setStatus('已创建当前模型参数快照，请重新填写适用于该参数的零件规则。');
+    setStatus(hasExistingParts ? '已创建当前模型参数快照，已保留现有零件规则，请核对适用性后应用。' : '已创建当前模型参数快照，请重新填写适用于该参数的零件规则。');
   }
 
   function apply(): void {

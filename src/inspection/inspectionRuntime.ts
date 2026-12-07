@@ -12,6 +12,8 @@ import {
   parseDigitalTwinAllowedParentOrigins,
   parseDigitalTwinProjectRuntimeConfig,
   parsePlayerRuntimeConfig,
+  resolveEffectDataServiceBaseUrl,
+  type DigitalTwinProjectRuntimeConfig,
 } from '../player/runtimeConfig';
 
 export type InspectionRuntimeContext = {
@@ -32,6 +34,7 @@ export async function initializeInspectionRuntime(signal: AbortSignal): Promise<
 
   const baseConfig = parsePlayerRuntimeConfig(await readJson(new URL('./runtime-config.json', document.baseURI)));
   let allowedParentOrigins: string[] = [];
+  let projectRuntimeConfig: DigitalTwinProjectRuntimeConfig | null = null;
   if (baseConfig.digitalTwin) {
     const response = await fetch(new URL(baseConfig.digitalTwin.runtimeConfigEndpoint, document.baseURI), {
       method: 'POST',
@@ -50,6 +53,7 @@ export async function initializeInspectionRuntime(signal: AbortSignal): Promise<
     ) as unknown);
     if (project.projectId !== baseConfig.digitalTwin.projectId) throw new Error('项目运行配置与部署项目不匹配。');
     if (!project.runtimeEnabled) throw new Error('该数字孪生项目当前已在数据中台停用。');
+    projectRuntimeConfig = project;
     allowedParentOrigins = parseDigitalTwinAllowedParentOrigins(project.config);
   }
 
@@ -66,8 +70,11 @@ export async function initializeInspectionRuntime(signal: AbortSignal): Promise<
     allowedParentOrigins,
     resolveModelVersionUrl(fileUrl) {
       if (disposed) throw new Error('详情页资源上下文已关闭。');
-      const platformOrigin = new URL(baseConfig.digitalTwin?.runtimeConfigEndpoint ?? document.baseURI, document.baseURI).origin;
-      return resolveInspectionModelVersionUrl(fileUrl, platformOrigin);
+      const platformBaseUrl = baseConfig.digitalTwin
+        ? resolveEffectDataServiceBaseUrl(baseConfig, projectRuntimeConfig, document.baseURI)
+        : null;
+      if (!platformBaseUrl) throw new Error('当前部署未配置有效的数据中台地址，无法加载爆炸图高模。');
+      return resolveInspectionModelVersionUrl(fileUrl, platformBaseUrl);
     },
     resolveAssetUrl(sourceUrl) {
       if (disposed) throw new Error('详情页资源上下文已关闭。');

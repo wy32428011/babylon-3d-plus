@@ -7,7 +7,10 @@ import { toDetailParts } from './inspectionParts';
 import { initializeInspectionRuntime, type InspectionRuntimeContext } from './inspectionRuntime';
 import { createInspectionViewer, type InspectionViewerController } from './inspectionViewer';
 import { prepareInspectionModelVersionAsset } from './inspectionModelVersionAsset';
+import { configureLocalBabylonDecoders } from '../runtime/babylon/localDecoderConfiguration';
 import './inspectionPage.css';
+
+configureLocalBabylonDecoders();
 
 type ViewState = {
   status: 'idle' | 'loading' | 'ready' | 'error';
@@ -18,6 +21,7 @@ type ViewState = {
   percent: number;
   isolated: boolean;
   error?: string;
+  actionError?: string;
 };
 
 const emptyView: ViewState = {
@@ -34,7 +38,7 @@ function InspectionApp() {
   const bridgeRef = useRef<DigitalTwinInspectionController | null>(null);
   const activeRef = useRef<DigitalTwinInspectionIdentity | null>(null);
   const pendingRef = useRef<DigitalTwinInspectionIdentity | null>(null);
-  const closeResourcesRef = useRef<(() => void) | null>(null);
+  const loadAbortRef = useRef<AbortController | null>(null);
   const isolatedRef = useRef(false);
   const [view, setView] = useState<ViewState>(emptyView);
 
@@ -65,6 +69,11 @@ function InspectionApp() {
           onFaulted(error) {
             if (!startup.signal.aborted) setView((previous) => ({ ...previous, status: 'error', error: displayError(error) }));
           },
+          onRecovered() {
+            if (!startup.signal.aborted && activeRef.current) {
+              setView((previous) => ({ ...previous, status: 'ready', error: undefined }));
+            }
+          },
         });
         if (startup.signal.aborted) {
           await viewer.dispose();
@@ -83,6 +92,12 @@ function InspectionApp() {
           },
           postToParent: (message, origin) => window.parent.postMessage(message, origin),
           async load(payload, signal) {
+            loadAbortRef.current?.abort();
+            const localAbort = new AbortController();
+            loadAbortRef.current = localAbort;
+            const combined = AbortSignal.any([signal, localAbort.signal]);
+            // 在预检下载窗口第一时间同步作废旧加载与旧上屏模型，防止跨层竞态残留。
+            modelViewer.clear();
             activeRef.current = null;
             pendingRef.current = { loadId: payload.loadId, assetCode: payload.assetCode };
             isolatedRef.current = false;
@@ -94,32 +109,37 @@ function InspectionApp() {
                 ? context.resolveModelVersionUrl(inspection.model.fileUrl)
                 : context.resolveAssetUrl(inspection.model.sourceUrl);
               const prepared = inspection.schemaVersion === 2
-                ? await prepareInspectionModelVersionAsset(sourceUrl, inspection.model.fileExtension, signal)
+                ? await prepareInspectionModelVersionAsset(sourceUrl, inspection.model.fileExtension, combined)
                 : null;
               try {
-                signal.throwIfAborted();
-                await modelViewer.loadModel(prepared?.url ?? sourceUrl, {
+                combined.throwIfAborted();
+                await modelViewer.loadModel(prepared?.file ?? prepared?.url ?? sourceUrl, {
                   parts: inspection.parts,
                   unitScaleToMeters: inspection.model.unitScaleToMeters,
                   pluginExtension: inspection.schemaVersion === 2 ? inspection.model.fileExtension
                     : inspection.model.sourcePath.toLowerCase().endsWith('.gltf') ? '.gltf' : '.glb',
-                });
+                }, combined);
               } finally {
                 prepared?.dispose();
               }
-              signal.throwIfAborted();
+              combined.throwIfAborted();
               activeRef.current = { loadId: payload.loadId, assetCode: payload.assetCode };
               pendingRef.current = null;
               setView({ status: 'ready', assetCode: payload.assetCode, modelVersion: payload.inspection.model.versionId,
                 parts, selectedPartKey: null, percent: 0, isolated: false });
             } catch (error) {
-              if (!signal.aborted) setView((previous) => ({ ...previous, status: 'error', error: displayError(error) }));
+              if (!combined.aborted) setView((previous) => ({ ...previous, status: 'error', error: displayError(error) }));
               throw error;
+            } finally {
+              if (loadAbortRef.current === localAbort) loadAbortRef.current = null;
             }
           },
           selectPart(payload, signal) {
             signal.throwIfAborted();
-            modelViewer.selectPart(payload.partKey);
+            modelViewer.selectPart(payload.partKey, true);
+            if (payload.partKey !== null) {
+              modelViewer.focusPart(payload.partKey);
+            }
             if (isolatedRef.current) {
               modelViewer.isolateParts(payload.partKey ? [payload.partKey] : null);
               if (!payload.partKey) isolatedRef.current = false;
@@ -127,14 +147,19 @@ function InspectionApp() {
           },
           setProgress(payload, signal) {
             signal.throwIfAborted();
-            modelViewer.setExplodePercent(payload.progress * 100);
-            setView((previous) => ({ ...previous, percent: payload.progress * 100 }));
+            const previousPercent = modelViewer.explodePercent;
+            const nextPercent = payload.progress * 100;
+            modelViewer.setExplodePercent(nextPercent);
+            if (previousPercent === 0 && nextPercent > 0 && modelViewer.selectedPartKey === null) {
+              modelViewer.frameAll();
+            }
+            setView((previous) => ({ ...previous, percent: nextPercent, actionError: undefined }));
           },
           reset(_payload, signal) {
             signal.throwIfAborted();
             modelViewer.reset();
             isolatedRef.current = false;
-            setView((previous) => ({ ...previous, selectedPartKey: null, percent: 0, isolated: false }));
+            setView((previous) => ({ ...previous, selectedPartKey: null, percent: 0, isolated: false, actionError: undefined }));
           },
         });
         bridgeRef.current = bridge;
@@ -151,6 +176,8 @@ function InspectionApp() {
     };
     const closeResources = () => {
       startup.abort();
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
       activeRef.current = null;
       pendingRef.current = null;
       bridge?.dispose();
@@ -159,11 +186,9 @@ function InspectionApp() {
       if (viewer) void viewer.dispose();
       runtime?.dispose();
     };
-    closeResourcesRef.current = closeResources;
     void start();
     return () => {
       closeResources();
-      closeResourcesRef.current = null;
     };
   }, []);
 
@@ -171,9 +196,10 @@ function InspectionApp() {
     const viewer = viewerRef.current;
     if (!viewer) return;
     try {
+      setView((previous) => (previous.actionError ? { ...previous, actionError: undefined } : previous));
       action(viewer);
     } catch (error) {
-      setView((previous) => ({ ...previous, status: 'error', error: displayError(error) }));
+      setView((previous) => ({ ...previous, actionError: displayError(error) }));
     }
   };
 
@@ -189,6 +215,7 @@ function InspectionApp() {
       isolated={view.isolated}
       status={view.status}
       error={view.error}
+      actionError={view.actionError}
       onSelectPart={(partKey) => perform((viewer) => {
         viewer.selectPart(partKey);
         if (isolatedRef.current) {
@@ -216,8 +243,13 @@ function InspectionApp() {
       })}
       onClose={() => {
         const identity = activeRef.current ?? pendingRef.current;
+        loadAbortRef.current?.abort();
+        loadAbortRef.current = null;
+        activeRef.current = null;
+        pendingRef.current = null;
+        isolatedRef.current = false;
+        viewerRef.current?.clear();
         if (identity) bridgeRef.current?.notifyClosed(identity);
-        closeResourcesRef.current?.();
         setView(emptyView);
       }}
     />

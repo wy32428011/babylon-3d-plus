@@ -945,6 +945,7 @@ export class DigitalTwinInspectionController {
   }
 
   private isAllowedOrigin(origin: string): boolean {
+    if (!origin || origin === 'null') return false;
     return this.allowAnyOrigin || origin === this.options.viewerOrigin || this.origins.has(origin);
   }
 
@@ -989,26 +990,52 @@ export class DigitalTwinInspectionController {
     if (message.type === 'command.inspectionCancelSelect') {
       if (this.matches(message.payload)) this.cancelSelection();
     } else if (message.type === 'command.inspectionSelectPart') {
-      if (!this.matches(message.payload)) return;
+      if (!this.matches(message.payload)) {
+        this.replyStale(message.requestId, message.payload);
+        return;
+      }
       this.cancelSelection();
       const selection = new AbortController();
       this.selectionAbort = selection;
-      this.enqueue(message.requestId, message.payload, signal => {
+      this.enqueue(message.requestId, message.payload, async signal => {
         const combined = AbortSignal.any([signal, selection.signal]);
         combined.throwIfAborted();
         this.selectionRequestId = message.requestId;
         try {
-          return this.options.selectPart(message.payload, combined);
+          await this.options.selectPart(message.payload, combined);
         } finally {
-          this.selectionRequestId = null;
+          if (this.selectionRequestId === message.requestId) this.selectionRequestId = null;
         }
       });
     } else if (message.type === 'command.inspectionSetProgress') {
+      if (!this.matches(message.payload)) {
+        this.replyStale(message.requestId, message.payload);
+        return;
+      }
       this.enqueue(message.requestId, message.payload, signal => this.options.setProgress(message.payload, signal));
     } else if (message.type === 'command.inspectionReset') {
-      this.enqueue(message.requestId, message.payload, signal => this.options.reset(message.payload, signal));
+      if (!this.matches(message.payload)) {
+        this.replyStale(message.requestId, message.payload);
+        return;
+      }
+      this.cancelSelection();
+      this.enqueue(message.requestId, message.payload, async signal => {
+        this.selectionRequestId = message.requestId;
+        try {
+          await this.options.reset(message.payload, signal);
+        } finally {
+          if (this.selectionRequestId === message.requestId) this.selectionRequestId = null;
+        }
+      });
     }
   };
+
+  private replyStale(requestId: string, identity: DigitalTwinInspectionIdentity): void {
+    if (this.disposed || !this.sessionId || !this.origin) return;
+    this.post({ channel: DIGITAL_TWIN_BRIDGE_CHANNEL, version: DIGITAL_TWIN_BRIDGE_VERSION, sessionId: this.sessionId,
+      type: 'viewer.inspectionResult', requestId, payload: { loadId: identity.loadId, assetCode: identity.assetCode },
+      ok: false, error: '当前设备详情已切换' });
+  }
 
   private enqueue(requestId: string, identity: DigitalTwinInspectionIdentity, run: (signal: AbortSignal) => void | Promise<void>, requiresLoaded = true): void {
     if (!this.matches(identity) || !this.abort || !this.sessionId) return;
@@ -1036,6 +1063,7 @@ export class DigitalTwinInspectionController {
   private cancelSelection(): void {
     this.selectionAbort?.abort();
     this.selectionAbort = null;
+    this.selectionRequestId = null;
   }
 
   private matches(identity: DigitalTwinInspectionIdentity): boolean {

@@ -35,9 +35,9 @@ export type AlarmManagerComponent = {
   targets: AlarmTarget[];
 };
 
-/** 场景雾、昼夜和镜头跟随不能作为设备局部外观。 */
+/** 场景雾、昼夜、镜头跟随及结构展开特效不能作为设备局部外观。 */
 export function isAlarmAppearanceEffectKind(value: unknown): value is PoiEffectKind {
-  return isPoiEffectKind(value) && !['environment-fog', 'day-night', 'target-follow'].includes(value);
+  return isPoiEffectKind(value) && !['environment-fog', 'day-night', 'target-follow', 'explode', 'floor-expand'].includes(value);
 }
 
 export const ALARM_MAX_TARGETS = 64;

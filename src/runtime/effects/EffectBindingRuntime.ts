@@ -157,7 +157,9 @@ export class EffectBindingRuntime {
       if(result.status==='online' && !mapped.issues.length && ['dissolve','path-reveal','floor-expand','explode','clip-section'].includes(projected.effectKind)
         && configuration.data.mappings.some(mapping=>['visual.progress','configuration.parameters.progress'].includes(mapping.target)) && projected.configuration) {
         const progress=configuration.data.mappings.some(mapping=>mapping.target==='configuration.parameters.progress')?projected.configuration.parameters.progress:projected.visual?.progress;
-        projected.configuration={...projected.configuration,parameters:{...projected.configuration.parameters,progressMode:projected.effectKind==='path-reveal'?'data':'external',...(typeof progress==='number'?{progress}:{})}};
+        projected.configuration={...projected.configuration,parameters:{...projected.configuration.parameters,
+          ...(projected.effectKind==='path-reveal'?{progressMode:'data'}:projected.effectKind==='dissolve'?{progressMode:'external'}:{}),
+          ...(typeof progress==='number'?{progress}:{})}};
       }
       if (missing && configuration.data.missing !== 'hide' && slot.previous) projected = slot.previous;
       if (!missing) slot.previous = projected;

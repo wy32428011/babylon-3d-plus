@@ -93,7 +93,7 @@ test('progress is absolute from the captured pose, including repeats, reset and 
   assert.throws(() => controller.reset(), /disposed/);
 });
 
-test('configured parent owns its branch, including when the model root is configured', (t) => {
+test('movable ancestors and descendants compose additively for multi-level explode', (t) => {
   const { root } = fixture(t);
   const part = child(root, 'part', 1, 0, 0);
   const nested = child(part, 'nested', 2, 0, 0);
@@ -110,32 +110,39 @@ test('configured parent owns its branch, including when the model root is config
   });
   controller.setPercent(100);
   close(world(root).subtract(rootStart), new Vector3(5, 0, 0));
-  close(world(part).subtract(partStart), new Vector3(5, 0, 0));
-  close(world(nested).subtract(nestedStart), new Vector3(5, 0, 0));
-  close(part.position, new Vector3(1, 0, 0));
-  close(nested.position, new Vector3(2, 0, 0));
+  close(world(part).subtract(partStart), new Vector3(35, 0, 0));
+  close(world(nested).subtract(nestedStart), new Vector3(95, 0, 0));
+  close(part.position, new Vector3(31, 0, 0));
+  close(nested.position, new Vector3(62, 0, 0));
   controller.dispose();
   close(world(nested), nestedStart);
+  close(part.position, new Vector3(1, 0, 0));
+  close(nested.position, new Vector3(2, 0, 0));
 });
 
-test('a fixed ancestor fixes its entire configured branch, while other groups move', (t) => {
+test('fixed ancestor locks only itself while movable descendants explode relative to it', (t) => {
   const { root } = fixture(t);
   const fixed = child(root, 'fixed');
   const descendant = child(fixed, 'descendant', 2);
   const fixedGrandchild = child(descendant, 'fixed grandchild', 1);
   const moving = child(root, 'moving');
-  const start = world(descendant);
+  const fixedStart = world(fixed);
+  const descendantStart = world(descendant);
+  const grandchildStart = world(fixedGrandchild);
   const controller = createInspectionAssemblyController({
     root,
     groups: [
-      { id: 'suppressed', nodes: [descendant], worldOffset: offset(20) },
+      { id: 'descendant', nodes: [descendant], worldOffset: offset(20) },
       { id: 'fixed', nodes: [fixed], fixed: true },
       { id: 'fixed grandchild', nodes: [fixedGrandchild], fixed: true },
       { id: 'moving', nodes: [moving], worldOffset: offset(3) },
     ],
   });
   controller.setPercent(100);
-  close(world(descendant), start);
+  close(world(fixed), fixedStart);
+  close(world(descendant).subtract(descendantStart), new Vector3(20, 0, 0));
+  close(world(fixedGrandchild).subtract(grandchildStart), new Vector3(20, 0, 0));
+  close(fixedGrandchild.position, new Vector3(1, 0, 0));
   close(moving.position, new Vector3(3, 0, 0));
   controller.dispose();
 
@@ -147,32 +154,28 @@ test('a fixed ancestor fixes its entire configured branch, while other groups mo
     ],
   });
   fixedRoot.setPercent(100);
-  close(moving.position, Vector3.Zero());
+  close(world(root), Vector3.Zero());
+  close(moving.position, new Vector3(3, 0, 0));
   fixedRoot.dispose();
 });
 
-test('fixed descendant under a movable group is rejected without taking ownership', (t) => {
+test('fixed descendant under a movable group follows its parent without extra relative offset', (t) => {
   const { root } = fixture(t);
   const parent = child(root, 'parent');
-  const fixed = child(parent, 'fixed');
-  assert.throws(
-    () =>
-      createInspectionAssemblyController({
-        root,
-        groups: [
-          { id: 'parent', nodes: [parent], worldOffset: offset(2) },
-          { id: 'fixed', nodes: [fixed], fixed: true },
-        ],
-      }),
-    /fixed.*movable/i,
-  );
+  const fixed = child(parent, 'fixed', 1, 0, 0);
   const controller = createInspectionAssemblyController({
     root,
-    groups: [{ id: 'parent', nodes: [parent], worldOffset: offset(2) }],
+    groups: [
+      { id: 'parent', nodes: [parent], worldOffset: offset(2) },
+      { id: 'fixed', nodes: [fixed], fixed: true },
+    ],
   });
   controller.setPercent(100);
-  close(world(fixed), new Vector3(2, 0, 0));
+  close(world(parent), new Vector3(2, 0, 0));
+  close(world(fixed), new Vector3(3, 0, 0));
+  close(fixed.position, new Vector3(1, 0, 0));
   controller.dispose();
+  close(world(fixed), new Vector3(1, 0, 0));
 });
 
 test('world displacement survives rotated, nonuniform and negative parent scaling', (t) => {

@@ -392,3 +392,34 @@ test('中台类型更新后不混用旧 inspection 的另一类设备身份', ()
   f.handler('model');
   assert.deepEqual(f.contexts, [{ assetCode: 'SCENE-01', entityId: 'model', deviceType: 'conveyor' }]);
 });
+
+test('deviceSpawner 动态设备继承模板设备类型与参数，但不借用模板实例身份', () => {
+  const f = generatorFixture([{ eventType: 'click', effects: ['highlight'] }]);
+  f.scene.entities.template = {
+    id: 'template',
+    components: {
+      modelAsset: {
+        sourceUrl: 'editor-asset://local/agv.glb',
+        assetCode: 'TEMPLATE-01',
+        deviceType: 'agv',
+        parameterValues: { length: 2.4, guard: true },
+        inspection: { device: { namespace: 'tpl-ns', deviceType: 'agv', deviceNo: 'TPL-NO' } },
+      },
+    },
+  } as unknown as SceneDocument['entities'][string];
+  f.handler(null, null, {
+    generatedUnit: {
+      bindingEntityId: 'generator',
+      assetCode: 'AGV-0088',
+      highlightEntityId: 'spawned:agv-0088',
+      unitKind: 'spawned-device',
+      templateEntityId: 'template',
+    },
+  });
+  assert.deepEqual(f.contexts[0], {
+    assetCode: 'AGV-0088',
+    entityId: 'spawned:agv-0088',
+    deviceType: 'agv',
+    parameterValues: { length: 2.4, guard: true },
+  });
+});

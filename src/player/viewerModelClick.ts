@@ -84,6 +84,7 @@ export function createViewerModelClickHandler(scene: SceneDocument, effects: Vie
         effects.setSlotHighlight(resolution.locatorEntityId, resolution.cell);
         effects.triggerManualEvents(resolution.entityId);
       } else {
+        effects.updateSelection([]);
         effects.setSlotHighlight('', null);
       }
       if (options.focus !== false && resolution.effects.includes('follow')) {
@@ -98,6 +99,8 @@ export function createViewerModelClickHandler(scene: SceneDocument, effects: Vie
     if (resolution.effects.includes('highlight')) {
       effects.updateSelection([resolution.entityId]);
       effects.triggerManualEvents(resolution.entityId);
+    } else {
+      effects.updateSelection([]);
     }
     if (options.focus !== false && resolution.effects.includes('follow')) {
       effects.followTarget?.(resolution.entityId);

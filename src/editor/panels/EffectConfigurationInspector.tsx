@@ -131,7 +131,7 @@ export function EffectConfigurationInspector({ component, disabled, onChange }: 
         {!follows && <label className="inspector-row"><span>匹配方式</span><select aria-label="目标匹配方式" disabled={disabled} value={configuration.target.selection} onChange={e=>target({selection:e.target.value as 'single'|'all'})}><option value="single">唯一对象</option><option value="all">全部同类型 / 匹配模型</option></select></label>}
         {!follows&&configuration.target.selection==='all'&&<label className="inspector-row"><span>目标数量上限</span><input aria-label="目标数量上限" type="number" min={1} max={64} disabled={disabled} value={configuration.target.maxTargets} onChange={e=>changeTargetLimit(e.target.value)}/></label>}
       </>}
-      {configuration.target.mode!=='point'&&<>
+      {configuration.target.mode!=='point'&&!['explode','floor-expand'].includes(component.effectKind)&&<>
         <label className="inspector-row"><span>锚点</span><select disabled={disabled} value={configuration.target.anchor} onChange={e=>target({anchor:e.target.value as EffectTargetBinding['anchor']})}><option value="origin">模型原点</option><option value="center">包围盒中心</option><option value="node">指定部件</option></select></label>
         {configuration.target.anchor==='node'&&<label className="inspector-row"><span>部件名称/ID</span><input disabled={disabled} value={configuration.target.nodePath} onChange={e=>target({nodePath:e.target.value})}/></label>}
         <ParameterInput definition={{key:'offset',label:'目标局部偏移 (m)',group:'',type:'vector',default:{x:0,y:0,z:0}}} value={configuration.target.offset} disabled={disabled} commit={v=>target({offset:v as EffectTargetBinding['offset']})}/>

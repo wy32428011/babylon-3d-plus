@@ -1362,6 +1362,7 @@ export class GeneratedModelOutputController {
     const modelLoadToken = ++this.dependencies.assets.modelLoadSequence;
     const model: ModelRuntimeEntry = {
       sourceUrl: modelAsset.sourceUrl,
+      spawnedTemplateEntityId: selectedTemplateEntityId,
       assetRevision: modelAsset.assetRevision ?? null,
       assetSignature: this.dependencies.assets.createModelAssetSignature(modelAsset),
       entitySnapshot,
@@ -1459,6 +1460,7 @@ export class GeneratedModelOutputController {
       spawnerEntityId: spawner.entityId,
       spawnedEntityId: createSpawnedDeviceEntityId(spawner.spawnerCode, model.assetCode),
       spawnedAssetCode: model.assetCode,
+      ...(model.spawnedTemplateEntityId ? { spawnedTemplateEntityId: model.spawnedTemplateEntityId } : {}),
     });
     for (const mesh of model.meshes) {
       mesh.isPickable = true;

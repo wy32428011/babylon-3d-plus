@@ -62,6 +62,7 @@ import {
 } from './runtimeConfig';
 import { DigitalTwinInteractionController, resolveViewerInspectionTarget } from './DigitalTwinInteractionController';
 import { isDigitalTwinInspectionBinding } from './digitalTwinInteractionProtocol';
+import { inspectionConfigurationMatches } from '../editor/model/inspectionBinding';
 import { createViewerModelClickHandler } from './viewerModelClick';
 import type { DataPlatformScreenCommand } from '../runtime/babylon/dataPlatformScreenBridge';
 import type { DataPlatformViewportScreenComponent } from '../editor/model/dataPlatformScreen';
@@ -961,10 +962,11 @@ export function PlayerApp() {
           emitAssetClicked: (payload) => interactionController?.notifyAssetClicked(payload),
           emitDeviceContext: (context) => interactionController?.notifyDeviceContext(context),
           emitInspectionDeviceSelected: (entityId, generated) => {
-            const model = generated ? undefined : sceneDocument.entities[entityId]?.components.modelAsset as
-              ({ assetCode?: string; inspection?: unknown } | undefined);
-            if (model?.assetCode && isDigitalTwinInspectionBinding(model.inspection)) {
-              interactionController?.notifyInspectionDeviceSelected({ entityId, assetCode: model.assetCode, device: model.inspection.device });
+            const model = generated ? undefined : sceneDocument.entities[entityId]?.components.modelAsset;
+            const assetCode = model?.assetCode?.trim();
+            if (assetCode && model?.inspection && isDigitalTwinInspectionBinding(model.inspection)
+              && inspectionConfigurationMatches(model.inspection, model.parameterValues)) {
+              interactionController?.notifyInspectionDeviceSelected({ entityId, assetCode, device: model.inspection.device });
             }
           },
           openInspectionDetail: (entityId, generated) => {

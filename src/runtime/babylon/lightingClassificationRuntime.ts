@@ -15,6 +15,7 @@ import type { SceneDocument } from '../../editor/model/SceneDocument';
 import type { Entity } from '../../editor/model/Entity';
 import type { ModelAssetComponent } from '../../editor/model/components';
 import { classifyEntityMobility } from '../../editor/model/lightingMobility.ts';
+import { matchesModelTypeReference } from '../../../electron/shared/modelTypeIdentity.ts';
 import type { EntityArrayThinInstanceBatch } from './EntityArrayThinInstanceBatch';
 import type { GeneratedOutputOwnerRuntimeEntry, ModelRuntimeEntry } from './SceneRuntime';
 import { createLightingNodeKey, createLightingNodeKeyPass } from './lightingGeometry.ts';
@@ -425,11 +426,66 @@ function deviceType(model: ModelRuntimeEntry | undefined, entity: Entity | undef
   return model ? 'model' : `mesh:${entity?.components.meshRenderer?.meshKind ?? mesh.metadata?.editorMeshKind ?? 'mesh'}`;
 }
 
+const STRUCTURE_MOTION_EFFECT_KINDS = new Set(['explode', 'floor-expand']);
+
+function readEffectEntityIdentity(entity: Entity | undefined): { sourceId: string; deviceType: string; assetCode: string } | null {
+  if (!entity) return null;
+  const binding = entity.components.telemetryBinding;
+  const model = entity.components.modelAsset;
+  const assetCode = binding?.assetCode || model?.assetCode || '';
+  const deviceType = (binding?.deviceType || model?.dataDrivenConfig?.device.devType || '').toLowerCase();
+  return assetCode && deviceType ? { sourceId: binding?.sourceId || 'default', deviceType, assetCode } : null;
+}
+
+/** 收集启用中的场景结构展开（explode / floor-expand）特效目标，防止静态光照分类或烘焙缓存与节点位移冲突。 */
+function collectStructureEffectTargetEntityIds(document: SceneDocument): Set<string> {
+  const targets = new Set<string>();
+  for (const id of document.entityIds) {
+    const entity = document.entities[id];
+    const effect = entity?.components.poiEffect;
+    if (!entity || entity.visible === false || !effect?.enabled || !STRUCTURE_MOTION_EFFECT_KINDS.has(effect.effectKind)) continue;
+    const configTarget = effect.configuration?.target;
+    if (!configTarget) {
+      const targetId = effect.visual?.targetEntityId;
+      if (targetId && document.entities[targetId]) targets.add(targetId);
+      continue;
+    }
+    const maxTargets = Math.max(1, Math.min(64, Number.isFinite(configTarget.maxTargets) ? Math.round(configTarget.maxTargets) : 32));
+    if (configTarget.mode === 'entity') {
+      const configured = [...new Set(configTarget.entityIds ?? (configTarget.entityId ? [configTarget.entityId] : []))];
+      for (const targetId of configured.slice(0, maxTargets)) {
+        if (document.entities[targetId]) targets.add(targetId);
+      }
+      continue;
+    }
+    if ((configTarget.mode !== 'model' && configTarget.mode !== 'device')
+      || configTarget.instanceSource === 'generated' || configTarget.generatorId) continue;
+    if (configTarget.mode === 'model' && !configTarget.model) continue;
+    if (configTarget.mode === 'device' && (!configTarget.deviceType || (configTarget.selection === 'single' && !configTarget.assetCode))) continue;
+    const matches = document.entityIds.filter(candidateId => {
+      const candidate = document.entities[candidateId];
+      if (!candidate?.components.modelAsset || candidate.components.poiEffect) return false;
+      if (configTarget.mode === 'model' && !matchesModelTypeReference(candidate.components.modelAsset, configTarget.model!)) return false;
+      const identity = readEffectEntityIdentity(candidate);
+      if (configTarget.sourceId && identity?.sourceId !== configTarget.sourceId) return false;
+      if (configTarget.deviceType && identity?.deviceType !== configTarget.deviceType.toLowerCase()) return false;
+      return !configTarget.assetCode || identity?.assetCode === configTarget.assetCode;
+    });
+    if (configTarget.selection === 'single') {
+      if (matches.length === 1) targets.add(matches[0]);
+    } else {
+      for (const matchedId of matches.slice(0, maxTargets)) targets.add(matchedId);
+    }
+  }
+  return targets;
+}
+
 /** 使用真实驱动解析目标；分类只生成读取模型的视图，不改动作、父子链或业务变换。 */
 export function collectLightingRuntimeSources(context: LightingClassificationContext,
   options?: { contextAssembly?: 'legacy' | 'direct' }): LightingRuntimeSource[] {
   const legacyContextAssembly = options?.contextAssembly === 'legacy';
   const { document, scene } = context;
+  const structureEffectTargets = collectStructureEffectTargetEntityIds(document);
   if (!context.environment.length) environmentIdentities.get(scene)?.release();
   const output: LightingRuntimeSource[] = [];
   const used = new Set<AbstractMesh>(), modelsByMesh = new Map<AbstractMesh, { model: ModelRuntimeEntry; entityId: string }>();
@@ -548,6 +604,11 @@ export function collectLightingRuntimeSources(context: LightingClassificationCon
     } else if (!model) {
       identity = primitiveIdentity(mesh, partKey, primitiveIdentityCache);
       if (automatic.mobility === 'static') motionRole = 'fixed';
+    }
+    if (entityId !== '$environment' && (structureEffectTargets.has(entityId)
+      || (ownership?.ownerEntityId ? structureEffectTargets.has(ownership.ownerEntityId) : false))) {
+      automatic = { mobility: 'dynamic', reason: '场景结构展开特效目标。' };
+      motionRole = 'moving';
     }
     if (parentDynamic) motionRole = 'moving';
     let availableNodeKeys = model ? nodeKeysCache.get(model) : undefined;

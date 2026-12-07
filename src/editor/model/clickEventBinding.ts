@@ -382,6 +382,8 @@ export type GeneratedUnitClickHit = {
   containerCode?: string;
   /** 货箱点击瞬间的承运设备实体 id。 */
   hostEntityId?: string;
+  /** 动态设备派生所选中的模板实体 id。 */
+  templateEntityId?: string;
 };
 
 /** 命中生成器产物时附着在决议上的产物身份与承运设备信息，供事件载荷与日志使用。 */
@@ -393,6 +395,10 @@ export type ClickEventGeneratedUnitInfo = {
   assetCode?: string;
   /** 货箱点击瞬间的承运设备；动态设备实例无承运关系时缺失。 */
   host?: { entityId: string; assetCode?: string; name?: string };
+  /** 设备产生器实体 id。 */
+  spawnerEntityId?: string;
+  /** 动态设备派生所选中的模板实体 id。 */
+  templateEntityId?: string;
 };
 
 /**
@@ -424,7 +430,12 @@ export function resolveGeneratedUnitClick(
         }
         : {}),
     }
-    : { kind: 'spawned-device', ...(assetCode ? { assetCode } : {}) };
+    : {
+      kind: 'spawned-device',
+      ...(assetCode ? { assetCode } : {}),
+      ...(hit.bindingEntityId ? { spawnerEntityId: hit.bindingEntityId } : {}),
+      ...(hit.templateEntityId ? { templateEntityId: hit.templateEntityId } : {}),
+    };
   return {
     ...createClickEventTriggerResolution(matchedEvent, hit.highlightEntityId, assetCode || undefined),
     generatedUnit,
@@ -463,6 +474,8 @@ export function buildClickEventAssetClickedPayload(
     assetCode: assetCode ?? '',
     highlightEntityId: resolution.entityId,
     hostEntityId: generatedUnit.host?.entityId,
+    spawnerEntityId: generatedUnit.spawnerEntityId,
+    templateEntityId: generatedUnit.templateEntityId,
   } : undefined);
   return {
     ...(context ?? {}),

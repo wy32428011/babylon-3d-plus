@@ -11,7 +11,7 @@ import { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh.js';
 import { InstancedMesh } from '@babylonjs/core/Meshes/instancedMesh.js';
 import { Mesh } from '@babylonjs/core/Meshes/mesh.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
-import type { Scene, UniformBuffer, BaseTexture } from '@babylonjs/core';
+import type { Scene, UniformBuffer, BaseTexture, Node } from '@babylonjs/core';
 import type { PoiEffectComponent } from '../../../editor/model/components';
 import { ENVIRONMENT_EFFECT_TARGET_ID, isEnvironmentBuildingEffectKind } from '../../../editor/model/environmentBuildingEffect';
 import { cloneEnvironmentMaterial } from '../cloneEnvironmentMaterial';
@@ -28,7 +28,7 @@ type BoundEffect = {
   root: TransformNode | AbstractMesh | null; elapsed: number; meshes: Map<AbstractMesh, MeshState>;
   motions: MotionState[]; minimum: Vector3; maximum: Vector3; glow: GlowLayer | null;
 };
-type MotionState = { node: TransformNode; offset: Vector3; applied: Vector3; lastPosition: Vector3; explicit?: boolean };
+type MotionState = { node: TransformNode; offset: Vector3; baseline: Vector3; applied: Vector3; lastPosition: Vector3; scaleByAmount?: boolean };
 type MeshState = {
   source: Mesh | InstancedMesh; mesh: Mesh | InstancedMesh; logicalMesh?: AbstractMesh; proxy: boolean; originalEnabled: boolean;
   originalMaterial: Material | null; replacement: Material | null; releaseMaterial?: () => void; materials: Material[];
@@ -106,20 +106,57 @@ const configuredRows = (component: PoiEffectComponent, key: string): Record<stri
   const value = parameters(component)[key];
   return Array.isArray(value) ? value.filter(row => row && typeof row === 'object' && !Array.isArray(row)).slice(0, 128) : [];
 };
-const parsePaths = (value: unknown): string[] => typeof value === 'string' ? value.split(/[\n;,]+/).map(path => path.trim().replace(/^\/+|\/+$/g, '')).filter(Boolean).slice(0, 128) : [];
-function selectedNodes(root: TransformNode | AbstractMesh, value: unknown): TransformNode[] {
-  const paths = parsePaths(value);
+const parsePaths = (value: unknown, splitDelimiters = true): string[] => {
+  if (typeof value !== 'string') return [];
+  const entries = splitDelimiters ? value.split(/[\n;,]+/) : [value];
+  return entries.map(path => path.trim().replace(/^\/+|\/+$/g, '')).filter(Boolean).slice(0, 128);
+};
+const isModelWrapperNodeName = (name: string): boolean => name === '__root__' || /_(?:generatedM|m)odelContentRoot$/.test(name);
+function selectedNodes(root: TransformNode | AbstractMesh, value: unknown, splitDelimiters = true): TransformNode[] {
+  const paths = parsePaths(value, splitDelimiters);
   const nodes = [root, ...root.getDescendants(false).filter((node): node is TransformNode => node instanceof TransformNode)];
   return paths.flatMap(path => {
     const matches = nodes.filter(node => {
       if (!path.includes('/')) return node.name === path;
       const names: string[] = []; let current: TransformNode | null = node;
       while (current && current !== root) { names.unshift(current.name); current = current.parent instanceof TransformNode ? current.parent : null; }
-      return current === root && (names.join('/') === path || [root.name, ...names].join('/') === path);
+      if (current !== root) return false;
+      if (names.join('/') === path || [root.name, ...names].join('/') === path) return true;
+      let stripped = names;
+      if (stripped.length > 0 && isModelWrapperNodeName(stripped[0])) stripped = stripped.slice(1);
+      if (stripped.length > 0 && stripped[0] === '__root__') stripped = stripped.slice(1);
+      return stripped.length > 0 && stripped.join('/') === path;
     });
     // 重名部件必须填写完整路径，避免静默命中多台设备或多个楼层。
     return matches.length === 1 ? matches : [];
   });
+}
+function safeTransformNormalToParentLocal(worldOffset: Vector3, parent: Node | null): Vector3 {
+  if (!(parent instanceof TransformNode)) return worldOffset;
+  const world = parent.computeWorldMatrix(true);
+  const det = world.determinant();
+  if (!Number.isFinite(det) || Math.abs(det) <= 1e-12) return Vector3.Zero();
+  const local = Vector3.TransformNormal(worldOffset, world.clone().invert());
+  return Number.isFinite(local.x) && Number.isFinite(local.y) && Number.isFinite(local.z) ? local : Vector3.Zero();
+}
+function computeNodeWorldBoundsCenter(node: TransformNode): Vector3 | null {
+  let min = new Vector3(Infinity, Infinity, Infinity);
+  let max = new Vector3(-Infinity, -Infinity, -Infinity);
+  const meshes: AbstractMesh[] = [
+    ...(node instanceof AbstractMesh ? [node] : []),
+    ...node.getChildMeshes(false),
+  ];
+  for (const mesh of meshes) {
+    if (mesh.isDisposed() || mesh.getTotalVertices() === 0) continue;
+    mesh.computeWorldMatrix(true);
+    const box = mesh.getBoundingInfo().boundingBox;
+    min = Vector3.Minimize(min, box.minimumWorld);
+    max = Vector3.Maximize(max, box.maximumWorld);
+  }
+  if (Number.isFinite(min.x)) return min.add(max).scale(0.5);
+  node.computeWorldMatrix(true);
+  const pos = node.getAbsolutePosition();
+  return Number.isFinite(pos.x) && Number.isFinite(pos.y) && Number.isFinite(pos.z) ? pos : null;
 }
 function withinSelection(node: TransformNode, selected: TransformNode[]): boolean {
   return selected.some(parent => node === parent || node.isDescendantOf(parent));
@@ -127,7 +164,7 @@ function withinSelection(node: TransformNode, selected: TransformNode[]): boolea
 
 function structuralSignature(component: PoiEffectComponent): string {
   const p = parameters(component);
-  return JSON.stringify([component.effectKind, component.visual?.targetEntityId, p.nodePaths, p.materialNames, p.edgeThreshold, p.edgeEnabled, p.wireframe, p.structureGroups, p.roofPaths, p.glowRadius !== undefined || p.glowIntensity !== undefined, STRUCTURE_KINDS.has(component.effectKind) ? [p.axis, component.visual?.axis, p.amount, component.visual?.amount] : null]);
+  return JSON.stringify([component.effectKind, component.visual?.targetEntityId, p.nodePaths, p.materialNames, p.edgeThreshold, p.edgeEnabled, p.wireframe, p.structureGroups, p.roofPaths, p.glowRadius !== undefined || p.glowIntensity !== undefined, STRUCTURE_KINDS.has(component.effectKind) ? [p.axis, component.visual?.axis] : null]);
 }
 
 /** 循环生长须经过可见的完成状态，不能在达到 100% 的同一帧直接取模归零。 */
@@ -236,10 +273,11 @@ class ModelSurfacePlugin extends MaterialPluginBase {
   }
 }
 
-/** 模型特效按首次绑定顺序互斥占用网格；释放后恢复原对象，再交给下一特效。 */
+/** 模型外观特效与结构特效按独立通道互斥占用；外观特效与结构特效可在同一目标上并存。 */
 export class TargetModelEffects {
   private readonly effects = new Map<string, BoundEffect>();
   private readonly owners = new Map<AbstractMesh, string>();
+  private readonly structureOwners = new Map<AbstractMesh, string>();
   private refreshSeconds = 0;
   private glowIntensity = 1;
   private sharedGlow: GlowLayer | null = null;
@@ -263,8 +301,10 @@ export class TargetModelEffects {
     }
     const root=effect.component.visual?.targetEntityId?this.resolveTarget(effect.component.visual.targetEntityId):null;
     if(!root||root.isDisposed())return{status:'loading',message:'等待目标模型加载'};
+    const structural=STRUCTURE_KINDS.has(effect.component.effectKind);
+    const ownerMap=structural?this.structureOwners:this.owners;
     const meshes=[...(root instanceof AbstractMesh?[root]:[]),...root.getChildMeshes()];
-    if(meshes.some(mesh=>this.owners.has(mesh)||modelEffectSuspensions.has(mesh)))return{status:'occupied',message:'目标当前由报警或其他模型特效占用'};
+    if(meshes.some(mesh=>ownerMap.has(mesh)||(!structural&&modelEffectSuspensions.has(mesh))))return{status:'occupied',message:structural?'目标当前由其他结构特效占用':'目标当前由报警或其他模型特效占用'};
     return{status:'invalid',message:'未找到可作用的网格，请检查部件路径和材质筛选'};
   }
 
@@ -330,12 +370,17 @@ export class TargetModelEffects {
     for (const effect of this.effects.values()) this.release(effect);
     this.effects.clear();
     this.owners.clear();
+    this.structureOwners.clear();
   }
 
   private reconcile(): void {
-    const claimedTargets = new Set<string>();
+    const claimedAppearanceTargets = new Set<string>();
+    const claimedStructureTargets = new Set<string>();
     for (const effect of this.effects.values()) {
       const targetId = effect.component.visual?.targetEntityId;
+      const structural = STRUCTURE_KINDS.has(effect.component.effectKind);
+      const claimedTargets = structural ? claimedStructureTargets : claimedAppearanceTargets;
+      const ownerMap = structural ? this.structureOwners : this.owners;
       const root = effect.active && targetId && !claimedTargets.has(targetId) ? this.resolveTarget(targetId) : null;
       if (targetId && effect.active) claimedTargets.add(targetId);
       if (!root || root.isDisposed()) { this.release(effect); continue; }
@@ -348,7 +393,7 @@ export class TargetModelEffects {
       }
       // 先用原模型层级筛选 nodePaths，再将外观应用到真正绘制的光照表面。
       // 拆层和爆炸仍移动业务节点，由光照运行时跟随源节点姿态。
-      const overrides = !STRUCTURE_KINDS.has(effect.component.effectKind) && targetId
+      const overrides = !structural && targetId
         ? this.getRenderMeshOverrides?.(targetId) : undefined;
       let logicalMeshes: Map<AbstractMesh, AbstractMesh> | undefined;
       if (overrides) {
@@ -364,8 +409,8 @@ export class TargetModelEffects {
         }
         candidates = rendered;
       }
-      // 同一模型的任一部件被报警接管时暂停整项，避免重新包裹报警材质或其代理。
-      if (!this.alarmAppearance && [...candidates].some(mesh => modelEffectSuspensions.has(mesh))) { this.release(effect); continue; }
+      // 同一模型的任一部件被报警接管时仅暂停外观特效；结构特效不改材质，保持节点位置不变。
+      if (!this.alarmAppearance && !structural && [...candidates].some(mesh => modelEffectSuspensions.has(mesh))) { this.release(effect); continue; }
       let changed = false;
       for (const [source, state] of effect.meshes) {
         if (candidates.has(source) && !source.isDisposed()) continue;
@@ -374,7 +419,7 @@ export class TargetModelEffects {
         changed = true;
       }
       for (const source of candidates) {
-        if (effect.meshes.has(source) || this.owners.has(source) || source.isDisposed() || source.getTotalVertices() === 0) continue;
+        if (effect.meshes.has(source) || ownerMap.has(source) || source.isDisposed() || source.getTotalVertices() === 0) continue;
         // 代理网格以及共享源网格不再次加入，避免实例材质影响其他实体。
         if (source.metadata?.digitalTwinEffectProxy) continue;
         if (!(source instanceof Mesh || source instanceof InstancedMesh)) continue;
@@ -383,9 +428,9 @@ export class TargetModelEffects {
         if (!state) continue;
         state.logicalMesh = logicalMeshes?.get(source);
         effect.meshes.set(source, state);
-        this.owners.set(source, effect.id);
-        // 报警外观拥有暂停租约，不再被自己的租约暂停；普通场景特效仍遵守暂停规则。
-        if (!this.alarmAppearance) {
+        ownerMap.set(source, effect.id);
+        // 报警外观拥有暂停租约，结构特效不改材质不参与材质挂起；普通外观特效仍遵守暂停规则。
+        if (!this.alarmAppearance && !structural) {
           state.suspend = () => this.release(effect);
           const callbacks = modelEffectSuspensionCallbacks.get(source) ?? new Set<() => void>();
           callbacks.add(state.suspend);
@@ -541,56 +586,91 @@ export class TargetModelEffects {
       for (const state of states) state.roof = configured.length > 0 ? withinSelection(state.logicalMesh ?? state.source, selected) : named.length > 0 ? named.includes(state) : state.source.getBoundingInfo().boundingBox.centerWorld.y >= highest - 0.01;
     }
     if (!STRUCTURE_KINDS.has(kind) || !effect.root) return;
+    const overallCenter = effect.minimum.add(effect.maximum).scale(0.5);
     const groups = configuredRows(effect.component, 'structureGroups');
     if (groups.length > 0) {
-      const entries = groups.flatMap((group, index) => selectedNodes(effect.root!, group.nodePath).map(node => ({ group, node, order: typeof group.order === 'number' && Number.isFinite(group.order) ? group.order : index }))).sort((a, b) => a.order - b.order);
+      const entries = groups.flatMap((group, index) => selectedNodes(effect.root!, group.nodePath, false).map(node => ({ group, node, order: typeof group.order === 'number' && Number.isFinite(group.order) ? group.order : index }))).sort((a, b) => a.order - b.order);
       const roots = new Set(entries.map(entry => entry.node));
       for (const { group, node, order } of entries) {
-        if (group.fixed === true || effect.motions.some(motion => motion.node === node)) continue;
+        if (node === effect.root || group.fixed === true || effect.motions.some(motion => motion.node === node)) continue;
         // 父子组不叠加位移，包含 fixed 父组时同样保持父组完整。
-        let ancestor = node.parent; let nested = false;
+        let ancestor: Node | null = node.parent; let nested = false;
         while (ancestor instanceof TransformNode && ancestor !== effect.root) { if (roots.has(ancestor)) nested = true; ancestor = ancestor.parent; }
         if (nested) continue;
-        const amount = numberParameter(effect.component, 'amount', effect.component.visual!.amount, 0, 10000);
-        const distance = typeof group.distance === 'number' && Number.isFinite(group.distance) ? clamp(group.distance, -100000, 100000) : kind === 'floor-expand' ? order * amount : amount;
         const offsetData = group.offset as { x?: unknown; y?: unknown; z?: unknown } | undefined;
-        let offset = offsetData && [offsetData.x, offsetData.y, offsetData.z].every(value => typeof value === 'number' && Number.isFinite(value))
-          ? new Vector3(clamp(offsetData.x as number, -100000, 100000), clamp(offsetData.y as number, -100000, 100000), clamp(offsetData.z as number, -100000, 100000))
-          : axisVector(group.axis === 'x' || group.axis === 'z' ? group.axis : effectAxis(effect.component)).scale(distance);
-        if (node.parent instanceof TransformNode) offset = Vector3.TransformNormal(offset, node.parent.computeWorldMatrix(true).clone().invert());
-        effect.motions.push({ node, offset, applied: Vector3.Zero(), lastPosition: node.position.clone(), explicit: true });
+        const hasExplicitOffset = Boolean(offsetData && [offsetData.x, offsetData.y, offsetData.z].every(value => typeof value === 'number' && Number.isFinite(value)));
+        const hasExplicitDistance = typeof group.distance === 'number' && Number.isFinite(group.distance);
+        let offset: Vector3;
+        let scaleByAmount = false;
+        if (hasExplicitOffset) {
+          offset = new Vector3(clamp(offsetData!.x as number, -100000, 100000), clamp(offsetData!.y as number, -100000, 100000), clamp(offsetData!.z as number, -100000, 100000));
+        } else {
+          let direction: Vector3;
+          if (group.axis === 'x' || group.axis === 'y' || group.axis === 'z') {
+            direction = axisVector(group.axis);
+          } else if (kind === 'floor-expand') {
+            direction = axisVector(effectAxis(effect.component));
+          } else {
+            const nodeCenter = computeNodeWorldBoundsCenter(node);
+            const radial = nodeCenter ? nodeCenter.subtract(overallCenter) : Vector3.Up();
+            direction = radial.lengthSquared() > 1e-12 ? radial.normalize() : Vector3.Up();
+          }
+          if (hasExplicitDistance) {
+            offset = direction.scale(clamp(group.distance as number, -100000, 100000));
+          } else {
+            offset = direction.scale(kind === 'floor-expand' ? order : 1);
+            scaleByAmount = true;
+          }
+        }
+        offset = safeTransformNormalToParentLocal(offset, node.parent);
+        const baseline = node.position.clone();
+        effect.motions.push({ node, offset, baseline, applied: Vector3.Zero(), lastPosition: baseline.clone(), scaleByAmount });
       }
       return;
     }
-    const branches = new Map<TransformNode, { sum: Vector3; count: number }>();
+    const branches = new Map<TransformNode, { min: Vector3; max: Vector3 }>();
     for (const state of effect.meshes.values()) {
       let branch: TransformNode = state.source;
-      let ancestor = branch.parent;
+      let ancestor: Node | null = branch.parent;
       // 忽略 glTF 的空包装节点；只合并已有几何的父部件，避免父子网格重复位移。
       while (ancestor instanceof TransformNode && ancestor !== effect.root) {
         if (ancestor instanceof AbstractMesh && ancestor.getTotalVertices() > 0 && effect.meshes.has(ancestor)) branch = ancestor;
         ancestor = ancestor.parent;
       }
+      // 轻爆炸分支把 glTF 多材质拆出的 *_primitiveN 子图元合并回其所属零件父节点，防止单零件撕裂。
+      if (kind === 'explode' && branch === state.source && branch.parent instanceof TransformNode
+        && branch.parent !== effect.root && !isModelWrapperNodeName(branch.parent.name)
+        && /_primitive\d+$/i.test(branch.name)) {
+        branch = branch.parent;
+      }
       if (branch === effect.root) continue;
       state.source.computeWorldMatrix(true);
-      const center = state.source.getBoundingInfo().boundingBox.centerWorld;
-      const entry = branches.get(branch) ?? { sum: Vector3.Zero(), count: 0 };
-      entry.sum.addInPlace(center); entry.count++;
-      branches.set(branch, entry);
+      const box = state.source.getBoundingInfo().boundingBox;
+      const entry = branches.get(branch);
+      if (entry) {
+        entry.min = Vector3.Minimize(entry.min, box.minimumWorld);
+        entry.max = Vector3.Maximize(entry.max, box.maximumWorld);
+      } else {
+        branches.set(branch, { min: box.minimumWorld.clone(), max: box.maximumWorld.clone() });
+      }
     }
-    const nodes = [...branches].map(([node, value]) => ({ node, center: value.sum.scale(1 / value.count) }));
+    const nodes = [...branches].map(([node, box]) => ({ node, center: box.min.add(box.max).scale(0.5) }));
     const axis = effectAxis(effect.component);
     nodes.sort((a, b) => a.center[axis] - b.center[axis] || a.node.uniqueId - b.node.uniqueId);
-    const center = nodes.reduce((sum, entry) => sum.addInPlace(entry.center), Vector3.Zero()).scaleInPlace(1 / Math.max(1, nodes.length));
     const base = nodes[0]?.center[axis] ?? 0;
     const span = Math.max(0.001, (nodes.at(-1)?.center[axis] ?? base) - base);
+    const maxRadius = kind === 'explode'
+      ? nodes.reduce((best, entry) => Math.max(best, entry.center.subtract(overallCenter).length()), 0)
+      : 0;
     for (const entry of nodes) {
       const { node } = entry;
-      let offset = kind === 'floor-expand' ? axisVector(axis).scale((entry.center[axis] - base) / span) : entry.center.subtract(center);
-      if (kind === 'explode' && offset.lengthSquared() > 0.000001) offset.normalize();
-      // 世界米偏移转换成父节点局部偏移，兼容已缩放和旋转的模型实体。
-      if (node.parent instanceof TransformNode) offset = Vector3.TransformNormal(offset, node.parent.computeWorldMatrix(true).clone().invert());
-      effect.motions.push({ node, offset, applied: Vector3.Zero(), lastPosition: node.position.clone() });
+      let offset = kind === 'floor-expand'
+        ? axisVector(axis).scale((entry.center[axis] - base) / span)
+        : maxRadius > 1e-6 ? entry.center.subtract(overallCenter).scale(1 / maxRadius) : Vector3.Zero();
+      // 世界米偏移转换成父节点局部偏移，兼容已缩放和旋转的模型实体，并防零缩放奇异矩阵。
+      offset = safeTransformNormalToParentLocal(offset, node.parent);
+      const baseline = node.position.clone();
+      effect.motions.push({ node, offset, baseline, applied: Vector3.Zero(), lastPosition: baseline.clone(), scaleByAmount: true });
     }
   }
 
@@ -673,10 +753,12 @@ export class TargetModelEffects {
     const amount = numberParameter(component, 'amount', finite(visual.amount, 3), 0, 10000) * progress;
     for (const motion of effect.motions) {
       if (motion.node.isDisposed()) continue;
-      const next = motion.offset.scale(motion.explicit ? progress : amount);
-      // 外部遥测/动画改写位置后，以新基准叠加；释放时只移除仍由本特效持有的偏移。
-      const previous = motion.node.position.equalsWithEpsilon(motion.lastPosition, 1e-8) ? motion.applied : Vector3.Zero();
-      motion.node.position.addInPlace(next.subtract(previous));
+      const next = motion.offset.scale(motion.scaleByAmount ? amount : progress);
+      // 外部绝对位置覆写（遥测/关键帧动画/面板编辑）更新基准；其余情况基于 baseline 绝对计算，避免浮点漂移。
+      if (!motion.node.position.equalsWithEpsilon(motion.lastPosition, 1e-8)) {
+        motion.baseline.copyFrom(motion.node.position);
+      }
+      motion.node.position.copyFrom(motion.baseline).addInPlace(next);
       motion.applied.copyFrom(next);
       motion.lastPosition.copyFrom(motion.node.position);
     }
@@ -695,7 +777,9 @@ export class TargetModelEffects {
 
   private restoreMotions(effect: BoundEffect): void {
     for (const motion of effect.motions) {
-      if (!motion.node.isDisposed() && motion.node.position.equalsWithEpsilon(motion.lastPosition, 1e-8)) motion.node.position.subtractInPlace(motion.applied);
+      if (!motion.node.isDisposed() && motion.node.position.equalsWithEpsilon(motion.lastPosition, 1e-8)) {
+        motion.node.position.copyFrom(motion.baseline);
+      }
     }
     effect.motions = [];
   }
@@ -723,7 +807,8 @@ export class TargetModelEffects {
     }
     for (const material of state.materials) material.dispose(false, false);
     for (const texture of state.textures) texture.dispose();
-    if (this.owners.get(source) === effect.id) this.owners.delete(source);
+    const ownerMap = STRUCTURE_KINDS.has(effect.component.effectKind) ? this.structureOwners : this.owners;
+    if (ownerMap.get(source) === effect.id) ownerMap.delete(source);
   }
 
   private release(effect: BoundEffect): void {

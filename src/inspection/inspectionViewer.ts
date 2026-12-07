@@ -2,6 +2,7 @@ import type { AssetContainer } from '@babylonjs/core/assetContainer.js';
 import type { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh.js';
 import type { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import type { ViewerDetails } from '@babylonjs/viewer';
+import { configureLocalBabylonDecoders } from '../runtime/babylon/localDecoderConfiguration';
 
 /** partKey 是业务身份；nodePath 仅用于定位当前版本的节点。 */
 export interface InspectionPartConfiguration {
@@ -37,19 +38,22 @@ export interface InspectionViewerModelOptions {
 export interface InspectionViewerOptions {
   readonly onSelectionChange?: (partKey: string | null) => void;
   readonly onFaulted?: (error: Error) => void;
+  readonly onRecovered?: () => void;
   /** 仅控制异步创建；创建成功后由调用方调用 dispose。 */
   readonly signal?: AbortSignal;
 }
 
 export interface InspectionViewerController {
   /** 新请求使旧请求失效；过期请求以 AbortError 拒绝。 */
-  loadModel(url: string, options: InspectionViewerModelOptions): Promise<void>;
+  loadModel(url: string | File | ArrayBufferView, options: InspectionViewerModelOptions, signal?: AbortSignal): Promise<void>;
+  /** 立即取消在途加载并清空当前上屏模型，但不销毁 Viewer 本身。 */
+  clear(): void;
   readonly selectedPartKey: string | null;
   readonly explodePercent: number;
   getPartKeys(): readonly string[];
   /** 节点仅供装配等受控适配使用，调用方须保持层级并避免启动动画。 */
   getPartNode(partKey: string): TransformNode | undefined;
-  selectPart(partKey: string | null): void;
+  selectPart(partKey: string | null, forceNotify?: boolean): void;
   /** 坐标为相对画布左上角的 CSS 像素。 */
   pickPart(x: number, y: number): string | null;
   /** null 解除隔离；选中父零件时包含其所有后代。 */
@@ -123,6 +127,9 @@ type ModelState = {
   isolatedVisibility: Map<AbstractMesh, boolean> | null;
   isolatedMeshes: Set<AbstractMesh> | null;
   selectedBoxes: Map<AbstractMesh, boolean>;
+  initialRadius?: number;
+  initialAlpha?: number;
+  initialBeta?: number;
 };
 
 function aborted(): DOMException {
@@ -284,11 +291,26 @@ function resolveAssemblyGroups(options: InspectionViewerModelOptions): readonly 
   }
   if (!hasPartMotion) return [];
   return options.parts.map((part) => {
+    if (typeof part.fixed !== 'boolean') {
+      throw new Error(`Invalid inspection motion configuration for partKey: ${part.partKey}`);
+    }
     const axis = part.axis;
-    const distance = part.distanceMeters;
-    if (!axis || ![axis.x, axis.y, axis.z].every(Number.isFinite) ||
-        !Number.isFinite(distance) || distance === undefined || distance < 0 ||
-        typeof part.fixed !== 'boolean') {
+    const distance = part.distanceMeters ?? (part.fixed ? 0 : undefined);
+    if (axis !== undefined && ![axis.x, axis.y, axis.z].every(Number.isFinite)) {
+      throw new Error(`Invalid inspection motion configuration for partKey: ${part.partKey}`);
+    }
+    if (!Number.isFinite(distance) || distance === undefined || distance < 0) {
+      throw new Error(`Invalid inspection motion configuration for partKey: ${part.partKey}`);
+    }
+    if (part.fixed) {
+      return {
+        id: part.partKey,
+        partKeys: [part.partKey],
+        fixed: true,
+        worldOffset: { x: 0, y: 0, z: 0 },
+      };
+    }
+    if (!axis) {
       throw new Error(`Invalid inspection motion configuration for partKey: ${part.partKey}`);
     }
     const scale = Math.max(Math.abs(axis.x), Math.abs(axis.y), Math.abs(axis.z));
@@ -300,7 +322,7 @@ function resolveAssemblyGroups(options: InspectionViewerModelOptions): readonly 
     return {
       id: part.partKey,
       partKeys: [part.partKey],
-      fixed: part.fixed,
+      fixed: false,
       worldOffset: { x: x / length * distance, y: y / length * distance, z: z / length * distance },
     };
   });
@@ -312,6 +334,7 @@ export async function createInspectionViewer(
   options: InspectionViewerOptions = {},
 ): Promise<InspectionViewerController> {
   options.signal?.throwIfAborted();
+  if (typeof window !== 'undefined') configureLocalBabylonDecoders();
   const [viewerModule, pointerModule, vectorModule] = await Promise.all([
     import('@babylonjs/viewer'),
     import('@babylonjs/core/Events/pointerEvents.js'),
@@ -383,10 +406,19 @@ export async function createInspectionViewer(
   const details = initialized;
   const { scene, camera } = details;
   const engine = scene.getEngine();
+  const lostObserver = engine.onContextLostObservable.add(() => {
+    if (disposed || faulted) return;
+    try {
+      options.onFaulted?.(new Error('WebGL 上下文已丢失，正在等待显卡恢复…'));
+    } catch (callbackError) {
+      console.error('[Inspection] 详情上下文丢失回调失败。', callbackError);
+    }
+  });
   const restoredObserver = engine.onContextRestoredObservable.add(() => {
     if (disposed || faulted) return;
     try {
       assertInspectionHardwareWebGL(canvas);
+      options.onRecovered?.();
     } catch (error) {
       faulted = new Error(`设备详情的 WebGL 上下文恢复失败：${error instanceof Error ? error.message : String(error)}`, { cause: error });
       // 保留暂停令牌，并停止引擎循环，防止 SDK 之后恢复软件渲染。
@@ -413,6 +445,7 @@ export async function createInspectionViewer(
   let state: ModelState | null = null;
   let selectedPartKey: string | null = null;
   let generation = 0;
+  let activeLoadAbort: AbortController | null = null;
   let queue: Promise<void> = Promise.resolve();
   let disposal: Promise<void> | null = null;
 
@@ -445,7 +478,7 @@ export async function createInspectionViewer(
     const node = selectedPartKey === null ? undefined : current.nodes.get(selectedPartKey);
     if (!node) return;
     for (const mesh of current.meshes) {
-      if (mesh.getTotalVertices() > 0 && isUnderNode(mesh, node)) {
+      if (isVisible(mesh) && mesh.getTotalVertices() > 0 && isUnderNode(mesh, node)) {
         current.selectedBoxes.set(mesh, mesh.showBoundingBox);
         mesh.showBoundingBox = true;
       }
@@ -466,10 +499,13 @@ export async function createInspectionViewer(
     selectedPartKey = null;
     if (notify && hadSelection) options.onSelectionChange?.(null);
   };
-  const selectPart = (key: string | null): void => {
+  const selectPart = (key: string | null, forceNotify = false): void => {
     const current = requireState();
     if (key !== null) requireNode(current, key);
-    if (selectedPartKey === key) return;
+    if (selectedPartKey === key) {
+      if (forceNotify) options.onSelectionChange?.(key);
+      return;
+    }
     selectedPartKey = key;
     applyBoxes(current);
     details.markSceneMutated();
@@ -516,6 +552,10 @@ export async function createInspectionViewer(
     const halfFov = Math.max(0.001, Math.min(camera.fov * 0.5, Math.PI * 0.499));
     const otherHalfFov = Math.atan(Math.tan(halfFov) * (camera.fovMode === 0 ? aspect : 1 / aspect));
     const radius = halfDiagonal / Math.sin(Math.min(halfFov, otherHalfFov)) * 1.1;
+    if (!root && current.initialRadius === undefined) {
+      current.initialRadius = radius;
+    }
+    const maxBaseRadius = Math.max(radius, current.initialRadius ?? radius);
     camera.stopInterpolation();
     camera.inertialAlphaOffset = 0;
     camera.inertialBetaOffset = 0;
@@ -523,9 +563,9 @@ export async function createInspectionViewer(
     camera.inertialPanningX = 0;
     camera.inertialPanningY = 0;
     camera.lowerRadiusLimit = radius * 0.001;
-    camera.upperRadiusLimit = radius * 20;
-    camera.minZ = Math.max(radius * 0.001, 0.00001);
-    camera.maxZ = Math.max(radius * 1000, camera.minZ * 10);
+    camera.upperRadiusLimit = maxBaseRadius * 20;
+    camera.minZ = Math.max(radius * 0.002, 0.0001);
+    camera.maxZ = Math.max(maxBaseRadius * 50, camera.minZ * 100);
     camera.setTarget(center);
     camera.radius = radius;
     details.markSceneMutated();
@@ -551,6 +591,14 @@ export async function createInspectionViewer(
     }
     visualMutation();
   };
+  const refreshPickBounds = (current: ModelState): void => {
+    for (const mesh of current.meshes) {
+      if (!mesh.isDisposed() && mesh.getTotalVertices() > 0) {
+        mesh.computeWorldMatrix(true);
+        mesh.refreshBoundingInfo({ applySkeleton: true, applyMorph: true });
+      }
+    }
+  };
   const setExplodePercent = (percent: number): void => {
     const current = requireState();
     requirePercent(percent);
@@ -559,6 +607,7 @@ export async function createInspectionViewer(
       return;
     }
     current.assembly.setPercent(percent);
+    refreshPickBounds(current);
     visualMutation();
   };
 
@@ -572,6 +621,7 @@ export async function createInspectionViewer(
     }
   }, PointerEventTypes.POINTERTAP);
   const prePointerObserver = scene.onPrePointerObservable.add((info) => {
+    if (info.event.button !== 0) return;
     info.skipOnPointerObservable = true;
     if (!disposed && !faulted && state) {
       const key = pickPart(scene.pointerX, scene.pointerY);
@@ -584,9 +634,18 @@ export async function createInspectionViewer(
   }, PointerEventTypes.POINTERDOUBLETAP);
 
   const controller: InspectionViewerController = {
-    loadModel(url, modelOptions) {
+    clear() {
+      if (disposed) return;
+      generation++;
+      activeLoadAbort?.abort();
+      activeLoadAbort = null;
+      clearState(false);
+      details.model?.dispose();
+      details.markSceneMutated();
+    },
+    loadModel(url, modelOptions, signal) {
       assertAlive();
-      if (typeof url !== 'string' || !url.trim()) throw new Error('An inspection model URL is required.');
+      if (typeof url === 'string' && !url.trim()) throw new Error('An inspection model URL is required.');
       if (modelOptions.initialPercent !== undefined) requirePercent(modelOptions.initialPercent);
       const unitScale = modelOptions.unitScaleToMeters ?? 1;
       if (!Number.isFinite(unitScale) || unitScale <= 0) {
@@ -594,19 +653,27 @@ export async function createInspectionViewer(
       }
       const groups = resolveAssemblyGroups(modelOptions);
       const request = ++generation;
+      activeLoadAbort?.abort();
+      const loadAbort = new AbortController();
+      activeLoadAbort = loadAbort;
+      const onExternalAbort = () => loadAbort.abort();
+      if (signal) {
+        if (signal.aborted) loadAbort.abort();
+        else signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
       clearState(true);
       const operation = queue.then(async () => {
         if (faulted) throw faulted;
-        if (disposed || request !== generation) throw aborted();
+        if (disposed || request !== generation || loadAbort.signal.aborted) throw aborted();
         try {
           // 串行加载避免 Viewer 在内部加载完成前被销毁或被新请求中断后遗留容器。
           await viewer.loadModel(url, {
             pluginExtension: modelOptions.pluginExtension,
             // GLTFLoaderAnimationStartMode.NONE；直接导入 glTFFileLoader 会覆盖 Viewer 的异步加载器注册。
             pluginOptions: { gltf: { animationStartMode: 0 } },
-          });
+          }, loadAbort.signal);
           if (faulted) throw faulted;
-          if (disposed || request !== generation) throw aborted();
+          if (disposed || request !== generation || loadAbort.signal.aborted) throw aborted();
           const model = details.model;
           if (!model) throw new Error('Babylon Viewer did not expose the loaded model.');
           const root = getModelRoot(model.assetContainer);
@@ -626,7 +693,7 @@ export async function createInspectionViewer(
             const root = findAssemblyRoot(next.container, resolved.flatMap((group) => group.nodes));
             const { createInspectionAssemblyController } = await import('./inspectionAssembly');
             if (faulted) throw faulted;
-            if (disposed || request !== generation) throw aborted();
+            if (disposed || request !== generation || loadAbort.signal.aborted) throw aborted();
             next.assembly = createInspectionAssemblyController({
               root,
               groups: resolved,
@@ -635,6 +702,8 @@ export async function createInspectionViewer(
               },
             });
           }
+          next.initialAlpha = camera.alpha;
+          next.initialBeta = camera.beta;
           state = next;
           setExplodePercent(modelOptions.initialPercent ?? 0);
           visualMutation();
@@ -643,9 +712,12 @@ export async function createInspectionViewer(
           if (request === generation) clearState(false);
           // 队列保证此时还没有后续请求取得模型所有权。
           details.model?.dispose();
-          if (disposed || request !== generation) throw aborted();
+          if (disposed || request !== generation || loadAbort.signal.aborted) throw aborted();
           if (faulted) throw faulted;
           throw error;
+        } finally {
+          signal?.removeEventListener('abort', onExternalAbort);
+          if (activeLoadAbort === loadAbort) activeLoadAbort = null;
         }
       });
       queue = operation.then(() => undefined, () => undefined);
@@ -664,8 +736,15 @@ export async function createInspectionViewer(
     reset() {
       const current = requireState();
       current.assembly?.reset();
+      refreshPickBounds(current);
       isolateParts(null);
       selectPart(null);
+      if (current.initialAlpha !== undefined && Number.isFinite(current.initialAlpha)) {
+        camera.alpha = current.initialAlpha;
+      }
+      if (current.initialBeta !== undefined && Number.isFinite(current.initialBeta)) {
+        camera.beta = current.initialBeta;
+      }
       visualMutation();
       frameAll();
     },
@@ -673,6 +752,9 @@ export async function createInspectionViewer(
       if (disposal) return disposal;
       disposed = true;
       generation++;
+      activeLoadAbort?.abort();
+      activeLoadAbort = null;
+      engine.onContextLostObservable.remove(lostObserver);
       engine.onContextRestoredObservable.remove(restoredObserver);
       scene.onPointerObservable.remove(pointerObserver);
       scene.onPrePointerObservable.remove(prePointerObserver);

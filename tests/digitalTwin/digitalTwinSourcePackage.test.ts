@@ -1576,7 +1576,7 @@ test('SOURCE分离同模型的普通资源和固定高模，并校验完整包�
     const contentSha256 = plan.bundles[0].contentSha256;
     const inspection = { schemaVersion: 1, model: { dataPlatformModel: { sourceKey: 'a'.repeat(64), kind: 'model', resourceId: '101', modelPath: 'main.gltf' },
       versionId: '1', contentSha256, sourcePath: high, sourceUrl: url(high), metaPath: meta, metaUrl: url(meta), unitScaleToMeters: 1 },
-      configuration: { id: '1', parameters: {} }, device: { namespace: 'factory', deviceType: 'pump', deviceNo: '1' }, parts: [] };
+      configuration: { id: '1', parameters: {} }, device: { namespace: 'factory', deviceType: 'pump', deviceNo: '1' }, parts: [{ partKey: 'body', name: '泵体', nodePath: 'Pump/Body', fixed: true }] };
     const scene = { name: 'inspection', entityIds: ['pump'], entities: { pump: { id: 'pump', components: {
       modelAsset: { sourcePath: low, sourceUrl: url(low), inspection },
     } } }, sceneSettings: createResourceSceneSettings() };

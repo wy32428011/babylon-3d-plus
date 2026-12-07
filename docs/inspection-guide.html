@@ -227,11 +227,11 @@
     <tr><td><code>lengthUnit</code></td><td>放在 meta 顶层。支持 meter/m、centimeter/cm、millimeter/mm；普通模型缺省米。</td></tr>
     <tr><td><code>partKey</code></td><td>稳定装配位标识，例如 drive.motor；业务记录和接口用同一个值。</td></tr>
     <tr><td><code>nodePath</code></td><td>“.”代表加载根；其他路径不含加载根，按 / 逐级连接。同级节点名需唯一，不用空段、. / .. 段、逗号、分号或换行。</td></tr>
-    <tr><td><code>axis</code></td><td>非零世界方向，如 {x:1,y:0,z:0}。数值必须有限。</td></tr>
-    <tr><td><code>distanceMeters / fixed</code></td><td>距离是非负米数；固定组设 true。文件是毫米单位时，展开距离仍按米填写。</td></tr>
+    <tr><td><code>axis</code></td><td>可移动零件需填非零世界方向，如 {x:1,y:0,z:0}；<code>fixed: true</code> 的固定件可省略或设为零向量。</td></tr>
+    <tr><td><code>distanceMeters / fixed</code></td><td>距离是非负米数（固定件可省略默认 0）；固定组设 true。文件是毫米单位时，展开距离仍按米填写。</td></tr>
     <tr><td><code>parentPartKey</code></td><td>可选，引用清单内已有零件且不可循环；不会改变模型实际节点层级。</td></tr>
   </tbody></table></div>
-  <p>实际可移动父节点会带动整条子分支，后代不再重复叠加位移。固定父节点下的后代保持固定；可移动祖先与固定后代冲突会被拒绝。</p>
+  <p>支持多级分级拆解：父子可移动节点按各自配置逐级叠加相对拆出；<code>fixed: true</code> 的固定父节点（包括根节点/机架）仅锁定自身原位，不影响其下可移动子零件相对拆出；可移动父总成下的固定子零件将随父总成整体移出且相对父总成保持不动。</p>
   <div class="notice warn"><strong>同类型、不同尺寸时要核对适用性。</strong>可选 <code>inspection.configuration</code> 包含 id 和 parameters，parameters 必须与低模当前完整参数快照一致；缺失或不一致会阻止加载。省略时按类型使用，系统不会推断真实尺寸。当前一个按钮对每个设备类型只能配置一个高模版本，不会按参数自动选多个版本。</div>
   <p class="mini">旧记录只有 meta 文件链接时，需显式上传或粘贴 JSON 并保存新版本；打开旧模型不会自动回填数据库。</p>
 </section>

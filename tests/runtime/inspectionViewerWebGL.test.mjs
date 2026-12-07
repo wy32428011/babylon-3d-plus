@@ -31,6 +31,7 @@ function harness(settings = {}) {
   };
   const canvas = { getContext() { return settings.noContext ? null : gl; } };
   const engine = {
+    onContextLostObservable: observable(),
     onContextRestoredObservable: observable(),
     getGlInfo() { return { renderer: 'stale hardware renderer' }; },
     dispose() { calls.engineDisposals++; if (settings.engineDisposeThrows) throw new Error('engine dispose failed'); },
@@ -79,6 +80,7 @@ function harness(settings = {}) {
     ['@babylonjs/core/Culling/ray.js', {}],
     ['@babylonjs/core/Meshes/instancedMesh.js', {}],
     ['@babylonjs/core/Rendering/boundingBoxRenderer.js', {}],
+    ['../runtime/babylon/localDecoderConfiguration', { configureLocalBabylonDecoders() { calls.decodersConfigured = (calls.decodersConfigured ?? 0) + 1; } }],
   ]);
   const module = { exports: {} };
   runInNewContext(javascript, {
@@ -90,6 +92,7 @@ function harness(settings = {}) {
     },
     console: { error() { calls.loggedErrors = (calls.loggedErrors ?? 0) + 1; } },
     DOMException: globalThis.DOMException,
+    AbortController: globalThis.AbortController,
   });
   return { create: module.exports.createInspectionViewer, calls, canvas, engine, renderer };
 }

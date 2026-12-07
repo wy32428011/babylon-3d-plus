@@ -1144,7 +1144,7 @@ test('详情控制器隔离加载代次、关闭事件和单条失败', async ()
     schemaVersion: 1, device: { namespace: 'n', deviceType: 't', deviceNo: '0007' },
     model: { dataPlatformModel: { sourceKey: 's', kind: 'model', resourceId: '1', modelPath: 'a.glb' }, versionId: '2',
       contentSha256: 'a'.repeat(64), sourcePath: 'a.glb', sourceUrl: 'editor-asset://a.glb', metaPath: 'm.json', metaUrl: 'editor-asset://m.json', unitScaleToMeters: 1 },
-    configuration: { id: 'config', parameters: {} }, parts: [],
+    configuration: { id: 'config', parameters: {} }, parts: [{ partKey: 'body', name: '主体', nodePath: '.', axis: { x: 0, y: 1, z: 0 }, distanceMeters: 0, fixed: true }],
   };
   const load = (loadId: string) => ({ ...envelope, type: 'command.inspectionLoad', requestId: `load-${loadId}`, payload: { loadId, assetCode: 'DEVICE', entityId: 'entity', inspection } });
   try {
@@ -1197,11 +1197,11 @@ test('场景只对已握手宿主打开匹配设备的详情并回传请求因�
     schemaVersion: 1, device: { namespace: 'site', deviceType: 'pump', deviceNo: '0008' },
     model: { dataPlatformModel: { sourceKey: 's', kind: 'model', resourceId: '1', modelPath: 'a.glb' }, versionId: '2',
       contentSha256: 'a'.repeat(64), sourcePath: 'a.glb', sourceUrl: 'editor-asset://a.glb', metaPath: 'm.json', metaUrl: 'editor-asset://m.json', unitScaleToMeters: 1 },
-    configuration: { id: 'config', parameters: {} }, parts: [],
+    configuration: { id: 'config', parameters: {} }, parts: [{ partKey: 'body', name: '主体', nodePath: '.', axis: { x: 0, y: 1, z: 0 }, distanceMeters: 0, fixed: true }],
   } as const;
   const runtime = Object.assign(new FakeRuntime([{ assetCode: 'PUMP', entityIds: ['entity'] }]), {
     resolveInspectionTarget: (entityId: string, assetCode: string) => entityId === 'entity' && assetCode === 'PUMP'
-      ? { entityId, assetCode, inspection: { ...inspection, parts: [] } } : null,
+      ? { entityId, assetCode, inspection: { ...inspection, parts: [...inspection.parts] } } : null,
   });
   const envelope = { channel: DIGITAL_TWIN_BRIDGE_CHANNEL, version: 1, sessionId };
   const command = { ...envelope, type: 'command.openInspectionAsset', requestId: 'open', payload: { entityId: 'entity', assetCode: 'PUMP' } };
@@ -1228,7 +1228,7 @@ test('点击和记录定位共用参数与清单容量校验', async () => {
     schemaVersion: 1, device: { namespace: 'n', deviceType: 'pump', deviceNo: '08' },
     model: { dataPlatformModel: { sourceKey: 's', kind: 'model', resourceId: '1', modelPath: 'a.glb' }, versionId: '2',
       contentSha256: 'a'.repeat(64), sourcePath: 'a.glb', sourceUrl: 'editor-asset://a.glb', metaPath: 'm.json', metaUrl: 'editor-asset://m.json', unitScaleToMeters: 1 },
-    configuration: { id: 'config', parameters: { width: 6 } }, parts: [],
+    configuration: { id: 'config', parameters: { width: 6 } }, parts: [{ partKey: 'body', name: '主体', nodePath: '.', axis: { x: 0, y: 1, z: 0 }, distanceMeters: 0, fixed: true }],
   } };
   const runtime = Object.assign(new FakeRuntime([{ assetCode: 'A', entityIds: ['entity'] }]), {
     resolveInspectionTarget: (entityId: string, assetCode: string) => {
@@ -1285,7 +1285,7 @@ test('零件命令携带因果并取消旧选择，人工选择不带因果', as
   const inspection = { schemaVersion: 1, device: { namespace: 'n', deviceType: 't', deviceNo: '1' },
     model: { dataPlatformModel: { sourceKey: 's', kind: 'model', resourceId: '1', modelPath: 'a.glb' }, versionId: '2',
       contentSha256: 'a'.repeat(64), sourcePath: 'a.glb', sourceUrl: 'editor-asset://a.glb', metaPath: 'm.json', metaUrl: 'editor-asset://m.json', unitScaleToMeters: 1 },
-    configuration: { id: 'config', parameters: {} }, parts: [] };
+    configuration: { id: 'config', parameters: {} }, parts: [{ partKey: 'body', name: '主体', nodePath: '.', axis: { x: 0, y: 1, z: 0 }, distanceMeters: 0, fixed: true }] };
   try {
     detail.markViewerReady(); send(hostHello());
     send({ ...env, type: 'host.inspectionHello', requestId: 'probe', payload: { role: 'detail' } });

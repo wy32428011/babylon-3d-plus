@@ -255,7 +255,7 @@ async function run() {
   const versions = await listInspectionModelVersions({ resourceId: '12' });
   assert.equal(versions.length, 7); assert.equal(versions[6].versionId, versionId);
   snapshotSupported = false;
-  await assert.rejects(prepareInspectionModelVersion({ resourceId: '12', versionId }), /不支持巡检高模固定版本快照/);
+  await assert.rejects(prepareInspectionModelVersion({ resourceId: '12', versionId }), /不支持爆炸图高模固定版本快照/);
   snapshotSupported = true;
   const prepared = await prepareInspectionModelVersion({ resourceId: '12', versionId });
   assert.deepEqual(prepared.parts, [inspectionPart]);

@@ -526,7 +526,7 @@ export type DigitalTwinInspectionBinding = {
     unitScaleToMeters: number;
   };
   configuration: { id: string; parameters: Record<string, unknown> };
-  parts: Array<{ partKey: string; name: string; nodePath: string; parentPartKey?: string; axis: { x: number; y: number; z: number }; distanceMeters: number; fixed: boolean }>;
+  parts: Array<{ partKey: string; name: string; nodePath: string; parentPartKey?: string; axis?: { x: number; y: number; z: number }; distanceMeters?: number; fixed: boolean }>;
 };
 export type DigitalTwinInspectionLoad = {
   loadId: string;
@@ -625,23 +625,42 @@ function isSafeInspectionValue(value: unknown): boolean {
 export function isDigitalTwinInspectionBinding(value: unknown): value is DigitalTwinInspectionBinding & { device: DigitalTwinInspectionDevice } {
   if (!isRecord(value) || !isSafeInspectionValue(value) || value.schemaVersion !== 1
     || !isRecord(value.device) || !isRecord(value.model) || !isRecord(value.model.dataPlatformModel)
-    || !isRecord(value.configuration) || !isRecord(value.configuration.parameters) || !Array.isArray(value.parts)) return false;
+    || !isRecord(value.configuration) || !isRecord(value.configuration.parameters)
+    || !Array.isArray(value.parts) || value.parts.length < 1 || value.parts.length > 10_000) return false;
   const device = value.device;
   const model = value.model;
   const source = model.dataPlatformModel as Record<string, unknown>;
-  return [device.namespace, device.deviceType, device.deviceNo, value.configuration.id,
+  if (![device.namespace, device.deviceType, device.deviceNo, value.configuration.id,
     source.sourceKey, source.modelPath, model.sourcePath, model.sourceUrl, model.metaPath, model.metaUrl]
     .every(item => isBoundedString(item, 4096))
-    && source.kind === 'model'
-    && typeof source.resourceId === 'string' && /^[1-9]\d*$/.test(source.resourceId)
-    && typeof model.versionId === 'string' && /^[1-9]\d*$/.test(model.versionId)
-    && typeof model.contentSha256 === 'string' && /^[a-f\d]{64}$/i.test(model.contentSha256)
-    && typeof model.unitScaleToMeters === 'number' && model.unitScaleToMeters > 0 && Number.isFinite(model.unitScaleToMeters)
-    && value.parts.every(part => isRecord(part) && isBoundedString(part.partKey, 256)
-      && isBoundedString(part.name, 4096) && isBoundedString(part.nodePath, 4096)
-      && (part.parentPartKey === undefined || isBoundedString(part.parentPartKey, 256))
-      && isRecord(part.axis) && [part.axis.x, part.axis.y, part.axis.z].every(v => typeof v === 'number' && Number.isFinite(v))
-      && typeof part.distanceMeters === 'number' && Number.isFinite(part.distanceMeters) && typeof part.fixed === 'boolean');
+    || source.kind !== 'model'
+    || typeof source.resourceId !== 'string' || !/^[1-9]\d*$/.test(source.resourceId)
+    || typeof model.versionId !== 'string' || !/^[1-9]\d*$/.test(model.versionId)
+    || typeof model.contentSha256 !== 'string' || !/^[a-f\d]{64}$/i.test(model.contentSha256)
+    || typeof model.unitScaleToMeters !== 'number' || model.unitScaleToMeters <= 0 || !Number.isFinite(model.unitScaleToMeters)) {
+    return false;
+  }
+  const partKeys = new Set<string>();
+  const nodePaths = new Set<string>();
+  for (const part of value.parts) {
+    if (!isRecord(part) || !isBoundedString(part.partKey, 256)
+      || !isBoundedString(part.name, 4096) || !isBoundedString(part.nodePath, 4096)
+      || (part.parentPartKey !== undefined && !isBoundedString(part.parentPartKey, 256))
+      || typeof part.fixed !== 'boolean') return false;
+    if (part.nodePath !== '.' && (/[;,]/.test(part.nodePath)
+      || part.nodePath.split('/').some(segment => !segment || segment === '.' || segment === '..'))) return false;
+    if (partKeys.has(part.partKey) || nodePaths.has(part.nodePath)) return false;
+    partKeys.add(part.partKey);
+    nodePaths.add(part.nodePath);
+    if (part.axis !== undefined) {
+      if (!isRecord(part.axis) || ![part.axis.x, part.axis.y, part.axis.z].every(v => typeof v === 'number' && Number.isFinite(v))) return false;
+      if (!part.fixed && [part.axis.x, part.axis.y, part.axis.z].every(v => v === 0)) return false;
+    } else if (!part.fixed) return false;
+    if (part.distanceMeters !== undefined) {
+      if (typeof part.distanceMeters !== 'number' || !Number.isFinite(part.distanceMeters) || part.distanceMeters < 0) return false;
+    } else if (!part.fixed) return false;
+  }
+  return true;
 }
 
 export function isDigitalTwinDeviceContext(value: unknown): value is DigitalTwinDeviceContext {
@@ -660,6 +679,29 @@ function isInspectionText(value: unknown, max: number): value is string {
   return isBoundedString(value, max) && value === value.trim() && !hasAsciiControlChar(value);
 }
 
+/** 校验爆炸图高模受控文件地址：支持受控相对路径 /api/v1/files/... 与无查询/片段/凭据的同构 HTTP(S) URL。 */
+export function isControlledInspectionModelFileUrl(value: unknown): value is string {
+  if (!isInspectionText(value, 4096) || value.includes('\\') || /%(?:2f|5c|2e|00)/i.test(value)) return false;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(value);
+  } catch {
+    return false;
+  }
+  if (decoded.includes('\\') || hasAsciiControlChar(decoded) || /%[0-9a-f]{2}/i.test(decoded)
+    || decoded.split(/[/?#]/).some(segment => segment === '.' || segment === '..')) return false;
+  if (value.startsWith('/')) {
+    return /^\/api\/v1\/files\/[^/?#]+(?:\/[^/?#]+)*$/.test(value);
+  }
+  try {
+    const url = new URL(value);
+    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.hash && !url.search
+      && /(?:^|\/)api\/v1\/files\/[^/]+(?:\/[^/]+)*$/.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
 export function isDigitalTwinModelVersionInspection(value: unknown): value is DigitalTwinModelVersionInspectionLoad['inspection'] {
   if (!isRecord(value) || !isSafeInspectionValue(value) || value.schemaVersion !== 2 || value.source !== 'model-version'
     || !hasAllowedKeys(value, ['schemaVersion', 'source', 'device', 'model', 'configuration', 'parts'])
@@ -670,14 +712,9 @@ export function isDigitalTwinModelVersionInspection(value: unknown): value is Di
     || !['namespace', 'deviceNo'].every(key => device[key] === undefined || isInspectionText(device[key], 256))
     || !hasOnlyKeys(model, ['modelId', 'versionId', 'fileUrl', 'fileExtension', 'unitScaleToMeters'])
     || ![model.modelId, model.versionId].every(id => typeof id === 'string' && /^[1-9]\d{0,18}$/.test(id) && (id.length < 19 || id <= '9223372036854775807'))
-    || !isInspectionText(model.fileUrl, 4096) || model.fileUrl.includes('\\')
+    || !isControlledInspectionModelFileUrl(model.fileUrl)
     || (model.fileExtension !== '.glb' && model.fileExtension !== '.gltf')
     || typeof model.unitScaleToMeters !== 'number' || !Number.isFinite(model.unitScaleToMeters) || model.unitScaleToMeters <= 0) return false;
-  try {
-    const url = new URL(model.fileUrl);
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash
-      || !url.pathname.startsWith('/api/v1/files/') || /%(?:2f|5c|2e|00)/i.test(url.pathname)) return false;
-  } catch { return false; }
   if (value.configuration !== undefined) {
     if (!isRecord(value.configuration) || !hasOnlyKeys(value.configuration, ['id', 'parameters'])
       || !isInspectionText(value.configuration.id, 256) || !isRecord(value.configuration.parameters)) return false;
@@ -688,12 +725,16 @@ export function isDigitalTwinModelVersionInspection(value: unknown): value is Di
     if (!isRecord(part) || !hasAllowedKeys(part, ['partKey', 'name', 'nodePath', 'parentPartKey', 'axis', 'distanceMeters', 'fixed'])
       || !isInspectionText(part.partKey, 256) || !isInspectionText(part.name, 256) || !isInspectionText(part.nodePath, 2048)
       || (part.parentPartKey !== undefined && !isInspectionText(part.parentPartKey, 256))
-      || parents.has(part.partKey) || paths.has(part.nodePath) || !isRecord(part.axis)
-      || !hasOnlyKeys(part.axis, ['x', 'y', 'z'])
-      || ![part.axis.x, part.axis.y, part.axis.z].every(v => typeof v === 'number' && Number.isFinite(v))
-      || [part.axis.x, part.axis.y, part.axis.z].every(v => v === 0)
-      || typeof part.distanceMeters !== 'number' || !Number.isFinite(part.distanceMeters) || part.distanceMeters < 0
+      || parents.has(part.partKey) || paths.has(part.nodePath)
       || typeof part.fixed !== 'boolean') return false;
+    if (part.axis !== undefined) {
+      if (!isRecord(part.axis) || !hasOnlyKeys(part.axis, ['x', 'y', 'z'])
+        || ![part.axis.x, part.axis.y, part.axis.z].every(v => typeof v === 'number' && Number.isFinite(v))) return false;
+      if (!part.fixed && [part.axis.x, part.axis.y, part.axis.z].every(v => v === 0)) return false;
+    } else if (!part.fixed) return false;
+    if (part.distanceMeters !== undefined) {
+      if (typeof part.distanceMeters !== 'number' || !Number.isFinite(part.distanceMeters) || part.distanceMeters < 0) return false;
+    } else if (!part.fixed) return false;
     if (part.nodePath !== '.' && (/[;,]/.test(part.nodePath)
       || part.nodePath.split('/').some(segment => !segment || segment === '.' || segment === '..'))) return false;
     parents.set(part.partKey, part.parentPartKey as string | undefined);

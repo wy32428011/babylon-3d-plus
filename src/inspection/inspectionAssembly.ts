@@ -90,9 +90,11 @@ function calculatePosition(entry: Entry, fraction: number): Vector3 {
  * must keep conflicting animation stopped and give this controller exclusive
  * ownership of configured nodes' transforms and hierarchy.
  *
- * A configured ancestor owns the whole branch: descendants are not moved again,
- * even when the ancestor is fixed. A fixed descendant of an effective movable
- * ancestor is rejected because both requirements cannot be met together.
+ * Each configured group defines displacement relative to its parent in world
+ * axes. A fixed node locks only itself and does not freeze movable descendants;
+ * movable ancestors and movable descendants compose additively for multi-level
+ * exploded views, while a fixed descendant under a movable ancestor moves with
+ * its parent without extra relative offset.
  * There is no 128-group truncation; every supplied group is validated.
  */
 export function createInspectionAssemblyController(
@@ -171,27 +173,24 @@ export function createInspectionAssemblyController(
     }
   }
 
-  const effective: Entry[] = [];
+  const effectiveWithDepth: Array<{ entry: Entry; depth: number }> = [];
   for (const entry of entries) {
     let ancestor = entry.node.parent;
-    let configuredAncestor: Entry | undefined;
+    let depth = 0;
     const visited = new Set<Node>([entry.node]);
     while (ancestor) {
       if (visited.has(ancestor)) throw new Error('Inspection assembly hierarchy contains a cycle');
       visited.add(ancestor);
-      configuredAncestor = byNode.get(ancestor) ?? configuredAncestor;
+      depth += 1;
       ancestor = ancestor.parent;
     }
-    if (entry.fixed && configuredAncestor && !configuredAncestor.fixed) {
-      throw new Error(
-        `Fixed inspection assembly group "${entry.groupId}" has a movable configured ancestor`,
-      );
-    }
-    if (!configuredAncestor && !entry.fixed) effective.push(entry);
+    if (!entry.fixed) effectiveWithDepth.push({ entry, depth });
 
     // Remember the entire original ancestry for both hierarchy checks and lock cleanup.
     for (const node of visited) parents.set(node, node.parent);
   }
+  effectiveWithDepth.sort((left, right) => left.depth - right.depth);
+  const effective = effectiveWithDepth.map((item) => item.entry);
   assertLiveHierarchy(parents);
 
   // A controller may not own a node overlapping another controller's branch.

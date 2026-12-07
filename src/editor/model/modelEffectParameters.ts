@@ -22,8 +22,10 @@ function validateGroups(value: unknown): string | null {
   const used = new Set<string>();
   for (const [index, row] of value.entries()) {
     if (!row || typeof row !== 'object' || Array.isArray(row) || typeof row.nodePath !== 'string' || !row.nodePath.trim() || row.nodePath.length > 1000) return `第 ${index + 1} 行需要有效的 nodePath。`;
-    if (used.has(row.nodePath.trim())) return `第 ${index + 1} 行重复指定了同一部件。`;
-    used.add(row.nodePath.trim());
+    const normalizedPath = row.nodePath.trim().replace(/^\/+|\/+$/g, '');
+    if (!normalizedPath) return `第 ${index + 1} 行需要有效的 nodePath。`;
+    if (used.has(normalizedPath)) return `第 ${index + 1} 行重复指定了同一部件。`;
+    used.add(normalizedPath);
     for (const key of ['order', 'distance']) if (row[key] !== undefined && (typeof row[key] !== 'number' || !Number.isFinite(row[key]) || Math.abs(row[key]) > 100000)) return `第 ${index + 1} 行 ${key} 必须为有限数值（绝对值不超过 100000）。`;
     if (row.axis !== undefined && !['x', 'y', 'z'].includes(row.axis)) return `第 ${index + 1} 行 axis 只能是 x、y 或 z。`;
     if (row.fixed !== undefined && typeof row.fixed !== 'boolean') return `第 ${index + 1} 行 fixed 必须为布尔值。`;
@@ -41,7 +43,7 @@ function validateStops(value: unknown): string | null {
   }
   return null;
 }
-const groups: Definition = { key: 'structureGroups', label: '结构分组', group: '结构', type: 'rows', default: [], description: '每行 {nodePath, order, distance, axis, fixed}，可用 offset:{x,y,z} 指定世界米偏移。父子组只移动父组，避免重复位移；fixed 组不移动。', validate: validateGroups };
+const groups: Definition = { key: 'structureGroups', label: '结构分组', group: '结构', type: 'rows', default: [], description: '每行 {nodePath, order, distance, axis, fixed}，可用 offset:{x,y,z} 指定世界米偏移（order 仅用于楼层展开排序与倍数）。父子组只移动父组；fixed 组不移动。需要多级拆解与零件检视请使用独立爆炸图高模。', validate: validateGroups };
 const alarmColor = [paths, { ...tint, default: '#ff3030' }, number('originalMix', '保留原始材质比例', 0, 0, 1, '外观'), number('emissiveIntensity', '发光强度', 1, 0, 10, '外观'), number('glowIntensity', '光晕强度', 0.7, 0, 5, '外观'), number('glowRadius', '光晕模糊半径', 32, 1, 128, '外观')];
 const definitions: Record<string, readonly Definition[]> = {
   'model-color': alarmColor,

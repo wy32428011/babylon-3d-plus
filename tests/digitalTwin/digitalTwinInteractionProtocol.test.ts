@@ -170,7 +170,7 @@ test('巡检扩展独立于 v1 能力握手，并校验固定版本和设备身�
     model: { dataPlatformModel: { sourceKey: 'server', kind: 'model', resourceId: '2051942646011785218', modelPath: 'pump.glb' },
       versionId: '2051942646011785219', contentSha256: 'a'.repeat(64), sourcePath: 'pump.glb',
       sourceUrl: 'editor-asset://pump.glb', metaPath: 'meta.json', metaUrl: 'editor-asset://meta.json', unitScaleToMeters: 1 },
-    configuration: { id: 'fixed', parameters: {} }, parts: [],
+    configuration: { id: 'fixed', parameters: {} }, parts: [{ partKey: 'body', name: '主体', nodePath: '.', axis: { x: 0, y: 1, z: 0 }, distanceMeters: 0, fixed: true }],
   };
   const load = { ...envelope, type: 'command.inspectionLoad', requestId: 'load', payload: { loadId: 'generation-1', assetCode: 'ASSET-01', entityId: 'entity', inspection } };
   assert.deepEqual(parseDigitalTwinInspectionMessage(load), load);

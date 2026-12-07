@@ -74,11 +74,17 @@ export function collectDigitalTwinResourceIds(
   const envModelIds = new Set<string>();
   const comboModelIds = new Set<string>();
 
-  const visit = (value: unknown, fieldName: string | null = null, owner?: Record<string, unknown>, ownerField?: string | null): void => {
+  const getEntityLabel = (value: Record<string, unknown>): string | undefined => {
+    if (typeof value.id !== 'string' || !value.id.trim() || !isPlainObject(value.components)) return undefined;
+    const name = typeof value.name === 'string' && value.name.trim() ? value.name.trim() : '';
+    return name && name !== value.id.trim() ? `${name} (${value.id.trim()})` : value.id.trim();
+  };
+
+  const visit = (value: unknown, fieldName: string | null = null, owner?: Record<string, unknown>, ownerField?: string | null, entityLabel?: string): void => {
     if (fieldName === 'inspection' && owner && (ownerField === 'modelAsset' || ownerField === 'avatar'
       || 'sourcePath' in owner || 'sourceUrl' in owner)) {
       if (!isPlainObject(value) || value.schemaVersion !== 1 || !isPlainObject(value.model)
-        || !isPlainObject(value.model.dataPlatformModel)) throw new Error('巡检高模固定版本绑定无效。');
+        || !isPlainObject(value.model.dataPlatformModel)) throw new Error('爆炸图高模固定版本绑定无效。');
       const model = value.model;
       const identity = model.dataPlatformModel as Record<string, unknown>;
       const modelId = identity.resourceId;
@@ -89,16 +95,16 @@ export function collectDigitalTwinResourceIds(
         || typeof versionId !== 'string' || !/^[1-9]\d{0,63}$/.test(versionId)
         || typeof sourceKey !== 'string' || !/^[a-f0-9]{64}$/.test(sourceKey)
         || typeof contentSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(contentSha256)) {
-        throw new Error('巡检高模固定版本身份或内容摘要无效。');
+        throw new Error('爆炸图高模固定版本身份或内容摘要无效。');
       }
       const device = value.device;
       if (!isPlainObject(device) || ['namespace', 'deviceType', 'deviceNo'].some(
         field => typeof device[field] !== 'string' || !(device[field] as string).trim(),
-      )) throw new Error('巡检高模缺少完整的设备映射，不能发布。');
+      )) throw new Error(entityLabel ? `实体 ${entityLabel} 的爆炸图高模缺少完整的设备映射，不能发布。` : '爆炸图高模缺少完整的设备映射，不能发布。');
       const key = `${modelId}:${versionId}`;
       const previous = modelVersions.get(key);
       if (previous && (previous.sourceKey !== sourceKey || previous.contentSha256 !== contentSha256)) {
-        throw new Error('同一巡检高模版本的来源或内容摘要不一致。');
+        throw new Error('同一爆炸图高模版本的来源或内容摘要不一致。');
       }
       modelVersions.set(key, { modelId, versionId, sourceKey, contentSha256 });
       // 高模不是普通模型的最新版本，其路径不得参与 modelIds 收集。
@@ -114,7 +120,7 @@ export function collectDigitalTwinResourceIds(
       return;
     }
     if (Array.isArray(value)) {
-      for (const item of value) visit(item, fieldName, owner, ownerField);
+      for (const item of value) visit(item, fieldName, owner, ownerField, entityLabel);
       return;
     }
     if (isPlainObject(value)) {
@@ -131,7 +137,8 @@ export function collectDigitalTwinResourceIds(
         if (!/^[1-9]\d{0,63}$/.test(resourceId)) throw new Error('场景中的数据中台环境模型 ID 无效。');
         envModelIds.add(resourceId);
       }
-      for (const [childKey, child] of Object.entries(value)) visit(child, childKey, value, fieldName);
+      const nextEntityLabel = getEntityLabel(value) ?? entityLabel;
+      for (const [childKey, child] of Object.entries(value)) visit(child, childKey, value, fieldName, nextEntityLabel);
     }
   };
 
@@ -194,7 +201,7 @@ export function assertSnapshotModelVersions(
   if (!requested.length) return;
   const inspect = (value: unknown): string[] => {
     if (!isPlainObject(value) || value.modelVersionsSupported !== true || !Array.isArray(value.resources)) {
-      throw new Error('数据中台不支持巡检高模固定版本快照，请升级中台。');
+      throw new Error('数据中台不支持爆炸图高模固定版本快照，请升级中台。');
     }
     const versions = value.resources.filter((item: unknown) => isPlainObject(item) && item.kind === 'modelVersion');
     const expected = new Set(requested.map(item => `${item.modelId}:${item.versionId}`));

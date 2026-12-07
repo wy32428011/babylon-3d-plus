@@ -135,6 +135,8 @@ export type ModelRuntimeEntry = {
   sourceUrl: string;
   /** 生成输出没有持久实体快照，保留其实际解析后的来源供场景规则读取。 */
   resolvedModelAsset?: ModelAssetComponent;
+  /** 动态设备派生所选中的模板实体 id，供拾取后读取类型与参数上下文。 */
+  spawnedTemplateEntityId?: string;
   assetRevision: string | null;
   assetSignature: string;
   entitySnapshot: Entity | null;
@@ -568,11 +570,14 @@ export function readGeneratedUnitClickTarget(mesh: AbstractMesh): GeneratedUnitC
   if (spawnerEntityId) {
     const spawnedEntityId = typeof metadata.spawnedEntityId === 'string' ? metadata.spawnedEntityId : '';
     if (!spawnedEntityId) return null;
+    const spawnedTemplateEntityId = typeof metadata.spawnedTemplateEntityId === 'string' && metadata.spawnedTemplateEntityId.trim()
+      ? metadata.spawnedTemplateEntityId.trim() : undefined;
     return {
       bindingEntityId: spawnerEntityId,
       assetCode: typeof metadata.spawnedAssetCode === 'string' ? metadata.spawnedAssetCode : '',
       highlightEntityId: spawnedEntityId,
       unitKind: 'spawned-device',
+      ...(spawnedTemplateEntityId ? { templateEntityId: spawnedTemplateEntityId } : {}),
     };
   }
 

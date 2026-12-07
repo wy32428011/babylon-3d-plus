@@ -83,6 +83,9 @@ export type DeviceContextGeneratedHit = {
   assetCode: string;
   highlightEntityId: string;
   hostEntityId?: string;
+  bindingEntityId?: string;
+  spawnerEntityId?: string;
+  templateEntityId?: string;
 };
 
 export function buildDeviceContext(
@@ -98,11 +101,18 @@ export function buildDeviceContext(
   const model = scene.entities[safeEntityId]?.components.modelAsset;
   const assetCode = identityText(generated ? generated.assetCode : model?.assetCode, 128);
   if (!assetCode) return null;
+  let typeModel = model;
+  if (!typeModel && generated?.unitKind === 'spawned-device') {
+    const spawnerId = generated.spawnerEntityId ?? generated.bindingEntityId;
+    const templateId = generated.templateEntityId
+      ?? (spawnerId ? scene.entities[spawnerId]?.components.deviceSpawner?.templateEntityId ?? undefined : undefined);
+    if (templateId) typeModel = scene.entities[templateId]?.components.modelAsset;
+  }
   return {
     assetCode,
     entityId: safeEntityId,
-    ...modelDeviceTypeField(model?.deviceType),
+    ...modelDeviceTypeField(typeModel?.deviceType),
     ...instanceIdentity(model, assetCode),
-    ...cloneParameterValues(model?.parameterValues),
+    ...cloneParameterValues(typeModel?.parameterValues),
   };
 }

@@ -247,7 +247,7 @@ export async function prepareDigitalTwinPublishSceneSnapshots(request: DigitalTw
   } catch (error) {
     // 旧服务器没有快照端点时仍严格检查全局修订；业务错误不能退化为兼容路径。
     if (!(error instanceof DigitalTwinApiError) || error.httpStatus !== 404) throw error;
-    if (requestedResources.modelVersions?.length) throw new Error('数据中台不支持巡检高模固定版本快照，请升级中台。', { cause: error });
+    if (requestedResources.modelVersions?.length) throw new Error('数据中台不支持爆炸图高模固定版本快照，请升级中台。', { cause: error });
     resourceRevision = (await requestDataPlatformProject(target.metadata.baseUrl, target.metadata.projectId, signal)).currentResourceRevision;
   }
   if (resourceSnapshot) {
