@@ -26,6 +26,15 @@ import {
   type DownloadRemoteFileResult,
 } from './dataPlatformTransfer.js';
 import { validateSkyboxSourceFile } from './skyboxAssetStore.js';
+import {
+  isNodeError,
+  pathLstatExists as pathExists,
+  renamePathWithWindowsRetry,
+  runWithConcurrency,
+  toErrorMessage,
+} from './ipcSharedUtils.ts';
+import { broadcastSyncProgressToWindows } from './dataPlatformModelCommon.ts';
+import { inspectSidecarAncestors } from './dataPlatformSidecarIndexCore.ts';
 
 export { DataPlatformRollbackError };
 
@@ -34,12 +43,10 @@ const SKYBOX_QUERY_PAGE_SIZE = 100;
 const MAX_SKYBOX_QUERY_PAGES = 1_000;
 const MAX_SKYBOX_RECORDS = 100_000;
 const MAX_CONCURRENT_DOWNLOADS = 2;
+const MAX_CONCURRENT_PATH_CHECKS = 16;
 const QUERY_TIMEOUT_MS = 20_000;
 const FILE_DOWNLOAD_TIMEOUT_MS = 5 * 60_000;
 const RUN_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
-// 与现有模型同步保持相同的 Windows 文件占用退避策略。
-const WINDOWS_RENAME_RETRY_DELAYS_MS = [50, 100, 200, 400, 800, 1_200, 1_600] as const;
-const WINDOWS_RENAME_RETRY_ERROR_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 
 export type DataPlatformSkyboxSyncPhase =
   | 'querying'
@@ -483,47 +490,34 @@ async function collectExistingSkyboxPaths(
   entries: readonly { relativePath: string }[],
 ): Promise<Set<string>> {
   const existingPaths = new Set<string>();
-  for (const entry of entries) {
+  const ancestorSafetyCache = new Map<string, Promise<boolean>>();
+  const checkAncestors = (targetPath: string): Promise<boolean> => {
+    const parent = path.dirname(path.resolve(targetPath));
+    let pending = ancestorSafetyCache.get(parent);
+    if (!pending) {
+      pending = hasSafeExistingAncestors(editorRoot, targetPath);
+      ancestorSafetyCache.set(parent, pending);
+    }
+    return pending;
+  };
+  await runWithConcurrency(entries, MAX_CONCURRENT_PATH_CHECKS, async (entry) => {
     const targetPath = resolveSkyboxIndexEntryPath(editorRoot, entry.relativePath);
     assertPathInside(editorRoot, targetPath, '天空盒索引目标');
-    if (!await hasSafeExistingAncestors(editorRoot, targetPath)) continue;
+    if (!await checkAncestors(targetPath)) return;
     try {
       const stat = await fs.lstat(targetPath);
       if (!stat.isSymbolicLink() && stat.isFile()) existingPaths.add(entry.relativePath);
     } catch (error) {
-      if (isNodeError(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) continue;
+      if (isNodeError(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return;
       throw error;
     }
-  }
+  });
   return existingPaths;
 }
 
 
 async function hasSafeExistingAncestors(rootPath: string, targetPath: string): Promise<boolean> {
-  const root = path.resolve(rootPath);
-  const parent = path.dirname(path.resolve(targetPath));
-  try {
-    const rootStat = await fs.lstat(root);
-    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return false;
-  } catch (error) {
-    if (isNodeError(error) && error.code === 'ENOENT') return false;
-    throw error;
-  }
-
-  const relative = path.relative(root, parent);
-  if (!relative) return true;
-  let current = root;
-  for (const segment of relative.split(path.sep)) {
-    current = path.join(current, segment);
-    try {
-      const stat = await fs.lstat(current);
-      if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
-    } catch (error) {
-      if (isNodeError(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return false;
-      throw error;
-    }
-  }
-  return true;
+  return (await inspectSidecarAncestors(rootPath, targetPath, { allowMissing: true, checkRoot: true })) === null;
 }
 
 function createStagedDownloads(
@@ -638,64 +632,12 @@ async function promoteSkyboxBatch(options: {
 
 function updateSkyboxSyncProgress(progress: DataPlatformSkyboxSyncProgress): void {
   latestSkyboxSyncProgress = { ...progress };
-  for (const window of BrowserWindow.getAllWindows()) {
-    if (window.isDestroyed()) continue;
-    try {
-      window.webContents.send('data-platform:skyboxSyncProgress', { ...progress });
-    } catch {
-      // 单个窗口已进入销毁竞态时，不应中断同步事务或阻止其他窗口收到进度。
-    }
-  }
+  broadcastSyncProgressToWindows(
+    () => BrowserWindow.getAllWindows(),
+    'data-platform:skyboxSyncProgress',
+    { ...progress },
+  );
 }
-
-async function runWithConcurrency<T>(
-  values: readonly T[],
-  concurrency: number,
-  worker: (value: T) => Promise<void>,
-): Promise<void> {
-  let nextIndex = 0;
-  let hasError = false;
-  let firstError: unknown;
-  const workers = Array.from({ length: Math.min(concurrency, values.length) }, async () => {
-    while (!hasError && nextIndex < values.length) {
-      const currentIndex = nextIndex;
-      nextIndex += 1;
-      try {
-        await worker(values[currentIndex]);
-      } catch (error) {
-        if (!hasError) {
-          hasError = true;
-          firstError = error;
-        }
-      }
-    }
-  });
-  await Promise.all(workers);
-  if (hasError) throw firstError;
-}
-
-async function renamePathWithWindowsRetry(sourcePath: string, targetPath: string): Promise<void> {
-  let retryIndex = 0;
-  while (true) {
-    try {
-      await fs.rename(sourcePath, targetPath);
-      return;
-    } catch (error) {
-      const retryDelayMs = WINDOWS_RENAME_RETRY_DELAYS_MS[retryIndex];
-      if (
-        process.platform !== 'win32'
-        || retryDelayMs === undefined
-        || !isNodeError(error)
-        || !WINDOWS_RENAME_RETRY_ERROR_CODES.has(error.code ?? '')
-      ) {
-        throw error;
-      }
-      retryIndex += 1;
-      await new Promise<void>((resolve) => setTimeout(resolve, retryDelayMs));
-    }
-  }
-}
-
 
 async function cleanupCommittedStaging(editorRoot: string, stagingRoot: string): Promise<string | null> {
   try {
@@ -730,31 +672,9 @@ async function ensureSafePathAncestors(rootPath: string, targetPath: string, lab
     }
   }
 
-  const parent = path.dirname(target);
-  const relative = path.relative(root, parent);
-  if (!relative) return;
-  let current = root;
-  for (const segment of relative.split(path.sep)) {
-    current = path.join(current, segment);
-    try {
-      const stat = await fs.lstat(current);
-      if (stat.isSymbolicLink()) throw new Error(`${label} 的父目录包含符号链接。`);
-      if (!stat.isDirectory()) throw new Error(`${label} 的父路径不是目录。`);
-    } catch (error) {
-      if (isNodeError(error) && error.code === 'ENOENT') return;
-      throw error;
-    }
-  }
-}
-
-async function pathExists(targetPath: string): Promise<boolean> {
-  try {
-    await fs.lstat(targetPath);
-    return true;
-  } catch (error) {
-    if (isNodeError(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return false;
-    throw error;
-  }
+  const issue = await inspectSidecarAncestors(root, target, { allowMissing: true });
+  if (issue === 'symbolic-link') throw new Error(`${label} 的父目录包含符号链接。`);
+  if (issue === 'not-file') throw new Error(`${label} 的父路径不是目录。`);
 }
 
 function normalizeEditorRoot(value: string): string {
@@ -798,12 +718,4 @@ function toSafeErrorMessage(error: unknown): string {
   } catch {
     return '数据中台天空盒同步失败，错误详情不可读取。';
   }
-}
-
-function toErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function isNodeError(value: unknown): value is NodeJS.ErrnoException {
-  return value instanceof Error && typeof (value as NodeJS.ErrnoException).code === 'string';
 }

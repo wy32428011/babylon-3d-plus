@@ -12,6 +12,9 @@ const [{ executeDataPlatformEnvironmentSync, createDataPlatformSourceKey, getLat
 const [{ listIndexedDataPlatformEnvironments }] = await importIsolatedTypeScriptModules<[
   typeof import('../../electron/ipc/dataPlatformEnvironmentIndex'),
 ]>(['electron/ipc/dataPlatformEnvironmentIndex.ts'], { deferCleanup: (cleanup) => after(cleanup) });
+const [{ DataPlatformRollbackError, resolveDataPlatformRemoteUrl }] = await importIsolatedTypeScriptModules<[
+  typeof import('../../electron/ipc/dataPlatformTransfer'),
+]>(['electron/ipc/dataPlatformTransfer.ts'], { deferCleanup: (cleanup) => after(cleanup) });
 
 const SOURCE_URL = 'https://example.com/platform';
 const SOURCE_KEY = createDataPlatformSourceKey(SOURCE_URL);
@@ -240,4 +243,19 @@ test('推广失败会回滚原缓存和 Sidecar 索引', async () => {
     const indexStat = await (await import('node:fs/promises')).stat(indexPath);
     assert.equal(indexStat.isDirectory(), true);
   });
+});
+
+test('resolveDataPlatformRemoteUrl 在 baseUrl 含 query/hash 时仍保留反代路径前缀并强制同源', () => {
+  assert.equal(
+    resolveDataPlatformRemoteUrl('https://example.com/cdp?token=abc#frag', 'api/v1/env-models/1.glb#v1').toString(),
+    'https://example.com/cdp/api/v1/env-models/1.glb',
+  );
+  assert.throws(
+    () => resolveDataPlatformRemoteUrl('https://example.com/cdp', 'https://evil.example.net/1.glb'),
+    /同源/,
+  );
+  const cause = new Error('disk-locked');
+  const rollbackError = new DataPlatformRollbackError('环境回滚不完整', { cause });
+  assert.equal(rollbackError instanceof DataPlatformRollbackError, true);
+  assert.equal(rollbackError.cause, cause);
 });

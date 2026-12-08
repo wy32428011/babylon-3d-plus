@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { LightingBakeEngineConfiguration } from '../shared/lightingBakeEngineConfiguration.js';
 import type { LightingBakeEngineStatus } from '../shared/sceneLightingBakeContract.js';
+import { readUtf8File } from '../shared/strictUtf8.js';
 
 type ConfigurationFile = { text: string | null; fields: Record<string, unknown>; configuredPath: string | null; error?: string };
 type ConfigurationOptions = {
@@ -29,7 +30,7 @@ async function readConfigurationFile(configPath: string): Promise<ConfigurationF
   try {
     const stat = await fs.lstat(configPath);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1048576) return { text: null, fields: {}, configuredPath: null, error: CONFIGURATION_ERROR };
-    const text = await fs.readFile(configPath, 'utf8'), fields: unknown = JSON.parse(text);
+    const text = await readUtf8File(configPath, '光照烘焙引擎配置'), fields: unknown = JSON.parse(text);
     if (!fields || typeof fields !== 'object' || Array.isArray(fields)) return { text, fields: {}, configuredPath: null, error: CONFIGURATION_ERROR };
     const value = (fields as Record<string, unknown>).blenderPath;
     if (value !== undefined && value !== null && typeof value !== 'string') return { text, fields: {}, configuredPath: null, error: CONFIGURATION_ERROR };

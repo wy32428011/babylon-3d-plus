@@ -1,0 +1,500 @@
+{
+  "schemaVersion": 1,
+  "description": "三端共享数字孪生桥接与高模爆炸图权威契约测试向量（babylon-3d-plus / central-data-platform frontend / backend SHA-256 严格一致）",
+  "protocolConstants": {
+    "channel": "zending.digital-twin.bridge",
+    "version": 1,
+    "lengthUnitScales": {
+      "meter": 1,
+      "m": 1,
+      "centimeter": 0.01,
+      "cm": 0.01,
+      "millimeter": 0.001,
+      "mm": 0.001
+    }
+  },
+  "nodePaths": {
+    "valid": [
+      ".",
+      "Motor",
+      "Assembly/Motor",
+      "Assembly/Sub_01/Cover-A.1",
+      "根装配/电机组件"
+    ],
+    "invalid": [
+      "",
+      "/",
+      "/Assembly/Motor",
+      "Assembly/Motor/",
+      "Assembly//Motor",
+      "./Motor",
+      "Assembly/./Motor",
+      "../Secret",
+      "Assembly/../Motor",
+      "Assembly/Motor/..",
+      "Assembly;Motor",
+      "Assembly,Motor"
+    ]
+  },
+  "inspectionParts": {
+    "valid": [
+      {
+        "name": "fixed-root-omits-axis-and-distance",
+        "parts": [
+          {
+            "partKey": "base",
+            "name": "底座",
+            "nodePath": ".",
+            "fixed": true
+          }
+        ]
+      },
+      {
+        "name": "fixed-root-and-movable-child-chain",
+        "parts": [
+          {
+            "partKey": "base",
+            "name": "底座",
+            "nodePath": "Assembly/Base",
+            "fixed": true
+          },
+          {
+            "partKey": "cover",
+            "name": "顶盖",
+            "nodePath": "Assembly/Cover",
+            "parentPartKey": "base",
+            "axis": { "x": 0, "y": 1, "z": 0 },
+            "distanceMeters": 0.4,
+            "fixed": false
+          },
+          {
+            "partKey": "bolt",
+            "name": "紧固螺栓",
+            "nodePath": "Assembly/Cover/Bolt",
+            "parentPartKey": "cover",
+            "axis": { "x": 0, "y": 0, "z": -1 },
+            "distanceMeters": 0,
+            "fixed": false
+          }
+        ]
+      },
+      {
+        "name": "fixed-part-allows-explicit-zero-axis-and-distance",
+        "parts": [
+          {
+            "partKey": "frame",
+            "name": "机架",
+            "nodePath": "Frame",
+            "axis": { "x": 0, "y": 0, "z": 0 },
+            "distanceMeters": 0,
+            "fixed": true
+          }
+        ]
+      }
+    ],
+    "invalid": [
+      {
+        "name": "empty-parts-rejected-in-strict-mode",
+        "parts": []
+      },
+      {
+        "name": "movable-missing-axis-and-distance",
+        "parts": [
+          {
+            "partKey": "p1",
+            "name": "动件",
+            "nodePath": "Assembly/Part1",
+            "fixed": false
+          }
+        ]
+      },
+      {
+        "name": "movable-zero-axis",
+        "parts": [
+          {
+            "partKey": "p1",
+            "name": "零轴向动件",
+            "nodePath": "Assembly/Part1",
+            "axis": { "x": 0, "y": 0, "z": 0 },
+            "distanceMeters": 0.5,
+            "fixed": false
+          }
+        ]
+      },
+      {
+        "name": "movable-negative-distance",
+        "parts": [
+          {
+            "partKey": "p1",
+            "name": "负距离动件",
+            "nodePath": "Assembly/Part1",
+            "axis": { "x": 1, "y": 0, "z": 0 },
+            "distanceMeters": -0.01,
+            "fixed": false
+          }
+        ]
+      },
+      {
+        "name": "fixed-negative-distance",
+        "parts": [
+          {
+            "partKey": "p1",
+            "name": "负距离固定件",
+            "nodePath": "Assembly/Part1",
+            "distanceMeters": -0.5,
+            "fixed": true
+          }
+        ]
+      },
+      {
+        "name": "duplicate-part-key",
+        "parts": [
+          {
+            "partKey": "dup",
+            "name": "部件1",
+            "nodePath": "Assembly/P1",
+            "fixed": true
+          },
+          {
+            "partKey": "dup",
+            "name": "部件2",
+            "nodePath": "Assembly/P2",
+            "fixed": true
+          }
+        ]
+      },
+      {
+        "name": "duplicate-node-path",
+        "parts": [
+          {
+            "partKey": "p1",
+            "name": "部件1",
+            "nodePath": "Assembly/Same",
+            "fixed": true
+          },
+          {
+            "partKey": "p2",
+            "name": "部件2",
+            "nodePath": "Assembly/Same",
+            "fixed": true
+          }
+        ]
+      },
+      {
+        "name": "invalid-node-path-parent-traversal",
+        "parts": [
+          {
+            "partKey": "p1",
+            "name": "越界路径",
+            "nodePath": "Assembly/../Secret",
+            "fixed": true
+          }
+        ]
+      },
+      {
+        "name": "invalid-node-path-empty-segment",
+        "parts": [
+          {
+            "partKey": "p1",
+            "name": "空段路径",
+            "nodePath": "Assembly//Part",
+            "fixed": true
+          }
+        ]
+      },
+      {
+        "name": "invalid-node-path-leading-slash",
+        "parts": [
+          {
+            "partKey": "p1",
+            "name": "前导斜杠",
+            "nodePath": "/Assembly/Part",
+            "fixed": true
+          }
+        ]
+      },
+      {
+        "name": "missing-parent-part-key",
+        "parts": [
+          {
+            "partKey": "child",
+            "name": "子件",
+            "nodePath": "Assembly/Child",
+            "parentPartKey": "non-existent",
+            "fixed": true
+          }
+        ]
+      },
+      {
+        "name": "self-cyclic-parent-part-key",
+        "parts": [
+          {
+            "partKey": "loop",
+            "name": "自循环",
+            "nodePath": "Assembly/Loop",
+            "parentPartKey": "loop",
+            "fixed": true
+          }
+        ]
+      },
+      {
+        "name": "mutual-cyclic-parent-part-keys",
+        "parts": [
+          {
+            "partKey": "a",
+            "name": "甲",
+            "nodePath": "Assembly/A",
+            "parentPartKey": "b",
+            "fixed": true
+          },
+          {
+            "partKey": "b",
+            "name": "乙",
+            "nodePath": "Assembly/B",
+            "parentPartKey": "a",
+            "fixed": true
+          }
+        ]
+      },
+      {
+        "name": "untrimmed-part-key",
+        "parts": [
+          {
+            "partKey": " padded ",
+            "name": "首尾空白",
+            "nodePath": "Assembly/P",
+            "fixed": true
+          }
+        ]
+      }
+    ]
+  },
+  "controlledFileUrls": {
+    "sameOriginBaseUrl": "https://platform.example/portal/app/",
+    "cases": [
+      {
+        "name": "valid-local-file",
+        "fileUrl": "/api/v1/files/models/pump-v1.glb",
+        "protocolValid": true,
+        "backendLocalValid": true,
+        "sameOriginValid": true,
+        "resolvedViewerUrl": "https://platform.example/portal/app/api/v1/files/models/pump-v1.glb",
+        "normalizedHostRelativeUrl": "/api/v1/files/models/pump-v1.glb"
+      },
+      {
+        "name": "valid-local-content-endpoint",
+        "fileUrl": "/api/v1/files/10/content",
+        "protocolValid": true,
+        "backendLocalValid": true,
+        "sameOriginValid": true,
+        "resolvedViewerUrl": "https://platform.example/portal/app/api/v1/files/10/content",
+        "normalizedHostRelativeUrl": "/api/v1/files/10/content"
+      },
+      {
+        "name": "reverse-proxy-relative-host-input",
+        "fileUrl": "/portal/app/api/v1/files/10/content",
+        "protocolValid": false,
+        "backendLocalValid": false,
+        "sameOriginValid": false,
+        "normalizedHostRelativeUrl": "/api/v1/files/10/content"
+      },
+      {
+        "name": "same-origin-reverse-proxy-absolute",
+        "fileUrl": "https://platform.example/portal/app/api/v1/files/pump-v1.glb",
+        "protocolValid": true,
+        "backendLocalValid": false,
+        "sameOriginValid": true,
+        "resolvedViewerUrl": "https://platform.example/portal/app/api/v1/files/pump-v1.glb",
+        "normalizedHostRelativeUrl": "/api/v1/files/pump-v1.glb"
+      },
+      {
+        "name": "cross-origin-absolute",
+        "fileUrl": "https://elsewhere.example/api/v1/files/pump-v1.glb",
+        "protocolValid": true,
+        "backendLocalValid": false,
+        "sameOriginValid": false,
+        "normalizedHostRelativeUrl": null
+      },
+      {
+        "name": "reject-parent-traversal",
+        "fileUrl": "/api/v1/files/../secret.glb",
+        "protocolValid": false,
+        "backendLocalValid": false,
+        "sameOriginValid": false,
+        "normalizedHostRelativeUrl": null
+      },
+      {
+        "name": "reject-backslash",
+        "fileUrl": "/api/v1/files/models\\pump.glb",
+        "protocolValid": false,
+        "backendLocalValid": false,
+        "sameOriginValid": false,
+        "normalizedHostRelativeUrl": null
+      },
+      {
+        "name": "reject-encoded-dot",
+        "fileUrl": "/api/v1/files/%2e%2e/secret.glb",
+        "protocolValid": false,
+        "backendLocalValid": false,
+        "sameOriginValid": false,
+        "normalizedHostRelativeUrl": null
+      },
+      {
+        "name": "reject-encoded-slash",
+        "fileUrl": "/api/v1/files/%2fsecret.glb",
+        "protocolValid": false,
+        "backendLocalValid": false,
+        "sameOriginValid": false,
+        "normalizedHostRelativeUrl": null
+      },
+      {
+        "name": "reject-encoded-backslash",
+        "fileUrl": "/api/v1/files/%5csecret.glb",
+        "protocolValid": false,
+        "backendLocalValid": false,
+        "sameOriginValid": false,
+        "normalizedHostRelativeUrl": null
+      },
+      {
+        "name": "reject-double-encoded-dot",
+        "fileUrl": "/api/v1/files/%252e%252e/secret.glb",
+        "protocolValid": false,
+        "backendLocalValid": null,
+        "sameOriginValid": false,
+        "normalizedHostRelativeUrl": null
+      },
+      {
+        "name": "reject-query-string",
+        "fileUrl": "/api/v1/files/pump.glb?token=secret",
+        "protocolValid": false,
+        "backendLocalValid": false,
+        "sameOriginValid": false,
+        "normalizedHostRelativeUrl": null
+      },
+      {
+        "name": "reject-hash-fragment",
+        "fileUrl": "/api/v1/files/pump.glb#frag",
+        "protocolValid": false,
+        "backendLocalValid": false,
+        "sameOriginValid": false,
+        "normalizedHostRelativeUrl": null
+      },
+      {
+        "name": "reject-empty-file-tail",
+        "fileUrl": "/api/v1/files/",
+        "protocolValid": false,
+        "backendLocalValid": false,
+        "sameOriginValid": false,
+        "normalizedHostRelativeUrl": null
+      },
+      {
+        "name": "reject-uncontrolled-path",
+        "fileUrl": "/other/pump.glb",
+        "protocolValid": false,
+        "backendLocalValid": false,
+        "sameOriginValid": false,
+        "normalizedHostRelativeUrl": null
+      },
+      {
+        "name": "reject-protocol-relative-url",
+        "fileUrl": "//platform.example/api/v1/files/pump.glb",
+        "protocolValid": false,
+        "backendLocalValid": false,
+        "sameOriginValid": false,
+        "normalizedHostRelativeUrl": null
+      },
+      {
+        "name": "reject-embedded-credentials",
+        "fileUrl": "https://user:pass@platform.example/api/v1/files/pump.glb",
+        "protocolValid": false,
+        "backendLocalValid": false,
+        "sameOriginValid": false,
+        "normalizedHostRelativeUrl": null
+      },
+      {
+        "name": "reject-non-http-scheme",
+        "fileUrl": "file:///C:/models/pump.glb",
+        "protocolValid": false,
+        "backendLocalValid": false,
+        "sameOriginValid": false,
+        "normalizedHostRelativeUrl": null
+      }
+    ]
+  },
+  "lengthUnits": {
+    "cases": [
+      { "input": "meter", "valid": true, "scaleToMeters": 1 },
+      { "input": "m", "valid": true, "scaleToMeters": 1 },
+      { "input": "  Meter  ", "valid": true, "scaleToMeters": 1 },
+      { "input": "centimeter", "valid": true, "scaleToMeters": 0.01 },
+      { "input": "CM", "valid": true, "scaleToMeters": 0.01 },
+      { "input": "millimeter", "valid": true, "scaleToMeters": 0.001 },
+      { "input": "\tmm ", "valid": true, "scaleToMeters": 0.001 },
+      { "input": "in", "valid": false, "scaleToMeters": null },
+      { "input": "ft", "valid": false, "scaleToMeters": null },
+      { "input": "inch", "valid": false, "scaleToMeters": null },
+      { "input": "foot", "valid": false, "scaleToMeters": null },
+      { "input": "km", "valid": false, "scaleToMeters": null },
+      { "input": "", "valid": false, "scaleToMeters": null },
+      { "input": "   ", "valid": false, "scaleToMeters": null }
+    ]
+  },
+  "boundedJson": {
+    "limits": {
+      "maxNodes": 16,
+      "maxCharacters": 64,
+      "maxDepth": 3,
+      "maxStringLength": 16,
+      "maxArrayLength": 4,
+      "maxObjectKeys": 4,
+      "allowUndefined": false
+    },
+    "cases": [
+      {
+        "name": "valid-small-nested-object",
+        "rawJson": "{\"a\":1,\"b\":[true,null,\"ok\"],\"c\":{\"d\":2}}",
+        "expectedIssue": null
+      },
+      {
+        "name": "budget-depth-exceeded",
+        "rawJson": "{\"l1\":{\"l2\":{\"l3\":{\"l4\":1}}}}",
+        "expectedIssue": "budget"
+      },
+      {
+        "name": "budget-object-keys-exceeded",
+        "rawJson": "{\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5}",
+        "expectedIssue": "budget"
+      },
+      {
+        "name": "budget-array-length-exceeded",
+        "rawJson": "[1,2,3,4,5]",
+        "expectedIssue": "budget"
+      },
+      {
+        "name": "budget-string-length-exceeded",
+        "rawJson": "{\"s\":\"0123456789abcdefg\"}",
+        "expectedIssue": "budget"
+      },
+      {
+        "name": "invalid-proto-pollution-key",
+        "rawJson": "{\"__proto__\":{\"polluted\":true}}",
+        "expectedIssue": "invalid"
+      },
+      {
+        "name": "invalid-constructor-key",
+        "rawJson": "{\"constructor\":{}}",
+        "expectedIssue": "invalid"
+      },
+      {
+        "name": "invalid-prototype-key",
+        "rawJson": "{\"prototype\":{}}",
+        "expectedIssue": "invalid"
+      },
+      {
+        "name": "invalid-empty-key",
+        "rawJson": "{\"\":1}",
+        "expectedIssue": "invalid"
+      }
+    ]
+  }
+}

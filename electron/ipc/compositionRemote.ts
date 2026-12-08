@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { Readable, Transform } from 'node:stream';
 import { ZipArchive } from 'archiver';
+import { readUtf8File } from '../shared/strictUtf8.js';
 import { createRequire } from 'node:module';
 const unzipper = createRequire(import.meta.url)('unzipper') as { Open: { file(path: string): Promise<{ files: Array<{ path: string; type: string; externalFileAttributes: number; stream(): Readable }> }> } };
 import type { CompositionLibraryEntry, CompositionLibrarySummary } from '../shared/compositionTypes.js';
@@ -31,7 +32,7 @@ async function json<T>(response: Response): Promise<T> {
   return result.data;
 }
 export async function zipCompositionPackage(entry: CompositionLibraryEntry, target: string, signal?: AbortSignal) {
-  const manifest = JSON.parse(await fs.readFile(path.join(entry.packagePath, 'composition.json'), 'utf8')) as { files: Array<{path:string}> };
+  const manifest = JSON.parse(await readUtf8File(path.join(entry.packagePath, 'composition.json'), '组合定义文件')) as { files: Array<{path:string}> };
   const archive = new ZipArchive({ zlib: { level: 1 } }), output = createWriteStream(target);
   const completed = pipeline(archive, output, { signal });
   archive.file(path.join(entry.packagePath, 'composition.json'), { name: 'composition.json' });
@@ -71,7 +72,7 @@ async function pendingVersions(root: string, current: CompositionLibraryEntry): 
     if (!idPattern.test(entry.previousRevision)) throw new Error('组合历史版本标识无效。');
     const file = path.join(compositionRoot(root), current.id, entry.previousRevision, 'entry.json');
     if ((await fs.stat(file)).size > 16 * 1024 * 1024) throw new Error('组合历史元数据超过限制。');
-    const previous = JSON.parse(await fs.readFile(file, 'utf8')) as CompositionLibraryEntry;
+    const previous = JSON.parse(await readUtf8File(file, '组合历史元数据')) as CompositionLibraryEntry;
     if (previous.id !== current.id || previous.revision !== entry.previousRevision || path.resolve(previous.packagePath) !== path.resolve(path.dirname(file))) throw new Error('组合历史版本身份不一致。');
     entry = previous;
   }

@@ -14,6 +14,7 @@ await writeFile(entry, [
   ['src/editor/store/editorStore.ts', 'store'],
   ['src/editor/model/SceneDocument.ts', 'document'],
   ['src/editor/project/SceneSerializer.ts', 'serialization'],
+  ['src/editor/commands/scenePatch.ts', 'scenePatch'],
 ].map(([file, name]) => `export * as ${name} from ${JSON.stringify(path.resolve(file).replace(/\\/g, '/'))};`).join('\n'));
 await build({ configFile: false, logLevel: 'error', ssr: { noExternal: true },
   build: { ssr: entry, outDir: path.join(temporary, 'out'), minify: false,
@@ -22,6 +23,7 @@ const loaded = await import(pathToFileURL(path.join(temporary, 'out/entry.mjs'))
 const { useEditorStore: store } = loaded.store;
 const { createEmptySceneDocument } = loaded.document;
 const { serializeScene } = loaded.serialization;
+const { applyScenePatch, captureScenePatch } = loaded.scenePatch;
 const initial = store.getState();
 const originalWindow = globalThis.window;
 after(() => { store.setState(initial, true); globalThis.window = originalWindow; });
@@ -106,7 +108,8 @@ test('中台资源事务拒绝旧会话/旧文档，阻止未校验保存，成�
   store.getState().finishLatestSceneResources(before.sceneSessionId, next);
   assert.equal(store.getState().latestSceneResourceTransaction, null);
   store.getState().undo();
-  assert.equal(store.getState().scene, before.scene);
+  assert.deepEqual(store.getState().scene, before.scene);
+  assert.equal(store.getState().scene.entities, before.scene.entities);
 });
 
 test('切换场景仍统一清空跨域预览/事务状态，历史和资源门控不泄漏', () => {
@@ -143,4 +146,31 @@ test('等待 Electron 打开确认期间切换会话，旧结果不会覆盖新�
   confirm(true);
   assert.equal(await pending, false);
   assert.equal(store.getState().scene.name, '当前场景');
+});
+
+test('scenePatch 线性归并精确还原批量删除后的实体键顺序，并删除新增顶层可选键', () => {
+  const before = createEmptySceneDocument('补丁回归');
+  const ids = ['e0', 'e1', 'e2', 'e3', 'e4', 'e5'];
+  for (const id of ids) {
+    before.entities[id] = { id, name: id, isFolder: false, parentId: null, childrenIds: [], visible: true, locked: false, components: { transform: { position: { x: 0, y: 0, z: 0 }, rotation: { x: 0, y: 0, z: 0 }, scale: { x: 1, y: 1, z: 1 } } } };
+    before.entityIds.push(id);
+  }
+  const remainingEntities = {
+    e1: { ...before.entities.e1, name: 'e1-edited' },
+    e4: before.entities.e4,
+    e6: { ...before.entities.e0, id: 'e6', name: 'e6' },
+  };
+  const after = {
+    ...before,
+    entityIds: ['e1', 'e4', 'e6'],
+    entities: remainingEntities,
+    extraOptionalMarker: 'temp-flag',
+  };
+  const patch = captureScenePatch(before, after);
+  assert.ok(patch);
+  const restored = applyScenePatch(after, patch);
+  assert.deepEqual(Object.keys(restored.entities), ids);
+  assert.equal(restored.entities.e1.name, 'e1');
+  assert.equal(Object.hasOwn(restored, 'extraOptionalMarker'), false, '新增可选顶层键撤销后不应残留 undefined 自有键');
+  assert.deepEqual(restored, before);
 });

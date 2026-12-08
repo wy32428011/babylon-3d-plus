@@ -33,6 +33,7 @@ test('安装目录读取内置资源，并拒绝同大小损坏文件和符号�
   const packagePath = path.join(temporaryRoot, 'builtin-skyboxes', 'partly-cloudy-light');
   const filePath = path.join(packagePath, original.name);
   const descriptors = ['resourcesPath', 'defaultApp'].map(key => [key, Object.getOwnPropertyDescriptor(process, key)] as const);
+  let createdDirectoryJunction = false;
   try {
     await fs.mkdir(packagePath, { recursive: true });
     await fs.writeFile(filePath, bytes);
@@ -61,12 +62,26 @@ test('安装目录读取内置资源，并拒绝同大小损坏文件和符号�
     await fs.writeFile(filePath, corrupt);
     await assert.rejects(validateBuiltinSkyboxPackage(packagePath), /SHA-256/);
     await fs.unlink(filePath);
-    await fs.symlink(original.path, filePath);
+    try {
+      await fs.symlink(original.path, filePath);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EACCES')) {
+        throw error;
+      }
+      // Windows 非管理员默认无创建文件符号链接权限；回退为目录 Junction，同样验证真实拦截路径。
+      await fs.rm(packagePath, { recursive: true, force: true });
+      await fs.symlink(original.packagePath, packagePath, 'junction');
+      createdDirectoryJunction = true;
+    }
     await assert.rejects(validateBuiltinSkyboxPackage(packagePath), /符号链接|Junction/);
   } finally {
     for (const [key, descriptor] of descriptors) {
       if (descriptor) Object.defineProperty(process, key, descriptor);
       else Reflect.deleteProperty(process, key);
+    }
+    if (createdDirectoryJunction) {
+      await fs.unlink(packagePath).catch(() => undefined);
     }
     await fs.rm(temporaryRoot, { recursive: true, force: true });
   }

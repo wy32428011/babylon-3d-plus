@@ -4,7 +4,7 @@
 
 ## 统计与证据边界
 
-- 候选文件总数：1021；测试/runner/smoke 候选：897；fixture/helper/治理工具：124。
+- 候选文件总数：1022；测试/runner/smoke 候选：897；fixture/helper/治理工具：125。
 - npm 测试/smoke 入口：159；有静态入口的候选：731；无静态 npm 入口：166（已登记定向命令与条件）；未分类：0。
 - P4 逐文件复核原始 301 项，分类注册表保留源码摘要、用途、执行命令、前置与证据行；完整性/摘要/证据漂移即失败。登记表示已识别如何运行，不等于运行成功。新增无静态入口的候选必须补分类。
 - CI 静态可达候选：173。这些数字不是测试执行数、断言数或通过数，不能宣称全仓单测已覆盖。
@@ -479,7 +479,7 @@
 | tests/editor/hierarchyStateButtonStyles.test.ts | 包含文件/源码断言候选；node-contract/editor | test:contracts、test:contracts:editor | 未证明跨平台 | 包含模块 hook、全局状态或环境变量；禁止合并为共享测试进程；含全局状态/环境变量；保留独立进程；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/editor/inspectionBinding.test.mjs | Node 测试候选 | test:inspection | 未证明跨平台 | Node 原生 strip-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/editor/inspectionBindingUi.browser.test.mjs | browser / WebGL 候选；包含文件/源码断言候选 | test:inspection:ui | 未证明跨平台 | 含全局状态/环境变量；保留独立进程；含服务/端口；复核端口与关闭流程 | 否 / 未确认 |
-| tests/editor/inspectionCrossRepository.test.mjs | Node 测试候选 | test:inspection:bridge | 未证明跨平台 | 含全局状态/环境变量；保留独立进程 | 否 / 未确认 |
+| tests/editor/inspectionCrossRepository.test.mjs | 包含文件/源码断言候选 | test:inspection:bridge | 未证明跨平台 | 含全局状态/环境变量；保留独立进程 | 否 / 未确认 |
 | tests/editor/lazyEditorDialog.test.mjs | 包含文件/源码断言候选 | test:optimization-p1 | 未证明跨平台 | Node 原生 transform-types；含服务/端口；复核端口与关闭流程；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/editor/ledTelemetryInspector.integration.test.mjs | 包含文件/源码断言候选 | test:led-telemetry | 未证明跨平台 | 含全局状态/环境变量；保留独立进程 | 否 / 未确认 |
 | tests/editor/liftMotionArrows.integration.test.mjs | Node 测试候选 | test、test:ci、test:lift-motion-arrows | 未证明跨平台 | Node 原生 strip-types；含全局状态/环境变量；保留独立进程；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
@@ -947,6 +947,7 @@
 | tests/fixtures/composition.harness.tsx | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 含全局状态/环境变量；保留独立进程 | 否 / 未确认 |
 | tests/fixtures/conveyorArrowEffects.harness.tsx | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 含全局状态/环境变量；保留独立进程 | 否 / 未确认 |
 | tests/fixtures/conveyorSurfaceArrows.harness.tsx | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 含全局状态/环境变量；保留独立进程 | 否 / 未确认 |
+| tests/fixtures/digitalTwinBridgeContractVectors.json | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 未静态确认；保留当前运行方式 | 否 / 未确认 |
 | tests/fixtures/digitalTwinEffects.harness.tsx | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 含全局状态/环境变量；保留独立进程 | 否 / 未确认 |
 | tests/fixtures/digitalTwinEffectsGallery.harness.ts | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 未静态确认；保留当前运行方式 | 否 / 未确认 |
 | tests/fixtures/digitalTwinInteraction.v1.json | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 未静态确认；保留当前运行方式 | 否 / 未确认 |

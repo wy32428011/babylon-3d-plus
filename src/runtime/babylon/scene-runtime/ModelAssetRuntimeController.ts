@@ -507,8 +507,12 @@ export class ModelAssetRuntimeController {
   /** 阵列取消或降级时，只把本运行时主动移除的宿主 Mesh 放回场景。 */
   public restoreModelArrayHostMeshes(model: ModelRuntimeEntry): void {
     if (model.modelArraySuspendedMeshes.size === 0) return;
+    const sceneMeshes = new Set(this.context.scene.meshes);
     for (const mesh of model.modelArraySuspendedMeshes) {
-      if (!mesh.isDisposed() && !this.context.scene.meshes.includes(mesh)) this.context.scene.addMesh(mesh);
+      if (!mesh.isDisposed() && !sceneMeshes.has(mesh)) {
+        this.context.scene.addMesh(mesh);
+        sceneMeshes.add(mesh);
+      }
     }
     model.modelArraySuspendedMeshes.clear();
   }
@@ -664,10 +668,14 @@ export class ModelAssetRuntimeController {
       })),
       parameterScripts: modelAsset.parameterScriptMetadata ?? [],
       animationScripts: modelAsset.animationScriptMetadata ?? [],
-      dataDrivenConfig: modelAsset.dataDrivenConfig ?? null,
-      builtInSlotBindingConfig: modelAsset.builtInSlotBindingConfig ?? null,
-      layerChangePlatformBindingConfig: modelAsset.layerChangePlatformBindingConfig ?? null,
-      metaExtensions: modelAsset.metaExtensions ?? null,
+      ...(modelAsset.dataDrivenConfig != null ? { dataDrivenConfig: modelAsset.dataDrivenConfig } : {}),
+      ...(modelAsset.builtInSlotBindingConfig != null
+        ? { builtInSlotBindingConfig: modelAsset.builtInSlotBindingConfig }
+        : {}),
+      ...(modelAsset.layerChangePlatformBindingConfig != null
+        ? { layerChangePlatformBindingConfig: modelAsset.layerChangePlatformBindingConfig }
+        : {}),
+      ...(modelAsset.metaExtensions != null ? { metaExtensions: modelAsset.metaExtensions } : {}),
     });
 
     const runtimeMode = this.dependencies.telemetry.telemetryPreviewActive ? 'runtime' : 'edit';

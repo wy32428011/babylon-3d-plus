@@ -48,6 +48,7 @@ import {
 } from './deploymentExportFileSystem.js';
 import { stripCadReferencesFromSceneFile } from './sceneCadReferenceSanitizer.js';
 import { removeOptionalEditorOnlyUrls } from './deploymentSceneSanitizer.js';
+import { isPlainRecord as isPlainObject } from './ipcSharedUtils.ts';
 import { findSyncedImageForReference, isPlatformImageReference } from './dataPlatformImageSync.js';
 import { getCurrentDataPlatformBinding, resolveDataPlatformBindingSharedResourcesRoot } from './dataPlatformBindingStore.js';
 import type { DataPlatformSkyboxIndexEntry } from './dataPlatformSkyboxIndex.js';
@@ -1404,23 +1405,102 @@ function localReferenceMatches(reference: string, sourcePath: string): boolean {
   }
 }
 
-/** 使用项目索引中的 packagePath 或模型路径匹配当前引用。 */
+type IndexedAssetCandidate = {
+  asset: ProjectModelAssetEntry;
+  packageLength: number;
+  index: number;
+};
+
+type IndexedPackageAsset = IndexedAssetCandidate & {
+  packageKey: string;
+  packagePrefix: string;
+};
+
+type ProjectAssetKindLookup = {
+  byPackageKey: Map<string, IndexedAssetCandidate>;
+  bySourceKey: Map<string, IndexedAssetCandidate>;
+  withPackageSorted: IndexedPackageAsset[];
+};
+
+const projectAssetLookupCache = new WeakMap<ProjectModelAssetEntry[], Map<string, ProjectAssetKindLookup>>();
+
+function isBetterAssetCandidate(next: IndexedAssetCandidate, current: IndexedAssetCandidate | undefined): boolean {
+  if (!current) return true;
+  return next.packageLength > current.packageLength
+    || (next.packageLength === current.packageLength && next.index < current.index);
+}
+
+function getOrCreateProjectAssetLookup(
+  assets: ProjectModelAssetEntry[],
+  libraryKind: ProjectModelAssetEntry['libraryKind'],
+): ProjectAssetKindLookup | undefined {
+  let byKind = projectAssetLookupCache.get(assets);
+  if (!byKind) {
+    byKind = new Map();
+    const sep = path.sep;
+    assets.forEach((asset, index) => {
+      let bucket = byKind!.get(asset.libraryKind);
+      if (!bucket) {
+        bucket = { byPackageKey: new Map(), bySourceKey: new Map(), withPackageSorted: [] };
+        byKind!.set(asset.libraryKind, bucket);
+      }
+      const packageLength = asset.packagePath?.length ?? 0;
+      const candidate: IndexedAssetCandidate = { asset, packageLength, index };
+      const sourceKey = toLocalPathKey(asset.path);
+      if (isBetterAssetCandidate(candidate, bucket.bySourceKey.get(sourceKey))) {
+        bucket.bySourceKey.set(sourceKey, candidate);
+      }
+      if (asset.packagePath) {
+        const packageKey = toLocalPathKey(asset.packagePath);
+        if (isBetterAssetCandidate(candidate, bucket.byPackageKey.get(packageKey))) {
+          bucket.byPackageKey.set(packageKey, candidate);
+        }
+        const packagePrefix = packageKey.endsWith(sep) ? packageKey : `${packageKey}${sep}`;
+        bucket.withPackageSorted.push({ ...candidate, packageKey, packagePrefix });
+      }
+    });
+    for (const bucket of byKind.values()) {
+      bucket.withPackageSorted.sort((left, right) => (
+        right.packageLength - left.packageLength || left.index - right.index
+      ));
+    }
+    projectAssetLookupCache.set(assets, byKind);
+  }
+  return byKind.get(libraryKind);
+}
+
+/** 使用预建项目资产路径索引 O(1)/早停匹配当前引用，替代大场景 O(E * A) 线性扫描。 */
 function findProjectAsset(
   assets: ProjectModelAssetEntry[],
   sourcePath: string,
   packagePathHint: string | null,
   libraryKind: ProjectModelAssetEntry['libraryKind'],
 ): ProjectModelAssetEntry | null {
+  if (assets.length === 0) return null;
+  const lookup = getOrCreateProjectAssetLookup(assets, libraryKind);
+  if (!lookup) return null;
+
   const sourceKey = toLocalPathKey(sourcePath);
   const packageKey = packagePathHint ? toLocalPathKey(packagePathHint) : null;
-  const candidates = assets.filter((asset) => {
-    if (asset.libraryKind !== libraryKind) return false;
-    if (packageKey && asset.packagePath && toLocalPathKey(asset.packagePath) === packageKey) return true;
-    if (toLocalPathKey(asset.path) === sourceKey) return true;
-    return Boolean(asset.packagePath && isPathInsideOrEqual(asset.packagePath, sourcePath));
-  });
-  candidates.sort((left, right) => (right.packagePath?.length ?? 0) - (left.packagePath?.length ?? 0));
-  return candidates[0] ?? null;
+  let best: IndexedAssetCandidate | undefined;
+
+  if (packageKey) {
+    const byPackage = lookup.byPackageKey.get(packageKey);
+    if (byPackage && isBetterAssetCandidate(byPackage, best)) best = byPackage;
+  }
+  const bySource = lookup.bySourceKey.get(sourceKey);
+  if (bySource && isBetterAssetCandidate(bySource, best)) best = bySource;
+
+  for (const item of lookup.withPackageSorted) {
+    if (best && (item.packageLength < best.packageLength
+      || (item.packageLength === best.packageLength && item.index >= best.index))) {
+      break;
+    }
+    if (sourceKey === item.packageKey || sourceKey.startsWith(item.packagePrefix)) {
+      return item.asset;
+    }
+  }
+  return best?.asset ?? null;
 }
 
 /** 校验项目索引中的包 realpath 仍位于当前项目根目录内。 */
@@ -1721,11 +1801,6 @@ function createDeploymentReadme(exportName: string): string {
 /** 读取长度受限的字符串字段。 */
 function readBoundedString(value: unknown, maxLength: number): string {
   return typeof value === 'string' ? value.trim().slice(0, maxLength) : '';
-}
-
-/** 将未知值收窄为普通 JSON 对象。 */
-function isPlainObject(value: unknown): value is PlainObject {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /** 要求指定值为普通对象，否则抛出带上下文的导出错误。 */

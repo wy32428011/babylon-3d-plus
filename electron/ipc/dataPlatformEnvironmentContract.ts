@@ -29,11 +29,16 @@ export type DataPlatformEnvironmentManifestPage = {
 };
 
 import { MAX_GLB_FILE_BYTES, GLB_FILE_SIZE_LIMIT_MESSAGE } from '../shared/glbFilePolicy.js';
+import {
+  assertUniqueKeys,
+  DECIMAL_NON_NEGATIVE_PATTERN,
+  DECIMAL_POSITIVE_PATTERN,
+  isPlainObject,
+  normalizeRequiredString,
+  normalizeSha256,
+  normalizeTimestamp,
+} from './dataPlatformSidecarIndexCore.ts';
 const MAX_MANIFEST_PAGE_SIZE = 200;
-const RESOURCE_ID_PATTERN = /^[1-9]\d{0,63}$/;
-const NON_NEGATIVE_DECIMAL_PATTERN = /^\d{1,64}$/;
-const POSITIVE_DECIMAL_PATTERN = /^[1-9]\d{0,63}$/;
-const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const SUPPORTED_FILE_STATUSES = new Set<DataPlatformEnvironmentFileStatus>([
   'GLB_READY',
   'LEGACY_ENV',
@@ -78,11 +83,7 @@ export function normalizeEnvironmentManifestResponse(value: unknown, requiredRes
     return requiredResourceIds.has(id);
   });
   const records = relevant.map((record, index) => normalizeEnvironmentRecord(record, index));
-  const seen = new Set<string>();
-  for (const record of records) {
-    if (seen.has(record.id)) throw new Error(`环境模型同步清单单页存在重复 ID：${record.id}`);
-    seen.add(record.id);
-  }
+  assertUniqueKeys(records, (record) => record.id, (id) => `环境模型同步清单单页存在重复 ID：${id}`);
   const nextCursorId = data.nextCursorId === null || data.nextCursorId === undefined
     ? null
     : readResourceId(data.nextCursorId, 'nextCursorId');
@@ -132,14 +133,12 @@ function normalizeEnvironmentRecord(value: unknown, index: number): DataPlatform
 }
 
 function readResourceId(value: unknown, label: string): string {
-  if (typeof value === 'string' && RESOURCE_ID_PATTERN.test(value.trim())) return value.trim();
+  if (typeof value === 'string' && DECIMAL_POSITIVE_PATTERN.test(value.trim())) return value.trim();
   throw new Error(`${label}必须是最多 64 位的正十进制字符串。`);
 }
 
 function readRequiredString(value: unknown, label: string): string {
-  const normalized = readOptionalString(value);
-  if (!normalized) throw new Error(`${label}不能为空。`);
-  return normalized;
+  return normalizeRequiredString(value, `${label}不能为空。`);
 }
 
 function readOptionalString(value: unknown): string | null {
@@ -147,7 +146,7 @@ function readOptionalString(value: unknown): string | null {
 }
 
 function readDecimalString(value: unknown, label: string, positive: boolean): string {
-  const pattern = positive ? POSITIVE_DECIMAL_PATTERN : NON_NEGATIVE_DECIMAL_PATTERN;
+  const pattern = positive ? DECIMAL_POSITIVE_PATTERN : DECIMAL_NON_NEGATIVE_PATTERN;
   if (typeof value === 'string' && pattern.test(value.trim())) return value.trim().replace(/^0+(?=\d)/, '');
   throw new Error(`${label}必须是${positive ? '正' : '非负'}十进制字符串。`);
 }
@@ -158,8 +157,7 @@ function readOptionalDecimalString(value: unknown, label: string, positive: bool
 
 function readOptionalSha256(value: unknown, label: string): string | null {
   if (value === null || value === undefined) return null;
-  if (typeof value === 'string' && SHA256_PATTERN.test(value.trim())) return value.trim();
-  throw new Error(`${label}必须是 64 位小写 SHA-256。`);
+  return normalizeSha256(value, `${label}必须是 64 位小写 SHA-256。`);
 }
 
 function readBoundedSize(value: unknown, label: string): number {
@@ -183,13 +181,5 @@ function readFileStatus(value: unknown, label: string): DataPlatformEnvironmentF
 
 function readOptionalDateTime(value: unknown, label: string): string | null {
   if (value === null || value === undefined) return null;
-  if (typeof value !== 'string' || !value.trim() || !Number.isFinite(Date.parse(value))) {
-    throw new Error(`${label}必须是有效日期时间字符串或 null。`);
-  }
-  return value.trim();
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    && Object.getPrototypeOf(value) === Object.prototype;
+  return normalizeTimestamp(value, `${label}必须是有效日期时间字符串或 null。`, 'preserve');
 }

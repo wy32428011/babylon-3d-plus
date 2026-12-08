@@ -1,17 +1,18 @@
-import { ZipArchive } from 'archiver';
-import { app } from 'electron';
-import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, createWriteStream, promises as fs } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import {
   copyDeploymentFiles,
   resolveDeploymentDestination,
-  scanSafeSourceRoot,
   throwIfDeploymentExportAborted,
-  toDeploymentPath,
   type DeploymentCopiedFile,
-  type DeploymentCopyFile,
 } from './deploymentExportFileSystem.js';
+import {
+  assertNoCopyPlanCollisions,
+  createViewerTemplateCopyPlan,
+  resolveViewerTemplateRoot,
+} from './deploymentSharedIpc.ts';
+import { archiveDirectoryWithSha256 } from './ipcSharedUtils.ts';
 import { createAssetManifestContent, prepareDeploymentExport, type DeploymentSourceAssetContext } from './deploymentExportScene.js';
 import { precompressDeploymentFiles, type DeploymentPrecompressionResult } from './deploymentPrecompression.js';
 import { writeGeneratedDeploymentCompositions } from './deploymentCompositions.ts';
@@ -83,7 +84,12 @@ export async function buildDigitalTwinDistPackage(
 
   try {
     options.onProgress?.('正在检查 Viewer 模板…', 3);
-    let templateFiles = await createTemplateCopyPlan(resolveViewerTemplateRoot(), [stagingRoot, archivePath], options.signal);
+    let templateFiles = await createViewerTemplateCopyPlan(
+      resolveViewerTemplateRoot(),
+      [stagingRoot, archivePath],
+      GENERATED_TEMPLATE_PATHS,
+      options.signal,
+    );
     await assertViewerCoreIntegrity(templateFiles, options.signal);
     const prepared = await prepareDeploymentExport(
       options.sceneContent,
@@ -101,7 +107,7 @@ export async function buildDigitalTwinDistPackage(
     );
     templateFiles = await selectRuntimeTemplateFiles(templateFiles, options.signal);
     if (options.sourceResourceFiles) prepared.assetFiles = bindSourceResourceIntegrity(prepared.assetFiles, options.sourceResourceFiles);
-    assertNoCopyPlanCollisions(templateFiles, prepared.assetFiles);
+    assertNoCopyPlanCollisions(templateFiles, prepared.assetFiles, 'dist 文件目标冲突');
 
     options.onProgress?.('正在复制 Viewer 模板…', 12);
     await copyDeploymentFiles(templateFiles, stagingRoot, COPY_CONCURRENCY, options.signal, (progress) => {
@@ -141,7 +147,14 @@ export async function buildDigitalTwinDistPackage(
       prepared.warnings.push(...precompression.diagnostics);
     }
     options.onProgress?.('正在压缩 dist ZIP…', 86);
-    await archiveDirectoryContents(stagingRoot, archivePath, options.signal, storedLightmaps);
+    const archiveOptions = {
+      abortMessage: '数字孪生 dist 打包已取消。',
+      throwIfAborted: throwIfDeploymentExportAborted,
+      entryTransform: storedLightmaps.size
+        ? (entry: { name: string; store?: boolean }) => applyLightingMipArchiveStore(entry, storedLightmaps)
+        : undefined,
+    };
+    let archived = await archiveDirectoryWithSha256(stagingRoot, archivePath, options.signal, archiveOptions);
     let stat = await fs.stat(archivePath);
     let zipBudgetFallback = false;
     if (stat.size > maxPackageBytes && precompression?.files.length) {
@@ -153,7 +166,7 @@ export async function buildDigitalTwinDistPackage(
       await fs.rm(archivePath);
       throwIfDeploymentExportAborted(options.signal);
       options.onProgress?.('传输压缩文件触及 ZIP 上限，正在回退原包…', 90);
-      await archiveDirectoryContents(stagingRoot, archivePath, options.signal, storedLightmaps);
+      archived = await archiveDirectoryWithSha256(stagingRoot, archivePath, options.signal, archiveOptions);
       stat = await fs.stat(archivePath);
       zipBudgetFallback = true;
       precompression.budget.finalBytes = precompression.budget.originalBytes;
@@ -161,7 +174,7 @@ export async function buildDigitalTwinDistPackage(
       precompression.budget.finalEntries = precompression.budget.originalEntries;
       prepared.warnings.push('可选传输侧车触及 ZIP 大小预算，已回退原包；原文件与缓存清单未改动。');
     }
-    if (!stat.isFile() || stat.size <= 0 || stat.size > maxPackageBytes) {
+    if (!stat.isFile() || stat.size <= 0 || stat.size > maxPackageBytes || stat.size !== archived.bytes) {
       throw new Error('dist ZIP 大小无效或超过 2 GB 限制。');
     }
     options.onProgress?.('dist ZIP 已生成。', 100);
@@ -169,7 +182,7 @@ export async function buildDigitalTwinDistPackage(
       filePath: archivePath,
       fileName,
       fileSize: stat.size,
-      sha256: await sha256File(archivePath, options.signal),
+      sha256: archived.sha256,
       fileCount: templateFiles.length + copiedAssets.length + GENERATED_TEMPLATE_PATHS.size
         + (zipBudgetFallback ? 0 : precompression?.files.length ?? 0),
       externalAssetCount: prepared.externalAssetCount,
@@ -182,39 +195,6 @@ export async function buildDigitalTwinDistPackage(
     throw error;
   } finally {
     await fs.rm(stagingRoot, { recursive: true, force: true }).catch(() => undefined);
-  }
-}
-
-function resolveViewerTemplateRoot(): string {
-  return app.isPackaged
-    ? path.join(process.resourcesPath, 'export-viewer')
-    : path.join(app.getAppPath(), 'dist-viewer-template');
-}
-
-async function createTemplateCopyPlan(
-  templateRoot: string,
-  forbiddenOutputPaths: string[],
-  signal: AbortSignal,
-): Promise<DeploymentCopyFile[]> {
-  const templateFiles = await scanSafeSourceRoot(templateRoot, null, forbiddenOutputPaths, signal);
-  const plans: DeploymentCopyFile[] = [];
-  for (const file of templateFiles) {
-    const relativePath = toDeploymentPath(file.relativePath);
-    if (GENERATED_TEMPLATE_PATHS.has(relativePath)) continue;
-    if (relativePath === 'project/assets' || relativePath.startsWith('project/assets/')) {
-      throw new Error('Viewer 模板不能预置 project/assets 文件。');
-    }
-    plans.push({ ...file, destinationRelativePath: relativePath, kind: 'asset' });
-  }
-  return plans;
-}
-
-function assertNoCopyPlanCollisions(templateFiles: DeploymentCopyFile[], assetFiles: DeploymentCopyFile[]): void {
-  const destinations = new Set<string>();
-  for (const file of [...templateFiles, ...assetFiles]) {
-    const key = toDeploymentPath(file.destinationRelativePath).toLowerCase();
-    if (destinations.has(key)) throw new Error(`dist 文件目标冲突：${file.destinationRelativePath}`);
-    destinations.add(key);
   }
 }
 
@@ -247,46 +227,4 @@ async function writeGeneratedFiles(
   }
   if (typeof runtimeConfig.cacheRevision !== 'string') throw new Error('发布运行配置缺少缓存版本标识。');
   return runtimeConfig.cacheRevision;
-}
-
-async function archiveDirectoryContents(stagingRoot: string, archivePath: string, signal: AbortSignal,
-  storedLightmaps: ReadonlySet<string> = new Set()): Promise<void> {
-  throwIfDeploymentExportAborted(signal);
-  await new Promise<void>((resolve, reject) => {
-    const output = createWriteStream(archivePath, { flags: 'wx' });
-    const archive = new ZipArchive({ zlib: { level: 9 } });
-    let settled = false;
-    const settle = (error?: unknown): void => {
-      if (settled) return;
-      settled = true;
-      signal.removeEventListener('abort', abort);
-      if (error) reject(error);
-      else resolve();
-    };
-    const abort = (): void => {
-      void archive.abort();
-      output.destroy(new Error('数字孪生 dist 打包已取消。'));
-      settle(new Error('数字孪生 dist 打包已取消。'));
-    };
-    signal.addEventListener('abort', abort, { once: true });
-    output.once('close', () => settle());
-    output.once('error', settle);
-    archive.once('error', settle);
-    archive.once('warning', settle);
-    archive.pipe(output);
-    if (storedLightmaps.size) archive.directory(stagingRoot, false, entry => applyLightingMipArchiveStore(entry, storedLightmaps));
-    else archive.directory(stagingRoot, false);
-    void archive.finalize().catch(settle);
-  });
-  throwIfDeploymentExportAborted(signal);
-}
-
-async function sha256File(filePath: string, signal: AbortSignal): Promise<string> {
-  const hash = createHash('sha256');
-  const stream = createReadStream(filePath);
-  for await (const chunk of stream) {
-    throwIfDeploymentExportAborted(signal);
-    hash.update(chunk as Buffer);
-  }
-  return hash.digest('hex');
 }

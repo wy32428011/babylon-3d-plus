@@ -5,6 +5,7 @@ import path from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createOpeningPackageBinding, validateOpeningPackageDefinition, type OpeningPackageBinding } from '../shared/openingPackage.js';
+import { decodeUtf8Text } from '../shared/strictUtf8.js';
 import { authorizeAssetRoot, encodeAssetUrl } from './assetRegistry.js';
 import { assertTrustedPathWithinRoot } from './digitalTwinSourceEnvironmentRelink.js';
 import { assertOpeningPackageRelativePath, extractOpeningPackageArchive, inspectOpeningPackageFiles, type OpeningPackageFile } from './openingPackageFiles.js';
@@ -32,7 +33,7 @@ export async function readOpeningPackageDirectory(directory: string, signal = ne
     const file = byName.get(name); if (!file) throw new Error(`开场包缺少 ${name}。`);
     const bytes = await fs.readFile(file.sourcePath);
     if (bytes.length !== file.size || createHash('sha256').update(bytes).digest('hex') !== file.sha256) throw new Error(`开场包读取期间发生变化：${name}`);
-    try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
+    try { return JSON.parse(decodeUtf8Text(bytes, `开场包 ${name}`)); }
     catch { throw new Error(`开场包 ${name} 不是有效 UTF-8 JSON。`); }
   };
   const [manifest, schema, uiSchema, defaults, timeline] = await Promise.all(DOCUMENTS.map(read));

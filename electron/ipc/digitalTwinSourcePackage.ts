@@ -2,11 +2,17 @@ import { verifySkyboxEnvironmentFile } from './skyboxEnvironmentResources.ts';
 import { isAuthorizedAssetFile, decodeAssetUrl, encodeAssetUrl } from './assetRegistry.ts';
 import { collectSceneResourceReferences, collectSceneSkyboxReferences, visitSceneResourceValues, mapSceneResourceValues, sceneResourceFieldKind } from '../shared/sceneResourceTraversal.js';
 import { CURRENT_SCENE_FILE_VERSION, isSupportedSceneFileVersion } from '../shared/sceneFileVersion.js';
-import { ZipArchive } from 'archiver';
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, createWriteStream, promises as fs } from 'node:fs';
+import { promises as fs } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import {
+  archiveDirectoryWithSha256,
+  isNodeError,
+  isPathInsideOrEqual,
+  isPlainRecord as isPlainObject,
+  sha256File as computeSha256File,
+} from './ipcSharedUtils.ts';
 import type { SyncedImageAssetEntry } from '../types.js';
 import { readUtf8File } from '../shared/strictUtf8.js';
 import type { DeploymentCopyFile } from './deploymentExportFileSystem.js';
@@ -406,9 +412,15 @@ export async function buildDigitalTwinSourcePackage(
     options.onProgress?.('正在压缩源工程 ZIP…', estimatedFiles, estimatedFiles);
     const storedLightmaps = await collectLightingMipArchiveStorePaths(stagingRoot,
       scenes.map(scene => ({ relativePath: scene.relativePath, content: scene.portableContent })), options.signal);
-    await archiveDirectoryContents(stagingRoot, archivePath, options.signal, storedLightmaps);
+    const archived = await archiveDirectoryWithSha256(stagingRoot, archivePath, options.signal, {
+      abortMessage: '数字孪生源工程打包已取消。',
+      throwIfAborted,
+      entryTransform: storedLightmaps.size
+        ? (entry) => applyLightingMipArchiveStore(entry, storedLightmaps)
+        : undefined,
+    });
     const stat = await fs.stat(archivePath);
-    if (!stat.isFile() || stat.size <= 0) {
+    if (!stat.isFile() || stat.size <= 0 || stat.size !== archived.bytes) {
       throw new Error('源工程 ZIP 大小无效。');
     }
 
@@ -416,7 +428,7 @@ export async function buildDigitalTwinSourcePackage(
       filePath: archivePath,
       fileName,
       fileSize: stat.size,
-      sha256: await sha256File(archivePath, options.signal),
+      sha256: archived.sha256,
       entryScenePath: entryScene.relativePath,
       entrySceneName: entryScene.name,
       sceneCount: scenes.length,
@@ -1212,7 +1224,7 @@ async function copySafeResource(
     if (copiedStat.isSymbolicLink() || !copiedStat.isFile() || copiedStat.size !== integrity.expectedSize) {
       throw new Error(`${integrity.label}复制文件大小与 Sidecar 索引不一致。`);
     }
-    const copiedSha256 = await sha256File(destination, signal);
+    const copiedSha256 = await computeSha256File(destination, signal, throwIfAborted);
     if (copiedSha256 !== integrity.expectedSha256) {
       throw new Error(`${integrity.label}复制文件 SHA-256 与 Sidecar 索引不一致。`);
     }
@@ -1252,48 +1264,6 @@ async function copySafeResource(
   return;
 }
 
-async function archiveDirectoryContents(stagingRoot: string, archivePath: string, signal: AbortSignal,
-  storedLightmaps: ReadonlySet<string> = new Set()): Promise<void> {
-  throwIfAborted(signal);
-  await new Promise<void>((resolve, reject) => {
-    const output = createWriteStream(archivePath, { flags: 'wx' });
-    const archive = new ZipArchive({ zlib: { level: 9 } });
-    let settled = false;
-    const settle = (error?: unknown): void => {
-      if (settled) return;
-      settled = true;
-      signal.removeEventListener('abort', abort);
-      if (error) reject(error);
-      else resolve();
-    };
-    const abort = (): void => {
-      void archive.abort();
-      output.destroy(new Error('数字孪生源工程打包已取消。'));
-      settle(new Error('数字孪生源工程打包已取消。'));
-    };
-    signal.addEventListener('abort', abort, { once: true });
-    output.once('close', () => settle());
-    output.once('error', settle);
-    archive.once('error', settle);
-    archive.once('warning', settle);
-    archive.pipe(output);
-    if (storedLightmaps.size) archive.directory(stagingRoot, false, entry => applyLightingMipArchiveStore(entry, storedLightmaps));
-    else archive.directory(stagingRoot, false);
-    void archive.finalize().catch(settle);
-  });
-  throwIfAborted(signal);
-}
-
-async function sha256File(filePath: string, signal: AbortSignal): Promise<string> {
-  const hash = createHash('sha256');
-  const stream = createReadStream(filePath);
-  for await (const chunk of stream) {
-    throwIfAborted(signal);
-    hash.update(chunk as Buffer);
-  }
-  return hash.digest('hex');
-}
-
 function sha256Text(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
@@ -1306,11 +1276,6 @@ function resolveInside(root: string, relativePath: string, label: string): strin
 
 function assertPathInsideOrEqual(root: string, candidate: string, label: string): void {
   if (!isPathInsideOrEqual(root, candidate)) throw new Error(`${label}不在允许目录内。`);
-}
-
-function isPathInsideOrEqual(root: string, candidate: string): boolean {
-  const relative = path.relative(path.resolve(root), path.resolve(candidate));
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
 }
 
 function createPathKey(value: string): string {
@@ -1336,12 +1301,4 @@ function throwIfAborted(signal: AbortSignal): void {
     error.name = 'AbortError';
     throw error;
   }
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isNodeError(value: unknown): value is NodeJS.ErrnoException {
-  return value instanceof Error && typeof (value as NodeJS.ErrnoException).code === 'string';
 }

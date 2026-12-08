@@ -439,77 +439,30 @@ export function isSceneShadowSettingsEqual(a: SceneShadowSettings, b: SceneShado
 }
 
 /** 旧场景缺字段时回填默认阴影，非法值落到安全边界。 */
-export function sanitizeSceneShadowSunAzimuth(value: number): number {
-  return clampFiniteNumber(
-    value,
-    SCENE_SHADOW_SUN_AZIMUTH_MIN,
-    SCENE_SHADOW_SUN_AZIMUTH_MAX,
-    SCENE_SHADOW_SUN_AZIMUTH_DEFAULT,
-  );
-}
-
-export function sanitizeSceneShadowSunElevation(value: number): number {
-  return clampFiniteNumber(
-    value,
-    SCENE_SHADOW_SUN_ELEVATION_MIN,
-    SCENE_SHADOW_SUN_ELEVATION_MAX,
-    SCENE_SHADOW_SUN_ELEVATION_DEFAULT,
-  );
-}
-
-export function sanitizeSceneShadowSunIntensity(value: number): number {
-  return clampFiniteNumber(
-    value,
-    SCENE_SHADOW_SUN_INTENSITY_MIN,
-    SCENE_SHADOW_SUN_INTENSITY_MAX,
-    SCENE_SHADOW_SUN_INTENSITY_DEFAULT,
-  );
-}
-
-export function sanitizeSceneShadowDistance(value: number): number {
-  return clampFiniteNumber(
-    value,
-    SCENE_SHADOW_DISTANCE_MIN,
-    SCENE_SHADOW_DISTANCE_MAX,
-    SCENE_SHADOW_DISTANCE_DEFAULT,
-  );
-}
-
-export function sanitizeSceneShadowBias(value: number): number {
-  return clampFiniteNumber(
-    value,
-    SCENE_SHADOW_BIAS_MIN,
-    SCENE_SHADOW_BIAS_MAX,
-    SCENE_SHADOW_BIAS_DEFAULT,
-  );
-}
-
-export function sanitizeSceneShadowNormalBias(value: number): number {
-  return clampFiniteNumber(
-    value,
-    SCENE_SHADOW_NORMAL_BIAS_MIN,
-    SCENE_SHADOW_NORMAL_BIAS_MAX,
-    SCENE_SHADOW_NORMAL_BIAS_DEFAULT,
-  );
-}
-
-export function sanitizeSceneShadowFillIntensity(value: number): number {
-  return clampFiniteNumber(
-    value,
-    SCENE_SHADOW_FILL_INTENSITY_MIN,
-    SCENE_SHADOW_FILL_INTENSITY_MAX,
-    SCENE_SHADOW_FILL_INTENSITY_DEFAULT,
-  );
-}
-
-export function sanitizeSceneShadowIblIntensityMax(value: number): number {
-  return clampFiniteNumber(
-    value,
-    SCENE_SHADOW_IBL_INTENSITY_MAX_MIN,
-    SCENE_SHADOW_IBL_INTENSITY_MAX_MAX,
-    SCENE_SHADOW_IBL_INTENSITY_MAX_DEFAULT,
-  );
-}
+export const sanitizeSceneShadowSunAzimuth = (value: number): number => clampFiniteNumber(
+  value, SCENE_SHADOW_SUN_AZIMUTH_MIN, SCENE_SHADOW_SUN_AZIMUTH_MAX, SCENE_SHADOW_SUN_AZIMUTH_DEFAULT,
+);
+export const sanitizeSceneShadowSunElevation = (value: number): number => clampFiniteNumber(
+  value, SCENE_SHADOW_SUN_ELEVATION_MIN, SCENE_SHADOW_SUN_ELEVATION_MAX, SCENE_SHADOW_SUN_ELEVATION_DEFAULT,
+);
+export const sanitizeSceneShadowSunIntensity = (value: number): number => clampFiniteNumber(
+  value, SCENE_SHADOW_SUN_INTENSITY_MIN, SCENE_SHADOW_SUN_INTENSITY_MAX, SCENE_SHADOW_SUN_INTENSITY_DEFAULT,
+);
+export const sanitizeSceneShadowDistance = (value: number): number => clampFiniteNumber(
+  value, SCENE_SHADOW_DISTANCE_MIN, SCENE_SHADOW_DISTANCE_MAX, SCENE_SHADOW_DISTANCE_DEFAULT,
+);
+export const sanitizeSceneShadowBias = (value: number): number => clampFiniteNumber(
+  value, SCENE_SHADOW_BIAS_MIN, SCENE_SHADOW_BIAS_MAX, SCENE_SHADOW_BIAS_DEFAULT,
+);
+export const sanitizeSceneShadowNormalBias = (value: number): number => clampFiniteNumber(
+  value, SCENE_SHADOW_NORMAL_BIAS_MIN, SCENE_SHADOW_NORMAL_BIAS_MAX, SCENE_SHADOW_NORMAL_BIAS_DEFAULT,
+);
+export const sanitizeSceneShadowFillIntensity = (value: number): number => clampFiniteNumber(
+  value, SCENE_SHADOW_FILL_INTENSITY_MIN, SCENE_SHADOW_FILL_INTENSITY_MAX, SCENE_SHADOW_FILL_INTENSITY_DEFAULT,
+);
+export const sanitizeSceneShadowIblIntensityMax = (value: number): number => clampFiniteNumber(
+  value, SCENE_SHADOW_IBL_INTENSITY_MAX_MIN, SCENE_SHADOW_IBL_INTENSITY_MAX_MAX, SCENE_SHADOW_IBL_INTENSITY_MAX_DEFAULT,
+);
 
 /** 由方位角/高度角生成自动太阳光方向。0 度方位为正北，角度顺时针增加。 */
 export function sceneShadowSunDirectionFromAngles(
@@ -526,56 +479,29 @@ export function sceneShadowSunDirectionFromAngles(
   };
 }
 
+function readNumberOrDefault(value: unknown, fallback: number): number {
+  return typeof value === 'number' ? value : fallback;
+}
+
 export function sanitizeSceneShadowSettings(
   value?: Partial<SceneShadowSettings> | null,
 ): SceneShadowSettings {
+  const defaults = DEFAULT_SCENE_SHADOW_SETTINGS;
   return {
-    enabled: typeof value?.enabled === 'boolean' ? value.enabled : DEFAULT_SCENE_SHADOW_SETTINGS.enabled,
+    enabled: typeof value?.enabled === 'boolean' ? value.enabled : defaults.enabled,
     mode: value?.mode === 'realtime' || value?.mode === 'hybrid' ? value.mode : 'baked',
     bake: sanitizeSceneShadowBake(value?.bake),
-    quality: isSceneShadowQuality(value?.quality) ? value.quality : DEFAULT_SCENE_SHADOW_SETTINGS.quality,
-    darkness: sanitizeSceneShadowDarkness(
-      typeof value?.darkness === 'number' ? value.darkness : DEFAULT_SCENE_SHADOW_SETTINGS.darkness,
-    ),
-    catcherEnabled: typeof value?.catcherEnabled === 'boolean'
-      ? value.catcherEnabled
-      : DEFAULT_SCENE_SHADOW_SETTINGS.catcherEnabled,
-    sunAzimuthDegrees: sanitizeSceneShadowSunAzimuth(
-      typeof value?.sunAzimuthDegrees === 'number'
-        ? value.sunAzimuthDegrees
-        : DEFAULT_SCENE_SHADOW_SETTINGS.sunAzimuthDegrees,
-    ),
-    sunElevationDegrees: sanitizeSceneShadowSunElevation(
-      typeof value?.sunElevationDegrees === 'number'
-        ? value.sunElevationDegrees
-        : DEFAULT_SCENE_SHADOW_SETTINGS.sunElevationDegrees,
-    ),
-    sunIntensity: sanitizeSceneShadowSunIntensity(
-      typeof value?.sunIntensity === 'number'
-        ? value.sunIntensity
-        : DEFAULT_SCENE_SHADOW_SETTINGS.sunIntensity,
-    ),
-    distanceMeters: sanitizeSceneShadowDistance(
-      typeof value?.distanceMeters === 'number'
-        ? value.distanceMeters
-        : DEFAULT_SCENE_SHADOW_SETTINGS.distanceMeters,
-    ),
-    bias: sanitizeSceneShadowBias(
-      typeof value?.bias === 'number' ? value.bias : DEFAULT_SCENE_SHADOW_SETTINGS.bias,
-    ),
-    normalBias: sanitizeSceneShadowNormalBias(
-      typeof value?.normalBias === 'number' ? value.normalBias : DEFAULT_SCENE_SHADOW_SETTINGS.normalBias,
-    ),
-    fillIntensity: sanitizeSceneShadowFillIntensity(
-      typeof value?.fillIntensity === 'number'
-        ? value.fillIntensity
-        : DEFAULT_SCENE_SHADOW_SETTINGS.fillIntensity,
-    ),
-    iblIntensityMax: sanitizeSceneShadowIblIntensityMax(
-      typeof value?.iblIntensityMax === 'number'
-        ? value.iblIntensityMax
-        : DEFAULT_SCENE_SHADOW_SETTINGS.iblIntensityMax,
-    ),
+    quality: isSceneShadowQuality(value?.quality) ? value.quality : defaults.quality,
+    darkness: sanitizeSceneShadowDarkness(readNumberOrDefault(value?.darkness, defaults.darkness)),
+    catcherEnabled: typeof value?.catcherEnabled === 'boolean' ? value.catcherEnabled : defaults.catcherEnabled,
+    sunAzimuthDegrees: sanitizeSceneShadowSunAzimuth(readNumberOrDefault(value?.sunAzimuthDegrees, defaults.sunAzimuthDegrees)),
+    sunElevationDegrees: sanitizeSceneShadowSunElevation(readNumberOrDefault(value?.sunElevationDegrees, defaults.sunElevationDegrees)),
+    sunIntensity: sanitizeSceneShadowSunIntensity(readNumberOrDefault(value?.sunIntensity, defaults.sunIntensity)),
+    distanceMeters: sanitizeSceneShadowDistance(readNumberOrDefault(value?.distanceMeters, defaults.distanceMeters)),
+    bias: sanitizeSceneShadowBias(readNumberOrDefault(value?.bias, defaults.bias)),
+    normalBias: sanitizeSceneShadowNormalBias(readNumberOrDefault(value?.normalBias, defaults.normalBias)),
+    fillIntensity: sanitizeSceneShadowFillIntensity(readNumberOrDefault(value?.fillIntensity, defaults.fillIntensity)),
+    iblIntensityMax: sanitizeSceneShadowIblIntensityMax(readNumberOrDefault(value?.iblIntensityMax, defaults.iblIntensityMax)),
   };
 }
 

@@ -17,7 +17,7 @@ import type {
   TransformComponent,
 } from '../model/components';
 import type { TelemetryBindingComponent } from '../model/telemetryBinding';
-import { findBuiltInSlotEntities } from '../model/builtInSlotBinding';
+import { findBuiltInSlotEntities, findLayerChangePlatformEntity } from '../model/builtInSlotBinding';
 import type { Entity } from '../model/Entity';
 import {
   getTopLevelHierarchyEntityIds,
@@ -226,28 +226,16 @@ export function moveEntitiesToFolderCommand(entityIds: string[], targetFolderId:
 
 /** 更新实体显示状态，隐藏实体仍保留在场景文档中。 */
 export function updateEntityVisibilityCommand(entityId: string, before: boolean, after: boolean): Command {
-  return {
-    label: after ? '显示实体' : '隐藏实体',
-    execute: (scene) => updateEntityVisibility(scene, entityId, after),
-    undo: (scene) => updateEntityVisibility(scene, entityId, before),
-  };
+  return createEntityFieldCommand(after ? '显示实体' : '隐藏实体', entityId, 'visible', before, after);
 }
 
 /** 更新实体锁定状态，锁定后禁止场景拾取和编辑写回。 */
 export function updateEntityLockCommand(entityId: string, before: boolean, after: boolean): Command {
-  return {
-    label: after ? '锁定实体' : '解锁实体',
-    execute: (scene) => updateEntityLock(scene, entityId, after),
-    undo: (scene) => updateEntityLock(scene, entityId, before),
-  };
+  return createEntityFieldCommand(after ? '锁定实体' : '解锁实体', entityId, 'locked', before, after);
 }
 
 export function renameEntityCommand(entityId: string, beforeName: string, afterName: string): Command {
-  return {
-    label: '重命名实体',
-    execute: (scene) => updateEntityName(scene, entityId, afterName),
-    undo: (scene) => updateEntityName(scene, entityId, beforeName),
-  };
+  return createEntityFieldCommand('重命名实体', entityId, 'name', beforeName, afterName);
 }
 
 export function updateTransformCommand(
@@ -255,11 +243,7 @@ export function updateTransformCommand(
   before: TransformComponent,
   after: TransformComponent,
 ): Command {
-  return {
-    label: '更新 Transform',
-    execute: (scene) => updateTransform(scene, entityId, after),
-    undo: (scene) => updateTransform(scene, entityId, before),
-  };
+  return createComponentCommand('更新 Transform', entityId, 'transform', before, after, false);
 }
 
 export type HierarchyGroupTranslationInput = {
@@ -523,19 +507,11 @@ export function updateMeshRendererCommand(
   before: MeshRendererComponent,
   after: MeshRendererComponent,
 ): Command {
-  return {
-    label: '更新材质',
-    execute: (scene) => updateMeshRenderer(scene, entityId, after),
-    undo: (scene) => updateMeshRenderer(scene, entityId, before),
-  };
+  return createComponentCommand('更新材质', entityId, 'meshRenderer', before, after);
 }
 
 export function updateLightCommand(entityId: string, before: LightComponent, after: LightComponent): Command {
-  return {
-    label: '更新灯光',
-    execute: (scene) => updateLight(scene, entityId, after),
-    undo: (scene) => updateLight(scene, entityId, before),
-  };
+  return createComponentCommand('更新灯光', entityId, 'light', before, after);
 }
 
 /** 使用单条可撤销命令替换 POI EFF 配置。 */
@@ -545,19 +521,11 @@ export function updatePoiEffectCommand(
   after: PoiEffectComponent,
   label = '更新 EFF 特效',
 ): Command {
-  return {
-    label,
-    execute: (scene) => updatePoiEffect(scene, entityId, after),
-    undo: (scene) => updatePoiEffect(scene, entityId, before),
-  };
+  return createComponentCommand(label, entityId, 'poiEffect', before, after);
 }
 
 export function updateLocatorCommand(entityId: string, before: LocatorComponent, after: LocatorComponent): Command {
-  return {
-    label: '更新定位线框',
-    execute: (scene) => updateLocator(scene, entityId, after),
-    undo: (scene) => updateLocator(scene, entityId, before),
-  };
+  return createComponentCommand('更新定位线框', entityId, 'locator', before, after);
 }
 
 export function updateCadReferenceCommand(
@@ -565,11 +533,7 @@ export function updateCadReferenceCommand(
   before: CadReferenceComponent,
   after: CadReferenceComponent,
 ): Command {
-  return {
-    label: '更新CAD参考图',
-    execute: (scene) => updateCadReference(scene, entityId, after),
-    undo: (scene) => updateCadReference(scene, entityId, before),
-  };
+  return createComponentCommand('更新CAD参考图', entityId, 'cadReference', before, after);
 }
 
 export function updateModelParameterValuesCommand(
@@ -599,9 +563,13 @@ export function updateInspectionBindingCommand(
     const updated = { ...modelAsset };
     if (binding) updated.inspection = structuredClone(binding);
     else delete updated.inspection;
-    return { ...scene, entities: { ...scene.entities, [entityId]: {
-      ...entity, components: { ...entity.components, modelAsset: updated },
-    } } };
+    return {
+      ...scene,
+      entities: {
+        ...scene.entities,
+        [entityId]: { ...entity, components: { ...entity.components, modelAsset: updated } },
+      },
+    };
   };
   return {
     label: '更新高精度详情绑定',
@@ -617,11 +585,7 @@ export function updateModelGeneratorCommand(
   after: ModelGeneratorComponent,
   label = '更新模型生成器',
 ): Command {
-  return {
-    label,
-    execute: (scene) => updateModelGenerator(scene, entityId, after),
-    undo: (scene) => updateModelGenerator(scene, entityId, before),
-  };
+  return createComponentCommand(label, entityId, 'modelGenerator', before, after);
 }
 
 /** 更新 AGV 地图完整配置，通过独立快照支持撤销和重做。 */
@@ -631,22 +595,7 @@ export function updateAgvMapCommand(
   after: AgvMapComponent,
   label = '更新AGV地图',
 ): Command {
-  const replace = (scene: SceneDocument, agvMap: AgvMapComponent): SceneDocument => {
-    const entity = scene.entities[entityId];
-    if (!entity?.components.agvMap) return scene;
-    return {
-      ...scene,
-      entities: {
-        ...scene.entities,
-        [entityId]: { ...entity, components: { ...entity.components, agvMap } },
-      },
-    };
-  };
-  return {
-    label,
-    execute: scene => replace(scene, after),
-    undo: scene => replace(scene, before),
-  };
+  return createComponentCommand(label, entityId, 'agvMap', before, after);
 }
 
 /** AGV 路网与底图作为一次变更撤销，保留产生器其它组件和变换。 */
@@ -665,8 +614,8 @@ export function importAgvCadMapCommand(
   };
   return {
     label: '导入AGV地图',
-    execute: scene => replace(scene, after),
-    undo: scene => replace(scene, before),
+    execute: (scene) => replace(scene, after),
+    undo: (scene) => replace(scene, before),
   };
 }
 
@@ -677,11 +626,7 @@ export function updateClickEventBindingCommand(
   after: ClickEventBindingComponent,
   label = '更新点击事件绑定',
 ): Command {
-  return {
-    label,
-    execute: (scene) => updateClickEventBinding(scene, entityId, after),
-    undo: (scene) => updateClickEventBinding(scene, entityId, before),
-  };
+  return createComponentCommand(label, entityId, 'clickEventBinding', before, after);
 }
 
 /** 更新设备产生器完整配置，所有 Inspector 编辑都通过同一条可撤销命令提交。 */
@@ -691,11 +636,7 @@ export function updateDeviceSpawnerCommand(
   after: DeviceSpawnerComponent,
   label = '更新设备产生器',
 ): Command {
-  return {
-    label,
-    execute: (scene) => updateDeviceSpawner(scene, entityId, after),
-    undo: (scene) => updateDeviceSpawner(scene, entityId, before),
-  };
+  return createComponentCommand(label, entityId, 'deviceSpawner', before, after);
 }
 
 function moveEntitiesToFolder(scene: SceneDocument, entityIds: string[], targetFolderId: string | null): SceneDocument {
@@ -736,11 +677,12 @@ function moveEntitiesToFolder(scene: SceneDocument, entityIds: string[], targetF
   if (targetFolderId) {
     const currentTarget = entities[targetFolderId];
     if (!currentTarget?.isFolder) return scene;
+    const existingChildren = new Set(currentTarget.childrenIds);
     entities[targetFolderId] = {
       ...currentTarget,
       childrenIds: [
         ...currentTarget.childrenIds,
-        ...movingIds.filter((entityId) => !currentTarget.childrenIds.includes(entityId)),
+        ...movingIds.filter((entityId) => !existingChildren.has(entityId)),
       ],
     };
   }
@@ -922,19 +864,61 @@ function updateEntityPositions(
   return changed ? { ...scene, entities } : scene;
 }
 
-function updateEntityName(scene: SceneDocument, entityId: string, name: string): SceneDocument {
+function patchEntityField<K extends 'name' | 'visible' | 'locked'>(
+  scene: SceneDocument,
+  entityId: string,
+  field: K,
+  value: Entity[K],
+): SceneDocument {
   const entity = scene.entities[entityId];
   if (!entity) return scene;
+  return { ...scene, entities: { ...scene.entities, [entityId]: { ...entity, [field]: value } } };
+}
 
+function createEntityFieldCommand<K extends 'name' | 'visible' | 'locked'>(
+  label: string,
+  entityId: string,
+  field: K,
+  before: Entity[K],
+  after: Entity[K],
+): Command {
+  return {
+    label,
+    execute: (scene) => patchEntityField(scene, entityId, field, after),
+    undo: (scene) => patchEntityField(scene, entityId, field, before),
+  };
+}
+
+function patchEntityComponent<K extends keyof Entity['components']>(
+  scene: SceneDocument,
+  entityId: string,
+  key: K,
+  value: Entity['components'][K],
+  requireExisting: boolean,
+): SceneDocument {
+  const entity = scene.entities[entityId];
+  if (!entity || (requireExisting && !entity.components[key])) return scene;
   return {
     ...scene,
     entities: {
       ...scene.entities,
-      [entityId]: {
-        ...entity,
-        name,
-      },
+      [entityId]: { ...entity, components: { ...entity.components, [key]: value } },
     },
+  };
+}
+
+function createComponentCommand<K extends keyof Entity['components']>(
+  label: string,
+  entityId: string,
+  key: K,
+  before: Entity['components'][K],
+  after: Entity['components'][K],
+  requireExisting = true,
+): Command {
+  return {
+    label,
+    execute: (scene) => patchEntityComponent(scene, entityId, key, after, requireExisting),
+    undo: (scene) => patchEntityComponent(scene, entityId, key, before, requireExisting),
   };
 }
 
@@ -965,186 +949,14 @@ function updateEntityTransforms(
   return changed ? { ...scene, entities } : scene;
 }
 
-function updateEntityVisibility(scene: SceneDocument, entityId: string, visible: boolean): SceneDocument {
-  const entity = scene.entities[entityId];
-  if (!entity) return scene;
-
-  return {
-    ...scene,
-    entities: {
-      ...scene.entities,
-      [entityId]: {
-        ...entity,
-        visible,
-      },
-    },
-  };
-}
-
-function updateEntityLock(scene: SceneDocument, entityId: string, locked: boolean): SceneDocument {
-  const entity = scene.entities[entityId];
-  if (!entity) return scene;
-
-  return {
-    ...scene,
-    entities: {
-      ...scene.entities,
-      [entityId]: {
-        ...entity,
-        locked,
-      },
-    },
-  };
-}
-
-function updateTransform(scene: SceneDocument, entityId: string, transform: TransformComponent): SceneDocument {
-  const entity = scene.entities[entityId];
-  if (!entity) return scene;
-
-  return {
-    ...scene,
-    entities: {
-      ...scene.entities,
-      [entityId]: {
-        ...entity,
-        components: {
-          ...entity.components,
-          transform,
-        },
-      },
-    },
-  };
-}
-
-function updateMeshRenderer(scene: SceneDocument, entityId: string, meshRenderer: MeshRendererComponent): SceneDocument {
-  const entity = scene.entities[entityId];
-  if (!entity?.components.meshRenderer) return scene;
-
-  return {
-    ...scene,
-    entities: {
-      ...scene.entities,
-      [entityId]: {
-        ...entity,
-        components: {
-          ...entity.components,
-          meshRenderer,
-        },
-      },
-    },
-  };
-}
-
-function updateLight(scene: SceneDocument, entityId: string, light: LightComponent): SceneDocument {
-  const entity = scene.entities[entityId];
-  if (!entity?.components.light) return scene;
-
-  return {
-    ...scene,
-    entities: {
-      ...scene.entities,
-      [entityId]: {
-        ...entity,
-        components: {
-          ...entity.components,
-          light,
-        },
-      },
-    },
-  };
-}
-
-/** 将自动巡检组件替换为已校验的不可变快照。 */
-function updateAutoPatrol(scene: SceneDocument, entityId: string, autoPatrol: AutoPatrolComponent): SceneDocument {
-  const entity = scene.entities[entityId];
-  if (!entity?.components.autoPatrol) return scene;
-  return {
-    ...scene,
-    entities: {
-      ...scene.entities,
-      [entityId]: {
-        ...entity,
-        components: { ...entity.components, autoPatrol },
-      },
-    },
-  };
-}
-
 export function updateAutoPatrolCommand(
   entityId: string,
   before: AutoPatrolComponent,
   after: AutoPatrolComponent,
   label = '更新自动巡检',
 ): Command {
-  return {
-    label,
-    execute: (scene) => updateAutoPatrol(scene, entityId, after),
-    undo: (scene) => updateAutoPatrol(scene, entityId, before),
-  };
+  return createComponentCommand(label, entityId, 'autoPatrol', before, after);
 }
-
-/** 将实体的 POI EFF 组件替换为已校验快照。 */
-function updatePoiEffect(scene: SceneDocument, entityId: string, poiEffect: PoiEffectComponent): SceneDocument {
-  const entity = scene.entities[entityId];
-  if (!entity?.components.poiEffect) return scene;
-
-  return {
-    ...scene,
-    entities: {
-      ...scene.entities,
-      [entityId]: {
-        ...entity,
-        components: {
-          ...entity.components,
-          poiEffect,
-        },
-      },
-    },
-  };
-}
-
-function updateLocator(scene: SceneDocument, entityId: string, locator: LocatorComponent): SceneDocument {
-  const entity = scene.entities[entityId];
-  if (!entity?.components.locator) return scene;
-
-  return {
-    ...scene,
-    entities: {
-      ...scene.entities,
-      [entityId]: {
-        ...entity,
-        components: {
-          ...entity.components,
-          locator,
-        },
-      },
-    },
-  };
-}
-
-function updateCadReference(
-  scene: SceneDocument,
-  entityId: string,
-  cadReference: CadReferenceComponent,
-): SceneDocument {
-  const entity = scene.entities[entityId];
-  if (!entity?.components.cadReference) return scene;
-
-  return {
-    ...scene,
-    entities: {
-      ...scene.entities,
-      [entityId]: {
-        ...entity,
-        components: {
-          ...entity.components,
-          cadReference,
-        },
-      },
-    },
-  };
-}
-
 
 /** 更新实体遥测绑定组件，支持设置覆盖或清空回默认。 */
 function updateTelemetryBinding(
@@ -1158,16 +970,7 @@ function updateTelemetryBinding(
   if (telemetryBinding) components.telemetryBinding = telemetryBinding;
   else delete components.telemetryBinding;
 
-  return {
-    ...scene,
-    entities: {
-      ...scene.entities,
-      [entityId]: {
-        ...entity,
-        components,
-      },
-    },
-  };
+  return { ...scene, entities: { ...scene.entities, [entityId]: { ...entity, components } } };
 }
 
 export function updateTelemetryBindingCommand(
@@ -1179,78 +982,6 @@ export function updateTelemetryBindingCommand(
     label: '更新数据驱动绑定',
     execute: (scene) => updateTelemetryBinding(scene, entityId, after),
     undo: (scene) => updateTelemetryBinding(scene, entityId, before),
-  };
-}
-
-/** 将模型生成器组件替换为已校验的不可变快照。 */
-function updateModelGenerator(
-  scene: SceneDocument,
-  entityId: string,
-  modelGenerator: ModelGeneratorComponent,
-): SceneDocument {
-  const entity = scene.entities[entityId];
-  if (!entity?.components.modelGenerator) return scene;
-
-  return {
-    ...scene,
-    entities: {
-      ...scene.entities,
-      [entityId]: {
-        ...entity,
-        components: {
-          ...entity.components,
-          modelGenerator,
-        },
-      },
-    },
-  };
-}
-
-/** 将设备产生器组件替换为已校验的不可变快照。 */
-function updateDeviceSpawner(
-  scene: SceneDocument,
-  entityId: string,
-  deviceSpawner: DeviceSpawnerComponent,
-): SceneDocument {
-  const entity = scene.entities[entityId];
-  if (!entity?.components.deviceSpawner) return scene;
-
-  return {
-    ...scene,
-    entities: {
-      ...scene.entities,
-      [entityId]: {
-        ...entity,
-        components: {
-          ...entity.components,
-          deviceSpawner,
-        },
-      },
-    },
-  };
-}
-
-/** 将点击事件绑定组件替换为已校验的不可变快照。 */
-function updateClickEventBinding(
-  scene: SceneDocument,
-  entityId: string,
-  clickEventBinding: ClickEventBindingComponent,
-): SceneDocument {
-  const entity = scene.entities[entityId];
-  if (!entity?.components.clickEventBinding) return scene;
-
-  return {
-    ...scene,
-    entities: {
-      ...scene.entities,
-      [entityId]: {
-        ...entity,
-        components: {
-          ...entity.components,
-          clickEventBinding,
-        },
-      },
-    },
   };
 }
 
@@ -1269,19 +1000,17 @@ function updateModelParameterValues(
       ...scene.entities,
       [entityId]: {
         ...entity,
-        components: {
-          ...entity.components,
-          modelAsset: {
-            ...modelAsset,
-            parameterValues,
-          },
-        },
+        components: { ...entity.components, modelAsset: { ...modelAsset, parameterValues } },
       },
     },
   };
 }
 
-function updateModelAssetCode(scene: SceneDocument, entityId: string, assetCode: ModelAssetComponent['assetCode']): SceneDocument {
+function updateModelAssetCode(
+  scene: SceneDocument,
+  entityId: string,
+  assetCode: ModelAssetComponent['assetCode'],
+): SceneDocument {
   const entity = scene.entities[entityId];
   const modelAsset = entity?.components.modelAsset;
   if (!entity || !modelAsset) return scene;
@@ -1290,23 +1019,23 @@ function updateModelAssetCode(scene: SceneDocument, entityId: string, assetCode:
     ...scene.entities,
     [entityId]: {
       ...entity,
-      components: {
-        ...entity.components,
-        modelAsset: {
-          ...modelAsset,
-          assetCode,
-        },
-      },
+      components: { ...entity.components, modelAsset: { ...modelAsset, assetCode } },
     },
   };
 
-  // 内置货格的资产编号由宿主货架驱动，每一排都随货架编号在同一命令内同步，undo 一并回滚
-  for (const slotEntity of findBuiltInSlotEntities(scene, entityId)) {
-    const slotLocator = slotEntity.components.locator;
+  // 内置货格与换层站台的资产编号均由宿主货架驱动，在同一命令内同步并随 undo 一并回滚。
+  const dependentLocators = [...findBuiltInSlotEntities(scene, entityId)];
+  const layerChangePlatform = findLayerChangePlatformEntity(scene, entityId);
+  if (layerChangePlatform) dependentLocators.push(layerChangePlatform);
+  for (const locatorEntity of dependentLocators) {
+    const slotLocator = locatorEntity.components.locator;
     if (!slotLocator || slotLocator.assetId === assetCode) continue;
-    entities[slotEntity.id] = {
-      ...slotEntity,
-      components: { ...slotEntity.components, locator: { ...slotLocator, assetId: assetCode } },
+    entities[locatorEntity.id] = {
+      ...locatorEntity,
+      components: {
+        ...locatorEntity.components,
+        locator: { ...slotLocator, assetId: assetCode },
+      },
     };
   }
 

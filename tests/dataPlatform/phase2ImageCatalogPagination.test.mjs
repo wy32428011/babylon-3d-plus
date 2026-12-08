@@ -8,9 +8,18 @@ import ts from 'typescript';
 
 const source = await fs.readFile(new URL('../../electron/ipc/dataPlatformImageSync.ts', import.meta.url), 'utf8');
 const ast = ts.createSourceFile('dataPlatformImageSync.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+const sharedUtilsSource = await fs.readFile(new URL('../../electron/ipc/ipcSharedUtils.ts', import.meta.url), 'utf8');
+const sharedUtilsAst = ts.createSourceFile('ipcSharedUtils.ts', sharedUtilsSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+const sharedUtilNames = new Set(['isNodeError', 'isPlainObject', 'runWithConcurrency', 'toErrorMessage']);
+const sharedUtilDeclarations = sharedUtilsAst.statements.filter(
+  node => ts.isFunctionDeclaration(node) && sharedUtilNames.has(node.name?.text),
+);
+assert.equal(sharedUtilDeclarations.length, sharedUtilNames.size, '真实共享工具函数缺失');
+const sharedUtilBody = sharedUtilDeclarations.map(node => node.getText(sharedUtilsAst).replace(/^export\s+/, '')).join('\n');
 // 只替换外部I/O依赖；运行真实分页、同步事务、索引合并与原子rename，不加载Electron或访问网络。
 function createApi(request, downloads = async () => { throw new Error('unexpected image download'); }, authorized = [], oldShortPageStop = false) {
-  let body = ast.statements.filter(node => !ts.isImportDeclaration(node)).map(node => node.getText(ast).replace(/^export\s+/, '')).join('\n');
+  let body = sharedUtilBody + '\n'
+    + ast.statements.filter(node => !ts.isImportDeclaration(node)).map(node => node.getText(ast).replace(/^export\s+/, '')).join('\n');
   if (oldShortPageStop) {
     // 明确标记的内存错误变体：只重新加入本次已报告的旧<200终止规则，不冒称旧HEAD实跑。
     const changed = body.replace('if (received === total) return records;',

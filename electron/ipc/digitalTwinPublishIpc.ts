@@ -1,9 +1,8 @@
 import { isDataPlatformProjectClosing } from './dataPlatformIpc.js';
 import { isDataPlatformProjectOpening } from './dataPlatformProjectService.js';
-import { app, BrowserWindow, type IpcMainInvokeEvent, type WebContents } from 'electron';
+import type { IpcMainInvokeEvent, WebContents } from 'electron';
 import { editorIpc as ipcMain } from './trustedEditorIpc.js';
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { assertTrustedRendererSender } from './deploymentSharedIpc.ts';
 import type {
   DigitalTwinPublishCancelRequest,
   DigitalTwinPublishContext,
@@ -187,30 +186,7 @@ function bindSenderCleanup(sender: WebContents): void {
 }
 
 function assertTrustedSender(event: IpcMainInvokeEvent): { sender: WebContents } {
-  const sender = event.sender;
-  const ownerWindow = BrowserWindow.fromWebContents(sender);
-  if (!ownerWindow || ownerWindow.isDestroyed() || sender.isDestroyed()) throw new Error('数字孪生发布 sender 无效。');
-  if (!event.senderFrame || event.senderFrame !== sender.mainFrame) throw new Error('数字孪生发布只能由主 frame 发起。');
-  if (!isAllowedRendererUrl(sender.getURL())) throw new Error('数字孪生发布来自未授权的 renderer URL。');
-  return { sender };
-}
-
-function isAllowedRendererUrl(rendererUrl: string): boolean {
-  try {
-    const url = new URL(rendererUrl);
-    url.hash = '';
-    url.search = '';
-    const devServerUrl = process.env.VITE_DEV_SERVER_URL;
-    if (devServerUrl) {
-      const allowed = new URL(devServerUrl);
-      allowed.hash = '';
-      allowed.search = '';
-      return url.origin === allowed.origin && url.pathname === allowed.pathname;
-    }
-    return url.href === pathToFileURL(path.join(app.getAppPath(), 'dist', 'index.html')).href;
-  } catch {
-    return false;
-  }
+  return assertTrustedRendererSender(event, '数字孪生发布');
 }
 
 function validateOptionalProjectId(value: unknown): string | null {

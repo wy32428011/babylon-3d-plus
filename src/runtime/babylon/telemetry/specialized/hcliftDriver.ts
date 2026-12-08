@@ -1,18 +1,11 @@
-import type { Scene } from '@babylonjs/core';
 import { Vector3 } from '@babylonjs/core/Maths/math.vector.js';
-import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
+import type { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import {
-  clampNumber,
-  filterTopLevelMotionNodes,
   getModelAxis,
-  getModelTransformNodes,
-  getNodesProjectedBounds,
   getNodesWorldBounds,
   moveNumberTowards,
   projectWorldBoundsOntoAxis,
-  worldDeltaToParentLocalDelta,
 } from '../../runtimeNodeGeometry';
-import { isPlainRecord, readStringArrayPath } from '../../runtimeValueUtils';
 import { readIntegerField, type DeviceTelemetrySnapshot } from '../../../mqtt/deviceTelemetry';
 import { resolveLocatorBoxIndex, resolveLocatorCellSupportWorldPosition } from '../stackerStorageLocation';
 import type { LocatorRuntimeEntry, ModelRuntimeEntry } from '../../SceneRuntime';
@@ -20,11 +13,21 @@ import { isShuttleRuntimeModel } from './specializedModelAssets';
 import { writeDeviceTelemetryMetadata } from './telemetryMetadata';
 import { clearLiftMotionFrame, getLiftMotionFrame, publishLiftMotionFrame } from '../liftMotionState';
 import {
+  SpecializedKinematicDriverBase,
+  applyUniformWorldOffsetFromBaselines,
+  clampLiftOffsetWithConstraint,
+  findConfiguredParametricMotionNodes,
+  findModelNodesExcludingSubtrees,
+  readDataDrivenNumber,
+  readDataDrivenStringArray,
+  readInspectorPositiveNumber,
+  reportDeviceFaultState,
+  reportDriverIssueOnce,
+  resolveLiftTravelConstraint,
+} from './kinematicDriverShared';
+import {
   HCLIFT_DECK_OCCUPANCY_STALE_MS,
   LIFT_DEFAULT_LIFT_SPEED_METERS_PER_SECOND,
-  type SpecializedTelemetryDriverContext,
-  type SpecializedTelemetryHost,
-  type SpecializedTelemetrySharedState,
   type StackerLiftConstraint,
 } from './types';
 
@@ -37,7 +40,7 @@ import {
  * 层高度口径：站台货格下表面中心世界 Y = 载货台（cargo.nodes，Box050/Box051）上表面中心。
  * 只托举多穿小车（hcliftPlatformSurfaces 发布台面实时高度供 shuttle x=-2 跟随），不交接货箱。
  */
-export class HcliftTelemetryDriver {
+export class HcliftTelemetryDriver extends SpecializedKinematicDriverBase {
   /** 只读暴露实际驱动解析的运动节点，光照分类不另建名称猜测规则。 */
   getLightingMotionNodes(model: ModelRuntimeEntry): { moving: TransformNode[]; fixed: TransformNode[] } {
     return { moving: this.findHcliftDeckNodes(model), fixed: [] };
@@ -46,19 +49,6 @@ export class HcliftTelemetryDriver {
   private readonly motionObservations = new WeakMap<ModelRuntimeEntry, {
     runtimeState: ModelRuntimeEntry['hcliftTelemetry']; baseline: Vector3; deviceIdentity: string;
   }>();
-  constructor(private readonly context: SpecializedTelemetryDriverContext) {}
-
-  private get scene(): Scene {
-    return this.context.scene;
-  }
-
-  private get state(): SpecializedTelemetrySharedState {
-    return this.context.state;
-  }
-
-  private get host(): SpecializedTelemetryHost {
-    return this.context.host;
-  }
 
   /** 对单台小车提升机应用载货台升降的遥测驱动，并发布载货台实时台面高度。 */
   applyToModel(model: ModelRuntimeEntry, snapshot: DeviceTelemetrySnapshot, deltaSeconds: number): void {
@@ -223,58 +213,31 @@ export class HcliftTelemetryDriver {
 
   /** 将载货台升降偏移限制在物理行程内：整机静态框架 × 提升部件基线投影（同 lift）；约束不可用时保持 [0, +∞)。 */
   private clampLiftOffset(model: ModelRuntimeEntry, offset: number): number {
-    let min = 0;
-    let max = Number.POSITIVE_INFINITY;
-    const constraint = this.getLiftConstraint(model);
-    if (constraint) {
-      const physicalMin = constraint.frameMin - constraint.movingMin;
-      const physicalMax = constraint.frameMax - constraint.movingMax;
-      if (physicalMin <= physicalMax) {
-        min = physicalMin;
-        max = physicalMax;
-      }
-    }
-    return clampNumber(offset, Math.min(min, max), Math.max(min, max));
+    return clampLiftOffsetWithConstraint(offset, this.getLiftConstraint(model));
   }
 
   /** 读取或创建升降行程约束：整机静态框架决定可升范围，提升部件基线决定端点余量。 */
   private getLiftConstraint(model: ModelRuntimeEntry): StackerLiftConstraint | null {
     const state = model.hcliftTelemetry;
     const upAxis = getModelAxis(model.root, 'y');
-    if (state.liftConstraint && Vector3.Dot(state.liftConstraint.axis, upAxis) > 0.999) {
-      return state.liftConstraint;
-    }
-
-    const deckNodes = this.findHcliftDeckNodes(model);
-    const deckSet = new Set(deckNodes);
-    const frameNodes = getModelTransformNodes(model, this.scene).filter((node) => {
-      if (node === model.root || node === model.contentRoot) return false;
-      if (deckSet.has(node)) return false;
-      return !deckNodes.some((deck) => node.isDescendantOf(deck));
-    });
-    const frameBounds = getNodesProjectedBounds(frameNodes, upAxis);
-    const movingBounds = getNodesProjectedBounds(deckNodes, upAxis);
-    if (!frameBounds || !movingBounds) return null;
-
-    state.liftConstraint = {
-      axis: upAxis.clone(),
-      frameMin: frameBounds.min,
-      frameMax: frameBounds.max,
-      movingMin: movingBounds.min,
-      movingMax: movingBounds.max,
-    };
-    return state.liftConstraint;
+    const constraint = resolveLiftTravelConstraint(
+      state.liftConstraint,
+      upAxis,
+      () => findModelNodesExcludingSubtrees(model, this.scene, this.findHcliftDeckNodes(model)),
+      () => this.findHcliftDeckNodes(model),
+    );
+    if (constraint) state.liftConstraint = constraint;
+    return constraint;
   }
 
   /** 把载货台升降偏移一次性写回提升部件节点，其余结构保持不动。 */
   private applyHcliftNodeMotionOffsets(model: ModelRuntimeEntry): void {
-    const state = model.hcliftTelemetry;
     const upAxis = getModelAxis(model.root, 'y');
-    const worldOffset = upAxis.scale(state.liftOffset);
-    for (const node of filterTopLevelMotionNodes(this.findHcliftDeckNodes(model))) {
-      const baseline = this.getNodeBaseline(model, node);
-      node.position = baseline.add(worldDeltaToParentLocalDelta(node, worldOffset));
-    }
+    applyUniformWorldOffsetFromBaselines(
+      model.hcliftTelemetry.nodeBaselines,
+      this.findHcliftDeckNodes(model),
+      upAxis.scale(model.hcliftTelemetry.liftOffset),
+    );
   }
 
   /** 发布载货台上表面实时世界 Y 与层状态：多穿小车 x=-2 换层时按巷道/assetCode 匹配跟随，到层（arrived）触发自动出梯。 */
@@ -302,114 +265,35 @@ export class HcliftTelemetryDriver {
 
   // ===== 节点与配置读取 =====
 
-  /** 记录遥测动作前的节点基线位置。 */
-  private getNodeBaseline(model: ModelRuntimeEntry, node: TransformNode): Vector3 {
-    const existing = model.hcliftTelemetry.nodeBaselines.get(node);
-    if (existing) return existing;
-
-    const baseline = node.position.clone();
-    model.hcliftTelemetry.nodeBaselines.set(node, baseline);
-    return baseline;
-  }
-
   /** 查找提升部件随动节点：模型脚本 dataDriven.motion.lift.nodes 声明，兼容参数化运行时克隆。 */
   private findHcliftDeckNodes(model: ModelRuntimeEntry): TransformNode[] {
-    return this.findHcliftConfiguredNodes(model, this.readHcliftMotionNodeNames(model));
+    return findConfiguredParametricMotionNodes(model, this.scene, readDataDrivenStringArray(model, ['motion', 'lift', 'nodes']));
   }
 
   /** 查找载货台节点（层对齐/台面发布口径）：dataDriven.cargo.nodes 声明，未声明回退提升部件全集。 */
   private findHcliftCargoDeckNodes(model: ModelRuntimeEntry): TransformNode[] {
-    const configuredNames = this.readHcliftCargoNodeNames(model);
+    const configuredNames = readDataDrivenStringArray(model, ['cargo', 'nodes']);
     if (configuredNames.length === 0) return this.findHcliftDeckNodes(model);
-    const nodes = this.findHcliftConfiguredNodes(model, configuredNames);
+    const nodes = findConfiguredParametricMotionNodes(model, this.scene, configuredNames);
     return nodes.length > 0 ? nodes : this.findHcliftDeckNodes(model);
-  }
-
-  /** 按声明节点名收集原始节点及其参数化运行时克隆（metadata.motionSourceNodeName 兼容链）。 */
-  private findHcliftConfiguredNodes(model: ModelRuntimeEntry, names: string[]): TransformNode[] {
-    if (names.length === 0) return [];
-    const nameSet = new Set(names);
-    return getModelTransformNodes(model, this.scene).filter((node) => {
-      if (nameSet.has(String(node.name ?? ''))) return true;
-      const sourceNodeName = this.readParametricMotionSourceNodeName(node);
-      return sourceNodeName !== null && nameSet.has(sourceNodeName);
-    });
-  }
-
-  /** 读取参数化克隆继承的源运动节点名，普通场景节点不会进入该兼容链路。 */
-  private readParametricMotionSourceNodeName(node: TransformNode): string | null {
-    if (!isPlainRecord(node.metadata) || node.metadata.generatedByParametricRuntime !== true) return null;
-    const sourceNodeName = typeof node.metadata.motionSourceNodeName === 'string'
-      ? node.metadata.motionSourceNodeName
-      : typeof node.metadata.sourceNodeName === 'string'
-        ? node.metadata.sourceNodeName
-        : '';
-    const normalizedName = sourceNodeName.trim();
-    return normalizedName || null;
-  }
-
-  /** 读取模型脚本 dataDriven.motion.lift.nodes 声明的提升部件节点名。 */
-  private readHcliftMotionNodeNames(model: ModelRuntimeEntry): string[] {
-    for (const dataDriven of model.externalScriptRuntime?.getDataDrivenConfigs() ?? []) {
-      const nodes = readStringArrayPath(dataDriven, ['motion', 'lift', 'nodes']);
-      if (nodes.length > 0) return nodes;
-    }
-    return [];
-  }
-
-  /** 读取模型脚本 dataDriven.cargo.nodes 声明的载货台节点名。 */
-  private readHcliftCargoNodeNames(model: ModelRuntimeEntry): string[] {
-    for (const dataDriven of model.externalScriptRuntime?.getDataDrivenConfigs() ?? []) {
-      const nodes = readStringArrayPath(dataDriven, ['cargo', 'nodes']);
-      if (nodes.length > 0) return nodes;
-    }
-    return [];
   }
 
   /** 读取载货台升降速度（米/秒）：Inspector liftSpeed 参数优先，其次 dataDriven.motion.lift.speed，最后常量兜底（同 lift 优先级）。 */
   private readHcliftSpeed(model: ModelRuntimeEntry): number {
-    const inspectorSpeed = model.entitySnapshot?.components.modelAsset?.parameterValues?.liftSpeed;
-    if (typeof inspectorSpeed === 'number' && Number.isFinite(inspectorSpeed) && inspectorSpeed > 0) {
-      return inspectorSpeed;
-    }
-    for (const dataDriven of model.externalScriptRuntime?.getDataDrivenConfigs() ?? []) {
-      const speed = this.readNumberPath(dataDriven, ['motion', 'lift', 'speed']);
-      if (speed !== null && speed > 0) return speed;
-    }
-    return LIFT_DEFAULT_LIFT_SPEED_METERS_PER_SECOND;
-  }
-
-  /** 按路径读取数值配置，供模型脚本 dataDriven 扩展字段使用。 */
-  private readNumberPath(source: unknown, path: string[]): number | null {
-    let current: unknown = source;
-    for (const key of path) {
-      if (!isPlainRecord(current)) return null;
-      current = current[key];
-    }
-    const value = Number(current);
-    return Number.isFinite(value) ? value : null;
+    const inspectorSpeed = readInspectorPositiveNumber(model, 'liftSpeed');
+    if (inspectorSpeed !== null) return inspectorSpeed;
+    const speed = readDataDrivenNumber(model, ['motion', 'lift', 'speed'], true);
+    return speed !== null && speed > 0 ? speed : LIFT_DEFAULT_LIFT_SPEED_METERS_PER_SECOND;
   }
 
   // ===== 上报 =====
 
   private reportHcliftRuntimeState(snapshot: DeviceTelemetrySnapshot): void {
-    const deviceKey = `${snapshot.sourceId}:${snapshot.deviceType}:${snapshot.assetCode}`;
-    if (!snapshot.faulted) {
-      this.state.reportedFaults.delete(deviceKey);
-      return;
-    }
-
-    const faultMessage = snapshot.message || `errorCode=${readIntegerField(snapshot.fields, 'errorCode') ?? 0}`;
-    if (this.state.reportedFaults.get(deviceKey) === faultMessage) return;
-
-    this.state.reportedFaults.set(deviceKey, faultMessage);
-    this.host.pushLog(`小车提升机 ${snapshot.assetCode} 故障/急停：${faultMessage}`);
+    reportDeviceFaultState(this.state.reportedFaults, (msg) => this.host.pushLog(msg), snapshot, '小车提升机');
   }
 
   /** 小车提升机运行问题按稳定 key 只写一次 Console。 */
   private reportHcliftIssueOnce(key: string, message: string): void {
-    if (this.state.reportedMissingTargets.has(key)) return;
-    this.state.reportedMissingTargets.add(key);
-    this.host.pushLog(message);
+    reportDriverIssueOnce(this.state.reportedMissingTargets, (msg) => this.host.pushLog(msg), key, message);
   }
 }

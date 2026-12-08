@@ -1,18 +1,15 @@
-import type { Scene } from '@babylonjs/core';
 import { Vector3 } from '@babylonjs/core/Maths/math.vector.js';
-import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
+import type { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import {
   resolveLocatorBoxIndex,
   resolveLocatorCellSupportWorldPosition,
 } from '../stackerStorageLocation';
 import {
-  clampNumber,
   filterTopLevelMotionNodes,
   findModelNodes,
   findModelNodesByName,
   getHorizontalModelAxis,
   getModelAxis,
-  getModelTransformNodes,
   getNodesProjectedBounds,
   getNodesWorldBounds,
   getNodeWorldPosePreservingMirror,
@@ -20,9 +17,8 @@ import {
   moveVectorTowards,
   projectPointOntoAxis,
   projectWorldBoundsOntoAxis,
-  worldDeltaToParentLocalDelta,
 } from '../../runtimeNodeGeometry';
-import { isPlainRecord, readStringArrayPath, sanitizeBabylonName } from '../../runtimeValueUtils';
+import { sanitizeBabylonName } from '../../runtimeValueUtils';
 import {
   readIntegerField,
   readStringField,
@@ -32,7 +28,24 @@ import type { LocatorRuntimeEntry, ModelRuntimeEntry } from '../../SceneRuntime'
 import { writeDeviceTelemetryMetadata } from './telemetryMetadata';
 import { isConveyorRuntimeModel } from './specializedModelAssets';
 import {
-  createCargoHandoffState,
+  SpecializedKinematicDriverBase,
+  addWorldOffsetToMap,
+  applyWorldOffsetsFromBaselines,
+  constrainPointToTrack,
+  disposeCargoEntriesByAssetCode,
+  disposeCargoEntryByKey,
+  finalizeAdoptedCargoEntry,
+  findModelNodesExcludingSubtrees,
+  getOrCreateGeneratedCargoEntry,
+  getWarehouseLocatorSupportPosition,
+  readDataDrivenMotionFallbackPattern,
+  readDataDrivenNumber,
+  readDataDrivenStringArray,
+  readInspectorPositiveNumber,
+  reportDeviceFaultState,
+  resolveTrackTravelConstraint,
+} from './kinematicDriverShared';
+import {
   createCargoSpawnWorldRotation,
   createRetainedSlotCargoKey,
   takeRetainedSlotCargo,
@@ -50,9 +63,6 @@ import {
   SHUTTLE_FORK_CATCH_UP_SPEED_MULTIPLIER,
   SHUTTLE_MAX_CATCH_UP_SPEED_METERS_PER_SECOND,
   type SlotPlaceTarget,
-  type SpecializedTelemetryDriverContext,
-  type SpecializedTelemetryHost,
-  type SpecializedTelemetrySharedState,
 } from './types';
 
 /**
@@ -132,24 +142,10 @@ const HCLIFT_PLATFORM_SURFACE_STALE_MS = 2000;
  * - 两段货叉沿 X 比例联动：二段偏移 = forkOffset，一段 = forkOffset / 2，同步启动同步到位；
  * - Status=1 货从格到车（伸满绑定、收回完结），Status=3 货从车到格（伸满解绑落格、收回完结）。
  */
-export class ShuttleTelemetryDriver {
+export class ShuttleTelemetryDriver extends SpecializedKinematicDriverBase {
   /** 只读暴露实际驱动解析的运动节点，光照分类不另建名称猜测规则。 */
   getLightingMotionNodes(model: ModelRuntimeEntry): { moving: TransformNode[]; fixed: TransformNode[] } {
     return { moving: [...new Set([...this.findShuttleTravelNodes(model), ...this.findShuttleForkStage1Nodes(model), ...this.findShuttleForkStage2Nodes(model)])], fixed: this.findShuttleFixedNodes(model) };
-  }
-
-  constructor(private readonly context: SpecializedTelemetryDriverContext) {}
-
-  private get scene(): Scene {
-    return this.context.scene;
-  }
-
-  private get state(): SpecializedTelemetrySharedState {
-    return this.context.state;
-  }
-
-  private get host(): SpecializedTelemetryHost {
-    return this.context.host;
   }
 
   /** 对单台多穿小车应用走行、货叉伸缩和货物状态机的遥测驱动。 */
@@ -883,40 +879,25 @@ export class ShuttleTelemetryDriver {
 
   /** 将走行虚拟位置限制在固定轨道范围内；未声明 fixedNodes（多穿无固定轨道）时仅投影到走行轴。 */
   private constrainShuttleTravelPosition(model: ModelRuntimeEntry, position: Vector3, travelAxis: Vector3): Vector3 {
-    const state = model.shuttleTelemetry;
-    const projectedPosition = projectPointOntoAxis(state.rootBasePosition, travelAxis, position);
-    const constraint = this.getShuttleTravelConstraint(model, travelAxis);
-    if (!constraint) return projectedPosition;
-
-    const requestedDelta = Vector3.Dot(projectedPosition.subtract(state.rootBasePosition), constraint.axis);
-    const minDelta = constraint.trackMin - constraint.movingMin;
-    const maxDelta = constraint.trackMax - constraint.movingMax;
-    const clampedDelta = minDelta <= maxDelta
-      ? clampNumber(requestedDelta, minDelta, maxDelta)
-      : (constraint.trackMin + constraint.trackMax - constraint.movingMin - constraint.movingMax) / 2;
-
-    return state.rootBasePosition.add(constraint.axis.scale(clampedDelta));
+    return constrainPointToTrack(
+      model.shuttleTelemetry.rootBasePosition,
+      position,
+      travelAxis,
+      this.getShuttleTravelConstraint(model, travelAxis),
+    );
   }
 
   /** 读取或创建轨道约束：仅当模型脚本 dataDriven.fixedNodes 声明轨道节点时建立，否则无约束。 */
   private getShuttleTravelConstraint(model: ModelRuntimeEntry, travelAxis: Vector3): RgvTravelConstraint | null {
     const state = model.shuttleTelemetry;
-    if (state.travelConstraint && Vector3.Dot(state.travelConstraint.axis, travelAxis) > 0.999) {
-      return state.travelConstraint;
-    }
-
-    const fixedBounds = getNodesProjectedBounds(this.findShuttleFixedNodes(model), travelAxis);
-    const movingBounds = getNodesProjectedBounds(this.findShuttleTravelNodes(model), travelAxis);
-    if (!fixedBounds || !movingBounds) return null;
-
-    state.travelConstraint = {
-      axis: travelAxis.clone(),
-      trackMin: fixedBounds.min,
-      trackMax: fixedBounds.max,
-      movingMin: movingBounds.min,
-      movingMax: movingBounds.max,
-    };
-    return state.travelConstraint;
+    const constraint = resolveTrackTravelConstraint(
+      state.travelConstraint,
+      travelAxis,
+      () => this.findShuttleFixedNodes(model),
+      () => this.findShuttleTravelNodes(model),
+    );
+    if (constraint) state.travelConstraint = constraint;
+    return constraint;
   }
 
   // ===== Y 层闪现 =====
@@ -1397,9 +1378,7 @@ export class ShuttleTelemetryDriver {
 
   /** 使用 locator 盒体底面作为支撑位回退：取 locator 首格底面高度，水平取 locator 原点。 */
   private getWarehouseLocatorSupportPosition(locator: LocatorRuntimeEntry): Vector3 {
-    const supportPosition = resolveLocatorCellSupportWorldPosition(locator, 0);
-    const position = locator.root.getAbsolutePosition();
-    return new Vector3(position.x, supportPosition?.y ?? position.y, position.z);
+    return getWarehouseLocatorSupportPosition(locator);
   }
 
   // ===== 货物生命周期 =====
@@ -1411,36 +1390,18 @@ export class ShuttleTelemetryDriver {
 
   /** 创建或复用本机的多穿小车运行时货物。 */
   getOrCreateShuttleCargo(assetCode: string): ShuttleCargoRuntimeEntry {
-    const key = this.getShuttleCargoKey(assetCode);
-    const existing = this.state.shuttleCargoMeshes.get(key);
-    if (existing) return existing;
-
-    const root = new TransformNode(
+    return getOrCreateGeneratedCargoEntry(
+      this.state.shuttleCargoMeshes,
+      this.getShuttleCargoKey(assetCode),
       `shuttle_cargo_root_${sanitizeBabylonName(assetCode)}`,
       this.scene,
-    );
-    const entry: ShuttleCargoRuntimeEntry = {
       assetCode,
-      containerCode: '',
-      task: '',
-      root,
-      outputOwner: null,
-      fallback: null,
-      generatorEntityId: null,
-      handoff: null,
-      axialLengthCache: null,
-      lockedWorldRotation: null,
-    };
-    this.state.shuttleCargoMeshes.set(key, entry);
-    return entry;
+    );
   }
 
   /** 按键销毁多穿小车运行时货物，map 中不存在时幂等跳过。 */
   private disposeShuttleCargoByKey(key: string): void {
-    const cargo = this.state.shuttleCargoMeshes.get(key);
-    if (!cargo) return;
-    this.context.disposeShuttleCargo(cargo);
-    this.state.shuttleCargoMeshes.delete(key);
+    disposeCargoEntryByKey(this.state.shuttleCargoMeshes, key, (cargo) => this.context.disposeShuttleCargo(cargo));
   }
 
   /** 其他设备凭同一 task 接管本货箱：清理引用该货箱的模型遥测引用后从表中取出（不销毁），实例交给接管方保持视觉连续。 */
@@ -1478,14 +1439,15 @@ export class ShuttleTelemetryDriver {
     containerCode: string,
     adopted: GeneratedCargoRuntimeEntry,
   ): void {
-    const cargoKey = this.getShuttleCargoKey(model.assetCode);
-    const placeholder = this.state.shuttleCargoMeshes.get(cargoKey);
-    if (placeholder && placeholder !== adopted) this.disposeShuttleCargoByKey(cargoKey);
-    adopted.assetCode = model.assetCode;
-    adopted.task = task;
-    adopted.containerCode = containerCode || adopted.containerCode;
-    adopted.handoff = createCargoHandoffState(adopted);
-    this.state.shuttleCargoMeshes.set(cargoKey, adopted);
+    finalizeAdoptedCargoEntry(
+      this.state.shuttleCargoMeshes,
+      this.getShuttleCargoKey(model.assetCode),
+      model.assetCode,
+      task,
+      containerCode,
+      adopted,
+      (placeholder) => this.context.disposeShuttleCargo(placeholder),
+    );
   }
 
   /** 站台货已落座但货叉未归零时，禁止 externalPull 或全局 task 提前接管。 */
@@ -1500,11 +1462,7 @@ export class ShuttleTelemetryDriver {
 
   /** 删除指定 Shuttle 实例生成的运行时货物，不污染场景文档。 */
   disposeShuttleCargoForAssetCode(assetCode: string): void {
-    for (const [key, cargo] of this.state.shuttleCargoMeshes.entries()) {
-      if (cargo.assetCode !== assetCode) continue;
-      this.context.disposeShuttleCargo(cargo);
-      this.state.shuttleCargoMeshes.delete(key);
-    }
+    disposeCargoEntriesByAssetCode(this.state.shuttleCargoMeshes, assetCode, (cargo) => this.context.disposeShuttleCargo(cargo));
   }
 
   /** 清空本机的全部货物状态，保留 lastStatus 边沿检测基线。 */
@@ -1530,9 +1488,9 @@ export class ShuttleTelemetryDriver {
       .add(yFlashOffset);
     const offsets = new Map<TransformNode, Vector3>();
 
-    this.addShuttleWorldOffset(offsets, filterTopLevelMotionNodes(this.findShuttleTravelNodes(model)), travelWorldOffset);
+    addWorldOffsetToMap(offsets, filterTopLevelMotionNodes(this.findShuttleTravelNodes(model)), travelWorldOffset);
     this.addShuttleForkMotionOffsets(model, offsets);
-    this.offsetNodesFromBaselineByWorldOffsets(model, offsets);
+    applyWorldOffsetsFromBaselines(state.nodeBaselines, offsets);
   }
 
   /**
@@ -1557,126 +1515,47 @@ export class ShuttleTelemetryDriver {
         }
         ancestor = ancestor.parent;
       }
-      this.addShuttleWorldOffset(offsets, [node], forkAxis.scale(nodeDesired - inherited));
+      addWorldOffsetToMap(offsets, [node], forkAxis.scale(nodeDesired - inherited));
     }
   }
 
   /** 查找随车行走的车体节点：全部模型节点剔除固定轨道节点及其祖先/子孙；未声明 fixedNodes 时整车参与行走。 */
   private findShuttleTravelNodes(model: ModelRuntimeEntry): TransformNode[] {
-    const fixedNodes = this.findShuttleFixedNodes(model);
-    if (fixedNodes.length === 0) {
-      return getModelTransformNodes(model, this.scene).filter((node) => node !== model.root && node !== model.contentRoot);
-    }
-    const fixedSet = new Set(fixedNodes);
-    return getModelTransformNodes(model, this.scene).filter((node) => {
-      if (node === model.root || node === model.contentRoot) return false;
-      if (fixedSet.has(node)) return false;
-      return !fixedNodes.some((fixed) => node.isDescendantOf(fixed) || fixed.isDescendantOf(node));
-    });
+    return findModelNodesExcludingSubtrees(model, this.scene, this.findShuttleFixedNodes(model), true);
   }
 
   /** 查找固定轨道节点：仅认模型脚本 dataDriven.fixedNodes 声明（多穿无固定轨道时不做名称兜底猜测）。 */
   private findShuttleFixedNodes(model: ModelRuntimeEntry): TransformNode[] {
-    const configuredNames = this.readShuttleFixedNodeNames(model);
+    const configuredNames = readDataDrivenStringArray(model, ['fixedNodes']);
     return configuredNames.length > 0 ? findModelNodesByName(model, this.scene, configuredNames) : [];
   }
 
   /** 查找二段货叉节点（载货段）：优先模型脚本 dataDriven.motion.fork.stage2Nodes 声明，缺失时按其 fallbackPattern 回退，再退硬编码正则。 */
   private findShuttleForkStage2Nodes(model: ModelRuntimeEntry): TransformNode[] {
-    const configuredNames = this.readShuttleMotionNodeNames(model, 'fork', 'stage2Nodes');
+    const configuredNames = readDataDrivenStringArray(model, ['motion', 'fork', 'stage2Nodes']);
     const configuredNodes = configuredNames.length > 0 ? findModelNodesByName(model, this.scene, configuredNames) : [];
     if (configuredNodes.length > 0) return configuredNodes;
-    return findModelNodes(model, this.scene, this.readShuttleMotionFallbackPattern(model, 'fork', /fork|叉|huocha|cha\d*/i));
+    return findModelNodes(model, this.scene, readDataDrivenMotionFallbackPattern(model, 'fork', /fork|叉|huocha|cha\d*/i));
   }
 
   /** 查找载货平面节点（环抱机构收回后承载货物底面的台面板件）：仅认模型脚本 dataDriven.motion.cargoDeckNodes 声明，未声明时回退二段叉顶面基准。 */
   private findShuttleCargoDeckNodes(model: ModelRuntimeEntry): TransformNode[] {
-    for (const dataDriven of model.externalScriptRuntime?.getDataDrivenConfigs() ?? []) {
-      const nodes = readStringArrayPath(dataDriven, ['motion', 'cargoDeckNodes']);
-      if (nodes.length > 0) return findModelNodesByName(model, this.scene, nodes);
-    }
-    return [];
+    const nodes = readDataDrivenStringArray(model, ['motion', 'cargoDeckNodes']);
+    return nodes.length > 0 ? findModelNodesByName(model, this.scene, nodes) : [];
   }
 
   /** 查找一段货叉节点（半行程段）：仅认模型脚本 dataDriven.motion.fork.stage1Nodes 声明，未声明时无一段（退回单段叉）。 */
   private findShuttleForkStage1Nodes(model: ModelRuntimeEntry): TransformNode[] {
-    const configuredNames = this.readShuttleMotionNodeNames(model, 'fork', 'stage1Nodes');
+    const configuredNames = readDataDrivenStringArray(model, ['motion', 'fork', 'stage1Nodes']);
     return configuredNames.length > 0 ? findModelNodesByName(model, this.scene, configuredNames) : [];
-  }
-
-  /** 读取模型脚本 dataDriven.motion.<key>.<field> 中声明的节点名。 */
-  private readShuttleMotionNodeNames(model: ModelRuntimeEntry, motionKey: string, field: string): string[] {
-    for (const dataDriven of model.externalScriptRuntime?.getDataDrivenConfigs() ?? []) {
-      const nodes = readStringArrayPath(dataDriven, ['motion', motionKey, field]);
-      if (nodes.length > 0) return nodes;
-    }
-    return [];
-  }
-
-  /** 读取模型脚本声明的兜底节点正则；配置缺失或编译失败时回退硬编码正则。 */
-  private readShuttleMotionFallbackPattern(model: ModelRuntimeEntry, motionKey: string, fallback: RegExp): RegExp {
-    for (const dataDriven of model.externalScriptRuntime?.getDataDrivenConfigs() ?? []) {
-      const motion = isPlainRecord(dataDriven) && isPlainRecord(dataDriven.motion) ? dataDriven.motion : {};
-      const config = isPlainRecord(motion[motionKey]) ? motion[motionKey] : {};
-      const patternText = typeof config.fallbackPattern === 'string' ? config.fallbackPattern.trim() : '';
-      if (!patternText) continue;
-      try {
-        return new RegExp(patternText, 'i');
-      } catch {
-        return fallback;
-      }
-    }
-    return fallback;
-  }
-
-  /** 读取模型脚本 dataDriven.fixedNodes 中声明的固定节点名。 */
-  private readShuttleFixedNodeNames(model: ModelRuntimeEntry): string[] {
-    for (const dataDriven of model.externalScriptRuntime?.getDataDrivenConfigs() ?? []) {
-      const nodes = readStringArrayPath(dataDriven, ['fixedNodes']);
-      if (nodes.length > 0) return nodes;
-    }
-    return [];
-  }
-
-  /** 累加一组节点的世界位移，后续统一转换到各自父级本地坐标。 */
-  private addShuttleWorldOffset(offsets: Map<TransformNode, Vector3>, nodes: TransformNode[], worldOffset: Vector3): void {
-    for (const node of nodes) {
-      const existing = offsets.get(node) ?? Vector3.Zero();
-      offsets.set(node, existing.add(worldOffset));
-    }
-  }
-
-  /** 按世界位移写回节点位置，兼容模型内容根节点的单位缩放、旋转和父级层级。 */
-  private offsetNodesFromBaselineByWorldOffsets(model: ModelRuntimeEntry, offsets: Map<TransformNode, Vector3>): void {
-    for (const [node, worldOffset] of offsets) {
-      const baseline = this.getShuttleNodeBaseline(model, node);
-      const localOffset = worldDeltaToParentLocalDelta(node, worldOffset);
-      node.position = baseline.add(localOffset);
-    }
-  }
-
-  /** 记录遥测动作前的节点基线位置。 */
-  private getShuttleNodeBaseline(model: ModelRuntimeEntry, node: TransformNode): Vector3 {
-    const existing = model.shuttleTelemetry.nodeBaselines.get(node);
-    if (existing) return existing;
-
-    const baseline = node.position.clone();
-    model.shuttleTelemetry.nodeBaselines.set(node, baseline);
-    return baseline;
   }
 
   // ===== 速度读取 =====
 
-  /** 读取 Inspector 模型参数中的速度配置（米/秒）；未设置或非正数时返回 null，由 dataDriven/常量兜底。 */
-  private readShuttleInspectorSpeed(model: ModelRuntimeEntry, key: string): number | null {
-    const value = model.entitySnapshot?.components.modelAsset?.parameterValues?.[key];
-    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
-  }
-
   /** 货叉速度（二段速度，一段减半）：Inspector forkSpeed 优先，缺省回退 dataDriven.motion.fork.speed → 常量。 */
   private readShuttleForkSpeed(model: ModelRuntimeEntry): number {
-    return this.readShuttleInspectorSpeed(model, 'forkSpeed')
-      ?? this.readShuttleDataDrivenNumber(model, ['motion', 'fork', 'speed'])
+    return readInspectorPositiveNumber(model, 'forkSpeed')
+      ?? readDataDrivenNumber(model, ['motion', 'fork', 'speed'])
       ?? SHUTTLE_DEFAULT_FORK_SPEED_METERS_PER_SECOND;
   }
 
@@ -1687,21 +1566,12 @@ export class ShuttleTelemetryDriver {
 
   /** 读取模型脚本 dataDriven 配置中的数值字段。 */
   private readShuttleDataDrivenNumber(model: ModelRuntimeEntry, path: string[]): number | null {
-    for (const dataDriven of model.externalScriptRuntime?.getDataDrivenConfigs() ?? []) {
-      const value = this.readNumberPath(dataDriven, path);
-      if (value !== null) return value;
-    }
-    return null;
+    return readDataDrivenNumber(model, path);
   }
 
-  /** 按路径读取数值配置，供模型脚本 dataDriven 扩展字段使用。 */
-  private readNumberPath(source: unknown, path: string[]): number | null {
-    let current: unknown = source;
-    for (const key of path) {
-      if (!isPlainRecord(current)) return null;
-      current = current[key];
-    }
-    return typeof current === 'number' && Number.isFinite(current) ? current : null;
+  /** 读取 Inspector 模型参数中的速度配置（米/秒）；未设置或非正数时返回 null，由 dataDriven/常量兜底。 */
+  private readShuttleInspectorSpeed(model: ModelRuntimeEntry, key: string): number | null {
+    return readInspectorPositiveNumber(model, key);
   }
 
   // ===== 诊断与 metadata =====
@@ -1745,20 +1615,9 @@ export class ShuttleTelemetryDriver {
 
   /** 对故障和急停做一次性 Console 提示，避免每帧刷屏。 */
   private reportShuttleRuntimeState(snapshot: DeviceTelemetrySnapshot, status: number | null): void {
-    const deviceKey = `${snapshot.sourceId}:${snapshot.deviceType}:${snapshot.assetCode}`;
-    const emergencyStop = status === SHUTTLE_STATUS.emergencyStop;
-    if (!snapshot.faulted && !emergencyStop) {
-      this.state.reportedFaults.delete(deviceKey);
-      return;
-    }
-
-    const faultMessage = snapshot.faulted
-      ? snapshot.message || `errorCode=${readIntegerField(snapshot.fields, 'errorCode') ?? 0}`
-      : 'Status=10（急停触发）';
-    if (this.state.reportedFaults.get(deviceKey) === faultMessage) return;
-
-    this.state.reportedFaults.set(deviceKey, faultMessage);
-    this.host.pushLog(`多穿小车 ${snapshot.assetCode} 故障/急停：${faultMessage}`);
+    reportDeviceFaultState(this.state.reportedFaults, (msg) => this.host.pushLog(msg), snapshot, '多穿小车', {
+      extraEmergencyStop: { active: status === SHUTTLE_STATUS.emergencyStop, message: 'Status=10（急停触发）' },
+    });
   }
 }
 

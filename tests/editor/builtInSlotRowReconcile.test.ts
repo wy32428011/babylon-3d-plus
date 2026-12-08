@@ -14,6 +14,7 @@ const entries = [
   'src/editor/model/SceneDocument.ts',
   'src/editor/store/slices/sceneHierarchyOperations.ts',
   'src/editor/model/builtInSlotBinding.ts',
+  'src/editor/commands/entityCommands.ts',
 ];
 const entryFile = path.join(temporary, 'input.ts');
 await writeFile(entryFile, entries.map((entry, index) =>
@@ -26,9 +27,17 @@ await build({ configFile: false, logLevel: 'error', ssr: { noExternal: true },
 });
 (globalThis as any).window ??= {};
 const loaded = await import(pathToFileURL(path.join(temporary, 'out/entry.mjs')).href);
-const { reconcileBuiltInSlotEntitiesInScene } = loaded.module2 as typeof import('../../src/editor/store/slices/sceneHierarchyOperations');
-const { resolveBuiltInSlotFirstCellCenterX } = loaded.module3 as typeof import('../../src/editor/model/builtInSlotBinding');
-const { createEmptySceneDocument, createFolderEntity, createModelEntity } = loaded.module1 as typeof import('../../src/editor/model/SceneDocument');
+const {
+  applyLayerChangePlatformSideEffects,
+  deleteEntitiesInScene,
+  reconcileBuiltInSlotEntitiesInScene,
+} = loaded.module2 as typeof import('../../src/editor/store/slices/sceneHierarchyOperations');
+const {
+  findLayerChangePlatformEntity,
+  resolveBuiltInSlotFirstCellCenterX,
+} = loaded.module3 as typeof import('../../src/editor/model/builtInSlotBinding');
+const { createEmptySceneDocument, createFolderEntity, createLocatorEntity, createModelEntity } = loaded.module1 as typeof import('../../src/editor/model/SceneDocument');
+const { updateModelAssetCodeCommand } = loaded.module4 as typeof import('../../src/editor/commands/entityCommands');
 
 const CONFIG = {
   enabledParam: 'enableBuiltInSlots',
@@ -196,4 +205,74 @@ test('列拆分首格居中按净货格长度退让，不包含架体厚度', ()
   assert.equal(resolveBuiltInSlotFirstCellCenterX(10, 2, 1), 10);
   assert.ok(Math.abs(resolveBuiltInSlotFirstCellCenterX(10, 0.6, 4) - 9.1) < 1e-12);
   assert.ok(Math.abs(resolveBuiltInSlotFirstCellCenterX(10, 0.6, 4, '-x') - 10.9) < 1e-12);
+});
+
+test('修改宿主资产编号同时同步内置货格与换层站台，并随撤销一并回滚', () => {
+  const { scene, host } = fixture();
+  host.components.modelAsset!.layerChangePlatformBindingConfig = {
+    enabledParam: 'enableLayerPlatform',
+    dimensionMapping: { layers: 'layerCount' },
+  };
+  const withParams = setParameters(scene, host.id, {
+    enableBuiltInSlots: true,
+    builtInSlotRows: '2',
+    enableLayerPlatform: true,
+    columnCount: 5,
+    layerCount: 3,
+  });
+  const prepared = applyLayerChangePlatformSideEffects(
+    reconcileBuiltInSlotEntitiesInScene(withParams, host.id, CONFIG),
+    host.id,
+  );
+  const platformBefore = findLayerChangePlatformEntity(prepared, host.id);
+  assert.ok(platformBefore, '应创建换层站台实体');
+  assert.equal(platformBefore.components.locator?.assetId, 'RACK-1');
+
+  const cmd = updateModelAssetCodeCommand(host.id, 'RACK-1', 'RACK-99');
+  const updated = cmd.execute(prepared);
+  for (const slot of slotsOf(updated, host.id)) {
+    assert.equal(slot.components.locator?.assetId, 'RACK-99');
+  }
+  assert.equal(findLayerChangePlatformEntity(updated, host.id)?.components.locator?.assetId, 'RACK-99');
+
+  const undone = cmd.undo(updated);
+  for (const slot of slotsOf(undone, host.id)) {
+    assert.equal(slot.components.locator?.assetId, 'RACK-1');
+  }
+  assert.equal(findLayerChangePlatformEntity(undone, host.id)?.components.locator?.assetId, 'RACK-1');
+});
+
+test('deleteEntitiesInScene 传递删除倒序链式附属实体，并单遍提升多个被删阵列源的首个存活实例', () => {
+  const scene = createEmptySceneDocument('级联删除与阵列源提升');
+  const host = createModelEntity('C:/a/host.glb', 'editor-asset://local/host.glb', '宿主');
+  const mid = createModelEntity('C:/a/mid.glb', 'editor-asset://local/mid.glb', '中层子设备');
+  mid.components.devicePartBinding = { hostEntityId: host.id, role: 'part' };
+  const leaf = createLocatorEntity();
+  leaf.components.locator!.builtInBinding = { hostEntityId: mid.id, rowIndex: 0, originOffset: { x: 0, y: 0, z: 0 } };
+  // 故意把 leaf 排在 mid 之前插入，验证传递闭包不受对象遍历顺序影响。
+  for (const entity of [leaf, mid, host]) {
+    scene.entities[entity.id] = entity;
+    scene.entityIds.push(entity.id);
+  }
+
+  const src1 = createModelEntity('C:/a/s1.glb', 'editor-asset://local/s1.glb', '源1');
+  const inst1a = createModelEntity('C:/a/s1.glb', 'editor-asset://local/s1.glb', '实例1A');
+  const inst1b = createModelEntity('C:/a/s1.glb', 'editor-asset://local/s1.glb', '实例1B');
+  inst1a.components.modelArrayInstance = { sourceEntityId: src1.id };
+  inst1b.components.modelArrayInstance = { sourceEntityId: src1.id };
+  const src2 = createModelEntity('C:/a/s2.glb', 'editor-asset://local/s2.glb', '源2');
+  const inst2a = createModelEntity('C:/a/s2.glb', 'editor-asset://local/s2.glb', '实例2A');
+  inst2a.components.modelArrayInstance = { sourceEntityId: src2.id };
+  for (const entity of [src1, inst1a, inst1b, src2, inst2a]) {
+    scene.entities[entity.id] = entity;
+    scene.entityIds.push(entity.id);
+  }
+
+  const after = deleteEntitiesInScene(scene, [host.id, src1.id, src2.id]);
+  assert.equal(after.entities[host.id], undefined);
+  assert.equal(after.entities[mid.id], undefined);
+  assert.equal(after.entities[leaf.id], undefined, '倒序传递附属实体必须随宿主一并删除');
+  assert.equal(after.entities[inst1a.id]?.components.modelArrayInstance, undefined, '首个存活实例应提升为新源');
+  assert.equal(after.entities[inst1b.id]?.components.modelArrayInstance?.sourceEntityId, inst1a.id);
+  assert.equal(after.entities[inst2a.id]?.components.modelArrayInstance, undefined);
 });

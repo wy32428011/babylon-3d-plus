@@ -15,6 +15,8 @@ export type ScenePatch = {
   readonly added: ReadonlySet<string>;
   /** 顶层字段（含 entityIds）中前后引用不同的执行前取值。 */
   readonly topLevel: Readonly<Record<string, unknown>>;
+  /** 执行前不存在、执行后新增的顶层可选键，撤销时需删除而非保留 undefined。 */
+  readonly removedTopLevelKeys: readonly string[];
   /** 命令前后实体字典引用相同。 */
   readonly entitiesUnchanged: boolean;
 };
@@ -26,13 +28,26 @@ export type ScenePatch = {
  */
 export function captureScenePatch(before: SceneDocument, after: SceneDocument): ScenePatch | null {
   const topLevel: Record<string, unknown> = {};
+  const removedTopLevelKeys: string[] = [];
+  const beforeRecord = before as Record<string, unknown>;
+  const afterRecord = after as Record<string, unknown>;
   for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
     if (key === 'entities') continue;
-    const previous = (before as Record<string, unknown>)[key];
-    if (previous !== (after as Record<string, unknown>)[key]) topLevel[key] = previous;
+    if (!Object.hasOwn(beforeRecord, key)) {
+      removedTopLevelKeys.push(key);
+    } else if (beforeRecord[key] !== afterRecord[key]) {
+      topLevel[key] = beforeRecord[key];
+    }
   }
   if (before.entities === after.entities) {
-    return { changed: new Map(), removed: [], added: new Set(), topLevel, entitiesUnchanged: true };
+    return {
+      changed: new Map(),
+      removed: [],
+      added: new Set(),
+      topLevel,
+      removedTopLevelKeys,
+      entitiesUnchanged: true,
+    };
   }
 
   const beforeKeys = Object.keys(before.entities);
@@ -58,20 +73,39 @@ export function captureScenePatch(before: SceneDocument, after: SceneDocument): 
   for (const id of retainedBefore) {
     if (before.entities[id] !== after.entities[id]) changed.set(id, before.entities[id]);
   }
-  return { changed, removed, added, topLevel, entitiesUnchanged: false };
+  return { changed, removed, added, topLevel, removedTopLevelKeys, entitiesUnchanged: false };
 }
 
 /** 在命令执行后的场景上还原补丁；实体字典按执行前的键顺序重建，其余实体沿用当前对象。 */
 export function applyScenePatch(scene: SceneDocument, patch: ScenePatch): SceneDocument {
   let entities = scene.entities;
   if (!patch.entitiesUnchanged) {
-    const keys = Object.keys(scene.entities).filter((id) => !patch.added.has(id));
-    // 删除项按原位置升序回插，即可得到执行前的键顺序。
-    for (const { id, index } of patch.removed) keys.splice(Math.min(index, keys.length), 0, id);
-    const removedById = new Map(patch.removed.map(({ id, entity }) => [id, entity] as const));
-    entities = Object.fromEntries(keys.map((id) => [id, patch.changed.get(id) ?? removedById.get(id) ?? scene.entities[id]]));
+    const survivingKeys = Object.keys(scene.entities).filter((id) => !patch.added.has(id));
+    // removed 严格按原字典位置升序；双指针线性归并以 O(N + R) 还原键顺序，避免循环 splice 的 O(R * N)。
+    const mergedKeys: string[] = [];
+    const removedById = new Map<string, Entity>();
+    let survivingIndex = 0;
+    let removedIndex = 0;
+    while (survivingIndex < survivingKeys.length || removedIndex < patch.removed.length) {
+      const nextRemoved = patch.removed[removedIndex];
+      if (nextRemoved && (mergedKeys.length >= nextRemoved.index || survivingIndex >= survivingKeys.length)) {
+        mergedKeys.push(nextRemoved.id);
+        removedById.set(nextRemoved.id, nextRemoved.entity);
+        removedIndex += 1;
+      } else {
+        mergedKeys.push(survivingKeys[survivingIndex]);
+        survivingIndex += 1;
+      }
+    }
+    const rebuilt: Record<string, Entity> = {};
+    for (const id of mergedKeys) {
+      rebuilt[id] = patch.changed.get(id) ?? removedById.get(id) ?? scene.entities[id];
+    }
+    entities = rebuilt;
   }
-  return { ...scene, ...patch.topLevel, entities } as SceneDocument;
+  const restored: Record<string, unknown> = { ...scene, ...patch.topLevel, entities };
+  for (const key of patch.removedTopLevelKeys) delete restored[key];
+  return restored as SceneDocument;
 }
 
 /**
@@ -90,7 +124,13 @@ export function createSceneUndoRecorder(): {
       previousScene = patch ? null : before;
     },
     undo: (scene) => {
-      if (patch) return patch.entitiesUnchanged && Object.keys(patch.topLevel).length === 0 ? scene : applyScenePatch(scene, patch);
+      if (patch) {
+        return patch.entitiesUnchanged
+          && Object.keys(patch.topLevel).length === 0
+          && patch.removedTopLevelKeys.length === 0
+          ? scene
+          : applyScenePatch(scene, patch);
+      }
       return previousScene ?? scene;
     },
   };

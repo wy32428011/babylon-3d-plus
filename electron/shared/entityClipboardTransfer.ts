@@ -88,26 +88,10 @@ function normalizeClipboardEntries(value: unknown): CrossSceneEntityClipboardEnt
   return entries;
 }
 
-/** 校验并反序列化系统剪贴板中的实体载荷；结构或版本无效时返回 null。 */
-export function parseEntityClipboardPayload(raw: Buffer | string): CrossSceneEntityClipboardPayload | null {
-  let text: string;
-  if (typeof raw === 'string') {
-    if (Buffer.byteLength(raw, 'utf8') > MAX_ENTITY_CLIPBOARD_BYTES) return null;
-    text = raw;
-  } else if (Buffer.isBuffer(raw)) {
-    if (raw.byteLength === 0 || raw.byteLength > MAX_ENTITY_CLIPBOARD_BYTES) return null;
-    text = raw.toString('utf8');
-  } else {
-    return null;
-  }
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return null;
-  }
-
+function normalizeEntityClipboardPayload(parsed: unknown): CrossSceneEntityClipboardPayload | null {
   if (!isPlainRecord(parsed)) return null;
   if (parsed.schemaVersion !== ENTITY_CLIPBOARD_SCHEMA_VERSION) return null;
   if (typeof parsed.clipboardId !== 'string' || !parsed.clipboardId.trim()) return null;
@@ -133,15 +117,47 @@ export function parseEntityClipboardPayload(raw: Buffer | string): CrossSceneEnt
   };
 }
 
-/** 校验并序列化剪贴板载荷为 UTF-8 Buffer，超限时拒绝写入。 */
-export function serializeEntityClipboardPayload(payload: CrossSceneEntityClipboardPayload): Buffer {
-  const normalized = parseEntityClipboardPayload(JSON.stringify(payload));
+/** 校验并反序列化系统剪贴板中的实体载荷；结构或版本无效时返回 null。 */
+export function parseEntityClipboardPayload(raw: Uint8Array | string): CrossSceneEntityClipboardPayload | null {
+  let text: string;
+  if (typeof raw === 'string') {
+    if (raw.length > MAX_ENTITY_CLIPBOARD_BYTES || utf8Encoder.encode(raw).byteLength > MAX_ENTITY_CLIPBOARD_BYTES) {
+      return null;
+    }
+    text = raw;
+  } else if (raw instanceof Uint8Array) {
+    if (raw.byteLength === 0 || raw.byteLength > MAX_ENTITY_CLIPBOARD_BYTES) return null;
+    try {
+      text = utf8Decoder.decode(raw);
+    } catch {
+      return null;
+    }
+  } else {
+    return null;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  return normalizeEntityClipboardPayload(parsed);
+}
+
+/** 校验并序列化剪贴板载荷为 UTF-8 字节数组，超限时拒绝写入。 */
+export function serializeEntityClipboardPayload(payload: CrossSceneEntityClipboardPayload): Uint8Array {
+  const normalized = normalizeEntityClipboardPayload(payload);
   if (!normalized) {
     throw new Error('跨场景剪贴板载荷格式无效，无法写入系统剪贴板。');
   }
-  const buffer = Buffer.from(JSON.stringify(normalized), 'utf8');
-  if (buffer.byteLength > MAX_ENTITY_CLIPBOARD_BYTES) {
+  const serialized = JSON.stringify(normalized);
+  if (serialized.length > MAX_ENTITY_CLIPBOARD_BYTES) {
     throw new Error(`复制内容超过 ${Math.round(MAX_ENTITY_CLIPBOARD_BYTES / (1024 * 1024))} MiB 剪贴板限制，请分批复制。`);
   }
-  return buffer;
+  const bytes = utf8Encoder.encode(serialized);
+  if (bytes.byteLength > MAX_ENTITY_CLIPBOARD_BYTES) {
+    throw new Error(`复制内容超过 ${Math.round(MAX_ENTITY_CLIPBOARD_BYTES / (1024 * 1024))} MiB 剪贴板限制，请分批复制。`);
+  }
+  return bytes;
 }

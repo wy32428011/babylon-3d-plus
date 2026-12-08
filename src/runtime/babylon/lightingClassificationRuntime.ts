@@ -230,10 +230,10 @@ function modelIdentity(model: ModelRuntimeEntry, createNodeKey: typeof createLig
   for (const [geometry, record] of state.geometries) if (!visited.has(geometry)) { record.watch.release(); state.geometries.delete(geometry); }
   if (unchanged) return state.identity;
   // 身份来自实际几何及修订，工程迁移、SOURCE 下载和发布增加快照字段不改变节点覆盖。
-  const identity = lightingContentHash([model.assetRevision, meshes.map(mesh => ({
-    node: createNodeKey(mesh, model.contentRoot),
-    positions: mesh.getVerticesData(VertexBuffer.PositionKind) ?? [],
-    indices: mesh.getIndices() ?? [],
+  const identity = lightingContentHash([model.assetRevision, parts.map(part => ({
+    node: part.key,
+    positions: part.mesh.getVerticesData(VertexBuffer.PositionKind) ?? [],
+    indices: part.mesh.getIndices() ?? [],
   }))]);
   for (const item of updates) Object.assign(item.record, { revision: item.revision, buffer: item.buffer, layout: item.layout,
     positions: snapshotData(item.data), indices: snapshotData(item.indices) });
@@ -440,21 +440,24 @@ function readEffectEntityIdentity(entity: Entity | undefined): { sourceId: strin
 /** 收集启用中的场景结构展开（explode / floor-expand）特效目标，防止静态光照分类或烘焙缓存与节点位移冲突。 */
 function collectStructureEffectTargetEntityIds(document: SceneDocument): Set<string> {
   const targets = new Set<string>();
-  for (const id of document.entityIds) {
-    const entity = document.entities[id];
+  const entities = document.entities ?? {};
+  const entityIds = Array.isArray(document.entityIds) ? document.entityIds : Object.keys(entities);
+  let modelCandidates: Array<{ id: string; entity: Entity; identity: ReturnType<typeof readEffectEntityIdentity> }> | null = null;
+  for (const id of entityIds) {
+    const entity = entities[id];
     const effect = entity?.components.poiEffect;
     if (!entity || entity.visible === false || !effect?.enabled || !STRUCTURE_MOTION_EFFECT_KINDS.has(effect.effectKind)) continue;
     const configTarget = effect.configuration?.target;
     if (!configTarget) {
       const targetId = effect.visual?.targetEntityId;
-      if (targetId && document.entities[targetId]) targets.add(targetId);
+      if (targetId && entities[targetId]) targets.add(targetId);
       continue;
     }
     const maxTargets = Math.max(1, Math.min(64, Number.isFinite(configTarget.maxTargets) ? Math.round(configTarget.maxTargets) : 32));
     if (configTarget.mode === 'entity') {
       const configured = [...new Set(configTarget.entityIds ?? (configTarget.entityId ? [configTarget.entityId] : []))];
       for (const targetId of configured.slice(0, maxTargets)) {
-        if (document.entities[targetId]) targets.add(targetId);
+        if (entities[targetId]) targets.add(targetId);
       }
       continue;
     }
@@ -462,19 +465,30 @@ function collectStructureEffectTargetEntityIds(document: SceneDocument): Set<str
       || configTarget.instanceSource === 'generated' || configTarget.generatorId) continue;
     if (configTarget.mode === 'model' && !configTarget.model) continue;
     if (configTarget.mode === 'device' && (!configTarget.deviceType || (configTarget.selection === 'single' && !configTarget.assetCode))) continue;
-    const matches = document.entityIds.filter(candidateId => {
-      const candidate = document.entities[candidateId];
-      if (!candidate?.components.modelAsset || candidate.components.poiEffect) return false;
-      if (configTarget.mode === 'model' && !matchesModelTypeReference(candidate.components.modelAsset, configTarget.model!)) return false;
-      const identity = readEffectEntityIdentity(candidate);
-      if (configTarget.sourceId && identity?.sourceId !== configTarget.sourceId) return false;
-      if (configTarget.deviceType && identity?.deviceType !== configTarget.deviceType.toLowerCase()) return false;
-      return !configTarget.assetCode || identity?.assetCode === configTarget.assetCode;
-    });
+    if (!modelCandidates) {
+      modelCandidates = [];
+      for (const candidateId of entityIds) {
+        const candidate = entities[candidateId];
+        if (candidate?.components.modelAsset && !candidate.components.poiEffect) {
+          modelCandidates.push({ id: candidateId, entity: candidate, identity: readEffectEntityIdentity(candidate) });
+        }
+      }
+    }
+    const expectedDeviceType = configTarget.deviceType?.toLowerCase();
+    const limit = configTarget.selection === 'single' ? 2 : maxTargets;
+    const matches: string[] = [];
+    for (const candidate of modelCandidates) {
+      if (configTarget.mode === 'model' && !matchesModelTypeReference(candidate.entity.components.modelAsset!, configTarget.model!)) continue;
+      if (configTarget.sourceId && candidate.identity?.sourceId !== configTarget.sourceId) continue;
+      if (expectedDeviceType && candidate.identity?.deviceType !== expectedDeviceType) continue;
+      if (configTarget.assetCode && candidate.identity?.assetCode !== configTarget.assetCode) continue;
+      matches.push(candidate.id);
+      if (matches.length >= limit) break;
+    }
     if (configTarget.selection === 'single') {
       if (matches.length === 1) targets.add(matches[0]);
     } else {
-      for (const matchedId of matches.slice(0, maxTargets)) targets.add(matchedId);
+      for (const matchedId of matches) targets.add(matchedId);
     }
   }
   return targets;
@@ -500,8 +514,10 @@ export function collectLightingRuntimeSources(context: LightingClassificationCon
   const lightingConfig = getSceneLightingConfig(document);
   const automaticShadows = lightingConfig.shadows.managementMode === 'automatic';
   const policy = normalizeSceneLightingPolicy(lightingConfig.policy) ?? { version: 1 as const, defaults: {}, rules: [] };
+  const emptyPolicyResolver = policy.rules.length === 0 ? createSceneLightingPolicyResolver(policy) : null;
   const policyScopes = new Map<string, (context: LightingPolicyContext) => ResolvedLightingPolicy>();
   const resolvePolicy = (input: LightingPolicyContext): ResolvedLightingPolicy => {
+    if (emptyPolicyResolver) return emptyPolicyResolver(input);
     // 此次目录收集中的规则快照固定；只按实际匹配规则序列复用 resolver，避免每个薄实例遍历完整参数元数据。
     // 节点、资源修订、实体例外仍由 resolver 对当前 input 逐项解析，不缓存最终分类结果。
     const matchedIndices = policy.rules.flatMap((rule, index) => matchesLightingPolicyTarget(rule.target, input) ? [index] : []);
@@ -681,10 +697,11 @@ export function collectLightingRuntimeSources(context: LightingClassificationCon
         { batch: adapter, mesh: item.mesh, sourceIndex: item.sourceIndex }, batchOwner?.owner ?? context.sourceOwners?.get(entityId), path);
     }
   }
+  const sceneMeshSet = new Set(scene.meshes);
   for (const [entityId, model] of models) {
     if (model.modelArrayBatch || model.telemetryProxySource) continue;
     for (const mesh of new Set([...model.meshes, ...model.contentRoot.getChildMeshes(false)])) {
-      if (used.has(mesh) || context.isModelMeshRenderSuppressed?.(mesh) || !scene.meshes.includes(mesh)) continue;
+      if (used.has(mesh) || context.isModelMeshRenderSuppressed?.(mesh) || !sceneMeshSet.has(mesh)) continue;
       create(mesh, entityId, createNodeKey(mesh, model.contentRoot), model);
     }
   }

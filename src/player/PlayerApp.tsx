@@ -13,7 +13,7 @@ import type { AlarmActivation } from '../runtime/babylon/AlarmManagerRuntime';
 import { executeChartMarkerClick } from '../runtime/babylon/chartMarkerClick';
 import { openChartMarkerSceneInNewWindow } from '../runtime/babylon/chartMarkerNavigation';
 import { CHART_MARKER_REFRESH_EVENT } from '../shared/chartMarkerEmbed';
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { deserializeScene } from '../editor/project/SceneSerializer';
 import { clearDeploymentAssetManifest, installDeploymentAssetManifest } from '../runtime/assets/editorAssetUrl';
 import { fetchRuntimeAsset } from '../runtime/assets/runtimeAssetFetch';
@@ -127,10 +127,12 @@ import {
   type HistoryTimeRange,
 } from '../runtime/history/historyReplayContract';
 import type { TelemetryAdapterConfig } from '../runtime/mqtt/deviceTelemetry';
-import { TwinHistoryReadApi } from './history/historyReadClient';
-import { HistoryReplayController } from './history/HistoryReplayController';
-import { HistoryReplayPanel } from './history/HistoryReplayPanel';
+import type { HistoryReplayController } from './history/HistoryReplayController';
 import './player.css';
+
+const LazyHistoryReplayPanel = lazy(() =>
+  import('./history/HistoryReplayPanel').then((mod) => ({ default: mod.HistoryReplayPanel })),
+);
 
 type PlayerPhase = 'loading' | 'ready' | 'blocked';
 
@@ -280,6 +282,8 @@ export function PlayerApp() {
   const twinHistoryControllerRef = useRef<HistoryReplayController | null>(null);
   const [twinHistoryController, setTwinHistoryController] = useState<HistoryReplayController | null>(null);
   const twinHistoryAutoOpenedRef = useRef(false);
+  const twinHistoryOpenSeqRef = useRef(0);
+  const twinHistoryOpeningRef = useRef(false);
   const [runtimeMessage, setRuntimeMessage] = useState<string | null>(null);
   const [lightingRuntimeStatus, setLightingRuntimeStatus] = useState<string | null>(null);
   const [chartMarkerError, setChartMarkerError] = useState('');
@@ -1282,6 +1286,8 @@ export function PlayerApp() {
         if (initialLoadMonitorRef.current === checkInitialLoad) {
           initialLoadMonitorRef.current = null;
         }
+        twinHistoryOpenSeqRef.current += 1;
+        twinHistoryOpeningRef.current = false;
         twinHistoryControllerRef.current?.dispose();
       twinHistoryControllerRef.current = null;
       setTwinHistoryController(null);
@@ -1341,6 +1347,8 @@ export function PlayerApp() {
       if (initialLoadMonitorRef.current === checkInitialLoad) {
         initialLoadMonitorRef.current = null;
       }
+      twinHistoryOpenSeqRef.current += 1;
+      twinHistoryOpeningRef.current = false;
       twinHistoryControllerRef.current?.dispose();
       twinHistoryControllerRef.current = null;
       setTwinHistoryController(null);
@@ -1609,37 +1617,66 @@ export function PlayerApp() {
 
   const openTwinHistoryReplay = useCallback(() => {
     const runtime = runtimeRef.current;
-    if (!runtime || !twinHistoryConfig || twinHistoryControllerRef.current) return;
+    if (!runtime || !twinHistoryConfig || twinHistoryControllerRef.current || twinHistoryOpeningRef.current) {
+      return;
+    }
     cancelOpeningForCommandRef.current();
     autoPatrolStartGateRef.current?.cancelPending();
     autoPatrolPlaybackRef.current?.stop();
     pauseHistoryReplay();
 
-    const controller = new HistoryReplayController({
-      api: new TwinHistoryReadApi({ apiBaseUrl: twinHistoryConfig.apiBaseUrl }),
-      host: runtime,
-      projectId: twinHistoryConfig.projectId,
-      preRollSeconds: twinHistoryConfig.settings.recordPolicy.preRollSeconds,
-      initialSpeed: twinHistoryConfig.settings.viewerDefaults.speed,
-      mqttAdapter: twinHistoryConfig.mqttAdapter,
-      onExitLive: () => {
-        if (twinHistoryControllerRef.current === controller) {
-          controller.dispose();
-          twinHistoryControllerRef.current = null;
-          setTwinHistoryController(null);
+    const openSeq = ++twinHistoryOpenSeqRef.current;
+    twinHistoryOpeningRef.current = true;
+    void Promise.all([
+      import('./history/historyReadClient'),
+      import('./history/HistoryReplayController'),
+      import('./history/HistoryReplayPanel'),
+    ])
+      .then(([{ TwinHistoryReadApi }, { HistoryReplayController }]) => {
+        if (
+          twinHistoryOpenSeqRef.current !== openSeq ||
+          runtimeRef.current !== runtime ||
+          twinHistoryControllerRef.current
+        ) {
+          return;
         }
-      },
-    });
-    twinHistoryControllerRef.current = controller;
-    setTwinHistoryController(controller);
-    const initialRange = resolveInitialHistoryRange(
-      window.location.search,
-      twinHistoryConfig.settings.viewerDefaults.rangeMinutes,
-    );
-    void controller.openRange(initialRange);
+        twinHistoryOpeningRef.current = false;
+        const controller = new HistoryReplayController({
+          api: new TwinHistoryReadApi({ apiBaseUrl: twinHistoryConfig.apiBaseUrl }),
+          host: runtime,
+          projectId: twinHistoryConfig.projectId,
+          preRollSeconds: twinHistoryConfig.settings.recordPolicy.preRollSeconds,
+          initialSpeed: twinHistoryConfig.settings.viewerDefaults.speed,
+          mqttAdapter: twinHistoryConfig.mqttAdapter,
+          onExitLive: () => {
+            if (twinHistoryControllerRef.current === controller) {
+              controller.dispose();
+              twinHistoryControllerRef.current = null;
+              setTwinHistoryController(null);
+            }
+          },
+        });
+        twinHistoryControllerRef.current = controller;
+        setTwinHistoryController(controller);
+        const initialRange = resolveInitialHistoryRange(
+          window.location.search,
+          twinHistoryConfig.settings.viewerDefaults.rangeMinutes,
+        );
+        void controller.openRange(initialRange);
+      })
+      .catch((error) => {
+        if (twinHistoryOpenSeqRef.current !== openSeq) return;
+        twinHistoryOpeningRef.current = false;
+        setRuntimeMessage(`加载时光回溯模块失败：${getErrorMessage(error)}`);
+      });
   }, [pauseHistoryReplay, twinHistoryConfig]);
 
   const toggleTwinHistoryReplay = useCallback(() => {
+    if (twinHistoryOpeningRef.current) {
+      twinHistoryOpenSeqRef.current += 1;
+      twinHistoryOpeningRef.current = false;
+      return;
+    }
     const active = twinHistoryControllerRef.current;
     if (active) {
       void active.returnLive();
@@ -1692,12 +1729,14 @@ export function PlayerApp() {
         </button>
       ) : null}
       {phase === 'ready' && twinHistoryController && twinHistoryConfig ? (
-        <HistoryReplayPanel
-          controller={twinHistoryController}
-          configuredTimeZone={twinHistoryConfig.settings.viewerDefaults.timeZone}
-          showEvents={twinHistoryConfig.settings.viewerDefaults.showEvents}
-          avoidRightPanel={hasRightFloatingPanel}
-        />
+        <Suspense fallback={null}>
+          <LazyHistoryReplayPanel
+            controller={twinHistoryController}
+            configuredTimeZone={twinHistoryConfig.settings.viewerDefaults.timeZone}
+            showEvents={twinHistoryConfig.settings.viewerDefaults.showEvents}
+            avoidRightPanel={hasRightFloatingPanel}
+          />
+        </Suspense>
       ) : null}
       {phase === 'ready' && initialLoadCompleted && openingSettings.enabled ? <OpeningReplayButton onReplay={() => replayOpeningRef.current()} /> : null}
       {openingActive && initialLoadCompleted ? <OpeningAnimationOverlay settings={openingSettings} snapshot={openingSnapshot} onSkip={() => openingPlaybackRef.current?.skip()} /> : null}

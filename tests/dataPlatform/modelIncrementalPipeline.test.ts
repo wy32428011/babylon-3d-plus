@@ -13,7 +13,32 @@ const [{ executeDataPlatformModelSync, getLatestDataPlatformModelSyncProgress, s
     typeof import('../../electron/ipc/dataPlatformTransfer')]>(
     ['electron/ipc/dataPlatformModelIncrementalSync.ts', 'electron/ipc/dataPlatformTransfer.ts']);
 const baseUrl = 'https://example.com/platform';
-const modelBytes = Buffer.from(JSON.stringify({ asset: { version: '2.0' }, meshes: [{ primitives: [{}] }] }));
+const modelBytes = createGlb();
+
+function createGlb(): Buffer {
+  const document = {
+    asset: { version: '2.0' },
+    buffers: [{ byteLength: 4 }],
+    meshes: [{ primitives: [{}] }],
+  };
+  const json = Buffer.from(JSON.stringify(document), 'utf8');
+  const jsonChunk = Buffer.alloc(Math.ceil(json.length / 4) * 4, 0x20);
+  json.copy(jsonChunk);
+  const binaryChunk = Buffer.alloc(4, 1);
+  const body = Buffer.alloc(8 + jsonChunk.length + 8 + binaryChunk.length);
+  body.writeUInt32LE(jsonChunk.length, 0);
+  body.writeUInt32LE(0x4e4f534a, 4);
+  jsonChunk.copy(body, 8);
+  const binaryHeaderOffset = 8 + jsonChunk.length;
+  body.writeUInt32LE(binaryChunk.length, binaryHeaderOffset);
+  body.writeUInt32LE(0x004e4942, binaryHeaderOffset + 4);
+  binaryChunk.copy(body, binaryHeaderOffset + 8);
+  const header = Buffer.alloc(12);
+  header.write('glTF', 0, 'ascii');
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(header.length + body.length, 8);
+  return Buffer.concat([header, body]);
+}
 
 function deferred() {
   let resolve!: () => void;
@@ -34,7 +59,7 @@ async function readAssetIndex(editorRoot: string): Promise<import('../../electro
 function dependencies(options: { count?: number; revision?: string; blockSecond?: Promise<void>; invalidSecond?: boolean;
   afterDownloadRevision?: () => string } = {}) {
   const records = Array.from({ length: options.count ?? 2 }, (_, index) => ({ id: String(index + 1),
-    modelName: '设备' + (index + 1), fileName: 'model.gltf', fileUrl: `/files/${index + 1}.gltf`,
+    modelName: '设备' + (index + 1), fileName: 'model.glb', fileUrl: `/files/${index + 1}.glb`,
     revision: options.revision ?? '1' }));
   return {
     requestJson: async (request: { endpointPath: string; body?: unknown }) => {
@@ -46,12 +71,12 @@ function dependencies(options: { count?: number; revision?: string; blockSecond?
       return { success: true, data: { records, total: records.length, pageNum: 1, pageSize: 100 } };
     },
     downloadFile: async (request: import('../../electron/ipc/dataPlatformTransfer').DownloadRemoteFileOptions) => {
-      if (request.remoteUrl === '/files/2.gltf') await options.blockSecond;
-      const bytes = options.invalidSecond && request.remoteUrl === '/files/2.gltf' ? Buffer.from('invalid') : modelBytes;
+      if (request.remoteUrl === '/files/2.glb') await options.blockSecond;
+      const bytes = options.invalidSecond && request.remoteUrl === '/files/2.glb' ? Buffer.from('invalid') : modelBytes;
       await fs.mkdir(path.dirname(request.destinationPath), { recursive: true });
       await fs.writeFile(request.destinationPath, bytes);
       request.onBytes?.(bytes.length);
-      return { bytes: bytes.length, contentType: 'application/json', finalUrl: request.remoteUrl, etag: null, resumedBytes: 0 };
+      return { bytes: bytes.length, contentType: 'model/gltf-binary', finalUrl: request.remoteUrl, etag: null, resumedBytes: 0 };
     },
     readAssetIndex,
   };
@@ -87,7 +112,7 @@ test('本地 HTTP 模拟服务的流式下载与包校验重叠，传输字节�
   await withRoot(async root => {
     const blocked = deferred(), secondStarted = deferred();
     const records = [1, 2].map(id => ({ id: String(id), modelName: '设备' + id,
-      fileName: 'model.gltf', fileUrl: `/files/${id}.gltf`, revision: '1' }));
+      fileName: 'model.glb', fileUrl: `/files/${id}.glb`, revision: '1' }));
     const requests: string[] = [];
     const server = createServer((request, response) => {
       requests.push(request.url!);
@@ -99,9 +124,9 @@ test('本地 HTTP 模拟服务的流式下载与包校验重叠，传输字节�
         } }));
         return;
       }
-      response.setHeader('content-type', 'model/gltf+json');
+      response.setHeader('content-type', 'model/gltf-binary');
       response.setHeader('content-length', String(modelBytes.length));
-      if (request.url === '/files/2.gltf') {
+      if (request.url === '/files/2.glb') {
         const split = Math.floor(modelBytes.length / 2);
         response.write(modelBytes.subarray(0, split));
         secondStarted.resolve();
@@ -124,7 +149,7 @@ test('本地 HTTP 模拟服务的流式下载与包校验重叠，传输字节�
       assert.equal((await readAssetIndex(root)).assets.length, 0);
       blocked.resolve(); await pending;
       assert.equal((await readAssetIndex(root)).assets.length, 2);
-      assert.deepEqual(requests.filter(url => url.startsWith('/files/')).sort(), ['/files/1.gltf', '/files/2.gltf']);
+      assert.deepEqual(requests.filter(url => url.startsWith('/files/')).sort(), ['/files/1.glb', '/files/2.glb']);
     } finally {
       blocked.resolve();
       await Promise.allSettled([pending]);
@@ -163,7 +188,7 @@ test('模拟中台后续包校验失败时保留原包和两个完整索引，�
 test('流水线保持可信快照原始 SHA 校验和下载后二次元数据确认', async () => {
   await withRoot(async root => {
     const resource = { kind: 'model' as const, resourceId: '1' };
-    const expected = { ...resource, role: 'model', fileUrl: '/files/1.gltf', size: String(modelBytes.length),
+    const expected = { ...resource, role: 'model', fileUrl: '/files/1.glb', size: String(modelBytes.length),
       sha256: createHash('sha256').update(modelBytes).digest('hex') };
     await assert.rejects(syncSceneDataPlatformModelAssets({ baseUrl, sharedResourcesRoot: root, resources: [resource],
       expectedFiles: [{ ...expected, sha256: '0'.repeat(64) }], dependencies: dependencies({ count: 1 }) }), /摘要不一致/);

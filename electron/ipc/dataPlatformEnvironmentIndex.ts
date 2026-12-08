@@ -1,14 +1,31 @@
-import { createHash } from 'node:crypto';
-import { createReadStream, promises as fs } from 'node:fs';
+import { promises as fs } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { ProjectModelAssetEntry } from '../types.js';
 import { DEFAULT_ENVIRONMENT_MODEL_LENGTH_UNIT_INFO } from '../modelUnits.js';
 import type { DataPlatformEnvironmentRecord } from './dataPlatformEnvironmentContract.js';
-import { readUtf8File } from '../shared/strictUtf8.js';
 import { MAX_GLB_FILE_BYTES } from '../shared/glbFilePolicy.js';
 import { validateEnvironmentFile } from './environmentFileValidation.js';
 import { getDataPlatformThumbnailExtension, MAX_THUMBNAIL_FILE_BYTES } from './dataPlatformModelThumbnail.js';
+import {
+  assertTrustedSidecarPath,
+  compareDecimalStrings,
+  DECIMAL_NON_NEGATIVE_PATTERN,
+  DECIMAL_POSITIVE_PATTERN,
+  ensureTrustedSidecarDirectory,
+  getSidecarIndexPath,
+  isManagedPosixRelativePath,
+  isPlainObject,
+  normalizeRequiredString,
+  normalizeSourceKey,
+  normalizeTimestamp,
+  readSidecarIndexFile,
+  resolveManagedRelativePath,
+  SHA256_LOWERCASE_PATTERN,
+  sha256File,
+  toErrorMessage,
+  writeSidecarIndexFile,
+} from './dataPlatformSidecarIndexCore.ts';
 
 const require = createRequire(import.meta.url);
 type AssetRegistryModule = typeof import('./assetRegistry.js');
@@ -18,17 +35,8 @@ const { encodeAssetUrl } = require(`./assetRegistry${runtimeExtension}`) as Asse
 export const DATA_PLATFORM_ENVIRONMENT_INDEX_VERSION = 1 as const;
 const INDEX_FILE_NAME = 'data-platform-environment-index.json';
 const MANAGED_CACHE_PREFIX = '.babylon-editor/data-platform-cache/environments/';
-const SHA256_PATTERN = /^[0-9a-f]{64}$/;
-const DECIMAL_PATTERN = /^[1-9]\d{0,63}$/;
-const SOURCE_KEY_PATTERN = /^[0-9a-f]{64}$/;
-const ISO_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T/;
 
-export type EnvironmentThumbnailFile = {
-  sha256: string;
-  extension: string;
-  sizeBytes: number;
-};
-
+export type EnvironmentThumbnailFile = { sha256: string; extension: string; sizeBytes: number };
 export type EnvironmentThumbnail = {
   /** 最近确认的目录记录时间。null 表示下次定向同步也要重新查询。 */
   updatedAt: string | null;
@@ -62,18 +70,13 @@ export type DataPlatformEnvironmentIndex = {
   entries: DataPlatformEnvironmentIndexEntry[];
 };
 
-export type DataPlatformEnvironmentDownloadPlan = {
-  record: DataPlatformEnvironmentRecord;
-  relativePath: string;
-};
-
+export type DataPlatformEnvironmentDownloadPlan = { record: DataPlatformEnvironmentRecord; relativePath: string };
 export type DataPlatformEnvironmentPlan = {
   downloads: DataPlatformEnvironmentDownloadPlan[];
   nextIndex: DataPlatformEnvironmentIndex;
   changedResourceIds: string[];
   deletedResourceIds: string[];
 };
-
 export type IndexedDataPlatformEnvironmentsResult = {
   sourceKey: string | null;
   assets: ProjectModelAssetEntry[];
@@ -82,25 +85,18 @@ export type IndexedDataPlatformEnvironmentsResult = {
 };
 
 export function getDataPlatformEnvironmentIndexPath(editorRoot: string): string {
-  return path.join(path.resolve(editorRoot), '.babylon-editor', INDEX_FILE_NAME);
+  return getSidecarIndexPath(editorRoot, INDEX_FILE_NAME, true);
 }
 
-export function getDataPlatformEnvironmentRelativePath(
-  sourceKey: string,
-  resourceId: string,
-  fileRevision: string,
-): string {
-  assertSourceKey(sourceKey);
+export function getDataPlatformEnvironmentRelativePath(sourceKey: string, resourceId: string, fileRevision: string): string {
+  normalizeSourceKey(sourceKey, '数据中台 sourceKey 必须是 SHA-256。', false);
   assertDecimal(resourceId, '环境模型资源 ID');
   assertDecimal(fileRevision, '环境模型文件修订');
   return `${MANAGED_CACHE_PREFIX}${sourceKey}/${resourceId}/${fileRevision}/model.glb`;
 }
 
-export function getEnvironmentThumbnailRelativePath(
-  entry: DataPlatformEnvironmentIndexEntry,
-  file: EnvironmentThumbnailFile,
-): string {
-  if (!SHA256_PATTERN.test(file.sha256) || !isThumbnailExtension(file.extension)) {
+export function getEnvironmentThumbnailRelativePath(entry: DataPlatformEnvironmentIndexEntry, file: EnvironmentThumbnailFile): string {
+  if (!SHA256_LOWERCASE_PATTERN.test(file.sha256) || !isThumbnailExtension(file.extension)) {
     throw new Error('环境缩略图文件身份无效。');
   }
   const modelPath = getDataPlatformEnvironmentRelativePath(entry.sourceKey, entry.resourceId, entry.fileRevision);
@@ -118,94 +114,43 @@ export async function getCachedEnvironmentThumbnailPath(
     await assertTrustedEnvironmentPath(editorRoot, target, '环境缩略图缓存');
     const stat = await fs.lstat(target);
     if (!stat.isFile() || stat.size !== file.sizeBytes || stat.size <= 0 || stat.size > MAX_THUMBNAIL_FILE_BYTES) return undefined;
-    return await hashFileSha256(target) === file.sha256 ? target : undefined;
+    return await sha256File(target) === file.sha256 ? target : undefined;
   } catch {
     return undefined;
   }
 }
 
 export function resolveEnvironmentIndexEntryPath(editorRoot: string, relativePath: string): string {
-  if (!isManagedRelativePath(relativePath)) throw new Error('环境模型缓存相对路径不受管理。');
-  const root = path.resolve(editorRoot);
-  const target = path.resolve(root, ...relativePath.split('/'));
-  const relative = path.relative(root, target);
-  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('环境模型缓存路径越界。');
-  return target;
+  if (!isManagedPosixRelativePath(relativePath, MANAGED_CACHE_PREFIX)) throw new Error('环境模型缓存相对路径不受管理。');
+  return resolveManagedRelativePath(editorRoot, relativePath, '环境模型缓存路径越界。');
 }
 
-/**
- * 校验环境模型受管路径的所有已存在父级，拒绝符号链接、Windows junction 和越界 realpath。
- */
-export async function assertTrustedEnvironmentPath(
-  editorRoot: string,
-  targetPath: string,
-  label: string,
-): Promise<void> {
-  const root = path.resolve(editorRoot);
-  const target = path.resolve(targetPath);
-  assertPathInsideOrEqual(root, target, label);
-  const realRoot = await fs.realpath(root);
-  const relative = path.relative(root, target);
-  if (!relative) return;
-
-  const segments = relative.split(path.sep).filter(Boolean);
-  let current = root;
-  for (let index = 0; index < segments.length; index += 1) {
-    current = path.join(current, segments[index]);
-    let stat: Awaited<ReturnType<typeof fs.lstat>>;
-    try {
-      stat = await fs.lstat(current);
-    } catch (error) {
-      if (isNodeError(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return;
-      throw error;
-    }
-    if (stat.isSymbolicLink()) {
-      throw new Error(`${label}包含符号链接、junction 或 reparse point：${current}`);
-    }
-    const realCurrent = await fs.realpath(current);
-    assertPathInsideOrEqual(realRoot, realCurrent, label);
-    if (index < segments.length - 1 && !stat.isDirectory()) {
-      throw new Error(`${label}的父路径不是目录：${current}`);
-    }
-  }
+/** 校验环境模型受管路径的所有已存在父级，拒绝符号链接、Windows junction 和越界 realpath。 */
+export async function assertTrustedEnvironmentPath(editorRoot: string, targetPath: string, label: string): Promise<void> {
+  await assertTrustedSidecarPath(editorRoot, targetPath, label, `${label}越过可信环境模型根目录。`);
 }
 
 /** 创建环境模型受管目录，并在创建前后复核真实路径。 */
-export async function ensureTrustedEnvironmentDirectory(
-  editorRoot: string,
-  directoryPath: string,
-  label: string,
-): Promise<void> {
-  await assertTrustedEnvironmentPath(editorRoot, directoryPath, label);
-  await fs.mkdir(directoryPath, { recursive: true });
-  await assertTrustedEnvironmentPath(editorRoot, directoryPath, label);
-  const stat = await fs.lstat(directoryPath);
-  if (stat.isSymbolicLink() || !stat.isDirectory()) {
-    throw new Error(`${label}不是可信目录，可能包含符号链接、junction 或 reparse point。`);
-  }
+export async function ensureTrustedEnvironmentDirectory(editorRoot: string, directoryPath: string, label: string): Promise<void> {
+  await ensureTrustedSidecarDirectory(editorRoot, directoryPath, label, `${label}越过可信环境模型根目录。`);
 }
 
 export async function readDataPlatformEnvironmentIndex(editorRoot: string): Promise<DataPlatformEnvironmentIndex> {
   const indexPath = getDataPlatformEnvironmentIndexPath(editorRoot);
-  await assertTrustedEnvironmentPath(editorRoot, indexPath, '环境模型 Sidecar 索引');
-  try {
-    const parsed = JSON.parse(await readUtf8File(indexPath, '数据中台环境资源索引')) as unknown;
-    return normalizeDataPlatformEnvironmentIndex(parsed);
-  } catch (error) {
-    if (isNodeError(error) && error.code === 'ENOENT') {
-      return { version: DATA_PLATFORM_ENVIRONMENT_INDEX_VERSION, protocolVersion: '1', sourceKey: '', manifestRevision: '0', entries: [] };
-    }
-    throw error;
-  }
+  return readSidecarIndexFile({
+    indexPath,
+    readContext: '数据中台环境资源索引',
+    beforeRead: () => assertTrustedEnvironmentPath(editorRoot, indexPath, '环境模型 Sidecar 索引'),
+    normalize: normalizeDataPlatformEnvironmentIndex,
+    createEmpty: () => ({ version: DATA_PLATFORM_ENVIRONMENT_INDEX_VERSION, protocolVersion: '1', sourceKey: '', manifestRevision: '0', entries: [] }),
+  });
 }
 
-export async function writeDataPlatformEnvironmentIndexFile(
-  targetPath: string,
-  index: DataPlatformEnvironmentIndex,
-): Promise<void> {
-  const normalized = normalizeDataPlatformEnvironmentIndex(index);
-  await fs.mkdir(path.dirname(targetPath), { recursive: true });
-  await fs.writeFile(targetPath, `${JSON.stringify(normalized, null, 2)}\n`, 'utf8');
+export async function writeDataPlatformEnvironmentIndexFile(targetPath: string, index: DataPlatformEnvironmentIndex): Promise<void> {
+  await writeSidecarIndexFile(targetPath, index, normalizeDataPlatformEnvironmentIndex, {
+    targetLabel: '环境模型 Sidecar 索引',
+    actionLabel: '写入环境模型 Sidecar 索引',
+  });
 }
 
 export async function listIndexedDataPlatformEnvironments(
@@ -235,14 +180,14 @@ export async function listIndexedDataPlatformEnvironments(
           asset.thumbnailRevision = thumbnail.sha256;
         }
       }
-      if (entry.status === 'active') assets.push(asset);
-      else staleAssets.push(asset);
+      (entry.status === 'active' ? assets : staleAssets).push(asset);
     } catch (error) {
       errors.push(`数据中台环境模型 ${entry.resourceId}：${toErrorMessage(error)}`);
     }
   }
-  assets.sort(compareEnvironmentAssets);
-  staleAssets.sort(compareEnvironmentAssets);
+  const compareAssets = (a: ProjectModelAssetEntry, b: ProjectModelAssetEntry) => (a.displayName ?? a.name).localeCompare(b.displayName ?? b.name, 'zh-CN');
+  assets.sort(compareAssets);
+  staleAssets.sort(compareAssets);
   return { sourceKey: normalized.sourceKey || null, assets, staleAssets, errors };
 }
 
@@ -256,9 +201,8 @@ export function buildDataPlatformEnvironmentPlan(options: {
   requiredResourceIds?: ReadonlySet<string>;
   syncedAt?: string;
 }): DataPlatformEnvironmentPlan {
-  const sourceKey = options.sourceKey;
-  assertSourceKey(sourceKey);
-  const syncedAt = normalizeTimestamp(options.syncedAt ?? new Date().toISOString());
+  const sourceKey = normalizeSourceKey(options.sourceKey, '数据中台 sourceKey 必须是 SHA-256。', false);
+  const syncedAt = normalizeTimestamp(options.syncedAt ?? new Date().toISOString(), '环境模型索引时间无效。', 'iso');
   const current = normalizeDataPlatformEnvironmentIndex(options.current);
   const currentEntries = current.sourceKey === sourceKey ? current.entries : [];
   const currentById = new Map(currentEntries.map((entry) => [entry.resourceId, entry]));
@@ -282,15 +226,16 @@ export function buildDataPlatformEnvironmentPlan(options: {
       continue;
     }
     const relativePath = getDataPlatformEnvironmentRelativePath(sourceKey, record.id, record.fileRevision!);
-    const next = createActiveEntry(sourceKey, record, relativePath, syncedAt, previous?.lastUsedAt ?? syncedAt);
-    if (previous?.relativePath === relativePath && previous.thumbnail) {
-      next.thumbnail = previous.thumbnail;
-    }
-    const hasContent = previous
-      && previous.fileSha256 === next.fileSha256
-      && previous.fileSizeBytes === next.fileSizeBytes
-      && previous.relativePath === relativePath
-      && options.existingPaths.has(relativePath);
+    const next: DataPlatformEnvironmentIndexEntry = {
+      sourceKey, resourceId: record.id, displayName: record.displayName, relativePath,
+      fileName: record.fileName!, fileSizeBytes: record.fileSizeBytes!, fileSha256: record.fileSha256!,
+      fileRevision: record.fileRevision!, runtimeRevision: record.runtimeRevision!,
+      lengthUnit: record.lengthUnit, status: 'active', syncedAt, lastUsedAt: previous?.lastUsedAt ?? syncedAt,
+      warning: record.warning,
+      ...(previous?.relativePath === relativePath && previous.thumbnail ? { thumbnail: previous.thumbnail } : {}),
+    };
+    const hasContent = previous && previous.fileSha256 === next.fileSha256 && previous.fileSizeBytes === next.fileSizeBytes
+      && previous.relativePath === relativePath && options.existingPaths.has(relativePath);
     if (!hasContent) downloads.push({ record: { ...record }, relativePath });
     if (!previous || !hasSameSemanticState(previous, next)) changedResourceIds.push(record.id);
     entries.push(next);
@@ -312,72 +257,28 @@ export function buildDataPlatformEnvironmentPlan(options: {
   return {
     downloads,
     nextIndex: normalizeDataPlatformEnvironmentIndex({
-      version: DATA_PLATFORM_ENVIRONMENT_INDEX_VERSION,
-      protocolVersion: options.protocolVersion,
-      sourceKey,
-      manifestRevision: options.manifestRevision,
-      entries,
+      version: DATA_PLATFORM_ENVIRONMENT_INDEX_VERSION, protocolVersion: options.protocolVersion,
+      sourceKey, manifestRevision: options.manifestRevision, entries,
     }),
     changedResourceIds,
     deletedResourceIds,
   };
 }
 
-function createActiveEntry(
-  sourceKey: string,
-  record: DataPlatformEnvironmentRecord,
-  relativePath: string,
-  syncedAt: string,
-  lastUsedAt: string,
-): DataPlatformEnvironmentIndexEntry {
-  return {
-    sourceKey,
-    resourceId: record.id,
-    displayName: record.displayName,
-    relativePath,
-    fileName: record.fileName!,
-    fileSizeBytes: record.fileSizeBytes!,
-    fileSha256: record.fileSha256!,
-    fileRevision: record.fileRevision!,
-    runtimeRevision: record.runtimeRevision!,
-    lengthUnit: record.lengthUnit,
-    status: 'active',
-    syncedAt,
-    lastUsedAt,
-    warning: record.warning,
-  };
-}
-
-
 export async function hashFileSha256(filePath: string): Promise<string> {
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(filePath)) hash.update(chunk);
-  return hash.digest('hex');
+  return sha256File(filePath);
 }
 
 function createEnvironmentAsset(entry: DataPlatformEnvironmentIndexEntry, filePath: string): ProjectModelAssetEntry {
-  const unitScaleToMeters = entry.lengthUnit === 'meter' ? 1 : entry.lengthUnit === 'centimeter' ? 0.01 : 0.001;
   return {
     id: `data-platform-environment:${entry.sourceKey}:${entry.resourceId}`,
-    name: entry.fileName,
-    displayName: entry.displayName,
-    path: filePath,
-    sourceUrl: encodeAssetUrl(filePath),
-    assetRevision: entry.runtimeRevision,
-    packagePath: path.dirname(filePath),
-    kind: 'model',
-    libraryKind: 'environment',
+    name: entry.fileName, displayName: entry.displayName, path: filePath, sourceUrl: encodeAssetUrl(filePath),
+    assetRevision: entry.runtimeRevision, packagePath: path.dirname(filePath), kind: 'model', libraryKind: 'environment',
     lengthUnit: entry.lengthUnit ?? DEFAULT_ENVIRONMENT_MODEL_LENGTH_UNIT_INFO.lengthUnit,
-    unitScaleToMeters,
-    fileSizeBytes: entry.fileSizeBytes,
-    source: 'data-platform',
-    availability: entry.status === 'active' ? 'active' : 'stale',
-    dataPlatformResourceId: entry.resourceId,
-    dataPlatformResourceType: 'ENV_MODEL',
-    dataPlatformSourceKey: entry.sourceKey,
-    dataPlatformRevision: entry.runtimeRevision,
-    dataPlatformFileRevision: entry.fileRevision,
-    fileSha256: entry.fileSha256,
+    unitScaleToMeters: entry.lengthUnit === 'meter' ? 1 : entry.lengthUnit === 'centimeter' ? 0.01 : 0.001,
+    fileSizeBytes: entry.fileSizeBytes, source: 'data-platform', availability: entry.status === 'active' ? 'active' : 'stale',
+    dataPlatformResourceId: entry.resourceId, dataPlatformResourceType: 'ENV_MODEL', dataPlatformSourceKey: entry.sourceKey,
+    dataPlatformRevision: entry.runtimeRevision, dataPlatformFileRevision: entry.fileRevision, fileSha256: entry.fileSha256,
   };
 }
 
@@ -386,8 +287,11 @@ function normalizeDataPlatformEnvironmentIndex(value: unknown): DataPlatformEnvi
     throw new Error('数据中台环境模型索引格式无效。');
   }
   const sourceKey = value.sourceKey === '' ? '' : readSourceKey(value.sourceKey);
-  const protocolVersion = readNonEmptyString(value.protocolVersion, 'protocolVersion');
-  const manifestRevision = readNonNegativeDecimal(value.manifestRevision, 'manifestRevision');
+  const protocolVersion = normalizeRequiredString(value.protocolVersion, 'protocolVersion不能为空。');
+  if (typeof value.manifestRevision !== 'string' || !DECIMAL_NON_NEGATIVE_PATTERN.test(value.manifestRevision)) {
+    throw new Error('manifestRevision无效。');
+  }
+  const manifestRevision = value.manifestRevision.replace(/^0+(?=\d)/, '');
   const entries = value.entries.map(normalizeIndexEntry);
   const seen = new Set<string>();
   for (const entry of entries) {
@@ -404,35 +308,31 @@ function normalizeIndexEntry(value: unknown): DataPlatformEnvironmentIndexEntry 
   const sourceKey = readSourceKey(value.sourceKey);
   const resourceId = readDecimal(value.resourceId, 'resourceId');
   const fileRevision = readDecimal(value.fileRevision, 'fileRevision');
-  const relativePath = readNonEmptyString(value.relativePath, 'relativePath');
+  const relativePath = normalizeRequiredString(value.relativePath, 'relativePath不能为空。');
   if (relativePath !== getDataPlatformEnvironmentRelativePath(sourceKey, resourceId, fileRevision)) {
     throw new Error('环境模型索引 relativePath 与资源身份不一致。');
   }
   const status = value.status;
   if (status !== 'active' && status !== 'stale' && status !== 'deleted') throw new Error('环境模型索引 status 无效。');
-  const fileSizeValue = value.fileSizeBytes;
-  if (typeof fileSizeValue !== 'number' || !Number.isSafeInteger(fileSizeValue) || fileSizeValue <= 0 || fileSizeValue > MAX_GLB_FILE_BYTES) throw new Error('环境模型索引文件大小无效。');
-  const fileSizeBytes = fileSizeValue;
-  if (typeof value.fileSha256 !== 'string' || !SHA256_PATTERN.test(value.fileSha256)) throw new Error('环境模型索引 SHA-256 无效。');
+  const fileSizeBytes = value.fileSizeBytes;
+  if (typeof fileSizeBytes !== 'number' || !Number.isSafeInteger(fileSizeBytes) || fileSizeBytes <= 0 || fileSizeBytes > MAX_GLB_FILE_BYTES) {
+    throw new Error('环境模型索引文件大小无效。');
+  }
+  if (typeof value.fileSha256 !== 'string' || !SHA256_LOWERCASE_PATTERN.test(value.fileSha256)) {
+    throw new Error('环境模型索引 SHA-256 无效。');
+  }
   const lengthUnit = value.lengthUnit;
   if (lengthUnit !== 'meter' && lengthUnit !== 'centimeter' && lengthUnit !== 'millimeter') throw new Error('环境模型索引单位无效。');
   const thumbnail = normalizeEnvironmentThumbnail(value.thumbnail);
   return {
     ...(thumbnail && { thumbnail }),
-    sourceKey,
-    resourceId,
-    displayName: readNonEmptyString(value.displayName, 'displayName'),
-    relativePath,
-    fileName: readNonEmptyString(value.fileName, 'fileName'),
-    fileSizeBytes,
-    fileSha256: value.fileSha256,
-    fileRevision,
+    sourceKey, resourceId, relativePath, fileSizeBytes, fileSha256: value.fileSha256, fileRevision, lengthUnit, status,
+    displayName: normalizeRequiredString(value.displayName, 'displayName不能为空。'),
+    fileName: normalizeRequiredString(value.fileName, 'fileName不能为空。'),
     runtimeRevision: readDecimal(value.runtimeRevision, 'runtimeRevision'),
-    lengthUnit,
-    status,
-    syncedAt: normalizeTimestamp(value.syncedAt),
-    lastUsedAt: normalizeTimestamp(value.lastUsedAt),
-    warning: value.warning === null ? null : readNonEmptyString(value.warning, 'warning'),
+    syncedAt: normalizeTimestamp(value.syncedAt, '环境模型索引时间无效。', 'iso'),
+    lastUsedAt: normalizeTimestamp(value.lastUsedAt, '环境模型索引时间无效。', 'iso'),
+    warning: value.warning === null ? null : normalizeRequiredString(value.warning, 'warning不能为空。'),
   };
 }
 
@@ -445,7 +345,7 @@ function normalizeEnvironmentThumbnail(value: unknown): EnvironmentThumbnail | u
   const { updatedAt, file } = value;
   if (updatedAt !== null && (typeof updatedAt !== 'string' || !Number.isFinite(Date.parse(updatedAt)))) return undefined;
   if (file === null) return { updatedAt, file: null };
-  if (!isPlainObject(file) || typeof file.sha256 !== 'string' || !SHA256_PATTERN.test(file.sha256) || !isThumbnailExtension(file.extension)
+  if (!isPlainObject(file) || typeof file.sha256 !== 'string' || !SHA256_LOWERCASE_PATTERN.test(file.sha256) || !isThumbnailExtension(file.extension)
     || typeof file.sizeBytes !== 'number' || !Number.isSafeInteger(file.sizeBytes) || file.sizeBytes <= 0
     || file.sizeBytes > MAX_THUMBNAIL_FILE_BYTES) return undefined;
   return { updatedAt, file: { sha256: file.sha256, extension: file.extension, sizeBytes: file.sizeBytes } };
@@ -458,26 +358,15 @@ function hasSameSemanticState(a: DataPlatformEnvironmentIndexEntry, b: DataPlatf
     && a.lengthUnit === b.lengthUnit && a.status === b.status && a.warning === b.warning;
 }
 
-function assertPathInsideOrEqual(root: string, target: string, label: string): void {
-  const relative = path.relative(root, target);
-  if (relative.startsWith('..') || path.isAbsolute(relative)) {
-    throw new Error(`${label}越过可信环境模型根目录。`);
-  }
+function readSourceKey(value: unknown): string {
+  if (typeof value !== 'string') throw new Error('sourceKey 无效。');
+  return normalizeSourceKey(value, '数据中台 sourceKey 必须是 SHA-256。', false);
 }
-
-function isManagedRelativePath(value: string): boolean {
-  return typeof value === 'string' && value.startsWith(MANAGED_CACHE_PREFIX) && !value.includes('\\')
-    && !value.split('/').some((segment) => !segment || segment === '.' || segment === '..');
+function assertDecimal(value: string, label: string): void {
+  if (!DECIMAL_POSITIVE_PATTERN.test(value)) throw new Error(`${label}必须是正十进制字符串。`);
 }
-function assertSourceKey(value: string): void { if (!SOURCE_KEY_PATTERN.test(value)) throw new Error('数据中台 sourceKey 必须是 SHA-256。'); }
-function readSourceKey(value: unknown): string { if (typeof value !== 'string') throw new Error('sourceKey 无效。'); assertSourceKey(value); return value; }
-function assertDecimal(value: string, label: string): void { if (!DECIMAL_PATTERN.test(value)) throw new Error(`${label}必须是正十进制字符串。`); }
-function readDecimal(value: unknown, label: string): string { if (typeof value !== 'string') throw new Error(`${label}无效。`); assertDecimal(value, label); return value; }
-function readNonNegativeDecimal(value: unknown, label: string): string { if (typeof value !== 'string' || !/^\d{1,64}$/.test(value)) throw new Error(`${label}无效。`); return value.replace(/^0+(?=\d)/, ''); }
-function readNonEmptyString(value: unknown, label: string): string { if (typeof value !== 'string' || !value.trim()) throw new Error(`${label}不能为空。`); return value.trim(); }
-function normalizeTimestamp(value: unknown): string { if (typeof value !== 'string' || !ISO_TIMESTAMP_PATTERN.test(value) || !Number.isFinite(Date.parse(value))) throw new Error('环境模型索引时间无效。'); return new Date(value).toISOString(); }
-function compareDecimalStrings(a: string, b: string): number { return a.length - b.length || a.localeCompare(b, 'en'); }
-function compareEnvironmentAssets(a: ProjectModelAssetEntry, b: ProjectModelAssetEntry): number { return (a.displayName ?? a.name).localeCompare(b.displayName ?? b.name, 'zh-CN'); }
-function isPlainObject(value: unknown): value is Record<string, unknown> { return typeof value === 'object' && value !== null && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype; }
-function isNodeError(error: unknown): error is NodeJS.ErrnoException { return error instanceof Error && 'code' in error; }
-function toErrorMessage(error: unknown): string { return error instanceof Error ? error.message : String(error); }
+function readDecimal(value: unknown, label: string): string {
+  if (typeof value !== 'string') throw new Error(`${label}无效。`);
+  assertDecimal(value, label);
+  return value;
+}

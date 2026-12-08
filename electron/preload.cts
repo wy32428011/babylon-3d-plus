@@ -52,6 +52,8 @@ import type {
   MqttIpcStatus,
   OpenDataPlatformProjectRequest,
   OpenNewEditorInstanceResult,
+  GetProjectOpenTraceRequest,
+  ProjectOpenTraceSnapshot,
   OpenRecentProjectRequest,
   ProjectListAssetsResult,
   ReadEntityClipboardResult,
@@ -182,7 +184,7 @@ if (isTrustedPreloadPage()) contextBridge.exposeInMainWorld('editorApi', {
     ipcRenderer.invoke('data-platform:listProjects', request),
   openDataPlatformProject: (request: OpenDataPlatformProjectRequest): Promise<DataPlatformProjectOpenResult> =>
     ipcRenderer.invoke('data-platform:openProject', request),
-  getProjectOpenTrace: (request: import('./types.js').GetProjectOpenTraceRequest): Promise<import('./types.js').ProjectOpenTraceSnapshot | null> =>
+  getProjectOpenTrace: (request: GetProjectOpenTraceRequest): Promise<ProjectOpenTraceSnapshot | null> =>
     ipcRenderer.invoke('data-platform:getProjectOpenTrace', request),
   getDataPlatformProject: (request: OpenDataPlatformProjectRequest): Promise<DataPlatformProjectEntry> =>
     ipcRenderer.invoke('data-platform:getProject', request),
