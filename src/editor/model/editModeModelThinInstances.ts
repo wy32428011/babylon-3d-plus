@@ -228,7 +228,7 @@ export function patchEditModeModelThinInstancePlanForModelParameters(
   const sourceEntityId = previousEntity.components.modelArrayInstance?.sourceEntityId;
   const nextEntity = sourceEntityId
     ? getOrCreateThinInstanceEntity(entity, sourceEntityId)
-    : entity;
+    : getOrCreateIndependentModelEntity(entity);
   if (previousEntity === nextEntity) return previousPlan;
 
   return {

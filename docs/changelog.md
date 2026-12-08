@@ -4,6 +4,8 @@
 
 ## 最近完成
 
+- 2026-12-08：修复编辑态调整模型参数时的重复渲染。旧场景中已解除薄实例关系的模型在改参后仍独立渲染。运行时在独立模型与薄实例之间切换时会完整同步，清理旧网格或批次成员。
+
 - 2026-12-07：修复大型 CAD/DXF 参考图导入显示「导入完成」但 3D 视口不可见的缺陷。① 在 `src/editor/cad/cadReferenceBounds.ts` 新增 O(1) 空间簇稳健居中算法，精确、实例化与流式三条解析路径在保留全部几何图元的前提下，避免远方孤立离群图元将主图中心拉偏数万米，并输出主体居中范围 `contentBounds`；② 运行时 `SceneCadReferenceController` 补充超过 65,535 顶点的 `Uint32Array` 索引防回绕、薄实例 `LinesMesh` 首帧前同步 `ShaderMaterial` `color` uniform、纯黑图层在深色视口回退可见默认线色及 Worker 相对资产 URL 绝对化；③ `SceneWorldBoundsController` 在存在离群图元时按 `contentBounds` 经根节点世界矩阵计算 CAD 世界包围盒，普通 CAD 参考图导入就绪后自动触发选中聚焦，多公里级 CAD 聚焦按真实视口比例自动抬升 `camera.maxZ`、`upperRadiusLimit` 与自由透视 45° 俯视角，同时保留标准六面视角硬锁与场景持久化可视距离上限。
 
 - 2026-12-04：修复模型生成器引用组合资源库货物模板（`kind: 'composition'`）时数字孪生发布与独立 Web 导出报错「生成规则 N 类型不受支持」及 Web Viewer 无法加载组合货物的缺陷。① 扩展 `sceneResourceTraversal` 仅在模型生成器（`defaultTarget`/`rules`）放行并收集组合目标引用，保持报警目标白名单不变并修正报错文案分隔；② 补齐 SOURCE 显式打包生成器组合包（不依赖 `thumbnailUrl`）与成员参数贴图、DIST / Web 导出按显式成员资源打包并生成脱敏 `project/assets/compositions/<libraryId>/<revision>/composition.json` 登记进 `asset-manifest.json`（剥离本机路径、成员脚本及编辑器缩略图，并通过 `assertNoLocalMachinePaths` 与 SOURCE 快照完整性绑定）；③ Web Viewer `compositionCargoCache` 在无 `window.editorApi` 时自动回退按部署清单加载脱敏组合定义并在 `PlayerApp` 生命周期同步清理缓存；④ 同步补齐已同步中台组合的 `compositionVersions`/`envModelIds` 发布协议快照（兼容本地无 `resourceId` 旧组合）、异机打开恢复、跨场景剪贴板校验与导出资源摘要统计，同时修复组合包物化时遗漏还原参数内 `composition-file:` 贴图引用的问题。

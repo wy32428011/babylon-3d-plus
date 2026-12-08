@@ -9396,11 +9396,11 @@
     },
     {
       "file": "tests/editor/runtimeVisibilityRoundTrip.test.mjs",
-      "sha256": "e04e134630a10a84e38ad51588ba7adbf3327dc6184e632b3bebbdafc88102f0",
+      "sha256": "5f26b6822f7c910a36cd12920798e5c1021d221d43cd1fe2cb89ef7a54daf9bd",
       "disposition": "node-contract",
       "domain": "editor",
       "command": "node --experimental-transform-types --test --test-concurrency=1 tests/editor/runtimeVisibilityRoundTrip.test.mjs",
-      "purpose": "完整 sync 路径下隐藏实例重新显示必须回到合批矩阵",
+      "purpose": "覆盖场景重开后恢复模型显隐、改参保留独立形态及独立模型与薄实例双向切换时清理旧渲染",
       "prerequisites": [
         "安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过",
         "NullEngine 仅验证 CPU/几何/状态契约，不证明 GPU 像素或 FPS",
@@ -9446,9 +9446,17 @@
         {
           "line": 278,
           "text": "liftTelemetry: createLiftTelemetryState(root),"
+        },
+        {
+          "line": 348,
+          "text": "test('旧场景解除薄实例后，改参保持编辑态的独立模型形态', async (context) => {"
+        },
+        {
+          "line": 390,
+          "text": "test('改参同步在薄实例与独立模型之间切换时清理旧渲染', async (context) => {"
         }
       ],
-      "reviewNote": "真实六域红后修旧ModelRuntimeEntry夹具：补正式liftCapable及shuttle/lift/hclift三类真实工厂状态；2处夹具均不缺必需字段。22原assert逐字节保持，ModelAssetRuntimeController与P4 baseline字节一致；SSR agent实际6/6通过，未改产品源",
+      "reviewNote": "夹具使用正式资产签名和遥测初始状态，覆盖完整同步、改参快路径及两种渲染形态切换。旧场景计划保留原文档的实例组件，仅调整派生实体。两组测试共享现有 SSR 构建和进程隔离要求。",
       "moduleGraph": [
         [
           "/src/runtime/babylon/SceneRuntime.ts",
@@ -9457,6 +9465,9 @@
         [
           "/src/runtime/babylon/SceneRuntime.ts",
           "/src/runtime/babylon/telemetry/specialized/specializedModelAssets.ts"
+        ],
+        [
+          "/src/editor/model/editModeModelThinInstances.ts"
         ]
       ]
     },

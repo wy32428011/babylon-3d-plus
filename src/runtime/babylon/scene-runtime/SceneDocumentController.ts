@@ -325,7 +325,11 @@ export class SceneDocumentController {
     this.dependencies.transforms.cancelFolderGroupTransforms();
     const entity = document.entities[entityId];
     const previousEntity = this.syncedEntities.get(entityId);
-    if (!entity?.components.modelAsset || !previousEntity?.components.modelAsset) {
+    if (
+      !entity?.components.modelAsset
+      || !previousEntity?.components.modelAsset
+      || Boolean(entity.components.modelArrayInstance) !== Boolean(previousEntity.components.modelArrayInstance)
+    ) {
       this.sync(document, hierarchySelectionIds, { modelArrayIdentityMode: this.dependencies.arrays.modelArrayIdentityMode });
       return;
     }
