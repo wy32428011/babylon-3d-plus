@@ -30,6 +30,29 @@ import {
   type HistoryReplayRuntimeHost,
 } from '../../src/player/history/HistoryReplayController.ts';
 import type { HistoryReadApi } from '../../src/player/history/historyReadContract.ts';
+import { TwinHistoryReadApi } from '../../src/player/history/historyReadClient.ts';
+
+test('历史中台客户端保留未加引号的长 ID，并以字符串发送项目 ID', async () => {
+  const originalFetch = globalThis.fetch;
+  const projectId = '2126240832634290178';
+  const versionId = '2126240832634290199';
+  let requestBody = '';
+  globalThis.fetch = async (_input, init) => {
+    requestBody = String(init?.body);
+    return new Response(
+      `{"success":true,"data":{"projectId":${projectId},"publishedVersionId":${versionId},"from":0,"to":1}}`,
+    );
+  };
+  try {
+    const api = new TwinHistoryReadApi({ apiBaseUrl: 'http://example.invalid' });
+    const result = await api.coverage({ projectId, from: 0, to: 1 }, new AbortController().signal);
+    assert.equal(result.projectId, projectId);
+    assert.equal(result.publishedVersionId, versionId);
+    assert.equal(requestBody, `{"projectId":"${projectId}","from":0,"to":1}`);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 
 test('RuntimeClock：实时透传、回放暂停静止与 8 倍速安全子步拆分', () => {
   const clock = new RuntimeClock();

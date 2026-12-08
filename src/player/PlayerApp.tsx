@@ -34,6 +34,7 @@ import { findDigitalTwinAsset, buildDigitalTwinAssetIndex, type DigitalTwinAsset
 import { buildDigitalTwinSlotIndex, type DigitalTwinSlotCoordinate } from '../shared/digitalTwinSlotCodes';
 import { bindSceneModelSelectionPointer } from '../shared/sceneModelSelectionPointer';
 import { readUtf8ResponseText } from '../shared/text/strictUtf8';
+import { parseDataPlatformJson } from '../../electron/shared/dataPlatformJson.ts';
 import {
   AutoPatrolPlaybackController,
   collectAutoPatrolPlaybackRoutes,
@@ -180,9 +181,9 @@ async function fetchDigitalTwinRuntimeConfig(
     signal,
   });
   if (!response.ok) throw new Error(`读取项目运行配置失败：HTTP ${response.status}。`);
-  const runtimeConfig = parseDigitalTwinProjectRuntimeConfig(JSON.parse(
+  const runtimeConfig = parseDigitalTwinProjectRuntimeConfig(parseDataPlatformJson(
     await readUtf8ResponseText(response, '项目运行配置响应'),
-  ) as unknown);
+  ));
   if (runtimeConfig.projectId !== config.digitalTwin.projectId) throw new Error('项目运行配置与部署项目不匹配。');
   return runtimeConfig;
 }

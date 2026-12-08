@@ -7588,7 +7588,7 @@
     },
     {
       "file": "tests/editor/compositionRemote.test.mjs",
-      "sha256": "e48af04c29e831be9b32737e9773f936e91136b9986d711a2894e1b458dc6cf6",
+      "sha256": "07643c5474ae8d0cdd4c83313c5555a93b550a0927eaaa420a046d7c7205c239",
       "disposition": "node-contract",
       "domain": "resources",
       "command": "node --experimental-transform-types --test --test-concurrency=1 tests/editor/compositionRemote.test.mjs",
@@ -10544,7 +10544,7 @@
     },
     {
       "file": "tests/runtime/effectDataRuntime.test.ts",
-      "sha256": "2969530f980faa0fbdd93ce41318e74da01aa7ac74eef51a894ac74a854d9110",
+      "sha256": "76ba68fcb5a674e14b37aa0946f7b4e6b9d40f8249536d7e66103b991bf3e1e7",
       "disposition": "node-contract",
       "domain": "effects",
       "command": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/effectDataRuntime.test.ts",

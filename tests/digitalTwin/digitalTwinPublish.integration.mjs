@@ -299,6 +299,7 @@ class DigitalTwinMockServer {
     this.invalidateNextSnapshotAt = null;
     this.snapshotResourceFixtures = [];
     this.rawRemoteModelData = null;
+    this.unquotedLongIds = false;
   }
 
   allocateId() {
@@ -791,7 +792,10 @@ class DigitalTwinMockServer {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
     });
-    response.end(JSON.stringify(payload));
+    const content = JSON.stringify(payload);
+    response.end(this.unquotedLongIds
+      ? content.replace(/("(?:[A-Za-z]*Id|id)"):"([1-9]\d{15,63})"/g, '$1:$2')
+      : content);
   }
 }
 
@@ -911,6 +915,14 @@ async function run() {
     );
     assert.ok(mock.requests.some((request) => request.path.endsWith('/digital-twin/projects/status')));
     assert.equal(mock.requests.some((request) => request.path.endsWith('/redirect-target')), false, '发布 API 不应跟随重定向。');
+
+    mock.unquotedLongIds = true;
+    const unquotedLongIdStatus = await redirectClient.projectStatus(PROJECT_ID, new AbortController().signal);
+    assert.equal(unquotedLongIdStatus.projectId, PROJECT_ID);
+    assert.equal(unquotedLongIdStatus.editorProjectId, EDITOR_PROJECT_ID);
+    assert.equal(unquotedLongIdStatus.latestVersionId, BASE_VERSION_ID);
+    assert.equal(unquotedLongIdStatus.runtimeConfig.projectId, PROJECT_ID);
+    mock.unquotedLongIds = false;
 
     const oversizedUploadId = mock.allocateId();
     mock.sessions.set(oversizedUploadId, {

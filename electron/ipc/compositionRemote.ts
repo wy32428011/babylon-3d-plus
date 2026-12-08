@@ -9,6 +9,7 @@ const unzipper = createRequire(import.meta.url)('unzipper') as { Open: { file(pa
 import type { CompositionLibraryEntry, CompositionLibrarySummary } from '../shared/compositionTypes.js';
 import { compositionHash, compositionRoot, listCompositionSummaries, materializeComposition, readCompositionIndex, mutateCompositionIndex } from './compositionPackage.js';
 import { normalizeDataPlatformSourceUrl } from './dataPlatformEnvironmentContract.js';
+import { parseDataPlatformJson } from '../shared/dataPlatformJson.js';
 
 type RemoteEntry = { id: string; name: string; revision: string; manifestSha256: string; packageSha256: string; memberCount: number; updatedAt: string };
 const active = new Map<string, Promise<CompositionLibrarySummary[]>>();
@@ -25,7 +26,7 @@ async function json<T>(response: Response): Promise<T> {
       if (bytes > 2 * 1024 * 1024) throw new Error('组合接口响应超过 2 MB。'); chunks.push(result.value); }
   } catch (error) { await reader.cancel(); throw error; } finally { reader.releaseLock(); }
   let result: { success?: boolean; code?: string; message?: string; data: T };
-  try { result = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+  try { result = parseDataPlatformJson(Buffer.concat(chunks).toString('utf8')) as { success?: boolean; code?: string; message?: string; data: T }; }
   catch { throw new Error('中台组合接口未返回有效 JSON，请检查服务地址。'); }
   if (!response.ok || result.success !== true) throw new Error(`${result.code ?? response.status}：${result.message ?? '组合接口请求失败'}`);
   return result.data;

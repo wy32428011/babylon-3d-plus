@@ -6,6 +6,7 @@ import {
 } from '../runtime/assets/editorAssetUrl';
 import { fetchRuntimeAsset } from '../runtime/assets/runtimeAssetFetch';
 import { readUtf8ResponseText } from '../shared/text/strictUtf8';
+import { parseDataPlatformJson } from '../../electron/shared/dataPlatformJson.ts';
 import { resolveInspectionModelVersionUrl } from './inspectionModelVersionAsset';
 import {
   parseDeploymentAssetManifest,
@@ -45,9 +46,9 @@ export async function initializeInspectionRuntime(signal: AbortSignal): Promise<
       signal,
     });
     if (!response.ok) throw new Error(`读取项目运行配置失败：HTTP ${response.status}。`);
-    const project = parseDigitalTwinProjectRuntimeConfig(JSON.parse(
+    const project = parseDigitalTwinProjectRuntimeConfig(parseDataPlatformJson(
       await readUtf8ResponseText(response, '项目运行配置响应'),
-    ) as unknown);
+    ));
     if (project.projectId !== baseConfig.digitalTwin.projectId) throw new Error('项目运行配置与部署项目不匹配。');
     if (!project.runtimeEnabled) throw new Error('该数字孪生项目当前已在数据中台停用。');
     allowedParentOrigins = parseDigitalTwinAllowedParentOrigins(project.config);

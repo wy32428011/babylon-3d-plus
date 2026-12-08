@@ -259,18 +259,20 @@ test('browser transport calls only fixed configured endpoints and unwraps actual
     let text = ''; for await (const chunk of request) text += chunk.toString();
     received.push({ path: request.url, method: request.method, body: JSON.parse(text) });
     response.setHeader('Content-Type', 'application/json');
-    response.end(JSON.stringify({ success: true, data: { statusCode: 200, responseBody: '{"value":0}' } }));
+    response.end(JSON.stringify({ success: true, data: { statusCode: 200, responseBody: '{"value":0,"id":2126240832634290178}' } }));
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = server.address() as { port: number };
   runtimeModule.configureEffectDataTransport({ apiBaseUrl: `http://127.0.0.1:${address.port}` });
   const rt = new EffectDataRuntime(); const config = binding('http');
+  config.http.dataSourceId = '2126240832634290178';
   try {
     rt.read(config, null, true);
     let result = rt.read(config, null, true);
     for (let i = 0; i < 100 && result.status === 'waiting'; i++) { await new Promise(resolve => setTimeout(resolve, 10)); result = rt.read(config, null, true); }
     assert.equal(result.status, 'online'); assert.equal(result.fields.value, 0);
-    assert.deepEqual(received, [{ path: '/api/v1/data-sources/fetch', method: 'POST', body: { id: '42', runParams: { assetCode: '000317' } } }]);
+    assert.equal(result.fields.id, '2126240832634290178');
+    assert.deepEqual(received, [{ path: '/api/v1/data-sources/fetch', method: 'POST', body: { id: '2126240832634290178', runParams: { assetCode: '000317' } } }]);
   } finally { rt.dispose(); runtimeModule.configureEffectDataTransport(null); server.closeAllConnections(); await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
 });
 

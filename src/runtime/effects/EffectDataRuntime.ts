@@ -1,6 +1,7 @@
 import type { EffectDataBinding, EffectDeviceIdentity } from '../../editor/model/effectConfiguration';
 import { deviceTelemetryStore, parseDeviceTelemetryMessage, type DeviceTelemetryStore } from '../mqtt/deviceTelemetry';
 import { effectDataEndpoint, validateEffectDataRequest, type EffectDataRequest } from '../../../electron/shared/effectDataContract';
+import { parseDataPlatformJson } from '../../../electron/shared/dataPlatformJson.ts';
 
 export type EffectDataResult = {
   status: 'static' | 'waiting' | 'online' | 'stale' | 'missing' | 'invalid' | 'error';
@@ -46,7 +47,7 @@ function object(value: unknown): Record<string, unknown> | null {
 }
 function parseJson(value: unknown, label: string): unknown {
   if (typeof value !== 'string' || value.length > MAX_RESPONSE_BYTES) throw new Error(`${label}不是有效的有界 JSON 文本。`);
-  try { return JSON.parse(value); } catch { throw new Error(`${label}不是有效 JSON。`); }
+  try { return parseDataPlatformJson(value); } catch { throw new Error(`${label}不是有效 JSON。`); }
 }
 
 async function browserTransport(request: EffectDataRequest, signal: AbortSignal): Promise<unknown> {

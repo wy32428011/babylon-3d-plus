@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { decodeUtf8Text, readUtf8File } from '../shared/strictUtf8.js';
+import { parseDataPlatformJson } from '../shared/dataPlatformJson.js';
 import type { FileDownloadProgress } from '../shared/remoteDownloadProgress.js';
 
 const require = createRequire(import.meta.url);
@@ -177,7 +178,7 @@ export async function requestDataPlatformJson(options: {
     }
 
     try {
-      return JSON.parse(responseText) as unknown;
+      return parseDataPlatformJson(responseText);
     } catch {
       throw new Error(`${options.context}响应不是有效 JSON。`);
     }

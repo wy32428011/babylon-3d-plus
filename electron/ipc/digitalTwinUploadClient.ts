@@ -5,6 +5,7 @@ import { createPendingChunkIndexes } from './digitalTwinPublishProtocol.js';
 import { resolveDataPlatformRemoteUrl } from './dataPlatformTransfer.js';
 import type { DigitalTwinRuntimeConfigSavePayload } from '../shared/digitalTwinRuntimeConfig.js';
 import { decodeUtf8Text } from '../shared/strictUtf8.js';
+import { parseDataPlatformJson } from '../shared/dataPlatformJson.js';
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const COMMIT_TIMEOUT_MS = 10 * 60_000;
@@ -293,7 +294,7 @@ export class DigitalTwinUploadClient {
       const responseText = await readResponseText(response, MAX_RESPONSE_BYTES);
       let envelope: unknown;
       try {
-        envelope = responseText ? JSON.parse(responseText) as unknown : null;
+        envelope = responseText ? parseDataPlatformJson(responseText) : null;
       } catch {
         throw new Error(`数字孪生接口响应不是有效 JSON：${endpoint.pathname}`);
       }

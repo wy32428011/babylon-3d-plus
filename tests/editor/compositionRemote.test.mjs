@@ -39,7 +39,7 @@ test('上传、另一工作区下载、同卡片更新及并发冲突均保留�
     else if(url.pathname.endsWith('/package')){const revision=url.pathname.split('/').at(-2);const zip=versions.get(revision).zip;res.writeHead(200,{'Content-Type':'application/zip','Content-Length':zip.length});res.end(zip);return;}
     else if(url.pathname.includes('/versions/'))data=versions.get(url.pathname.split('/').at(-1)).entry;
     else throw Error('未定义请求 '+url.pathname);
-    res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({success:true,data}));
+    res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({success:true,data}).replace(/("id"):"([1-9]\d{15,})"/g,'$1:$2'));
   }catch(e){res.writeHead(500);res.end(JSON.stringify({success:false,message:String(e)}));}});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const base='http://127.0.0.1:'+server.address().port;
   try{
