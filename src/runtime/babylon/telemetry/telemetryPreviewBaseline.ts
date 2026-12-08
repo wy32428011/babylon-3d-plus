@@ -26,13 +26,14 @@ export function captureModelTelemetryPreviewBaseline(options: {
   root: TransformNode;
   contentRoot: TransformNode;
 }): ModelTelemetryPreviewBaseline {
+  const activeProxyEnabledBySourceId = collectActiveEffectProxyEnabledMap(options.contentRoot);
   const nodes = collectModelTelemetryPreviewNodes(options.root, options.contentRoot).map((node) => ({
     node,
     position: node.position.clone(),
     rotation: node.rotation.clone(),
     rotationQuaternion: node.rotationQuaternion?.clone() ?? null,
     scaling: node.scaling.clone(),
-    enabled: node.isEnabled(false),
+    enabled: activeProxyEnabledBySourceId.get(node.uniqueId) ?? node.isEnabled(false),
   }));
   const bones = collectModelTelemetryPreviewBones(options.contentRoot).map((bone) => ({
     bone,
@@ -65,15 +66,29 @@ export function restoreModelTelemetryPreviewBaseline(baseline: ModelTelemetryPre
   }
 }
 
-/** 收集 root、contentRoot、全部子 TransformNode 和 mesh，使用 Set 去重避免父子重复捕获。 */
-function collectModelTelemetryPreviewNodes(root: TransformNode, contentRoot: TransformNode): TransformNode[] {
-  return [...new Set([root, contentRoot, ...contentRoot.getChildTransformNodes(false), ...contentRoot.getChildMeshes(false)])];
+/** 收集活跃临时效果/报警替身所替代的源网格启用态，避免替身接管期间把源网格误记为隐藏。 */
+function collectActiveEffectProxyEnabledMap(contentRoot: TransformNode): Map<number, boolean> {
+  const enabledBySourceId = new Map<number, boolean>();
+  for (const mesh of contentRoot.getChildMeshes(false)) {
+    const sourceId = mesh.metadata?.digitalTwinEffectSourceMeshUniqueId;
+    if (!mesh.isDisposed() && mesh.metadata?.digitalTwinEffectProxy === true && typeof sourceId === 'number') {
+      enabledBySourceId.set(sourceId, mesh.isEnabled(false));
+    }
+  }
+  return enabledBySourceId;
 }
 
-/** 从所有子 mesh 的 skeleton 中收集去重骨骼，避免共享 skeleton 被重复恢复。 */
+/** 收集 root、contentRoot、全部子 TransformNode 和业务 mesh，排除临时报警/特效代理避免污染基线。 */
+function collectModelTelemetryPreviewNodes(root: TransformNode, contentRoot: TransformNode): TransformNode[] {
+  return [...new Set([root, contentRoot, ...contentRoot.getChildTransformNodes(false), ...contentRoot.getChildMeshes(false)])]
+    .filter((node) => node.metadata?.digitalTwinEffectProxy !== true);
+}
+
+/** 从所有业务子 mesh 的 skeleton 中收集去重骨骼，避免共享 skeleton 被重复恢复。 */
 function collectModelTelemetryPreviewBones(contentRoot: TransformNode): Bone[] {
   const bones = new Set<Bone>();
   for (const mesh of contentRoot.getChildMeshes(false)) {
+    if (mesh.metadata?.digitalTwinEffectProxy === true) continue;
     for (const bone of mesh.skeleton?.bones ?? []) {
       bones.add(bone);
     }

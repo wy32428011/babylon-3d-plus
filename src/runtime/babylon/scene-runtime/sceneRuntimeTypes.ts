@@ -12,7 +12,7 @@ import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import { Scene } from '@babylonjs/core/scene.js';
 import type { AnimationGroup, Observer, Node } from '@babylonjs/core';
 import type { Entity } from '../../../editor/model/Entity';
-import type { AgvMapComponent, ChartMarkerComponent, DataPlatformScreenComponent, LocatorStorageDepth, ModelAssetComponent, ModelGeneratorComponent, ModelGeneratorTarget, TransformComponent } from '../../../editor/model/components';
+import type { AgvMapComponent, CadReferenceBounds, ChartMarkerComponent, DataPlatformScreenComponent, LocatorStorageDepth, ModelAssetComponent, ModelGeneratorComponent, ModelGeneratorTarget, TransformComponent } from '../../../editor/model/components';
 import type { AgvMapDefinition, AgvRouteHighlightConfig } from '../../../editor/model/agvMap';
 import type { Vector3Data } from '../../../editor/model/math';
 import type { TelemetryBindingComponent } from '../../../editor/model/telemetryBinding';
@@ -385,6 +385,8 @@ export type CadReferenceRuntimeEntry = {
   drawingRoot?: TransformNode;
   surfaces?: Mesh[];
   layerColors?: Map<string, string>;
+  /** 存在极端离群图元时由解析器提供的主体图纸居中包围盒（局部米空间），供聚焦与世界包围盒读取。 */
+  contentBounds?: CadReferenceBounds;
   lineMeshes: LinesMesh[];
   highlighted: boolean;
   loadToken: number;

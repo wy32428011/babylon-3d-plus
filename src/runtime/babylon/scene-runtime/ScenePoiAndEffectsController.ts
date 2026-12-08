@@ -348,14 +348,35 @@ export class ScenePoiAndEffectsController {
     this.clickEventBindingRuntime = new EditorClickEventBindingRuntime(this.context.scene);
   }
 
+  private getReadyAlarmModel(id: string) {
+    const model = this.dependencies.assets.models.get(id);
+    if (!model || !model.assetHandle || model.externalScriptStarting || !model.stackerTelemetryReady) return null;
+    return model;
+  }
+
   /** 按原构造顺序连接此领域的资源与回调。 */
   initializeAlarmRuntime(): void {
     if (this.updatesStopped || this.alarmRuntime) return;
     this.alarmRuntime = new AlarmManagerRuntime(this.context.scene, {
-      node: id => this.updatesStopped ? null : this.dependencies.presentation.meshes.get(id) ?? this.dependencies.assets.models.get(id)?.root ?? null,
+      isTargetLoading: id => {
+        if (this.updatesStopped) return false;
+        const model = this.dependencies.assets.models.get(id);
+        return Boolean(model && (!model.assetHandle || model.externalScriptStarting || !model.stackerTelemetryReady));
+      },
+      node: id => {
+        if (this.updatesStopped) return null;
+        if (this.dependencies.assets.models.has(id)) return this.getReadyAlarmModel(id)?.root ?? null;
+        return this.dependencies.presentation.meshes.get(id) ?? null;
+      },
       getRenderMeshOverrides: id => this.dependencies.environment.lightingRuntime.getRenderMeshOverrides(id),
-      meshes: id => this.updatesStopped ? [] : this.dependencies.assets.models.get(id)?.meshes ?? (this.dependencies.presentation.meshes.has(id) ? [this.dependencies.presentation.meshes.get(id)!] : []),
-      bounds: id => this.updatesStopped ? null : this.dependencies.bounds.getEntityWorldBounds(id), visible: id => !this.updatesStopped && this.dependencies.document.isEntityVisible(id),
+      meshes: id => {
+        if (this.updatesStopped) return [];
+        if (this.dependencies.assets.models.has(id)) return this.getReadyAlarmModel(id)?.meshes ?? [];
+        const primitive = this.dependencies.presentation.meshes.get(id);
+        return primitive ? [primitive] : [];
+      },
+      bounds: id => this.updatesStopped ? null : this.dependencies.bounds.getEntityWorldBounds(id),
+      visible: id => !this.updatesStopped && this.dependencies.document.isEntityVisible(id),
       activate: event => { if (!this.updatesStopped) this.onAlarmActivated?.call(this.context.callbackReceiver, event); },
       report: message => { if (!this.updatesStopped) Reflect.apply(this.context.pushLog, this.context.callbackReceiver, [message]); },
     });

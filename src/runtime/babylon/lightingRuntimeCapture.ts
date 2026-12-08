@@ -28,13 +28,33 @@ export function sourceGeometryMesh(mesh: AbstractMesh): Mesh {
   return source;
 }
 
+function isReplacedByEnabledEffectProxy(mesh: AbstractMesh): boolean {
+  if (!(mesh instanceof InstancedMesh) || mesh.isDisposed() || !mesh.isVisible || mesh.visibility <= 0) return false;
+  let ancestor = mesh.parent;
+  while (ancestor) {
+    if (!ancestor.isEnabled(false)) return false;
+    ancestor = ancestor.parent;
+  }
+  const candidates = mesh.parent ? mesh.parent.getChildMeshes(true) : mesh.getScene().meshes;
+  return candidates.some((candidate) =>
+    !candidate.isDisposed()
+    && candidate.metadata?.digitalTwinEffectProxy === true
+    && candidate.metadata?.digitalTwinEffectSourceMeshUniqueId === mesh.uniqueId
+    && candidate.isEnabled(false)
+    && candidate.isVisible
+    && candidate.visibility > 0,
+  );
+}
+
 export function lightingSourceVisible(source: LightingRuntimeSource): boolean {
   if (source.instance) {
     if (source.instance.batch.isLightingInstanceVisible) return source.instance.batch.isLightingInstanceVisible(source.instance.mesh, source.instance.sourceIndex);
     const owner = source.instance.batch.getLightingInstanceWorldMatrix(source.instance.mesh, source.instance.sourceIndex);
     return owner !== null && source.mesh.visibility > 0;
   }
-  return !source.mesh.isDisposed() && source.mesh.isEnabled() && source.mesh.isVisible && source.mesh.visibility > 0;
+  return !source.mesh.isDisposed()
+    && ((source.mesh.isEnabled() && source.mesh.isVisible && source.mesh.visibility > 0)
+      || isReplacedByEnabledEffectProxy(source.mesh));
 }
 
 /** 几何签名只在捕获、加载及显式 dirty 时计算；相机变化不会触发全顶点遍历。 */

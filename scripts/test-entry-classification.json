@@ -6590,7 +6590,7 @@
     },
     {
       "file": "tests/editor/alarmManager.test.mjs",
-      "sha256": "c277ff624e09a1c281fffccd5226a051eeb9940b55ce7bef8d8defc2c3b87ecc",
+      "sha256": "9a52fead600dd91e71dae7e3344a83491834845bf5059b845a1e0a3d35a628ef",
       "disposition": "node-contract",
       "domain": "effects",
       "command": "node --experimental-transform-types --test --test-concurrency=1 tests/editor/alarmManager.test.mjs",
@@ -10256,7 +10256,7 @@
     },
     {
       "file": "tests/runtime/cadReferenceRuntime.test.mjs",
-      "sha256": "266b603c71a0964492de94443a75426a75689a120be77073e0f4062c4bfae749",
+      "sha256": "ff55fe9077914858ac450e419290315db6604c18f81ba0516d5c66d495d2228d",
       "disposition": "node-contract",
       "domain": "resources",
       "command": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/cadReferenceRuntime.test.mjs",

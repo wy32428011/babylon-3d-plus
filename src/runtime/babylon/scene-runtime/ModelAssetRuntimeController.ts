@@ -597,7 +597,7 @@ export class ModelAssetRuntimeController {
   public refreshModelMeshes(model: ModelRuntimeEntry, metadata: Record<string, unknown>): void {
     // 只收集 contentRoot 下的模型自身内容：绑定货格挂在 model.root 下，混入会被阵列批次克隆、挂起时移出场景。
     model.meshes = [...new Set(model.contentRoot.getChildMeshes(false))]
-      .filter((mesh) => !mesh.isDisposed() && !mesh.metadata?.lightingDerived);
+      .filter((mesh) => !mesh.isDisposed() && !mesh.metadata?.lightingDerived && !mesh.metadata?.digitalTwinEffectProxy);
     repairInstancedMeshBufferContainers(model.meshes);
     for (const mesh of model.meshes) {
       mesh.metadata = { ...(mesh.metadata ?? {}), ...metadata };

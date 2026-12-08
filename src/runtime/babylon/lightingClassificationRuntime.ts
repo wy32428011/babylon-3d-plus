@@ -684,14 +684,14 @@ export function collectLightingRuntimeSources(context: LightingClassificationCon
   for (const [entityId, model] of models) {
     if (model.modelArrayBatch || model.telemetryProxySource) continue;
     for (const mesh of new Set([...model.meshes, ...model.contentRoot.getChildMeshes(false)])) {
-      if (used.has(mesh) || context.isModelMeshRenderSuppressed?.(mesh) || !scene.meshes.includes(mesh)) continue;
+      if (used.has(mesh) || mesh.metadata?.lightingDerived || mesh.metadata?.digitalTwinEffectProxy || context.isModelMeshRenderSuppressed?.(mesh) || !scene.meshes.includes(mesh)) continue;
       create(mesh, entityId, createNodeKey(mesh, model.contentRoot), model);
     }
   }
   for (const [entityId, mesh] of context.primitiveMeshes) if (!used.has(mesh)) create(mesh, entityId, '$mesh');
   for (const surface of context.environment) if (!used.has(surface.mesh)) create(surface.mesh, '$environment', surface.key);
   for (const mesh of scene.meshes) {
-    if (used.has(mesh) || !mesh.isEnabled() || mesh.metadata?.lightingDerived || mesh.metadata?.editorLightMarker) continue;
+    if (used.has(mesh) || !mesh.isEnabled() || mesh.metadata?.lightingDerived || mesh.metadata?.digitalTwinEffectProxy || mesh.metadata?.editorLightMarker) continue;
     const entityId = context.readEntityId(mesh);
     // 没有业务身份的辅助网格不因开启混合光照自动进入物理场景。
     if (entityId && document.entities[entityId] && !document.entities[entityId].components.modelAsset) create(mesh, entityId, `runtime:${mesh.name}`);

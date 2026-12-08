@@ -7,6 +7,11 @@ import type {
 import type { AgvMapDefinition } from '../model/agvMap';
 import type { CadReferenceAnnotation } from './cadReferenceAnnotations';
 import type { CadReferenceFillCircle } from './cadReferenceDrawingStyle';
+import {
+  createCenteredCadReferenceBounds,
+  createGlobalCadClusterAccumulator,
+  resolveCadReferenceLayoutBounds,
+} from './cadReferenceBounds';
 import { createLegacyCadReferenceUnitInfo, resolveDxfUnitInfo } from './cadUnits';
 export { CAD_REFERENCE_FALLBACK_UNIT_SCALE_TO_METERS } from './cadUnits';
 
@@ -68,6 +73,8 @@ export type CadReferenceParseResult = {
   unitScaleToMeters: number;
   layerStats: CadReferenceLayerStat[];
   bounds: CadReferenceBounds;
+  /** 存在极端离群图元时提供主体图纸居中范围，供运行时相机聚焦而不丢失任何几何。 */
+  contentBounds?: CadReferenceBounds;
   polylineCount: number;
   pointCount: number;
   layers: CadReferenceGeometryLayer[];
@@ -213,6 +220,7 @@ export function convertParsedCadReferenceDxf(parsed: ParsedDXF, options: CadRefe
   const unitScaleToMeters = unitInfo.unitScaleToMeters;
   const geometryBudget = normalizeCadReferenceGeometryBudget(options.geometryBudget);
   const rawLayerMap = new Map<string, CadRawLayer>();
+  const clusterAccumulator = createGlobalCadClusterAccumulator();
   let originalBounds: Bounds2D | null = null;
   let polylineCount = 0;
   let pointCount = 0;
@@ -257,6 +265,7 @@ export function convertParsedCadReferenceDxf(parsed: ParsedDXF, options: CadRefe
 
       polylineCount += 1;
       pointCount += points.length;
+      clusterAccumulator.addPolyline(points);
 
       for (const point of points) {
         layer.coordinates.push(point.x, point.y);
@@ -275,12 +284,25 @@ export function convertParsedCadReferenceDxf(parsed: ParsedDXF, options: CadRefe
   }
 
   const resolvedOriginalBounds = originalBounds as Bounds2D;
-  const originalCenter = {
-    x: (resolvedOriginalBounds.minX + resolvedOriginalBounds.maxX) / 2,
-    y: (resolvedOriginalBounds.minY + resolvedOriginalBounds.maxY) / 2,
-  };
+  const { center: originalCenter, contentBounds: originalContentBounds } = resolveCadReferenceLayoutBounds(
+    resolvedOriginalBounds,
+    clusterAccumulator.getClusters(),
+  );
   const layers: CadReferenceGeometryLayer[] = [];
-  const transformedBounds = createCadReferenceBounds(resolvedOriginalBounds, unitScaleToMeters);
+  const transformedBounds = createCenteredCadReferenceBounds(
+    resolvedOriginalBounds,
+    originalCenter,
+    unitScaleToMeters,
+    CAD_REFERENCE_GRID_Y_OFFSET_METERS,
+  );
+  const transformedContentBounds = originalContentBounds
+    ? createCenteredCadReferenceBounds(
+        originalContentBounds,
+        originalCenter,
+        unitScaleToMeters,
+        CAD_REFERENCE_GRID_Y_OFFSET_METERS,
+      )
+    : undefined;
 
   for (const [layerName, rawLayer] of rawLayerMap.entries()) {
     const positions = new Float32Array(rawLayer.pointCount * 3);
@@ -316,6 +338,7 @@ export function convertParsedCadReferenceDxf(parsed: ParsedDXF, options: CadRefe
     unitScaleToMeters,
     layerStats,
     bounds: transformedBounds,
+    ...(transformedContentBounds ? { contentBounds: transformedContentBounds } : {}),
     polylineCount,
     pointCount,
     layers,
@@ -1007,18 +1030,6 @@ function transformCadPoint(point: CadReferencePoint2D, transforms: DxfTransform[
   }
 
   return { x, y };
-}
-
-/** 根据原始二维包围盒创建与 DXF 同向的 Babylon 米制地面包围盒。 */
-function createCadReferenceBounds(bounds: Bounds2D, unitScaleToMeters: number): CadReferenceBounds {
-  const halfSizeX = ((bounds.maxX - bounds.minX) * unitScaleToMeters) / 2;
-  const halfSizeZ = ((bounds.maxY - bounds.minY) * unitScaleToMeters) / 2;
-  return {
-    min: { x: -halfSizeX, y: CAD_REFERENCE_GRID_Y_OFFSET_METERS, z: -halfSizeZ },
-    max: { x: halfSizeX, y: CAD_REFERENCE_GRID_Y_OFFSET_METERS, z: halfSizeZ },
-    size: { x: halfSizeX * 2, y: 0, z: halfSizeZ * 2 },
-    center: { x: 0, y: CAD_REFERENCE_GRID_Y_OFFSET_METERS, z: 0 },
-  };
 }
 
 /** 判断二维点是否可安全传给 Babylon LineSystem。 */

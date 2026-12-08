@@ -1,6 +1,7 @@
 import { type useEditorStore } from '../../store/editorStore';
 import { useEffect } from 'react';
 import { type BabylonViewport } from '../../../runtime/babylon/createEngine';
+import { resolveDigitalTwinCameraFocusBeta } from '../../../runtime/babylon/cameraControlStandard';
 import { type SceneRuntime } from '../../../runtime/babylon/SceneRuntime';
 import { type SceneFocusPerformanceMetrics } from '../../../runtime/babylon/ScenePerformanceMonitor';
 import { SCENE_VIEW_DISTANCE_MAX, type SceneDocument } from '../../model/SceneDocument';
@@ -36,7 +37,7 @@ export function useSceneFocusTransition({
       manualRoamRef.current?.setEnabled(false);
       const currentScene = sceneDocumentRef.current;
       const containsCad = sceneFocusRequest.entityIds.some(entityId => Boolean(currentScene?.entities[entityId]?.components.cadReference));
-      // CAD 参考层按完整实例范围取景，不能套用普通模型 3m 聚焦上限。
+      // CAD 参考层按完整实例范围取景，不能套用普通模型 3m 聚焦上限；超大跨度同步抬升 maxZ 与俯视角。
       viewport.setViewDistance(
         containsCad
           ? Math.min(SCENE_VIEW_DISTANCE_MAX, Math.max(currentScene?.sceneSettings.camera.viewDistance ?? SCENE_VIEW_DISTANCE_MAX, Math.ceil(bounds.radiusMeters * 4)))
@@ -45,7 +46,13 @@ export function useSceneFocusTransition({
       viewport.focusOnBounds(
         bounds,
         containsCad
-          ? { ...sceneFocusRequest.transition, maxRadiusMeters: Number.POSITIVE_INFINITY, useModelFocusAngle: false }
+          ? {
+              ...sceneFocusRequest.transition,
+              maxRadiusMeters: Number.POSITIVE_INFINITY,
+              useModelFocusAngle: false,
+              maxOrbitBetaRadians: resolveDigitalTwinCameraFocusBeta(),
+              ensureBoundsVisible: true,
+            }
           : sceneFocusRequest.transition,
       );
       sceneFocusPerformanceRef.current = {

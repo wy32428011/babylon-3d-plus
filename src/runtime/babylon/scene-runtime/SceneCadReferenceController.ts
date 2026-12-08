@@ -1,9 +1,11 @@
 
+import { ShaderMaterial } from '@babylonjs/core/Materials/shaderMaterial.js';
 import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial.js';
+import { Color4 } from '@babylonjs/core/Maths/math.color.js';
 import { Quaternion } from '@babylonjs/core/Maths/math.vector.js';
 import { LinesMesh } from '@babylonjs/core/Meshes/linesMesh.js';
-
 import { VertexData } from '@babylonjs/core/Meshes/mesh.vertexData.js';
+import '@babylonjs/core/Meshes/thinInstanceMesh.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import type { Entity } from '../../../editor/model/Entity';
 import { mapAgvPointToScene } from '../../../editor/model/agvMap';
@@ -36,6 +38,26 @@ type Dependencies = {
   readonly document: Pick<SceneDocumentController, 'isEntityVisible'>;
 };
 
+
+const ABSOLUTE_URL_SCHEME_PATTERN = /^[a-z][a-z\d+.-]*:/i;
+/** 深色视口中若 DXF 图层原色过暗（如纯黑），回退默认线色避免线稿隐身；用户手动改色时始终尊重选色。 */
+const CAD_LAYER_MIN_RELATIVE_LUMINANCE = 0.06;
+const CAD_LAYER_MIN_CHANNEL_VALUE = 0.2;
+/** WebGL2 将 0xFFFF (65535) 保留为图元重启索引，顶点数超出该阈值时切换 Uint32Array 避免索引回绕。 */
+const CAD_UINT16_MAX_SAFE_VERTICES = 65_535;
+
+/** 供 Web Worker 使用的资产 URL 须解析为绝对地址，避免相对路径按 worker 脚本目录错误拼接。 */
+function resolveCadReferenceWorkerAssetUrl(sourceUrl: string): string {
+  const resolved = resolveRuntimeAssetUrl(sourceUrl);
+  if (ABSOLUTE_URL_SCHEME_PATTERN.test(resolved)) return resolved;
+  const base = globalThis.document?.baseURI ?? globalThis.location?.href;
+  if (!base) return resolved;
+  try {
+    return new URL(resolved, base).href;
+  } catch {
+    return resolved;
+  }
+}
 
 /** SceneCadReferenceController 的资源、状态及取消/释放操作在同一领域内维护。 */
 export class SceneCadReferenceController {
@@ -148,7 +170,7 @@ export class SceneCadReferenceController {
         || reference.polylineCount >= CAD_REFERENCE_LARGE_FILE_GEOMETRY_BUDGET.maxPolylines * 0.5
         || reference.pointCount >= CAD_REFERENCE_LARGE_FILE_GEOMETRY_BUDGET.maxPoints * 0.5;
       const parseInWorker = async (): Promise<CadReferenceParseResult> => {
-        const task = createCadReferenceDxfWorkerTask(resolveRuntimeAssetUrl(reference.sourceUrl), progress => {
+        const task = createCadReferenceDxfWorkerTask(resolveCadReferenceWorkerAssetUrl(reference.sourceUrl), progress => {
           if (!this.isActiveCadReferenceLoad(entityId, pending)) return;
           publishCadReferenceLoadStatus({ entityId, sourceUrl: reference.sourceUrl, state: 'loading', ...progress });
         }, reference.unitScaleToMeters, { signal, includeAnnotations });
@@ -199,6 +221,7 @@ export class SceneCadReferenceController {
     this.cancelCadReferenceLoad(cadReference);
     const meshes = cadReference.lineMeshes.splice(0);
     cadReference.geometryReady = false;
+    cadReference.contentBounds = undefined;
     for (const [index, lineMesh] of meshes.entries()) {
       runSceneRuntimeCleanup(this.context, `CAD 线稿 ${cadReference.root.name}/${index}`, () => lineMesh.dispose());
     }
@@ -315,6 +338,7 @@ export class SceneCadReferenceController {
 
     if (!this.isActiveCadReferenceLoad(entityId, cadReference)) return;
     if (cadReference.lineMeshes.length === 0) throw new Error('DXF 中没有可显示的线稿图元。');
+    cadReference.contentBounds = geometry.contentBounds;
     cadReference.layerColors = geometry.layerColors;
     const drawingRoot = cadReference.drawingRoot;
     if (drawingRoot) {
@@ -354,13 +378,19 @@ export class SceneCadReferenceController {
     positions: Float32Array,
     polylinePointCounts: Uint32Array,
     instanceMatrices?: Float32Array,
-  ): LinesMesh {
+  ): LinesMesh | null {
     let segmentCount = 0;
+    let vertexCount = 0;
     for (const pointCount of polylinePointCounts) {
+      vertexCount += pointCount;
       segmentCount += Math.max(0, pointCount - 1);
     }
+    if (segmentCount === 0) return null;
 
-    const indices = new Uint16Array(segmentCount * 2);
+    const totalVertices = Math.max(vertexCount, Math.floor(positions.length / 3));
+    const indices = totalVertices > CAD_UINT16_MAX_SAFE_VERTICES
+      ? new Uint32Array(segmentCount * 2)
+      : new Uint16Array(segmentCount * 2);
     let vertexOffset = 0;
     let indexOffset = 0;
     for (const pointCount of polylinePointCounts) {
@@ -385,11 +415,12 @@ export class SceneCadReferenceController {
     vertexData.positions = positions;
     vertexData.indices = indices;
     vertexData.applyToMesh(lineMesh, false);
+    lineMesh.parent = cadReference.drawingRoot ?? cadReference.root;
     if (instanceMatrices && instanceMatrices.length >= 16) {
       lineMesh.thinInstanceSetBuffer('matrix', instanceMatrices, 16, true);
       lineMesh.thinInstanceRefreshBoundingInfo(true);
     }
-    lineMesh.parent = cadReference.drawingRoot ?? cadReference.root;
+    lineMesh.computeWorldMatrix(true);
     lineMesh.isPickable = false;
     lineMesh.metadata = { ...(lineMesh.metadata ?? {}), cadReferenceLayer: layerName };
     cadReference.lineMeshes.push(lineMesh);
@@ -448,11 +479,23 @@ export class SceneCadReferenceController {
 
     const colorForLayer = (layer: string) => {
       const sourceColor = cadReference.lineColor === CAD_REFERENCE_DEFAULT_LINE_COLOR && cadReference.layerColors?.get(layer);
-      return sourceColor ? this.dependencies.presentation.readColor(sourceColor) : color;
+      if (!sourceColor) return color;
+      const parsed = this.dependencies.presentation.readColor(sourceColor);
+      const luminance = 0.2126 * parsed.r + 0.7152 * parsed.g + 0.0722 * parsed.b;
+      const maxChannel = Math.max(parsed.r, parsed.g, parsed.b);
+      return luminance < CAD_LAYER_MIN_RELATIVE_LUMINANCE && maxChannel < CAD_LAYER_MIN_CHANNEL_VALUE
+        ? color
+        : parsed;
     };
     for (const lineMesh of cadReference.lineMeshes) {
-      lineMesh.color = colorForLayer(lineMesh.metadata?.cadReferenceLayer);
+      const lineColor = colorForLayer(lineMesh.metadata?.cadReferenceLayer);
+      lineMesh.color = lineColor;
       lineMesh.alpha = alpha;
+      // Babylon 9.12 的 thinInstance LinesMesh 先执行 material.bindForSubMesh 再执行 LinesMesh._bind，
+      // 预先同步 ShaderMaterial 的 color uniform，确保首帧和改色帧立即可见。
+      if (lineMesh.material instanceof ShaderMaterial) {
+        lineMesh.material.setColor4('color', new Color4(lineColor.r, lineColor.g, lineColor.b, alpha));
+      }
     }
     for (const mesh of cadReference.surfaces ?? []) {
       if (!(mesh.material instanceof StandardMaterial)) continue;

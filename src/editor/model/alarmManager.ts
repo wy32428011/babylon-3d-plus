@@ -251,10 +251,12 @@ export function resolveAlarmTrigger(c: AlarmManagerComponent, entity: Entity, sn
   const binding = entity.components.telemetryBinding;
   if (binding?.enabled === false || !snapshot) return null;
   const stale = now - snapshot.receivedAt > (binding?.staleAfterMs ?? 10000);
-  const customMatch = matchesCustomValue(c.customProperty ? readAlarmProperty(snapshot.fields, c.customProperty) : undefined, c.customValue);
+  const isCustomPropertyMode = c.listenProperty === 'CUSTOM PROPERTY';
+  const customMatch = isCustomPropertyMode
+    && matchesCustomValue(c.customProperty ? readAlarmProperty(snapshot.fields, c.customProperty) : undefined, c.customValue);
   const warehouse = scalar(snapshot.fields.warehouseAlarm);
-  if ((!stale || c.listenProperty === 'CUSTOM PROPERTY') && c.warehouseAlarm && (warehouse === 'true' || warehouse === '1' || customMatch)) return 'warehouse';
-  if (c.listenProperty === 'CUSTOM PROPERTY') {
+  if ((!stale || isCustomPropertyMode) && c.warehouseAlarm && (warehouse === 'true' || warehouse === '1' || customMatch)) return 'warehouse';
+  if (isCustomPropertyMode) {
     return customMatch ? 'fire' : null;
   }
   const raw = scalar(snapshot.fields.runningState ?? snapshot.fields.running_state ?? snapshot.fields.state ?? snapshot.fields.status);

@@ -736,10 +736,14 @@ function isUntimedSnapshot(snapshot: DeviceTelemetrySnapshot): boolean {
   return snapshot.sequence === null && snapshot.sourceTimestamp === null;
 }
 
-/** 判断新快照是否严格晚于当前快照，同毫秒无时序快照允许按内容推进两帧。 */
+/** 判断新快照是否严格晚于当前快照，同源时间或无时序的不同内容快照允许按接收时间推进。 */
 function isNewerSnapshot(next: DeviceTelemetrySnapshot, current: DeviceTelemetrySnapshot): boolean {
   if (next.sequence !== null && current.sequence !== null) return next.sequence > current.sequence;
-  if (next.sourceTimestamp !== null && current.sourceTimestamp !== null) return next.sourceTimestamp > current.sourceTimestamp;
+  if (next.sourceTimestamp !== null && current.sourceTimestamp !== null) {
+    return next.sourceTimestamp === current.sourceTimestamp
+      ? next.receivedAt >= current.receivedAt
+      : next.sourceTimestamp > current.sourceTimestamp;
+  }
   if (next.sequence === null && current.sequence === null && next.sourceTimestamp === null && current.sourceTimestamp === null) {
     return next.receivedAt >= current.receivedAt;
   }

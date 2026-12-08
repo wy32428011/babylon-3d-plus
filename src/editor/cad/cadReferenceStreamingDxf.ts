@@ -1,4 +1,10 @@
-import type { CadReferenceBounds, CadReferenceLayerStat } from '../model/components';
+import type { CadReferenceLayerStat } from '../model/components';
+import {
+  CadSpatialClusterAccumulator,
+  createCenteredCadReferenceBounds,
+  createGlobalCadClusterAccumulator,
+  resolveCadReferenceLayoutBounds,
+} from './cadReferenceBounds';
 import {
   CAD_REFERENCE_GRID_Y_OFFSET_METERS,
   CAD_REFERENCE_MAX_ABSOLUTE_COORDINATE,
@@ -39,6 +45,7 @@ type GeometryDescriptor = {
   key: string;
   name: string;
   bounds: Bounds2D | null;
+  clusters: CadSpatialClusterAccumulator;
   batches: BatchPlan[];
   uses: Map<string, Affine2D[]>;
   chunks: Array<{ positions: Float32Array; counts: Uint32Array }>;
@@ -134,6 +141,7 @@ export async function parseCadReferenceDxfStream(
       }
       consumeEntity(entity, owner ?? { x: 0, y: 0 }, (points, firstPolyline) => {
         for (const point of points) descriptor.bounds = expandBounds(descriptor.bounds, point.x, point.y);
+        descriptor.clusters.addPolyline(points);
         planPolyline(descriptor, points.length, firstPolyline, reserveMetadata);
       });
     },
@@ -147,7 +155,11 @@ export async function parseCadReferenceDxfStream(
   const descriptors = [...root.values(), ...[...blocks.values()].filter((block) => block.geometry.uses.size > 0).map((block) => block.geometry)]
     .filter((descriptor) => descriptor.batches.length > 0);
   const drawingBounds = calculateBounds(root, descriptors);
-  const center = { x: (drawingBounds.minX + drawingBounds.maxX) / 2, y: (drawingBounds.minY + drawingBounds.maxY) / 2 };
+  const { center, contentBounds: originalContentBounds } = resolveStreamingLayoutBounds(
+    drawingBounds,
+    root,
+    descriptors,
+  );
   const estimatedMemoryBytes = estimateMemory(descriptors, metadataBytes);
   enforceBudget(estimatedMemoryBytes, maxBytes);
   options.onProgress?.({ percent: 45, detail: `扫描完成，预计几何内存 ${(estimatedMemoryBytes / 1024 ** 2).toFixed(1)} MiB；生成线稿` });
@@ -168,8 +180,29 @@ export async function parseCadReferenceDxfStream(
   const summary = summarizeLayers(layers);
   options.onProgress?.({ percent: 90, detail: `线稿生成完成：${summary.polylineCount.toLocaleString()} 条折线` });
   const scale = unit.unitScaleToMeters;
-  const result: CadReferenceParseResult = { ...unit, ...summary, bounds: createBounds(drawingBounds, scale), layers,
-    budgetLimited: false, estimatedMemoryBytes };
+  const bounds = createCenteredCadReferenceBounds(
+    drawingBounds,
+    center,
+    scale,
+    CAD_REFERENCE_GRID_Y_OFFSET_METERS,
+  );
+  const contentBounds = originalContentBounds
+    ? createCenteredCadReferenceBounds(
+        originalContentBounds,
+        center,
+        scale,
+        CAD_REFERENCE_GRID_Y_OFFSET_METERS,
+      )
+    : undefined;
+  const result: CadReferenceParseResult = {
+    ...unit,
+    ...summary,
+    bounds,
+    ...(contentBounds ? { contentBounds } : {}),
+    layers,
+    budgetLimited: false,
+    estimatedMemoryBytes,
+  };
   if (annotations) {
     result.agvMapOrigin = { x: center.x * scale, y: center.y * scale };
     result.annotations = annotations.map(annotation => ({
@@ -186,7 +219,18 @@ export async function parseCadReferenceDxfStream(
 }
 
 function createDescriptor(key: string, name: string): GeometryDescriptor {
-  return { key, name, bounds: null, batches: [], uses: new Map(), chunks: [], writeBatch: 0, writePoints: 0, writePolylines: 0 };
+  return {
+    key,
+    name,
+    bounds: null,
+    clusters: new CadSpatialClusterAccumulator(),
+    batches: [],
+    uses: new Map(),
+    chunks: [],
+    writeBatch: 0,
+    writePoints: 0,
+    writePolylines: 0,
+  };
 }
 
 /** 完整保留长线，在续段开头重复一个衔接点；逻辑统计只计原始点和折线。 */
@@ -447,11 +491,29 @@ function summarizeLayers(layers: CadReferenceGeometryLayer[]): { layerStats: Cad
   return { layerStats: [...stats.values()], polylineCount, pointCount };
 }
 
-function createBounds(bounds: Bounds2D, scale: number): CadReferenceBounds {
-  const x = (bounds.maxX - bounds.minX) * scale / 2;
-  const z = (bounds.maxY - bounds.minY) * scale / 2;
-  return { min: { x: -x, y: CAD_REFERENCE_GRID_Y_OFFSET_METERS, z: -z }, max: { x, y: CAD_REFERENCE_GRID_Y_OFFSET_METERS, z },
-    size: { x: x * 2, y: 0, z: z * 2 }, center: { x: 0, y: CAD_REFERENCE_GRID_Y_OFFSET_METERS, z: 0 } };
+function resolveStreamingLayoutBounds(
+  drawingBounds: Bounds2D,
+  root: Map<string, GeometryDescriptor>,
+  descriptors: GeometryDescriptor[],
+): ReturnType<typeof resolveCadReferenceLayoutBounds> {
+  const globalClusters = createGlobalCadClusterAccumulator();
+  for (const descriptor of root.values()) {
+    for (const cluster of descriptor.clusters.getClusters()) {
+      globalClusters.addBox(cluster.minX, cluster.minY, cluster.maxX, cluster.maxY, cluster.weight);
+    }
+  }
+  for (const descriptor of descriptors) {
+    if (descriptor.uses.size === 0) continue;
+    const localClusters = descriptor.clusters.getClusters();
+    for (const uses of descriptor.uses.values()) {
+      for (const transform of uses) {
+        for (const cluster of localClusters) {
+          globalClusters.addTransformedCluster(cluster, transform);
+        }
+      }
+    }
+  }
+  return resolveCadReferenceLayoutBounds(drawingBounds, globalClusters.getClusters());
 }
 
 function expandBounds(bounds: Bounds2D | null, x: number, y: number): Bounds2D {

@@ -563,7 +563,10 @@ export class SceneTriangleAndReadinessController {
       if (this.updatesStopped) return;
       if (this.dependencies.telemetry.motionStaticBatchRuntime?.isTemporaryMeshEvent(mesh)) return;
       this.invalidateModelStatistics();
-      if (!mesh.metadata?.lightingDerived) this.notifyMeshLightingChange('scene-mesh-added');
+      const metadata = mesh.metadata;
+      if (!metadata?.lightingDerived && !metadata?.digitalTwinEffectProxy) {
+        this.notifyMeshLightingChange('scene-mesh-added');
+      }
     });
   }
 
@@ -574,7 +577,10 @@ export class SceneTriangleAndReadinessController {
       if (this.updatesStopped) return;
       if (this.dependencies.telemetry.motionStaticBatchRuntime?.isTemporaryMeshEvent(mesh)) return;
       this.invalidateModelStatistics();
-      if (!mesh.metadata?.lightingDerived) this.notifyMeshLightingChange('scene-mesh-removed');
+      const metadata = mesh.metadata;
+      if (!metadata?.lightingDerived && !metadata?.digitalTwinEffectProxy) {
+        this.notifyMeshLightingChange('scene-mesh-removed');
+      }
     });
   }
 
