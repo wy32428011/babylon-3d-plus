@@ -30,6 +30,7 @@ import { AgvSpawnerInspector } from './AgvSpawnerInspector';
 import { ClickEventBindingInspector } from './ClickEventBindingInspector';
 import { LocatorInspector } from './LocatorInspector';
 import { PoiEffectInspector } from './PoiEffectInspector';
+import { PaintingLineGeneratorInspector } from './PaintingLineGeneratorInspector';
 import { ModelParametersInspector } from './ModelParametersInspector';
 import { InspectionBindingInspector } from './InspectionBindingInspector';
 import { TelemetryBindingInspector, CargoGeneratorInspector } from './TelemetryBindingInspector';
@@ -369,6 +370,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
   const modelGenerator = selectedEntity.components.modelGenerator;
   const deviceSpawner = selectedEntity.components.deviceSpawner;
   const agvMap = selectedEntity.components.agvMap;
+  const paintingLineGenerator = selectedEntity.components.paintingLineGenerator;
   const clickEventBinding = selectedEntity.components.clickEventBinding;
   const poiEffect = selectedEntity.components.poiEffect;
   const autoPatrol = selectedEntity.components.autoPatrol;
@@ -381,7 +383,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
     fixedNodes: devicePartDeclaration.fixedNodes,
   } : null;
   const isCompactModelInspector = Boolean(
-    modelAsset || devicePart || meshRenderer || skybox || modelGenerator || deviceSpawner || agvMap || clickEventBinding || poiEffect || autoPatrol || manualRoamSpawn || locator,
+    modelAsset || devicePart || meshRenderer || skybox || modelGenerator || deviceSpawner || agvMap || paintingLineGenerator || clickEventBinding || poiEffect || autoPatrol || manualRoamSpawn || locator,
   );
   const isGeneratorEntity = Boolean(modelGenerator || deviceSpawner);
   const isBuiltInBound = Boolean(locator?.builtInBinding);
@@ -396,9 +398,9 @@ export function InspectorPanel(props: InspectorPanelProps) {
 
   return (
     <section className={isCompactModelInspector ? 'panel inspector-panel inspector-panel-compact-model' : 'panel inspector-panel'}>
-      <h2>{modelGenerator ? '模型生成器' : agvMap ? 'AGV产生器' : deviceSpawner ? '设备产生器' : clickEventBinding ? '点击事件绑定' : poiEffect ? 'EFF 特效' : autoPatrol ? '自动巡检' : manualRoamSpawn ? '手动漫游' : 'Inspector'}</h2>
+      <h2>{modelGenerator ? '模型生成器' : agvMap ? 'AGV产生器' : paintingLineGenerator ? '涂装线产生器' : deviceSpawner ? '设备产生器' : clickEventBinding ? '点击事件绑定' : poiEffect ? 'EFF 特效' : autoPatrol ? '自动巡检' : manualRoamSpawn ? '手动漫游' : 'Inspector'}</h2>
       <label className="inspector-row">
-        <span>{selectedEntity.components.alarmManager ? 'POI名称' : poiEffect ? '特效名称' : modelGenerator || clickEventBinding || autoPatrol || selectedEntity.components.chartMarker ? 'POI名称' : '名称'}</span>
+        <span>{selectedEntity.components.alarmManager || paintingLineGenerator ? 'POI名称' : poiEffect ? '特效名称' : modelGenerator || clickEventBinding || autoPatrol || selectedEntity.components.chartMarker ? 'POI名称' : '名称'}</span>
         <input
           type="text"
           disabled={isLocked}
@@ -475,6 +477,9 @@ export function InspectorPanel(props: InspectorPanelProps) {
       ) : null}
       {!isGeneratorEntity && clickEventBinding ? (
         <ClickEventBindingInspector component={clickEventBinding} disabled={isLocked} />
+      ) : null}
+      {paintingLineGenerator ? (
+        <PaintingLineGeneratorInspector component={paintingLineGenerator} disabled={isLocked} />
       ) : null}
       {poiEffect ? (
         <PoiEffectInspector component={poiEffect} disabled={isLocked} />

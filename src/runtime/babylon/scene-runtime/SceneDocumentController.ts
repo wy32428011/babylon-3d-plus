@@ -483,7 +483,7 @@ export class SceneDocumentController {
       if (components.modelGenerator) modelGeneratorIds.add(entityId);
       if (components.deviceSpawner) deviceSpawnerIds.add(entityId);
       if (components.light) lightIds.add(entityId);
-      if (components.poiEffect) poiEffectIds.add(entityId);
+      if (components.poiEffect || components.paintingLineGenerator) poiEffectIds.add(entityId);
       if (components.autoPatrol) autoPatrolIds.add(entityId);
       if (components.manualRoamSpawn) manualRoamSpawnIds.add(entityId);
       if (this.isClickEventBindingMarkerEntity(entity)) clickEventBindingIds.add(entityId);
@@ -650,7 +650,8 @@ export class SceneDocumentController {
     }
     if (entity.components.modelGenerator && !this.dependencies.outputs.modelGenerators.has(entity.id)) return false;
     if (entity.components.deviceSpawner && !this.dependencies.outputs.deviceSpawnerMarkers.has(entity.id)) return false;
-    if (entity.components.poiEffect && !this.dependencies.effects.poiEffectRuntime.has(entity.id)) return false;
+    if ((entity.components.poiEffect || entity.components.paintingLineGenerator)
+      && !this.dependencies.effects.poiEffectRuntime.has(entity.id)) return false;
     if (entity.components.light && !this.dependencies.presentation.lights.has(entity.id)) return false;
     if (entity.components.light && !this.dependencies.presentation.lightMarkerRuntime.isComplete(entity)) return false;
     if (entity.components.autoPatrol && !this.dependencies.patrol.autoPatrolMarkerRuntime.isComplete(entity)) return false;
@@ -717,6 +718,15 @@ export class SceneDocumentController {
     if (entity.components.deviceSpawner) {
       this.dependencies.outputs.syncDeviceSpawnerEntity(entity, selected,
         entity.components.cadReference?.agvMapOrigin ? this.dependencies.cad.cadReferences.get(entity.id)?.root : undefined);
+    }
+
+    if (entity.components.paintingLineGenerator) {
+      this.dependencies.effects.poiEffectRuntime.syncPaintingLine(
+        entity,
+        selected,
+        this.isEntityVisible(entity.id),
+        this.isEntityScenePickable(entity.id),
+      );
     }
 
     if (entity.components.poiEffect) {
@@ -812,6 +822,15 @@ export class SceneDocumentController {
     if (entity.components.deviceSpawner) {
       this.dependencies.outputs.syncDeviceSpawnerEntity(entity, selected,
         entity.components.cadReference?.agvMapOrigin ? this.dependencies.cad.cadReferences.get(entity.id)?.root : undefined);
+    }
+
+    if (entity.components.paintingLineGenerator) {
+      this.dependencies.effects.poiEffectRuntime.syncPaintingLine(
+        entity,
+        selected,
+        this.isEntityVisible(entity.id),
+        this.isEntityScenePickable(entity.id),
+      );
     }
 
     if (entity.components.poiEffect) {

@@ -130,6 +130,10 @@ export function collectSceneResourceReferences(
     // 两条既有入口的资源顺序影响首个错误与恢复去重；统一位置定义，不改变各自顺序。
     if (strict && components.alarmManager !== undefined) addAlarm(components.alarmManager, entityId);
     if (components.modelGenerator !== undefined) addGenerator(components.modelGenerator, entityId);
+    if (components.paintingLineGenerator !== undefined) {
+      const paintingLine = readObject(components.paintingLineGenerator, `实体 ${entityId} paintingLineGenerator`);
+      if (paintingLine) addTarget(paintingLine.defaultTarget, paintingLine, `实体 ${entityId} 涂装线共享生成模板`, true);
+    }
     if (!strict && components.alarmManager !== undefined) addAlarm(components.alarmManager, entityId);
     if (components.clickEventBinding !== undefined) {
       const binding = readObject(components.clickEventBinding, `实体 ${entityId} clickEventBinding`);

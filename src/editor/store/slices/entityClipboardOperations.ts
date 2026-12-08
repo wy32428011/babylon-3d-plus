@@ -56,6 +56,7 @@ function cloneEntityComponents(entity: Entity): Entity['components'] {
     ...(entity.components.modelGenerator ? { modelGenerator: cloneModelGeneratorComponent(entity.components.modelGenerator) } : {}),
     ...(entity.components.deviceSpawner ? { deviceSpawner: cloneJsonValue(entity.components.deviceSpawner) } : {}),
     ...(entity.components.agvMap ? { agvMap: cloneJsonValue(entity.components.agvMap) } : {}),
+    ...(entity.components.paintingLineGenerator ? { paintingLineGenerator: cloneJsonValue(entity.components.paintingLineGenerator) } : {}),
     ...(entity.components.clickEventBinding ? { clickEventBinding: cloneClickEventBindingComponent(entity.components.clickEventBinding) } : {}),
     ...(entity.components.telemetryBinding ? { telemetryBinding: cloneJsonValue(entity.components.telemetryBinding) } : {}),
     ...(entity.components.poiEffect ? { poiEffect: cloneJsonValue(entity.components.poiEffect) } : {}),
@@ -653,6 +654,16 @@ export function prepareEntityClipboardPaste(
       if (remapped) effectVisual.targetEntityId = remapped;
       else {
         effectVisual.targetEntityId = null;
+        cleanedRefCount += 1;
+      }
+    }
+
+    const paintingLine = entity.components.paintingLineGenerator;
+    if (paintingLine?.targetEntityId) {
+      const remapped = duplicatedIdBySourceId.get(paintingLine.targetEntityId);
+      if (remapped) paintingLine.targetEntityId = remapped;
+      else {
+        paintingLine.targetEntityId = null;
         cleanedRefCount += 1;
       }
     }

@@ -4,8 +4,8 @@
 
 ## 统计与证据边界
 
-- 候选文件总数：1019；测试/runner/smoke 候选：895；fixture/helper/治理工具：124。
-- npm 测试/smoke 入口：159；有静态入口的候选：729；无静态 npm 入口：166（已登记定向命令与条件）；未分类：0。
+- 候选文件总数：1025；测试/runner/smoke 候选：900；fixture/helper/治理工具：125。
+- npm 测试/smoke 入口：162；有静态入口的候选：734；无静态 npm 入口：166（已登记定向命令与条件）；未分类：0。
 - P4 逐文件复核原始 301 项，分类注册表保留源码摘要、用途、执行命令、前置与证据行；完整性/摘要/证据漂移即失败。登记表示已识别如何运行，不等于运行成功。新增无静态入口的候选必须补分类。
 - CI 静态可达候选：171。这些数字不是测试执行数、断言数或通过数，不能宣称全仓单测已覆盖。
 - 范围为 tests/ 的全部文件及 scripts/ 中 含 test/smoke 分隔词或 run-*integration 命名的文件（排除清单生成器）；其他目录/自定义命名测试不在自动发现范围。
@@ -238,6 +238,8 @@
 | scripts/smoke-packaged-gpu.mjs | browser / WebGL 候选；包含文件/源码断言候选 | smoke:installer:gpu、smoke:packaged:gpu | 含 Windows 路径/命令，需 Windows 复核 | 前置 npm run dist:win | 否 / 未确认 |
 | scripts/smoke-packaged-remote-scene.mjs | browser / WebGL 候选；包含文件/源码断言候选 | smoke:scene-loading | 含 Windows 路径/命令，需 Windows 复核 | 前置 npm run build；含服务/端口；复核端口与关闭流程 | 否 / 未确认 |
 | scripts/smoke-packaged-windows.mjs | 需人工判定 | smoke:packaged:win | 含 Windows 路径/命令，需 Windows 复核 | 含服务/端口；复核端口与关闭流程 | 否 / 未确认 |
+| scripts/smoke-painting-line-generator.mjs | browser / WebGL 候选；包含文件/源码断言候选 | smoke:painting-line | 未证明跨平台 | 前置 npm run build；含服务/端口；复核端口与关闭流程 | 否 / 未确认 |
+| scripts/smoke-painting-line-viewer.mjs | browser / WebGL 候选 | smoke:painting-line | 未证明跨平台 | 前置 npm run build；含服务/端口；复核端口与关闭流程 | 否 / 未确认 |
 | scripts/smoke-parametric-model-array-packages.mjs | NullEngine；包含文件/源码断言候选 | smoke:model-array-packages | 未证明跨平台 | 含全局状态/环境变量；保留独立进程；含服务/端口；复核端口与关闭流程 | 否 / 未确认 |
 | scripts/smoke-parametric-model-array-visual.mjs | Electron 候选；browser / WebGL 候选；包含文件/源码断言候选 | smoke:model-array-visual | 含 Windows 路径/命令，需 Windows 复核 | 含全局状态/环境变量；保留独立进程；含服务/端口；复核端口与关闭流程；引用 dist-electron；核对 build:electron 前置 | 否 / 未确认 |
 | scripts/smoke-persisted-scene-batching.mjs | 包含文件/源码断言候选 | smoke:persisted-scene-batching、smoke:scene-capacity、test:smoke | 未证明跨平台 | 含全局状态/环境变量；保留独立进程；含服务/端口；复核端口与关闭流程 | 否 / 未确认 |
@@ -352,6 +354,7 @@
 | tests/digitalTwin/openingPackageFiles.test.ts | 包含文件/源码断言候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离 | .github/workflows/ci.yml: windows-latest |
 | tests/digitalTwin/openingPackageStore.test.ts | 包含文件/源码断言候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离 | .github/workflows/ci.yml: windows-latest |
 | tests/digitalTwin/openingPublishPlan.test.ts | Node 测试候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types | .github/workflows/ci.yml: windows-latest |
+| tests/digitalTwin/paintingLineGeneratorPackages.integration.mjs | Electron 候选；browser / WebGL 候选；包含文件/源码断言候选 | smoke:painting-line、test:painting-line:integration | 未证明跨平台 | 前置 npm run build；前置 npm run build:electron；引用 dist-electron；核对 build:electron 前置 | 否 / 未确认 |
 | tests/digitalTwin/playerAutoPatrolStartup.test.ts | 包含文件/源码断言候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types | .github/workflows/ci.yml: windows-latest |
 | tests/digitalTwin/playerEnvironmentLoadContract.test.ts | 包含文件/源码断言候选 | test、test:ci、test:digital-twin、test:digital-twin:unit、test:scene-loading | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/digitalTwin/playerGlobalOverview.test.ts | 包含文件/源码断言候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types | .github/workflows/ci.yml: windows-latest |
@@ -516,6 +519,7 @@
 | tests/editor/openingRouteCoordinates.test.ts | Node 测试候选；node-contract/opening | test:contracts、test:contracts:opening | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/editor/p3EditorStoreSlices.test.mjs | Node 测试候选 | test:optimization-p3 | 未证明跨平台 | Node 原生 transform-types；含全局状态/环境变量；保留独立进程；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/editor/p4EditorHookLifecycles.test.mjs | browser / WebGL 候选；包含文件/源码断言候选 | test:optimization-p4 | 未证明跨平台 | Node 原生 transform-types；含全局状态/环境变量；保留独立进程；含服务/端口；复核端口与关闭流程；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
+| tests/editor/paintingLineGenerator.integration.test.mjs | 包含文件/源码断言候选 | test:painting-line | 未证明跨平台 | 含全局状态/环境变量；保留独立进程；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/editor/panel-p3-behavior.test.ts | 包含文件/源码断言候选 | test:optimization-p3 | 未证明跨平台 | Node 原生 transform-types；含全局状态/环境变量；保留独立进程；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/editor/pendingOpeningAlarmFocus.test.ts | Node 测试候选；node-contract/opening | test:contracts、test:contracts:opening | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/editor/prismaticOpeningPackage.test.ts | Node 测试候选；node-contract/opening | test:contracts、test:contracts:opening | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
@@ -758,6 +762,7 @@
 | tests/runtime/openingPlaybackVisibility.test.mjs | Node 测试候选；node-contract/opening | test:contracts、test:contracts:opening | 未证明跨平台 | Vite 构建或 SSR；保留源码模块图、临时目录与 teardown；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/runtime/openingReferenceRoutes.test.mjs | Node 测试候选；node-contract/opening | test:contracts、test:contracts:opening | 未证明跨平台 | 包含模块 hook、全局状态或环境变量；禁止合并为共享测试进程；含全局状态/环境变量；保留独立进程；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/runtime/p2R0Diagnostics.test.mjs | 包含文件/源码断言候选 | test:optimization-p2-r0 | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
+| tests/runtime/paintingLineGenerator.test.mjs | NullEngine；包含文件/源码断言候选 | test:painting-line | 未证明跨平台 | 模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/performanceMqttReplay.test.mjs | Node 测试候选；node-contract/motion | test:contracts、test:contracts:motion | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/runtime/phase2AdaptiveResolution.test.ts | Node 测试候选 | test:optimization-phase2 | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/phase2AssetRevisions.test.mjs | NullEngine | test:optimization-phase2 | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
@@ -998,6 +1003,7 @@
 | tests/fixtures/nativeSkyboxExr.py | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 未静态确认；保留当前运行方式 | 否 / 未确认 |
 | tests/fixtures/openingPackageEditor.harness.tsx | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 含全局状态/环境变量；保留独立进程 | 否 / 未确认 |
 | tests/fixtures/openingPackageEditor.html | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 未静态确认；保留当前运行方式 | 否 / 未确认 |
+| tests/fixtures/paintingLineGenerator.harness.tsx | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 含全局状态/环境变量；保留独立进程 | 否 / 未确认 |
 | tests/fixtures/prismaticOpening.harness.tsx | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 含全局状态/环境变量；保留独立进程 | 否 / 未确认 |
 | tests/fixtures/prismaticOpening.html | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 未静态确认；保留当前运行方式 | 否 / 未确认 |
 | tests/fixtures/publishedOpeningHost.tsx | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 未静态确认；保留当前运行方式 | 否 / 未确认 |

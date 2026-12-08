@@ -39,6 +39,7 @@ type PublishReferenceEntity = {
       defaultTarget?: PublishModelTargetReference;
       rules?: Array<{ target?: PublishModelTargetReference }>;
     };
+    paintingLineGenerator?: { defaultTarget?: PublishModelTargetReference };
     clickEventBinding?: { deviceSlots?: Array<{ deviceType?: PublishModelAssetReference }> };
     compositeDevice?: { hostEntityId?: unknown };
     devicePartBinding?: { hostEntityId?: unknown; role?: unknown };
@@ -129,6 +130,7 @@ export function assertPublishSceneInstanceStatePreserved(previousContent: string
       const components = entity?.components;
       addTarget(components?.modelAsset);
       addTarget(components?.modelGenerator?.defaultTarget?.modelAsset);
+      addTarget(components?.paintingLineGenerator?.defaultTarget?.modelAsset);
       for (const rule of components?.modelGenerator?.rules ?? []) addTarget(rule?.target?.modelAsset);
       for (const slot of components?.clickEventBinding?.deviceSlots ?? []) if (slot?.deviceType) devices.push(slot.deviceType);
     }

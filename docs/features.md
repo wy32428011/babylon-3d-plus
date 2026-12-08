@@ -32,6 +32,8 @@
 - 目标跟随模型类型：允许编辑场景零实例，运行时从场景模型、生成器输出及库存薄实例中定位；支持实例来源、生成器范围、资产/容器/承载设备编号及运行时选择。目标加载后跟随，消失时保持镜头，同业务身份重建后恢复；会话选择不写入场景，类型引用随 SOURCE/DIST 的实际生产者资源一起迁移。详见 [类型跟随与数据绑定](effect-configuration-v2.md)。
 
 
+- 涂装线产生器：从 POI 库创建后，右侧按“涂装线地图”和“小车生成”组织独立 POI 配置。地图提供直线、S 弯和闭合环线示例；将模型库中的 `ZYF_EQ_TZXC.glb` 拖入“共享生成模板”，保存完整资产快照并准备一辆模拟实例，也可在下拉框改选已有独立小车。“模拟运行”可直接在编辑态按初始行程、速度、方向和单次/往返/循环配置试跑，停止或切换选择后恢复原位姿和层级，不触发 MQTT 预检或保存逐帧位置。正式运行仍支持内置演示与外部累计行程；Base、R、M 节点由产生器实时求解被动铰接，小车不直接接收 MQTT。模板、绑定与真实 GLB 支持撤销、复制、保存及 SOURCE/DIST；模型身份和机构由包内 `meta.json.paintingLineRig` 声明，轮距与 Base 长度从真实几何测量，不使用文件名或编辑器固定尺寸。数据生成规则和产物点击事件属于后续扩展。详见 [设计与实施记录](painting-line-generator-design.md)。
+
 - 光墙围栏：从特效库添加沿建筑外围的闭合动态光墙，底部明亮、向上逐渐透明。支持颜色、高度、透明度与向上流动速度（0 为静止），默认 10 × 8 米矩形，可按长宽生成矩形或输入 3–128 个局部 X/Z 轮廓点贴合不规则建筑。轮廓首尾自动闭合，拒绝自交、重叠及无效点；用变换工具摆放，缩放会同时改变实际高度。参数与轮廓支持撤销、复制、保存重开及 SOURCE/DIST；Viewer 使用同一材质且无需额外纹理资源，已有发布需要重新发布。轮廓文本点击“应用轮廓”后才进入场景保存。
 
 - 光墙围栏验证：`node --experimental-strip-types --test --test-concurrency=1 tests/editor/lightWallFence.test.ts tests/editor/lightWallFence.integration.test.mjs tests/runtime/lightWallFence.test.mjs`；编辑器 WebGL 回归运行 `node scripts/smoke-light-wall-fence.mjs`。完成 `npm run build` 后运行 `node node_modules/electron/cli.js tests/digitalTwin/lightWallFencePackages.integration.mjs`，再运行 `node scripts/smoke-light-wall-viewer.mjs` 验证实际 DIST。上述使用本地示例建筑/轮廓和平台配置 fixture，不代表已部署至真实业务场景。

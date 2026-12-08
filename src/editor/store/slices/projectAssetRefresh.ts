@@ -210,6 +210,22 @@ export function refreshSceneModelAssetsFromImportedAssets(
         entityChanged = true;
       }
     }
+    const paintingLineGenerator = entity.components.paintingLineGenerator;
+    if (paintingLineGenerator?.defaultTarget) {
+      const result = refreshModelGeneratorTargetFromImportedAssets(
+        paintingLineGenerator.defaultTarget,
+        indexes,
+        preserveResolvedSnapshots,
+      );
+      if (result.refreshedCount > 0 && result.target?.kind === 'model') {
+        refreshedCount += result.refreshedCount;
+        components = {
+          ...components,
+          paintingLineGenerator: { ...paintingLineGenerator, defaultTarget: result.target },
+        };
+        entityChanged = true;
+      }
+    }
 
     if (entityChanged) entities[entityId] = { ...entity, components };
   }

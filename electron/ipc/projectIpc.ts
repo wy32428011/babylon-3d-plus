@@ -434,6 +434,9 @@ function authorizeModelAssetsFromSceneContent(content: string): void {
         if (!isPlainObject(entity) || !isPlainObject(entity.components)) continue;
         authorizeSceneModelAsset(entity.components.modelAsset);
         authorizeSceneModelGenerator(entity.components.modelGenerator);
+        if (isPlainObject(entity.components.paintingLineGenerator)) {
+          authorizeSceneModelGeneratorTarget(entity.components.paintingLineGenerator.defaultTarget);
+        }
         const alarm = entity.components.alarmManager;
         if (isPlainObject(alarm)) {
           authorizeSceneModelGeneratorTarget(alarm.appearanceModel);

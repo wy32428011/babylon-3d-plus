@@ -1,0 +1,268 @@
+import { useEffect, useState, useSyncExternalStore, type DragEvent } from 'react';
+import { decodeModelAssetDragPayload, MODEL_ASSET_DRAG_MIME_TYPE } from '../assets/AssetDatabase';
+import {
+  createDefaultPaintingLineGeneratorConfig,
+  isPaintingLineCarrierEntity,
+  isPaintingLineCarrierSource,
+  sanitizePaintingLineGeneratorConfig,
+  validatePaintingLineTargetBinding,
+  type PaintingLineGeneratorConfig,
+  type PaintingLineRouteKind,
+} from '../model/paintingLineGenerator';
+import { useEditorStore } from '../store/editorStore';
+import { getPaintingLineRigDeclaration } from '../model/paintingLineRig';
+import { paintingLineSimulationSession } from '../../runtime/paintingLineSimulationSession';
+
+type Props = {
+  component: PaintingLineGeneratorConfig;
+  disabled: boolean;
+};
+
+const ROUTE_LABELS: Record<PaintingLineRouteKind, string> = {
+  straight: '直线示例',
+  's-curve': 'S 弯示例',
+  oval: '闭合环线示例',
+};
+
+export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
+  const [dropActive, setDropActive] = useState(false);
+  const selectedEntityId = useEditorStore(state => state.scene.selectedEntityId);
+  const entities = useEditorStore(state => state.scene.entities);
+  const scene = useEditorStore(state => state.scene);
+  const sceneSessionId = useEditorStore(state => state.sceneSessionId);
+  const runtimeMode = useEditorStore(state => state.runtimeMode);
+  const importCarrier = useEditorStore(state => state.importPaintingLineCarrier);
+  const updateComponent = useEditorStore(state => state.updateSelectedPaintingLineGenerator);
+  const pushLog = useEditorStore(state => state.pushLog);
+  const config = sanitizePaintingLineGeneratorConfig(component);
+  const generatorId = selectedEntityId ?? '';
+  const generator = generatorId ? entities[generatorId] : undefined;
+  const simulating = useSyncExternalStore(
+    paintingLineSimulationSession.subscribe,
+    () => paintingLineSimulationSession.isActive(generatorId),
+    () => false,
+  );
+  const diagnostic = useSyncExternalStore(
+    paintingLineSimulationSession.subscribe,
+    () => paintingLineSimulationSession.getDiagnostic(generatorId),
+    () => '',
+  );
+  const targets = scene.entityIds.filter(id => (
+    isPaintingLineCarrierEntity(entities[id])
+    && !validatePaintingLineTargetBinding(scene, generatorId, id)
+  ));
+  const bindingError = config.targetEntityId
+    ? validatePaintingLineTargetBinding(scene, generatorId, config.targetEntityId)
+    : null;
+  const missingTarget = !!config.targetEntityId && !entities[config.targetEntityId];
+
+  useEffect(() => {
+    setDropActive(false);
+    if (runtimeMode !== 'edit' || disabled) paintingLineSimulationSession.stop(generatorId);
+    return () => { paintingLineSimulationSession.stop(generatorId); };
+  }, [generatorId, sceneSessionId, runtimeMode, disabled]);
+
+  function commit(next: PaintingLineGeneratorConfig, label: string): void {
+    updateComponent(sanitizePaintingLineGeneratorConfig(next), label);
+  }
+
+  function updateRoute(patch: Partial<PaintingLineGeneratorConfig['route']>, label: string): void {
+    commit({ ...config, route: { ...config.route, ...patch } }, label);
+  }
+
+  function updateDrive(patch: Partial<PaintingLineGeneratorConfig['drive']>, label: string): void {
+    commit({ ...config, drive: { ...config.drive, ...patch } }, label);
+  }
+
+  function changeRoute(kind: PaintingLineRouteKind): void {
+    const defaults = createDefaultPaintingLineGeneratorConfig(kind);
+    commit({
+      ...config,
+      route: {
+        ...defaults.route,
+        heightMeters: config.route.heightMeters,
+        showPath: config.route.showPath,
+      },
+      drive: { ...config.drive, playback: defaults.drive.playback },
+    }, '切换涂装线地图');
+  }
+
+  function handleDrop(event: DragEvent<HTMLDivElement>): void {
+    if (disabled || !event.dataTransfer.types.includes(MODEL_ASSET_DRAG_MIME_TYPE)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setDropActive(false);
+    const asset = decodeModelAssetDragPayload(event.dataTransfer.getData(MODEL_ASSET_DRAG_MIME_TYPE));
+    if (!asset || asset.libraryKind !== 'model' || !isPaintingLineCarrierSource(asset)) {
+      pushLog('共享生成模板只接受 meta.json 含有效 paintingLineRig 装配声明的模型。');
+      return;
+    }
+    if (generator && importCarrier(generator.id, asset, generator.components.transform.position)) {
+      paintingLineSimulationSession.stop(generator.id);
+    }
+  }
+
+  function startSimulation(): void {
+    if (disabled || runtimeMode !== 'edit' || !config.targetEntityId || bindingError) return;
+    paintingLineSimulationSession.start(sceneSessionId, generatorId);
+  }
+
+  return <>
+    <fieldset className="transform-fieldset">
+      <legend>涂装线地图</legend>
+      <p className="muted">当前地图由内置示例路线提供；产生器位置就是路线局部原点，后续可接入其他模型提供的真实轨道。</p>
+      <label className="inspector-row"><span>地图选择</span>
+        <select aria-label="涂装线内置路线" disabled={disabled} value={config.route.kind}
+          onChange={event => changeRoute(event.target.value as PaintingLineRouteKind)}>
+          {(Object.keys(ROUTE_LABELS) as PaintingLineRouteKind[]).map(kind => <option key={kind} value={kind}>{ROUTE_LABELS[kind]}</option>)}
+        </select>
+      </label>
+      <NumberField label={config.route.kind === 'straight' ? '路线长度 (m)' : config.route.kind === 's-curve' ? '首尾直线长度 (m)' : '环线直线段长度 (m)'}
+        value={config.route.straightLengthMeters} min={0.1} max={10000} disabled={disabled}
+        onChange={value => updateRoute({ straightLengthMeters: value }, '更新涂装线直线长度')} />
+      {config.route.kind !== 'straight' && <NumberField label="转弯半径 (m)" value={config.route.radiusMeters}
+        min={0.6} max={1000} disabled={disabled}
+        onChange={value => updateRoute({ radiusMeters: value }, '更新涂装线转弯半径')} />}
+      <NumberField label="轮轴中心高度 (m)" value={config.route.heightMeters} min={-10000} max={10000} disabled={disabled}
+        onChange={value => updateRoute({ heightMeters: value }, '更新涂装线轮轴高度')} />
+      <label className="mqtt-config-dialog-checkbox">
+        <input type="checkbox" disabled={disabled} checked={config.route.showPath}
+          onChange={event => updateRoute({ showPath: event.target.checked }, '切换涂装线地图显示')} />
+        显示运行路线辅助线
+      </label>
+    </fieldset>
+
+    <fieldset className="transform-fieldset model-generator-fieldset">
+      <legend>小车生成</legend>
+      <div className="model-generator-target-row">
+        <span className="model-generator-target-label">共享生成模板</span>
+        <div
+          aria-label="共享生成模板拖放槽"
+          className={dropActive ? 'model-generator-target-slot model-generator-target-slot-active' : 'model-generator-target-slot'}
+          onDragEnter={event => {
+            if (disabled || !event.dataTransfer.types.includes(MODEL_ASSET_DRAG_MIME_TYPE)) return;
+            event.preventDefault();
+            setDropActive(true);
+          }}
+          onDragOver={event => {
+            if (disabled || !event.dataTransfer.types.includes(MODEL_ASSET_DRAG_MIME_TYPE)) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = 'copy';
+            setDropActive(true);
+          }}
+          onDragLeave={event => {
+            const related = event.relatedTarget;
+            if (related instanceof Node && event.currentTarget.contains(related)) return;
+            setDropActive(false);
+          }}
+          onDrop={handleDrop}
+          title={config.defaultTarget?.modelAsset.sourcePath ?? '从模型库拖入涂装线小车；同时准备一辆用于模拟的独立实例'}
+        >
+          {config.defaultTarget ? <>
+            <span className="model-generator-target-preview" aria-hidden="true">
+              {config.defaultTarget.thumbnailUrl
+                ? <img alt="" src={config.defaultTarget.thumbnailUrl} onError={event => { event.currentTarget.style.display = 'none'; }} />
+                : <span>Model</span>}
+            </span>
+            <span className="model-generator-target-text">
+              <strong>{config.defaultTarget.displayName}</strong>
+              <small>项目模型 · 涂装线小车模板</small>
+            </span>
+            <button
+              aria-label="清空共享生成模板"
+              className="model-generator-clear-button"
+              disabled={disabled}
+              onClick={() => {
+                paintingLineSimulationSession.stop(generatorId);
+                commit({ ...config, defaultTarget: null, targetEntityId: null }, '清空涂装线共享生成模板');
+              }}
+              title="清空模板并解除模拟实例绑定，不删除场景中的小车"
+              type="button"
+            >×</button>
+          </> : <span className="model-generator-target-empty">从模型库拖入涂装线小车</span>}
+        </div>
+      </div>
+      <p className="muted model-generator-unit-hint">模板保存完整资产快照，供后续数据生成规则复用；当前先绑定一辆独立小车验证被动铰接运动，不直接接收 MQTT。</p>
+      <label className="inspector-row"><span>模拟实例</span>
+        <select aria-label="涂装线被驱动模型" disabled={disabled} value={config.targetEntityId ?? ''}
+          onChange={event => {
+            paintingLineSimulationSession.stop(generatorId);
+            const targetEntityId = event.target.value || null;
+            const targetRig = getPaintingLineRigDeclaration(entities[targetEntityId ?? '']?.components.modelAsset);
+            const route = !config.targetEntityId && targetRig
+              ? { ...config.route, heightMeters: targetRig.defaultAxleHeightMeters }
+              : config.route;
+            commit({ ...config, targetEntityId, route }, '绑定涂装线模拟小车');
+          }}>
+          <option value="">未绑定</option>
+          {config.targetEntityId && !targets.includes(config.targetEntityId)
+            && <option value={config.targetEntityId}>{entities[config.targetEntityId]?.name ?? '目标已缺失'}（当前绑定）</option>}
+          {targets.map(id => <option key={id} value={id}>{entities[id].name || id}</option>)}
+        </select>
+      </label>
+      {bindingError && <p className="digital-twin-effect-error" role="status">
+        {missingTarget ? '绑定目标已删除，原绑定 ID 已保留；请重新选择。' : bindingError}
+      </p>}
+    </fieldset>
+
+    <fieldset className="transform-fieldset">
+      <legend>运行与模拟</legend>
+      <div className="model-generator-inline-actions" role="group" aria-label="涂装线模拟运行">
+        <button
+          type="button"
+          disabled={disabled || runtimeMode !== 'edit' || !config.targetEntityId || !!bindingError}
+          aria-pressed={simulating}
+          onClick={() => simulating ? paintingLineSimulationSession.stop(generatorId) : startSimulation()}
+        >{simulating ? '停止模拟' : '模拟运行'}</button>
+      </div>
+      <p className="muted" role="status" aria-live="polite">
+        {runtimeMode === 'preview' ? '当前处于运行预览。' : diagnostic || (config.targetEntityId ? '点击“模拟运行”测试当前内置路线。' : '请先拖入共享模板并绑定模拟实例。')}
+      </p>
+      <p className="muted">模拟在编辑态本地运行，从初始行程重新开始；停止、切换选择或重开场景后恢复模型，不保存逐帧位置，也不进行 MQTT 预检。</p>
+      <label className="inspector-row"><span>正式驱动方式</span>
+        <select aria-label="涂装线驱动方式" disabled={disabled} value={config.drive.mode}
+          onChange={event => updateDrive({ mode: event.target.value as PaintingLineGeneratorConfig['drive']['mode'] }, '切换涂装线驱动方式')}>
+          <option value="demo">内置演示（无需 MQTT）</option>
+          <option value="external">外部设备行程</option>
+        </select>
+      </label>
+      <NumberField label="初始行程 (m)" value={config.drive.initialDistanceMeters} min={0} max={1000000} disabled={disabled}
+        onChange={value => updateDrive({ initialDistanceMeters: value }, '更新涂装线初始行程')} />
+      <NumberField label="模拟速度 (m/s)" value={config.drive.speedMetersPerSecond}
+        min={0} max={20} disabled={disabled}
+        onChange={value => updateDrive({ speedMetersPerSecond: value }, '更新涂装线运行速度')} />
+      <label className="inspector-row"><span>初始方向</span>
+        <select aria-label="涂装线初始方向" disabled={disabled} value={String(config.drive.direction)}
+          onChange={event => updateDrive({ direction: event.target.value === '-1' ? -1 : 1 }, '更新涂装线运行方向')}>
+          <option value="1">沿路线正向</option><option value="-1">沿路线反向</option>
+        </select>
+      </label>
+      <label className="inspector-row"><span>播放方式</span>
+        <select aria-label="涂装线播放方式" disabled={disabled || config.route.kind === 'oval'} value={config.drive.playback}
+          onChange={event => updateDrive({ playback: event.target.value as PaintingLineGeneratorConfig['drive']['playback'] }, '更新涂装线播放方式')}>
+          {config.route.kind === 'oval'
+            ? <option value="loop">连续循环</option>
+            : <><option value="ping-pong">往返</option><option value="once">单次到端点停止</option></>}
+        </select>
+      </label>
+      {config.drive.mode === 'external' && <p className="muted">正式运行等待外部设备写入累计行程；编辑态“模拟运行”仍使用上述本地速度，不会改写驱动方式。</p>}
+    </fieldset>
+  </>;
+}
+
+function NumberField({ label, value, min, max, disabled, onChange }: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  disabled: boolean;
+  onChange: (value: number) => void;
+}) {
+  return <label className="number-row"><span>{label}</span>
+    <input type="number" aria-label={label} disabled={disabled} value={Number(value.toFixed(6))}
+      min={min} max={max} step={0.1} onChange={event => {
+        if (!event.target.value || !Number.isFinite(Number(event.target.value))) return;
+        onChange(Number(event.target.value));
+      }} />
+  </label>;
+}

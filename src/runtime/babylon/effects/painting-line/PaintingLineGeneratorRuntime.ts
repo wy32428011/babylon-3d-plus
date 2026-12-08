@@ -1,0 +1,345 @@
+import { Color3 } from '@babylonjs/core/Maths/math.color.js';
+import { Matrix, Quaternion, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
+import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial.js';
+import type { Mesh } from '@babylonjs/core/Meshes/mesh.js';
+import { MeshBuilder } from '@babylonjs/core/Meshes/meshBuilder.js';
+import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
+import type { Scene } from '@babylonjs/core/scene.js';
+import { sanitizePaintingLineGeneratorConfig, type PaintingLineGeneratorConfig } from '../../../../editor/model/paintingLineGenerator';
+import { paintingLineSimulationSession } from '../../../paintingLineSimulationSession';
+import type {
+  PaintingLineRigDeclaration,
+  PaintingLineRigMeasurements,
+} from '../../../../editor/model/paintingLineRig';
+import {
+  advancePaintingLineDrive,
+  getPaintingLineLeadRange,
+  solvePaintingLineCarrier,
+  type CarrierDistances,
+} from './paintingLineKinematics';
+import { PaintingLineRig } from './PaintingLineRig';
+import { createPaintingLineTrack, type PaintingLineTrack } from './paintingLineTrack';
+
+export type PaintingLineRuntimeStatus = {
+  state: 'unbound' | 'waiting' | 'ready' | 'error' | 'external';
+  message: string;
+  distanceMeters: number;
+};
+
+export class PaintingLineGeneratorRuntime {
+  readonly rig: PaintingLineRig;
+  private config: PaintingLineGeneratorConfig;
+  private track: PaintingLineTrack;
+  private routeSignature = '';
+  private targetEntityId: string | null = null;
+  private pathMeshes: Mesh[] = [];
+  private pathMaterial: StandardMaterial | null = null;
+  private distanceMeters = 0;
+  private direction: 1 | -1 = 1;
+  private previous: CarrierDistances | undefined;
+  private active = true;
+  private suspended = false;
+  private claimedTarget: TransformNode | null = null;
+  private measurements: PaintingLineRigMeasurements | null = null;
+  private rigSignature = '';
+  private finished = false;
+  private simulationRunId = 0;
+  private status: PaintingLineRuntimeStatus = {
+    state: 'unbound',
+    message: '请拖入涂装线小车。',
+    distanceMeters: 0,
+  };
+
+  constructor(
+    private readonly id: string,
+    private readonly scene: Scene,
+    private readonly ownerRoot: TransformNode,
+    private readonly resolveTarget: (id: string) => TransformNode | null,
+    private readonly resolveRig: (id: string) => PaintingLineRigDeclaration | null,
+    private readonly canRun: () => boolean,
+    private readonly targetOwners: Map<TransformNode, string>,
+    component: PaintingLineGeneratorConfig,
+  ) {
+    this.config = sanitizePaintingLineGeneratorConfig(component);
+    this.track = createPaintingLineTrack(this.config.route);
+    this.rig = new PaintingLineRig(scene);
+    this.update(component);
+  }
+
+  get meshes(): readonly Mesh[] { return this.pathMeshes; }
+  get materials(): readonly StandardMaterial[] { return this.pathMaterial ? [this.pathMaterial] : []; }
+  getStatus(): PaintingLineRuntimeStatus { return this.status; }
+  getCurrentDistance(): number { return this.distanceMeters; }
+  getDistances(): readonly number[] | null { return this.previous ?? null; }
+  getMeasurements(): PaintingLineRigMeasurements | null { return this.measurements; }
+
+  update(component: PaintingLineGeneratorConfig): void {
+    const next = sanitizePaintingLineGeneratorConfig(component);
+    const routeSignature = JSON.stringify(next.route);
+    if (routeSignature !== this.routeSignature) {
+      this.track = createPaintingLineTrack(next.route);
+      this.routeSignature = routeSignature;
+      this.rebuildPath();
+      this.previous = undefined;
+      this.distanceMeters = next.drive.initialDistanceMeters;
+      this.finished = false;
+    }
+    if (this.config?.drive.initialDistanceMeters !== next.drive.initialDistanceMeters
+      || this.config?.drive.mode !== next.drive.mode) {
+      this.distanceMeters = next.drive.initialDistanceMeters;
+      this.previous = undefined;
+      this.finished = false;
+    }
+    if (this.targetEntityId !== next.targetEntityId) {
+      this.rig.detach();
+      this.releaseTarget();
+      this.targetEntityId = next.targetEntityId;
+      this.measurements = null;
+      this.rigSignature = '';
+      this.previous = undefined;
+      this.status = {
+        state: next.targetEntityId ? 'waiting' : 'unbound',
+        message: next.targetEntityId ? '等待涂装线小车加载。' : '请拖入涂装线小车。',
+        distanceMeters: this.distanceMeters,
+      };
+    }
+    this.direction = next.drive.direction;
+    this.config = next;
+    this.applyPathVisibility();
+  }
+
+  setActive(active: boolean): void {
+    this.active = active;
+    this.applyPathVisibility();
+    if (!active) {
+      this.rig.detach();
+      this.releaseTarget();
+    }
+  }
+
+  setSuspended(suspended: boolean): void {
+    this.suspended = suspended;
+    if (suspended) {
+      this.rig.detach();
+      this.releaseTarget();
+    }
+  }
+
+  setTravelDistance(distanceMeters: number): void {
+    if (!Number.isFinite(distanceMeters)) return;
+    this.distanceMeters = this.normalizeDriveDistance(distanceMeters);
+    this.finished = false;
+  }
+
+  appendTravelDistance(deltaDistanceMeters: number): void {
+    if (Number.isFinite(deltaDistanceMeters)) this.setTravelDistance(this.distanceMeters + deltaDistanceMeters);
+  }
+
+  tick(deltaSeconds: number): void {
+    const simulating = paintingLineSimulationSession.isActive(this.id);
+    const simulationRunId = paintingLineSimulationSession.getRunId(this.id);
+    if (simulating && simulationRunId !== this.simulationRunId) {
+      this.simulationRunId = simulationRunId;
+      this.distanceMeters = this.config.drive.initialDistanceMeters;
+      this.direction = this.config.drive.direction;
+      this.previous = undefined;
+      this.finished = false;
+    }
+    if ((!this.canRun() && !simulating) || !this.active || this.suspended) {
+      this.rig.detach();
+      this.releaseTarget();
+      return;
+    }
+    if (!this.targetEntityId || !this.config) {
+      this.rig.detach();
+      this.releaseTarget();
+      this.status = { state: 'unbound', message: '请先在共享生成模板中拖入并绑定涂装线小车。', distanceMeters: this.distanceMeters };
+      this.publishSimulationDiagnostic();
+      return;
+    }
+    const target = this.resolveTarget(this.targetEntityId);
+    if (!target) {
+      this.rig.detach();
+      this.releaseTarget();
+      this.status = { state: 'waiting', message: '等待涂装线小车加载。', distanceMeters: this.distanceMeters };
+      this.publishSimulationDiagnostic();
+      return;
+    }
+    const declaration = this.resolveRig(this.targetEntityId);
+    if (!declaration) {
+      this.rig.detach();
+      this.releaseTarget();
+      this.status = {
+        state: 'error',
+        message: '模型包 meta.json 缺少有效的 paintingLineRig 装配声明。',
+        distanceMeters: this.distanceMeters,
+      };
+      this.publishSimulationDiagnostic();
+      return;
+    }
+    const rigSignature = JSON.stringify(declaration);
+    if (this.rig.getTargetRoot() !== target || this.rigSignature !== rigSignature) {
+      this.rig.detach();
+      this.releaseTarget();
+      if (!this.claimTarget(target)) {
+        this.publishSimulationDiagnostic();
+        return;
+      }
+      const attached = this.rig.attach(target, declaration);
+      const measurements = this.rig.getMeasurements();
+      if (attached.state !== 'ready' || !measurements) {
+        this.releaseTarget();
+        this.status = { state: 'error', message: attached.message, distanceMeters: this.distanceMeters };
+        this.publishSimulationDiagnostic();
+        return;
+      }
+      this.measurements = measurements;
+      this.rigSignature = rigSignature;
+      this.distanceMeters = this.normalizeDriveDistance(this.distanceMeters);
+      this.previous = undefined;
+      this.finished = false;
+    }
+    if (!this.measurements) {
+      this.status = { state: 'error', message: '涂装线装配尺寸尚未测量完成。', distanceMeters: this.distanceMeters };
+      this.publishSimulationDiagnostic();
+      return;
+    }
+    if (!this.applyOwnerTransform(target)) {
+      this.publishSimulationDiagnostic();
+      return;
+    }
+
+    if ((this.config.drive.mode === 'demo' || simulating) && !this.finished && deltaSeconds > 0) {
+      const next = advancePaintingLineDrive(
+        this.distanceMeters,
+        this.direction * this.config.drive.speedMetersPerSecond * deltaSeconds,
+        this.track,
+        this.config.drive.playback,
+        this.measurements,
+      );
+      this.distanceMeters = next.distanceMeters;
+      this.direction = next.direction;
+      this.finished = next.finished;
+    }
+    const result = solvePaintingLineCarrier(this.track, this.distanceMeters, this.measurements, this.previous);
+    if (!result.ok) {
+      this.status = { state: 'error', message: result.reason, distanceMeters: this.distanceMeters };
+      this.publishSimulationDiagnostic();
+      return;
+    }
+    this.previous = result.solution.distances;
+    this.rig.apply(this.track, result.solution.distances, this.config.route.heightMeters);
+    this.status = {
+      state: !simulating && this.config.drive.mode === 'external' ? 'external' : 'ready',
+      message: simulating
+        ? this.finished ? '模拟已到达路线终点。' : '编辑模拟运行中，不读取 MQTT。'
+        : this.config.drive.mode === 'external' ? '由外部累计行程驱动。' : '内置演示运行中。',
+      distanceMeters: this.distanceMeters,
+    };
+    this.publishSimulationDiagnostic();
+  }
+
+  dispose(): void {
+    this.rig.dispose();
+    this.releaseTarget();
+    this.disposePath();
+  }
+
+  private publishSimulationDiagnostic(): void {
+    if (paintingLineSimulationSession.isActive(this.id)) {
+      paintingLineSimulationSession.setDiagnostic(this.id, this.status.message);
+    }
+  }
+
+  private claimTarget(target: TransformNode): boolean {
+    const owner = this.targetOwners.get(target);
+    if (owner && owner !== this.id) {
+      this.status = {
+        state: 'error',
+        message: `目标小车已由另一个涂装线产生器接管：${owner}`,
+        distanceMeters: this.distanceMeters,
+      };
+      return false;
+    }
+    this.targetOwners.set(target, this.id);
+    this.claimedTarget = target;
+    return true;
+  }
+
+  private releaseTarget(): void {
+    if (this.claimedTarget && this.targetOwners.get(this.claimedTarget) === this.id) {
+      this.targetOwners.delete(this.claimedTarget);
+    }
+    this.claimedTarget = null;
+  }
+
+  private normalizeDriveDistance(distanceMeters: number): number {
+    if (!this.config) return distanceMeters;
+    if (this.track.closed || this.config.drive.playback === 'loop') return this.track.normalizeDistance(distanceMeters);
+    if (!this.measurements) return distanceMeters;
+    const range = getPaintingLineLeadRange(this.track, this.measurements);
+    return Math.min(range.max, Math.max(range.min, distanceMeters));
+  }
+
+  private applyOwnerTransform(target: TransformNode): boolean {
+    this.ownerRoot.computeWorldMatrix(true);
+    const parentWorld = target.parent?.getWorldMatrix() ?? Matrix.Identity();
+    const local = this.ownerRoot.getWorldMatrix().multiply(parentWorld.clone().invert());
+    const scaling = new Vector3();
+    const rotation = Quaternion.Identity();
+    const position = new Vector3();
+    local.decompose(scaling, rotation, position);
+    if (Math.abs(scaling.x - scaling.y) > 1e-6 || Math.abs(scaling.x - scaling.z) > 1e-6) {
+      this.status = {
+        state: 'error',
+        message: '涂装线产生器只支持统一缩放，避免连杆发生非均匀拉伸。',
+        distanceMeters: this.distanceMeters,
+      };
+      return false;
+    }
+    target.position.copyFrom(position);
+    target.rotationQuaternion = rotation;
+    target.scaling.copyFrom(scaling);
+    return true;
+  }
+
+  private rebuildPath(): void {
+    this.disposePath();
+    if (!this.config) return;
+    const height = this.config.route.heightMeters;
+    const points = this.track.getPathPoints().map(point => new Vector3(point.x, height, point.z));
+    const path = MeshBuilder.CreateLines(`${this.id}_paintingLinePath`, { points }, this.scene);
+    const start = this.track.sampleAtDistance(0);
+    const side = { x: -start.tangent.z, z: start.tangent.x };
+    const tip = new Vector3(start.position.x, height + 0.025, start.position.z);
+    const arrowPoints = [
+      new Vector3(tip.x - start.tangent.x * 0.6 + side.x * 0.25, tip.y, tip.z - start.tangent.z * 0.6 + side.z * 0.25),
+      tip,
+      new Vector3(tip.x - start.tangent.x * 0.6 - side.x * 0.25, tip.y, tip.z - start.tangent.z * 0.6 - side.z * 0.25),
+    ];
+    const arrow = MeshBuilder.CreateLines(`${this.id}_paintingLineDirection`, { points: arrowPoints }, this.scene);
+    this.pathMaterial = new StandardMaterial(`${this.id}_paintingLinePathMaterial`, this.scene);
+    this.pathMaterial.disableLighting = true;
+    this.pathMaterial.emissiveColor = Color3.FromHexString('#20dfff');
+    this.pathMaterial.alpha = 0.75;
+    for (const mesh of [path, arrow]) {
+      mesh.parent = this.ownerRoot;
+      mesh.material = this.pathMaterial;
+      mesh.isPickable = false;
+      mesh.alwaysSelectAsActiveMesh = true;
+    }
+    this.pathMeshes = [path, arrow];
+    this.applyPathVisibility();
+  }
+
+  private applyPathVisibility(): void {
+    const visible = this.active && this.config?.route.showPath === true;
+    for (const mesh of this.pathMeshes) mesh.isVisible = visible;
+  }
+
+  private disposePath(): void {
+    for (const mesh of this.pathMeshes.splice(0)) mesh.dispose(false, false);
+    this.pathMaterial?.dispose();
+    this.pathMaterial = null;
+  }
+}

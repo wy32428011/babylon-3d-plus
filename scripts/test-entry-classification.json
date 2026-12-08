@@ -8715,7 +8715,7 @@
     },
     {
       "file": "tests/editor/lightWallFence.integration.test.mjs",
-      "sha256": "0f708180740ab6eb6543b7a901c59d56e21f96485525e0e05f85880c3ebca942",
+      "sha256": "36a6835b83a6443afc4934bca3cbf07d877487e583172fb3d4f94b4e67459385",
       "disposition": "node-contract",
       "domain": "effects",
       "command": "node --experimental-transform-types --test --test-concurrency=1 tests/editor/lightWallFence.integration.test.mjs",
@@ -8747,7 +8747,7 @@
           "text": "const created = legacyKinds.map(kind => {"
         }
       ],
-      "reviewNote": "根effects真实红后按P4 baseline三份未变产品枚举和既有功能文档，唯一过期列表assert改为全部66类型固定顺序严格deepEqual；37其他assert、16旧类型配置/0.1/序列化循环及120000ms阈值保持；agent实际7/7绿，本登记不业务复跑"
+      "reviewNote": "涂装线产生器已迁移为独立 paintingLineGenerator POI，不再登记为 PoiEffectKind；保留光墙和其余特效固定顺序、16 旧类型配置及 120000ms 阈值。本次独立进程 6/7，唯一失败仍为既有冻结清单缺少 glow-strip，与涂装线无关"
     },
     {
       "file": "tests/editor/lightWallFence.test.ts",

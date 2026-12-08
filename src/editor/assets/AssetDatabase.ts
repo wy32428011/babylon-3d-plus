@@ -98,6 +98,7 @@ export type BuiltInAssetDragPayload =
   | { kind: 'model-generator' }
   | { kind: 'device-spawner' }
   | { kind: 'agv-spawner' }
+  | { kind: 'painting-line-generator' }
   | { kind: 'auto-patrol' }
   | { kind: 'manual-roam-spawn' }
   | { kind: 'click-event-binding' }
@@ -422,6 +423,10 @@ export function decodeBuiltInAssetDragPayload(rawPayload: string): BuiltInAssetD
 
     if (payload.kind === 'agv-spawner') {
       return { kind: 'agv-spawner' };
+    }
+
+    if (payload.kind === 'painting-line-generator') {
+      return { kind: 'painting-line-generator' };
     }
 
     if (payload.kind === 'auto-patrol') {

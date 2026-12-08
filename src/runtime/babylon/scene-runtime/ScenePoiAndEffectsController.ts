@@ -9,6 +9,7 @@ import { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import { EditorClickEventBindingRuntime } from '../EditorClickEventBindingRuntime';
 import { PoiEffectRuntime } from '../effects/PoiEffectRuntime';
+import { getPaintingLineRigDeclaration } from '../../../editor/model/paintingLineRig';
 import type { EffectRuntimeTarget } from '../../../editor/model/effectConfiguration';
 import { describeGeneratedEffectTarget } from '../GeneratedEffectTargets';
 import type { SceneRuntimeContext } from './SceneRuntimeContext';
@@ -339,7 +340,12 @@ export class ScenePoiAndEffectsController {
         return node;
       }
       return this.dependencies.presentation.meshes.get(id) ?? model?.root ?? null;
-    }, () => !this.updatesStopped && this.dependencies.telemetry.telemetryPreviewActive && !this.openingCameraOwned, false, { getRuntimeTargets: () => this.getRuntimeEffectTargets() });
+    }, () => !this.updatesStopped && this.dependencies.telemetry.telemetryPreviewActive && !this.openingCameraOwned, false, {
+      getRuntimeTargets: () => this.getRuntimeEffectTargets(),
+      resolvePaintingLineRig: id => getPaintingLineRigDeclaration(
+        this.dependencies.document.syncedEntities.get(id)?.components.modelAsset,
+      ),
+    });
   }
 
   /** 按原构造顺序连接此领域的资源与回调。 */

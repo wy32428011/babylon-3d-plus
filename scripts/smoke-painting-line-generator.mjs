@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { createServer } from 'vite';
+import { chromium } from 'playwright';
+import { WebSocketServer } from 'ws';
+import mqttPacket from 'mqtt-packet';
+
+const output = path.resolve('output/playwright/painting-line-generator');
+await mkdir(output, { recursive: true });
+const modelPath = 'Assets/Models/Model-2126240832634290178-涂装线小车/ZYF_EQ_TZXC.glb';
+const modelBytes = await readFile(path.resolve('SharedResources', modelPath));
+const server = await createServer({ server: { host: '127.0.0.1', port: 0, strictPort: false, hmr: false } });
+const broker = new WebSocketServer({ noServer: true });
+server.httpServer.on('upgrade', (request, socket, head) => {
+  if (request.url === '/__painting_line_mqtt__') broker.handleUpgrade(request, socket, head, ws => broker.emit('connection', ws, request));
+});
+broker.on('connection', socket => {
+  const parser = mqttPacket.parser();
+  let protocolVersion = 4;
+  const send = packet => socket.send(mqttPacket.generate(packet, { protocolVersion }));
+  socket.on('message', data => parser.parse(data));
+  parser.on('error', () => socket.close());
+  parser.on('packet', packet => {
+    if (packet.cmd === 'connect') {
+      protocolVersion = packet.protocolVersion;
+      send({ cmd: 'connack', returnCode: 0, reasonCode: 0, sessionPresent: false });
+    }
+    if (packet.cmd === 'subscribe') send({ cmd: 'suback', messageId: packet.messageId, granted: packet.subscriptions.map(item => item.qos) });
+    if (packet.cmd === 'pingreq') send({ cmd: 'pingresp' });
+    if (packet.cmd === 'disconnect') socket.close();
+  });
+});
+let browser;
+let page;
+const errors = [];
+const measurements = {};
+try {
+  await server.listen();
+  browser = await chromium.launch({ channel: 'chrome', headless: true });
+  page = await browser.newPage({ viewport: { width: 1500, height: 1050 } });
+  page.setDefaultTimeout(30000);
+  page.on('pageerror', error => { errors.push(error.message); console.error(error.stack); });
+  await page.route('**/__painting_line_asset__', route => route.fulfill({
+    contentType: 'model/gltf-binary', body: modelBytes,
+  }));
+  const html = await server.transformIndexHtml('/__painting_line__', '<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div><script>window.paintingLineModelPath=' + JSON.stringify(modelPath) + '</script><script type="module" src="/tests/fixtures/paintingLineGenerator.harness.tsx"></script></body></html>');
+  await page.route('**/__painting_line__', route => route.fulfill({ contentType: 'text/html', body: html }));
+  await page.goto(server.resolvedUrls.local[0] + '__painting_line__', { waitUntil: 'commit' });
+  await page.getByRole('button', { name: 'POI库', exact: true }).waitFor({ timeout: 180000 });
+  await page.getByRole('button', { name: 'POI库', exact: true }).click();
+  await page.getByRole('button', { name: '特效库', exact: true }).click();
+  assert.equal(await page.getByRole('button', { name: /涂装线产生器/ }).count(), 0);
+  await page.getByRole('button', { name: 'POI库', exact: true }).click();
+  await page.getByRole('button', { name: /涂装线产生器/ }).click();
+  await page.getByRole('heading', { name: '涂装线产生器', exact: true }).waitFor();
+  assert.equal(await page.locator('.inspector-panel > .inspector-row > span', { hasText: 'POI名称' }).count(), 1);
+  assert.equal(await page.getByRole('heading', { name: 'EFF 特效', exact: true }).count(), 0);
+  assert.equal(await page.getByText('特效类型', { exact: true }).count(), 0);
+  assert.equal(await page.getByText('启用特效', { exact: true }).count(), 0);
+  const slot = page.getByLabel('共享生成模板拖放槽');
+  await slot.waitFor();
+  const asset = await page.evaluate(() => window.paintingLineHarness.carrierAsset);
+  await slot.evaluate((element, modelAsset) => {
+    const transfer = new DataTransfer();
+    transfer.setData('application/x-babylon-editor-model-asset', JSON.stringify(modelAsset));
+    element.dispatchEvent(new DragEvent('drop', { dataTransfer: transfer, bubbles: true, cancelable: true }));
+  }, asset);
+  await page.waitForFunction(() => window.paintingLineHarness.ready(), null, { timeout: 120000 });
+  assert.equal(await page.getByLabel('涂装线被驱动模型').inputValue(), await page.evaluate(() => window.paintingLineHarness.carrierId()));
+  await page.getByLabel('模拟速度 (m/s)').fill('0');
+
+  async function startPreview() {
+    const result = await page.evaluate(() => {
+      const store = window.paintingLineHarness.store;
+      store.getState().updateMqttConfig({
+        ...store.getState().scene.mqttConfig,
+        enabled: true,
+        address: 'ws://' + location.host + '/__painting_line_mqtt__',
+        ip: '',
+        simulatorEnabled: false,
+      });
+      return store.getState().startRuntimePreview();
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    await page.waitForFunction(() => window.paintingLineHarness.store.getState().runtimeMode === 'preview');
+    await page.waitForTimeout(400);
+  }
+  async function stopPreview() {
+    await page.evaluate(() => window.paintingLineHarness.store.getState().stopRuntimePreview());
+    await page.waitForFunction(() => window.paintingLineHarness.store.getState().runtimeMode === 'edit');
+    await page.evaluate(() => { window.paintingLineHarness.selectGenerator(); window.paintingLineHarness.camera(); });
+  }
+  async function verifyRoute(kind, initialDistance) {
+    await page.getByLabel('涂装线内置路线').selectOption(kind);
+    await page.getByLabel('初始行程 (m)').fill(String(initialDistance));
+    await startPreview();
+    await page.evaluate(() => window.paintingLineHarness.camera());
+    await page.waitForTimeout(150);
+    const routeError = await page.evaluate(() => window.paintingLineHarness.routeError());
+    assert.ok(routeError.every(error => error < 0.001), `${kind} 轮轨误差：${JSON.stringify(routeError)}`);
+    const parents = await page.evaluate(() => window.paintingLineHarness.parents());
+    assert.deepEqual(parents, ['Rail_01_R', await page.evaluate(() => window.paintingLineHarness.carrierId() + '_modelRoot_paintingLineBaseCenter'), await page.evaluate(() => window.paintingLineHarness.carrierId() + '_modelRoot_paintingLineBaseCenter')]);
+    await page.screenshot({ path: path.join(output, `${kind}.png`) });
+    measurements[kind] = { routeError, parents };
+    await stopPreview();
+    assert.deepEqual(await page.evaluate(() => window.paintingLineHarness.parents()), ['ZYF_EQ_TZXC', 'ZYF_EQ_TZXC', 'ZYF_EQ_TZXC']);
+  }
+
+  await verifyRoute('straight', 0);
+  const saved = await page.evaluate(() => window.paintingLineHarness.save());
+  const savedDocument = JSON.parse(saved);
+  const savedGenerators = Object.values(savedDocument.scene.entities).filter(entity => entity.components.paintingLineGenerator);
+  assert.equal(savedGenerators.length, 1);
+  assert.equal(savedGenerators[0].components.poiEffect, undefined);
+  await writeFile(path.join(output, 'scene.scene.json'), saved, 'utf8');
+  await page.evaluate(content => window.paintingLineHarness.reopen(content), saved);
+  await page.waitForFunction(() => window.paintingLineHarness.ready(), null, { timeout: 120000 });
+  await page.evaluate(() => { window.paintingLineHarness.selectGenerator(); window.paintingLineHarness.camera(); });
+  assert.equal(await page.getByLabel('涂装线内置路线').inputValue(), 'straight');
+  assert.equal(await page.getByLabel('模拟速度 (m/s)').inputValue(), '0');
+  await verifyRoute('s-curve', 3.8);
+  await verifyRoute('oval', 6);
+
+  await page.getByLabel('模拟速度 (m/s)').fill('0.6');
+  const mqttBeforeSimulation = await page.evaluate(() => window.paintingLineHarness.store.getState().scene.mqttConfig);
+  await page.getByRole('button', { name: '模拟运行', exact: true }).click();
+  assert.equal(await page.evaluate(() => window.paintingLineHarness.store.getState().runtimeMode), 'edit');
+  const before = await page.evaluate(() => window.paintingLineHarness.wheelCenters());
+  const imageBefore = await page.locator('canvas').first().screenshot();
+  await page.waitForTimeout(500);
+  const after = await page.evaluate(() => window.paintingLineHarness.wheelCenters());
+  const imageAfter = await page.locator('canvas').first().screenshot();
+  assert.notDeepEqual(after, before, '编辑态模拟必须改变真实模型节点位置');
+  assert.ok(!imageBefore.equals(imageAfter), '编辑态模拟必须改变实际 WebGL 像素');
+  await page.getByRole('button', { name: '停止模拟', exact: true }).click();
+  await page.waitForFunction(() => window.paintingLineHarness.parents()[0] === 'ZYF_EQ_TZXC');
+  assert.deepEqual(await page.evaluate(() => window.paintingLineHarness.store.getState().scene.mqttConfig), mqttBeforeSimulation);
+  await writeFile(path.join(output, 'viewer.scene.json'), await page.evaluate(() => window.paintingLineHarness.save()), 'utf8');
+  assert.deepEqual(errors, []);
+  const renderer = await page.evaluate(() => window.paintingLineHarness.renderer());
+  await writeFile(path.join(output, 'result.json'), JSON.stringify({
+    ok: true, renderer, measurements, before, after,
+    pixelBytes: { before: imageBefore.length, after: imageAfter.length }, errors,
+    simulation: 'edit-mode button; model movement and stop recovery; scene MQTT config unchanged',
+    mqtt: 'local handshake-only fixture; no device telemetry',
+  }, null, 2));
+  await page.evaluate(() => window.paintingLineHarness.dispose());
+  console.log('PASS: 涂装线 POI 拖放、真实 GLB、三路线轮轨约束、保存重开、退出恢复和 WebGL 动画。');
+} catch (error) {
+  if (page) await page.screenshot({ path: path.join(output, 'failure.png') });
+  throw error;
+} finally {
+  await browser?.close();
+  for (const socket of broker.clients) socket.terminate();
+  await new Promise(resolve => broker.close(resolve));
+  await server.close();
+}

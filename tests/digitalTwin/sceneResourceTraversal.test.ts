@@ -17,6 +17,7 @@ function resourceScene() {
     modelAsset: asset('ordinary'), manualRoamSpawn: { avatar: asset('avatar') },
     modelGenerator: { packagePath: 'generator-package', defaultTarget: target('default'),
       rules: [{ target: { ...target('rule'), packagePath: 'rule-package' } }, { target: { kind: 'mesh' } }] },
+    paintingLineGenerator: { defaultTarget: target('painting-line') },
     alarmManager: { appearanceModel: target('alarm'), targets: [{ model: target('alarm-slot') }] },
     clickEventBinding: { deviceSlots: [{ deviceType: asset('device') }, { deviceType: null }] },
     skybox: asset('entity-sky'), cadReference: asset('cad'), imageAsset: asset('image'),
@@ -54,10 +55,11 @@ test('天空盒预检只枚举自有数据位置，保留身份描述符且不�
 
 test('严格发布收集全部资源位置，保持先报警后生成器的校验与枚举顺序', () => {
   const scene = resourceScene(), refs = collectSceneResourceReferences(scene, 'strict');
-  assert.deepEqual(refs.models.map(({ asset }) => asset.sourcePath), ['ordinary', 'avatar', 'alarm', 'alarm-slot', 'default', 'rule']);
-  assert.deepEqual(refs.models.map(({ clickTarget }) => clickTarget), [true, false, false, false, true, true]);
+  assert.deepEqual(refs.models.map(({ asset }) => asset.sourcePath), ['ordinary', 'avatar', 'alarm', 'alarm-slot', 'default', 'rule', 'painting-line']);
+  assert.deepEqual(refs.models.map(({ clickTarget }) => clickTarget), [true, false, false, false, true, true, true]);
   assert.equal(refs.models[4].packageOwner, scene.entities.first.components.modelGenerator);
   assert.equal(refs.models[5].packageOwner, scene.entities.first.components.modelGenerator.rules[0].target);
+  assert.equal(refs.models[6].packageOwner, scene.entities.first.components.paintingLineGenerator);
   assert.equal(refs.models[0].asset, scene.entities.first.components.modelAsset);
   assert.equal(refs.models[2].target, scene.entities.first.components.alarmManager.appearanceModel);
   assert.deepEqual(refs.skyboxes.map(({ skybox }) => skybox.sourcePath), ['entity-sky', 'settings-sky']);
@@ -74,7 +76,7 @@ test('宽容恢复保留先生成器后报警的顺序，跳过无效旧节点�
       modelGenerator: { defaultTarget: { kind: 'future' }, rules: [null, { target: [] }] },
       alarmManager: { targets: [null] }, clickEventBinding: { deviceSlots: [null, { deviceType: [] }] } } },
   } });
-  assert.deepEqual(refs.models.map(({ asset }) => asset.sourcePath), ['ordinary', 'avatar', 'default', 'rule', 'alarm', 'alarm-slot']);
+  assert.deepEqual(refs.models.map(({ asset }) => asset.sourcePath), ['ordinary', 'avatar', 'default', 'rule', 'painting-line', 'alarm', 'alarm-slot']);
   assert.equal(refs.models[0].asset, scene.entities.first.components.modelAsset);
   assert.equal(collectSceneResourceReferences(undefined).models.length, 0);
 });

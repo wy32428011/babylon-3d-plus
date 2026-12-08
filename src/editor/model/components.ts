@@ -15,6 +15,7 @@ import type { CompositeDeviceFolderComponent, DevicePartBindingComponent } from 
 import type { EntityLightingSettings } from '../../../electron/shared/sceneLightingBakeContract';
 import type { AgvMapDefinition, AgvMapPoint, AgvMapSceneAxis, AgvRouteHighlightConfig } from './agvMap';
 import type { CargoContactSelection, CargoContactSupport } from './cargoContact';
+import type { PaintingLineGeneratorConfig } from './paintingLineGenerator';
 
 export type TransformComponent = {
   position: Vector3Data;
@@ -612,6 +613,8 @@ export type EntityComponents = {
   deviceSpawner?: DeviceSpawnerComponent;
   /** AGV 产生器附加地图；与 deviceSpawner 同实体使用。 */
   agvMap?: AgvMapComponent;
+  /** 涂装线产生器：保存共享小车模板，绑定模拟实例并按内置地图或外部累计行程驱动。 */
+  paintingLineGenerator?: PaintingLineGeneratorConfig;
   /** 复合设备文件夹的组织元数据，不创建运行时几何。 */
   compositeDevice?: CompositeDeviceFolderComponent;
   /** 共享宿主模型几何的独立逻辑设备。 */

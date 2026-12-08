@@ -154,6 +154,11 @@ export function createDeploymentSceneSummary(scene: SceneDocument): DeploymentSc
         registerGeneratorTarget(rule.target, modelResources, scriptResources);
       }
     }
+    registerGeneratorTarget(
+      entity.components.paintingLineGenerator?.defaultTarget ?? null,
+      modelResources,
+      scriptResources,
+    );
   }
 
   for (const variant of scene.sceneSettings.environment?.variants ?? []) {

@@ -17,7 +17,7 @@ import { getEntityArrayIdentifierError, getCompositionArrayInfo, getEntityArrayP
 import { createChartMarkerEntity, normalizeChartMarker } from '../../model/chartMarker';
 import { createDataPlatformScreenComponent } from '../../model/dataPlatformScreen';
 import { normalizeChartMarkerScreenSource } from '../../assets/dataPlatformScreenDrag';
-import { createEmptySceneDocument, createAutoPatrolEntity, createClickEventBindingEntity, createFolderEntity, createLightEntity, createLocatorEntity, createManualRoamSpawnEntity, createMeshEntity, createModelGeneratorEntity, createDeviceSpawnerEntity, createAgvSpawnerEntity, createPoiEffectEntity, type SceneDocument } from '../../model/SceneDocument';
+import { createEmptySceneDocument, createAutoPatrolEntity, createClickEventBindingEntity, createFolderEntity, createLightEntity, createLocatorEntity, createManualRoamSpawnEntity, createMeshEntity, createModelGeneratorEntity, createDeviceSpawnerEntity, createAgvSpawnerEntity, createPaintingLineGeneratorEntity, createPoiEffectEntity, type SceneDocument } from '../../model/SceneDocument';
 import { findManualRoamSpawnEntity } from '../../model/manualRoamSpawn';
 import { cloneAutoPatrolComponent, sanitizeAutoPatrolComponent, updateAutoPatrolWaypointView } from '../../model/autoPatrolInspection';
 import { getBuiltInSlotBindingConfig, getLayerChangePlatformBindingConfig, patchBuiltInSlotDimensions, patchLayerChangePlatformDimensions } from '../../model/builtInSlotBinding';
@@ -30,6 +30,7 @@ import { cloneClickEventBindingComponent, sanitizeClickEventBindingComponent } f
 import { createDefaultTelemetryBinding, normalizeTelemetryBindingComponent, resolveModelTelemetryDataDrivenConfig } from '../../model/telemetryBinding';
 import { getDevicePartDeclaration } from '../../model/devicePartBinding';
 import { sanitizePoiEffectComponent } from '../../model/poiEffect';
+import { validatePaintingLineTargetBinding, sanitizePaintingLineGeneratorConfig } from '../../model/paintingLineGenerator';
 import { deserializeScene, hasSceneDocumentChanges, serializeScene } from '../../project/SceneSerializer';
 import { sanitizeCadReferenceDisplayPatch } from '../../cad/cadReferenceCore';
 import { sanitizeSceneName, sanitizeVector3, cloneTransform, normalizeTransformForEntity, areTransformsEqual, sanitizeNonNegativeNumber, sanitizeEntityName, isColorLike, cloneMeshRenderer, cloneLocator, sanitizeLocatorAssetId, sanitizeLocatorDimension, sanitizeLocatorInt, sanitizeLocatorGap, sanitizeLocatorFetchDrivePatch, sanitizeLocatorBuiltInBindingPatch, areLocatorsEqual, cloneCadReference, areCadReferencesEqual, sanitizeModelAssetCode, RADIANS_TO_DEGREES, sanitizeSelectedModelParameterValue, getSelectedModelParameterValues, patchModelParameterValue, isFiniteTransform, normalizeGroupRotationTransforms } from './entityValueOperations';
@@ -76,6 +77,7 @@ export const createSceneDocumentSlice: EditorSlice<
   "createClickEventBinding" |
   "createDeviceSpawner" |
   "createAgvSpawner" |
+  "createPaintingLineGenerator" |
   "createAlarmManager" |
   "updateAlarmManager" |
   "createChartMarker" |
@@ -114,6 +116,7 @@ export const createSceneDocumentSlice: EditorSlice<
   "updateSelectedModelGenerator" |
   "updateSelectedDeviceSpawner" |
   "updateSelectedAgvMap" |
+  "updateSelectedPaintingLineGenerator" |
   "updateSelectedClickEventBinding" |
   "updateSelectedPoiEffect" |
   "setManualRoamAvatar" |
@@ -402,6 +405,22 @@ export const createSceneDocumentSlice: EditorSlice<
 
       const baseEntity = createAgvSpawnerEntity(sanitizeVector3(placementPosition));
       const entity = { ...baseEntity, name: createNextEntityName(state.scene, 'AGV产生器') };
+      const command = createEntityCommand(entity);
+      const result = executeCommand(state.scene, state.history, command);
+      const hierarchySelectionIds = [entity.id];
+      return {
+        ...result,
+        hierarchySelectionIds,
+        ...resolveSelectionTransformMode(state, result.scene, hierarchySelectionIds),
+        logs: prependLog(state.logs, command.label),
+      };
+    });
+  },
+  createPaintingLineGenerator: (placementPosition) => {
+    set((state) => {
+      if (isRuntimePreviewState(state)) return guardRuntimePreviewMutation(state, '创建涂装线产生器');
+      const baseEntity = createPaintingLineGeneratorEntity(sanitizeVector3(placementPosition));
+      const entity = { ...baseEntity, name: createNextEntityName(state.scene, '涂装线产生器') };
       const command = createEntityCommand(entity);
       const result = executeCommand(state.scene, state.history, command);
       const hierarchySelectionIds = [entity.id];
@@ -1438,6 +1457,30 @@ export const createSceneDocumentSlice: EditorSlice<
       return { ...result, logs: prependLog(state.logs, command.label + ': ' + entity.name) };
     });
   },
+  updateSelectedPaintingLineGenerator: (component, label = '更新涂装线产生器') => {
+    set((state) => {
+      if (isRuntimePreviewState(state)) return guardRuntimePreviewMutation(state, label);
+      const entity = getSelectedEntity(state);
+      const current = entity?.components.paintingLineGenerator;
+      if (!isRuntimeEntityEditable(state.scene, entity) || !current) return state;
+      const after = sanitizePaintingLineGeneratorConfig(component);
+      const bindingError = validatePaintingLineTargetBinding(state.scene, entity.id, after.targetEntityId);
+      if (bindingError) return { logs: prependLog(state.logs, `绑定涂装线小车失败：${bindingError}`) };
+      if (areJsonValuesEqual(current, after)) return state;
+      const command = updateSceneDocumentCommand(label, scene => ({
+        ...scene,
+        entities: {
+          ...scene.entities,
+          [entity.id]: {
+            ...scene.entities[entity.id],
+            components: { ...scene.entities[entity.id].components, paintingLineGenerator: after },
+          },
+        },
+      }));
+      const result = executeCommand(state.scene, state.history, command);
+      return { ...result, logs: prependLog(state.logs, `${command.label}: ${entity.name}`) };
+    });
+  },
   /** 更新选中点击事件绑定的完整配置快照，并通过命令历史支持撤销和重做。 */
   updateSelectedClickEventBinding: (component, label = '更新点击事件绑定') => {
     set((state) => {
@@ -1467,7 +1510,6 @@ export const createSceneDocumentSlice: EditorSlice<
       const before = { ...current };
       const after = sanitizePoiEffectComponent(component);
       if (areJsonValuesEqual(before, after)) return state;
-
       const command = updatePoiEffectCommand(entity.id, before, after, label);
       const result = executeCommand(state.scene, state.history, command);
       return { ...result, logs: prependLog(state.logs, `${command.label}: ${entity.name}`) };

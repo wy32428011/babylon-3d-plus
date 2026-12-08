@@ -19,6 +19,7 @@ import type { ModelParameterConfig } from './modelParameters';
 import { createDefaultModelGeneratorComponent } from './modelGenerator';
 import { createDefaultDeviceSpawner } from './deviceSpawner';
 import { createDefaultAgvMapComponent } from './agvMap';
+import { createDefaultPaintingLineGeneratorConfig } from './paintingLineGenerator';
 import { createDefaultPoiEffectComponent, getPoiEffectDefinition } from './poiEffect';
 import { createDefaultAutoPatrolComponent } from './autoPatrolInspection';
 import { createDefaultClickEventBindingComponent, createGeneratorClickEventBindingComponent } from './clickEventBinding';
@@ -1358,6 +1359,27 @@ export function createAgvSpawnerEntity(position: Vector3Data = vector3()): Entit
     components: {
       ...entity.components,
       agvMap: createDefaultAgvMapComponent(),
+    },
+  };
+}
+
+/** 创建涂装线产生器；Transform 作为内置路线的局部坐标原点。 */
+export function createPaintingLineGeneratorEntity(position: Vector3Data = vector3()): Entity {
+  const id = createId('entity');
+  return {
+    id,
+    name: '涂装线产生器',
+    visible: true,
+    locked: false,
+    parentId: null,
+    childrenIds: [],
+    components: {
+      transform: {
+        position: vector3(position.x, position.y, position.z),
+        rotation: vector3(),
+        scale: vector3(1, 1, 1),
+      },
+      paintingLineGenerator: createDefaultPaintingLineGeneratorConfig(),
     },
   };
 }

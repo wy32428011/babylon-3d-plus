@@ -27,6 +27,9 @@ import { sanitizePoiEffectComponent } from '../../../editor/model/poiEffect';
 import { LightWallFence } from './LightWallFence';
 import { ConveyorArrowEffect } from './ConveyorArrowEffect';
 import { isConveyorArrowEffectKind } from '../../../editor/model/conveyorArrowEffect';
+import { PaintingLineGeneratorRuntime, type PaintingLineRuntimeStatus } from './painting-line/PaintingLineGeneratorRuntime';
+import { sanitizePaintingLineGeneratorConfig } from '../../../editor/model/paintingLineGenerator';
+import type { PaintingLineRigDeclaration } from '../../../editor/model/paintingLineRig';
 
 /** 与 SceneRuntime 拾取逻辑保持一致的实体 metadata 字段。 */
 const EDITOR_ENTITY_ID_METADATA_KEY = 'editorEntityId';
@@ -46,6 +49,7 @@ type PoiResources = {
   textures: Texture[];
   lightWall: LightWallFence | null;
   conveyorArrow: ConveyorArrowEffect | null;
+  paintingLine: PaintingLineGeneratorRuntime | null;
   spatial: (Pick<SpatialEffects, 'meshes' | 'materials' | 'tick' | 'setActive' | 'dispose'> & { update?: (component: PoiEffectComponent) => void; updatePlaybackSpeed?: (speed: number) => void }) | null;
 };
 
@@ -55,7 +59,7 @@ type PoiEntry = {
   pickMesh: Mesh;
   pickMaterial: StandardMaterial;
   signature: string;
-  kind: PoiEffectKind;
+  kind: PoiEffectKind | null;
   resources: PoiResources;
   visible: boolean;
   effectEnabled: boolean;
@@ -82,17 +86,20 @@ type ParticleSpec = {
 /** Babylon POI/EFF 运行时：负责实体映射、稳定拾取壳、内部视觉资源、动画与严格释放。 */
 export class PoiEffectRuntime {
   private readonly entries = new Map<string, PoiEntry>();
+  private readonly paintingLineTargetOwners = new Map<TransformNode, string>();
   private beforeRenderObserver: Nullable<Observer<Scene>>;
   private readonly targetEffects: TargetModelEffects;
   private readonly environmentEffects: SceneEnvironmentEffects;
   private readonly bindings: EffectBindingRuntime;
   private readonly resolveTarget: (id: string) => TransformNode | AbstractMesh | null;
+  private readonly resolvePaintingLineRig?: (id: string) => PaintingLineRigDeclaration | null;
   private previousFrameTime: number | null = null;
   private modelEntranceHidden = false;
 
   /** 创建运行时并注册唯一 before-render 观察者。 */
-  constructor(private readonly scene: Scene, resolveNode: (id: string) => TransformNode | AbstractMesh | null = () => null, canFollow: () => boolean = () => false, private readonly alarmAppearance = false, options: { getRuntimeTargets?: () => readonly EffectRuntimeTarget[]; getRenderMeshOverrides?: ResolveRenderMeshOverrides } = {}) {
+  constructor(private readonly scene: Scene, resolveNode: (id: string) => TransformNode | AbstractMesh | null = () => null, private readonly canFollow: () => boolean = () => false, private readonly alarmAppearance = false, options: { getRuntimeTargets?: () => readonly EffectRuntimeTarget[]; getRenderMeshOverrides?: ResolveRenderMeshOverrides; resolvePaintingLineRig?: (id: string) => PaintingLineRigDeclaration | null } = {}) {
     this.resolveTarget = id => this.bindings?.resolveAnchor(id) ?? resolveNode(id);
+    this.resolvePaintingLineRig = options.resolvePaintingLineRig;
     this.targetEffects = new TargetModelEffects(scene, this.resolveTarget, alarmAppearance, options.getRenderMeshOverrides);
     this.environmentEffects = new SceneEnvironmentEffects(scene, this.resolveTarget, canFollow);
     this.bindings = new EffectBindingRuntime(scene, { resolveNode, isRunning: canFollow,
@@ -111,6 +118,7 @@ export class PoiEffectRuntime {
     if (this.modelEntranceHidden === hidden) return;
     this.modelEntranceHidden = hidden;
     for (const entry of this.entries.values()) {
+      entry.resources.paintingLine?.setSuspended(hidden);
       entry.root.setEnabled(entry.visible && !hidden);
       this.applyParticlePlayback(entry, entry.visible && entry.effectEnabled && !hidden);
     }
@@ -137,12 +145,69 @@ export class PoiEffectRuntime {
   setDocument(document: SceneDocument): void { this.bindings.setDocument(document); }
   resumeFollow(id: string): void { this.environmentEffects.resume(id); }
 
+  setPaintingLineTravelDistance(id: string, distanceMeters: number): void {
+    this.entries.get(id)?.resources.paintingLine?.setTravelDistance(distanceMeters);
+  }
+
+  appendPaintingLineTravelDistance(id: string, deltaDistanceMeters: number): void {
+    this.entries.get(id)?.resources.paintingLine?.appendTravelDistance(deltaDistanceMeters);
+  }
+
+  getPaintingLineStatus(id: string): PaintingLineRuntimeStatus | null {
+    return this.entries.get(id)?.resources.paintingLine?.getStatus() ?? null;
+  }
+
+  getPaintingLineDistances(id: string): readonly number[] | null {
+    return this.entries.get(id)?.resources.paintingLine?.getDistances() ?? null;
+  }
+
+  getPaintingLineMeasurements(id: string) {
+    return this.entries.get(id)?.resources.paintingLine?.getMeasurements() ?? null;
+  }
+
   /** 同步单个 POI 实体；组件签名变化时只重建该实体内部资源。 */
   sync(entity: Entity, selected: boolean, visible: boolean, pickable: boolean): void {
     // 报警管理器已决定目标和激活状态；保留专用参数，但不再执行独立绑定与二次触发。
     if (entity.components.poiEffect?.configuration && !this.alarmAppearance) { this.bindings.sync(entity, selected, visible, pickable); return; }
     this.bindings.detach(entity.id);
     this.syncResolved(entity, selected, visible, pickable);
+  }
+
+  /** 同步独立涂装线 POI；仅复用本运行时的根节点、拾取和帧调度生命周期。 */
+  syncPaintingLine(entity: Entity, selected: boolean, visible: boolean, pickable: boolean): void {
+    const raw = entity.components.paintingLineGenerator;
+    if (!raw) { this.disposeEntity(entity.id); return; }
+    const component = sanitizePaintingLineGeneratorConfig(raw);
+    const signature = JSON.stringify(component.route);
+    const entry = this.ensureEntry(entity.id);
+    entry.ownerId = entity.id;
+    entry.kind = null;
+    entry.visible = visible;
+    entry.effectEnabled = true;
+    entry.pickable = pickable;
+    entry.selected = selected;
+    entry.root.setEnabled(visible && !this.modelEntranceHidden);
+    this.applyTransform(entry.root, entity.components.transform);
+    if (entry.signature !== signature) {
+      this.disposeResources(entry.resources);
+      entry.resources = this.emptyResources();
+      entry.resources.paintingLine = new PaintingLineGeneratorRuntime(
+        entity.id, this.scene, entry.root, targetId => this.resolveTarget(targetId),
+        targetId => this.resolvePaintingLineRig?.(targetId) ?? null,
+        this.canFollow,
+        this.paintingLineTargetOwners, component,
+      );
+      entry.signature = signature;
+      entry.particlesActive = false;
+    }
+    entry.resources.paintingLine?.update(component);
+    entry.resources.paintingLine?.setActive(visible);
+    entry.resources.paintingLine?.setSuspended(this.modelEntranceHidden);
+    entry.pickMesh.metadata = { ...entry.pickMesh.metadata, [EDITOR_ENTITY_ID_METADATA_KEY]: entity.id };
+    for (const mesh of entry.resources.paintingLine?.meshes ?? []) {
+      mesh.metadata = { ...mesh.metadata, [EDITOR_ENTITY_ID_METADATA_KEY]: entity.id };
+    }
+    this.applyPickState(entry);
   }
 
   private syncResolved(entity: Entity, selected: boolean, visible: boolean, pickable: boolean, ownerId = entity.id): void {
@@ -221,6 +286,10 @@ export class PoiEffectRuntime {
     if (!entry) return [];
     const related = [...this.entries.values()].filter(value => value.ownerId === id);
     return (related.length ? related : [entry]).flatMap(value => {
+      if (value.resources.paintingLine) {
+        const pathMeshes = value.resources.paintingLine.meshes.filter(mesh => mesh.isVisible && mesh.isEnabled());
+        return pathMeshes.length ? [...pathMeshes, value.pickMesh] : [value.pickMesh];
+      }
       if (value.resources.conveyorArrow) return [value.resources.conveyorArrow.mesh];
       if (value.resources.lightWall) return [value.resources.lightWall.mesh];
       const visible = value.resources.meshes.filter(mesh => mesh.isVisible && mesh.isEnabled());
@@ -242,7 +311,10 @@ export class PoiEffectRuntime {
     if (!entry) return null;
 
     const related = [...this.entries.values()].filter(value => value.ownerId === id);
-    const meshes = (related.length ? related : [entry]).flatMap(value => value.resources.meshes);
+    const meshes = (related.length ? related : [entry]).flatMap(value => [
+      ...value.resources.meshes,
+      ...(value.resources.paintingLine?.meshes ?? []),
+    ]);
     const visibleMeshes = meshes.filter((mesh) => (
       !mesh.isDisposed()
       && mesh.isVisible
@@ -280,6 +352,7 @@ export class PoiEffectRuntime {
     this.targetEffects.dispose();
     this.environmentEffects.dispose();
     for (const id of Array.from(this.entries.keys())) this.disposeEntity(id);
+    this.paintingLineTargetOwners.clear();
   }
 
   /** 创建或复用稳定根节点与透明拾取壳。 */
@@ -302,7 +375,7 @@ export class PoiEffectRuntime {
       pickMesh,
       pickMaterial,
       signature: '',
-      kind: 'alarm-pulse',
+      kind: null,
       resources: this.emptyResources(),
       visible: true,
       effectEnabled: false,
@@ -317,7 +390,10 @@ export class PoiEffectRuntime {
 
   /** 创建空资源桶。 */
   private emptyResources(): PoiResources {
-    return { meshes: [], materials: [], particleSystems: [], textures: [], lightWall: null, conveyorArrow: null, spatial: null };
+    return {
+      meshes: [], materials: [], particleSystems: [], textures: [],
+      lightWall: null, conveyorArrow: null, paintingLine: null, spatial: null,
+    };
   }
 
   /** 按类型创建可区分效果。 */
@@ -708,6 +784,7 @@ export class PoiEffectRuntime {
     this.environmentEffects.tick(deltaSeconds);
     for (const entry of this.entries.values()) {
       if (!entry.visible) continue;
+      if (entry.resources.paintingLine) { entry.resources.paintingLine.tick(deltaSeconds); continue; }
       if (entry.resources.conveyorArrow) { entry.resources.conveyorArrow.tick(deltaSeconds); continue; }
       if (entry.resources.spatial) { entry.resources.spatial.tick(deltaSeconds); continue; }
       if (entry.resources.lightWall) {
@@ -846,6 +923,10 @@ export class PoiEffectRuntime {
 
   /** 严格释放资源桶内容。 */
   private disposeResources(resources: PoiResources): void {
+    if (resources.paintingLine) {
+      resources.paintingLine.dispose();
+      resources.paintingLine = null;
+    }
     if (resources.conveyorArrow) {
       resources.conveyorArrow.dispose();
       resources.conveyorArrow = null;
