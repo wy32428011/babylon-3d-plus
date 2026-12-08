@@ -119,33 +119,31 @@ export class GeneratedModelOutputController {
     }
     const scene = this.context.scene;
     const before = scene.onBeforeRenderObservable.add(() => {
-      // 上一帧意外中断时先恢复，再读取本帧业务状态。
+      // 上一帧意外中断时先恢复，再按 modelEntranceLayerMasks 原地去重备份，避免每帧分配 Set/空数组。
       this.restoreModelEntranceLayerMasks();
-      const meshes = new Set<AbstractMesh>();
       for (const owner of this.generatedOutputOwners.values()) {
         const output = owner.output;
-        if (output?.kind === 'mesh') meshes.add(output.mesh);
-        else if (output?.kind === 'model') {
-          for (const mesh of output.model.meshes) meshes.add(mesh);
-          for (const mesh of output.model.modelArrayBatch?.meshes ?? []) meshes.add(mesh);
+        if (output?.kind === 'mesh') {
+          this.hideEntranceMesh(output.mesh);
+        } else if (output?.kind === 'model') {
+          this.hideEntranceMeshes(output.model.meshes);
+          this.hideEntranceMeshes(output.model.modelArrayBatch?.meshes);
         } else if (output?.kind === 'composition') {
-          for (const member of output.members) {
-            for (const mesh of member.model?.meshes ?? []) meshes.add(mesh);
-            for (const mesh of member.model?.modelArrayBatch?.meshes ?? []) meshes.add(mesh);
-            if (member.mesh) meshes.add(member.mesh);
-            for (const mesh of member.arrayBatch?.meshes ?? []) meshes.add(mesh);
+          for (let memberIndex = 0; memberIndex < output.members.length; memberIndex += 1) {
+            const member = output.members[memberIndex];
+            this.hideEntranceMeshes(member.model?.meshes);
+            this.hideEntranceMeshes(member.model?.modelArrayBatch?.meshes);
+            if (member.mesh) this.hideEntranceMesh(member.mesh);
+            this.hideEntranceMeshes(member.arrayBatch?.meshes);
           }
         }
       }
-      for (const mesh of this.dependencies.readiness.modelStatisticsFallbackMeshes) meshes.add(mesh);
-      for (const model of this.spawnedDeviceModels.values()) {
-        for (const mesh of model.meshes) meshes.add(mesh);
-        for (const mesh of model.modelArrayBatch?.meshes ?? []) meshes.add(mesh);
+      for (const mesh of this.dependencies.readiness.modelStatisticsFallbackMeshes) {
+        this.hideEntranceMesh(mesh);
       }
-      for (const mesh of meshes) {
-        if (mesh.isDisposed()) continue;
-        this.modelEntranceLayerMasks.set(mesh, mesh.layerMask);
-        mesh.layerMask = 0;
+      for (const model of this.spawnedDeviceModels.values()) {
+        this.hideEntranceMeshes(model.meshes);
+        this.hideEntranceMeshes(model.modelArrayBatch?.meshes);
       }
     });
     const after = scene.onAfterRenderObservable.add(() => this.restoreModelEntranceLayerMasks());
@@ -153,6 +151,19 @@ export class GeneratedModelOutputController {
       scene.onBeforeRenderObservable.remove(before);
       scene.onAfterRenderObservable.remove(after);
     };
+  }
+
+  private hideEntranceMesh(mesh: AbstractMesh): void {
+    if (mesh.isDisposed() || this.modelEntranceLayerMasks.has(mesh)) return;
+    this.modelEntranceLayerMasks.set(mesh, mesh.layerMask);
+    mesh.layerMask = 0;
+  }
+
+  private hideEntranceMeshes(meshes: readonly AbstractMesh[] | undefined): void {
+    if (!meshes) return;
+    for (let index = 0; index < meshes.length; index += 1) {
+      this.hideEntranceMesh(meshes[index]);
+    }
   }
 
   private restoreModelEntranceLayerMasks(): void {

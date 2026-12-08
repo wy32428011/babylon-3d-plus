@@ -10,6 +10,9 @@ import { useSceneAssetDropHandler } from './scene-view/useSceneAssetDropHandler'
 import { useSceneSelectionHandlers } from './scene-view/useSceneSelectionHandlers';
 import { SceneViewportOverlays } from './scene-view/SceneViewportOverlays';
 import { ScenePerformanceHud } from './scene-view/ScenePerformanceHud';
+import { createScenePerformanceHudStore } from './scene-view/scenePerformanceHudStore';
+import { useEffectPathDrawingPreview } from './scene-view/useEffectPathDrawingPreview';
+import { ChartMarkerScenePreviewDialog } from './scene-view/ChartMarkerScenePreviewDialog';
 import {
   transformPreviewStore,
   isTransformPreviewSessionValid,
@@ -22,17 +25,7 @@ import { useEditorOpeningAnimation } from '../opening/useEditorOpeningAnimation'
 import { SceneModelEntrancePlayback } from '../../shared/opening/SceneModelEntrancePlayback';
 
 import { normalizeSceneModelEntranceSettings } from '../model/sceneModelEntrance';
-import { Constants } from '@babylonjs/core/Engines/constants.js';
-import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial.js';
-import { Color3 } from '@babylonjs/core/Maths/math.color.js';
-import { Vector3 } from '@babylonjs/core/Maths/math.vector.js';
-import { MeshBuilder } from '@babylonjs/core/Meshes/meshBuilder.js';
-import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
-import {
-  cancelEffectPathDrawing,
-  getEffectPathDrawing,
-  subscribeEffectPathDrawing,
-} from '../model/effectPathDrawing';
+import { getEffectPathDrawing } from '../model/effectPathDrawing';
 import { CompositionEditStatus } from '../composition/CompositionControls';
 import { findCompositionRoot } from '../composition/composition';
 
@@ -79,12 +72,10 @@ import {
   ScenePerformanceMonitor,
   type EditModeThinInstancePlanPerformanceMetrics,
   type SceneFocusPerformanceMetrics,
-  type ScenePerformanceSnapshot,
 } from '../../runtime/babylon/ScenePerformanceMonitor';
 import {
   createEditorPerformanceRunSession,
   type EditorPerformanceRunSession,
-  type EditorPerformanceRunSnapshot,
 } from '../runtime/editorPerformanceRunSession';
 import { TransformGizmoController, type EntityArrayDragUpdate } from '../../runtime/babylon/TransformGizmoController';
 
@@ -292,7 +283,6 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
   // 预览下产物高亮走运行时本地通道（合成 id），记录目标以便点击转入常规选择路径时清除。
   const clickProductHighlightIdRef = useRef<string | null>(null);
   const effectDrawingPointerRef = useRef<number | null>(null);
-  const effectDrawing = useSyncExternalStore(subscribeEffectPathDrawing, getEffectPathDrawing, getEffectPathDrawing);
   const sceneDocumentRef = useRef<SceneDocument | null>(null);
   const editRuntimeSceneDocumentRef = useRef<SceneDocument | null>(null);
   const statisticsSceneSessionRef = useRef<string | null>(null);
@@ -324,13 +314,12 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
   const [previewSceneUrl, setPreviewSceneUrl] = useState('');
   const [viewportCamera, setViewportCamera] = useState<BabylonViewport['camera'] | null>(null);
   const [entityArrayDialog, setEntityArrayDialog] = useState<EntityArrayDialogState | null>(null);
-  const [performanceSnapshot, setPerformanceSnapshot] = useState<ScenePerformanceSnapshot | null>(null);
+  const [performanceHudStore] = useState(createScenePerformanceHudStore);
   const [performanceHudExpanded, setPerformanceHudExpanded] = useState(false);
   const [adaptiveResolutionEnabled, setAdaptiveResolutionEnabled] = useState(false);
   const adaptiveResolutionEnabledRef = useRef(false);
   const detailedGpuWorkloadsEnabledRef = useRef(false);
   const [performanceRunHudExpanded, setPerformanceRunHudExpanded] = useState(true);
-  const [performanceRunSnapshot, setPerformanceRunSnapshot] = useState<EditorPerformanceRunSnapshot | null>(null);
   const [sceneRuntimeNaturallyReady, setSceneRuntimeNaturallyReady] = useState(false);
   const [manualRoamSnapshot, setManualRoamSnapshot] = useState<ManualRoamSnapshot>(createInitialManualRoamSnapshot);
   const [autoPatrolRecordStore, setAutoPatrolRecordStore] = useState<AutoPatrolInspectionRecordStore | null>(null);
@@ -366,56 +355,19 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
   const selectedEntityId = useEditorStore((state) => state.scene.selectedEntityId);
   const hierarchySelectionIds = useEditorStore((state) => state.hierarchySelectionIds);
 
-  useEffect(() => () => cancelEffectPathDrawing(), [sceneSessionId]);
-  useEffect(() => {
-    if (!effectDrawing) return;
-    const entity = sceneDocument.entities[effectDrawing.entityId];
-    if (runtimeMode !== 'edit' || selectedEntityId !== effectDrawing.entityId || !entity || entity.locked || entity.components.poiEffect?.effectKind !== effectDrawing.effectKind) cancelEffectPathDrawing();
-  }, [effectDrawing, runtimeMode, selectedEntityId, sceneDocument.entities]);
-  const effectDrawingEntityId = effectDrawing?.entityId;
-  useEffect(() => {
-    if (effectDrawingEntityId === undefined) {
-      const pointerId = effectDrawingPointerRef.current;
-      const canvas = canvasRef.current;
-      if (pointerId !== null && canvas?.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId);
-      effectDrawingPointerRef.current = null;
-      return;
-    }
-    clickSnapshotRef.current = null;
-    gizmoRef.current?.cancelActiveDrag();
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || !getEffectPathDrawing()) return;
-      event.preventDefault(); event.stopImmediatePropagation(); cancelEffectPathDrawing();
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [effectDrawingEntityId]);
-
-  // 绘制预览只挂在真实特效根节点下；草稿变动、切场景和取消均释放自有资源。
-  useEffect(() => {
-    const viewport = viewportRef.current;
-    const target = effectDrawing ? runtimeRef.current?.getGizmoTargetByEntityId(effectDrawing.entityId) : null;
-    if (!effectDrawing || !viewport || !target || target.isDisposed() || !effectDrawing.points.length) return;
-    const previewRoot = new TransformNode('__effectPathDrawingPreview', viewport.scene);
-    previewRoot.parent = target;
-    const tint = effectDrawing.error ? new Color3(1, .3, .2) : new Color3(.15, .85, 1);
-    const material = new StandardMaterial('__effectPathDrawingMaterial', viewport.scene);
-    material.disableLighting = true; material.emissiveColor = tint; material.disableDepthWrite = true; material.depthFunction = Constants.ALWAYS;
-    const points = effectDrawing.points.map(point => new Vector3(point.local.x, point.local.y, point.local.z));
-    target.computeWorldMatrix(true);
-    const scale = target.absoluteScaling;
-    const diameter = .3 / Math.max(.001, Math.abs(scale.x), Math.abs(scale.y), Math.abs(scale.z));
-    const markers = points.map((point, index) => {
-      const marker = MeshBuilder.CreateSphere('__effectPathDrawingPoint_' + index, { diameter, segments: 6 }, viewport.scene);
-      marker.parent = previewRoot; marker.position.copyFrom(point); marker.material = material;
-      marker.isPickable = false; marker.renderingGroupId = 3; marker.metadata = { editorOverlay: true, effectPathDrawing: true };
-      return marker;
-    });
-    const closed = effectDrawing.mode !== 'path' || sceneDocument.entities[effectDrawing.entityId]?.components.poiEffect?.configuration?.parameters.closed === true;
-    const line = points.length >= 2 ? MeshBuilder.CreateTube('__effectPathDrawingLine', { path: closed && points.length >= 3 ? [...points, points[0]] : points, radius: diameter / 7, tessellation: 6 }, viewport.scene) : null;
-    if (line) { line.parent = previewRoot; line.material = material; line.isPickable = false; line.renderingGroupId = 3; line.metadata = { editorOverlay: true, effectPathDrawing: true }; }
-    return () => { line?.dispose(false, false); for (const marker of markers) marker.dispose(false, false); material.dispose(); previewRoot.dispose(); };
-  }, [effectDrawing, viewportCamera, sceneSessionId, sceneDocument.entities]);
+  useEffectPathDrawingPreview({
+    sceneSessionId,
+    runtimeMode,
+    selectedEntityId,
+    entities: sceneDocument.entities,
+    viewportCamera,
+    canvasRef,
+    viewportRef,
+    runtimeRef,
+    gizmoRef,
+    clickSnapshotRef,
+    effectDrawingPointerRef,
+  });
   const transformTool = useEditorStore((state) => state.transformTool);
   const transformSpace = useEditorStore((state) => state.transformSpace);
   const snapSettings = useEditorStore((state) => state.snapSettings);
@@ -490,8 +442,7 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
   const isRuntimePreview = runtimeMode === 'preview';
   const isPerformanceRun = isRuntimePreview && runtimePerformanceEnabled;
   const isPerformanceHudExpanded = isPerformanceRun ? performanceRunHudExpanded : performanceHudExpanded;
-  const showPerformanceHud = Boolean(performanceSnapshot && (props.performanceHudVisible || isPerformanceRun));
-  const detailedGpuWorkloadsEnabled = showPerformanceHud && isPerformanceHudExpanded;
+  const detailedGpuWorkloadsEnabled = (props.performanceHudVisible || isPerformanceRun) && isPerformanceHudExpanded;
   detailedGpuWorkloadsEnabledRef.current = detailedGpuWorkloadsEnabled;
   adaptiveResolutionEnabledRef.current = adaptiveResolutionEnabled;
   const handleAdaptiveResolutionChange = useCallback((enabled: boolean) => {
@@ -503,7 +454,9 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
       pushLog(`无法切换运动降分辨率：${getErrorMessage(error)}`);
     }
   }, [pushLog]);
-  const hasStoppedPerformanceReport = !isPerformanceRun && performanceRunSnapshot?.phase === 'stopped';
+  const handleClosePreviewSceneUrl = useCallback(() => {
+    setPreviewSceneUrl('');
+  }, []);
   const handleDataPlatformScreenCommand = useCallback((
     _item: DataPlatformScreenOverlayItem | null,
     command: DataPlatformScreenCommand,
@@ -1490,12 +1443,12 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
       });
       performanceMonitorRef.current = performanceMonitor;
       performanceMonitor.start((snapshot) => {
-        setPerformanceSnapshot(snapshot);
+        performanceHudStore.setPerformanceSnapshot(snapshot);
         const state = useEditorStore.getState();
         const session = performanceRunSessionRef.current;
         if (!session || !state.runtimePerformanceEnabled || state.runtimeMode !== 'preview') return;
         session.record(snapshot, initializedRuntime.getTelemetryPerformanceMetrics());
-        setPerformanceRunSnapshot(session.getSnapshot());
+        performanceHudStore.setPerformanceRunSnapshot(session.getSnapshot());
       });
     } catch (error) {
       console.warn('Scene View 性能监控初始化失败，渲染功能不受影响。', error);
@@ -1561,7 +1514,7 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
       manualRoamRef.current = null;
       mqttTelemetryClientRef.current = null;
       performanceMonitorRef.current = null;
-      setPerformanceSnapshot(null);
+      performanceHudStore.setPerformanceSnapshot(null);
       setSelectedModelMeasurement(null);
       setSelectedGroupSpatialInfo(null);
     };
@@ -1597,6 +1550,7 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
     setSelectedGroupSpatialInfo,
     setSelectedModelMeasurement,
     stopRuntimePreview,
+    performanceHudStore,
   ]);
 
   useEffect(() => {
@@ -2189,7 +2143,7 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
       performanceMonitorRef.current?.resetSceneTiming();
       performanceRunSceneSessionIdRef.current = sceneSessionId;
       performanceRunSessionRef.current = null;
-      setPerformanceRunSnapshot(null);
+      performanceHudStore.setPerformanceRunSnapshot(null);
     }
     if (!runtime || !isPerformanceRun || !state.runtimePerformanceEnabled || state.runtimeMode !== 'preview') return;
     runtime.setTelemetryPerformanceTimingEnabled(true);
@@ -2198,15 +2152,15 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
     const session = createEditorPerformanceRunSession(runtime.getTelemetryPerformanceMetrics(), Date.now,
       () => monitor?.getFrameTimingReport() ?? null);
     performanceRunSessionRef.current = session;
-    setPerformanceRunSnapshot(session.getSnapshot());
+    performanceHudStore.setPerformanceRunSnapshot(session.getSnapshot());
     setPerformanceRunHudExpanded(true);
     return () => {
       session.stop(runtime.getTelemetryPerformanceMetrics());
       monitor?.setFrameTimingEnabled(false);
       runtime.setTelemetryPerformanceTimingEnabled(false);
-      setPerformanceRunSnapshot(session.getSnapshot());
+      performanceHudStore.setPerformanceRunSnapshot(session.getSnapshot());
     };
-  }, [isPerformanceRun, sceneSessionId, runtimeReadyGeneration]);
+  }, [isPerformanceRun, sceneSessionId, runtimeReadyGeneration, performanceHudStore]);
 
   useEffect(() => {
     if (!isRuntimePreview) return;
@@ -2610,9 +2564,12 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
     closeEntityArrayDialog();
   }
 
-  const { handleCopyPerformanceReport, handleCopyPerformanceRunReport } = createScenePerformanceReportHandlers({
-    performanceMonitorRef, performanceRunSessionRef, pushLog, getErrorMessage,
-  });
+  const { handleCopyPerformanceReport, handleCopyPerformanceRunReport } = useMemo(
+    () => createScenePerformanceReportHandlers({
+      performanceMonitorRef, performanceRunSessionRef, pushLog, getErrorMessage,
+    }),
+    [pushLog],
+  );
 
   const overlayViewport = viewportRef.current;
   const overlayRuntime = runtimeRef.current;
@@ -2645,20 +2602,23 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
         />
         <SceneViewportOverlays {...{
           isPerformanceRun, sceneResourcesReady, entranceRequired, entranceReadySession, sceneSessionId, entrancePreparationError, entrancePreparation, opening, isRuntimePreview, overlayViewport, overlayRuntime, canvasRef, handleDataPlatformScreenCommand, hierarchySelectionIds, selectedEntityId, handleViewportDataPlatformScreenCommand, sceneDocument, viewportCamera, viewportError, manualRoamSnapshot, pauseHistoryReplay, autoPatrolPlaybackRef, requestCameraReset, toggleCameraStandardView, cameraOrientation, hasManualRoamSpawn, handleManualRoamConfig, manualRoamRef, handleManualRoamEnabled, handleManualRoamLocomotionMode, handleManualRoamTouchAction, handleManualRoamViewMode, autoPatrolRoutes, autoPatrolHistory, autoPatrolPlaybackSnapshot, requestAutoPatrolPlayback, handleHistoryAction, environmentAdjustmentActive,
-        }} performanceHud={<ScenePerformanceHud {...{
-          showPerformanceHud, hasStoppedPerformanceReport, isPerformanceHudExpanded, performanceSnapshot, isPerformanceRun, setPerformanceRunHudExpanded, setPerformanceHudExpanded, performanceRunSnapshot, handleCopyPerformanceRunReport, handleCopyPerformanceReport,
-          adaptiveResolutionEnabled, onAdaptiveResolutionChange: handleAdaptiveResolutionChange,
-        }} />} />
+        }} performanceHud={<ScenePerformanceHud
+          store={performanceHudStore}
+          performanceHudVisible={props.performanceHudVisible}
+          isPerformanceHudExpanded={isPerformanceHudExpanded}
+          isPerformanceRun={isPerformanceRun}
+          setPerformanceRunHudExpanded={setPerformanceRunHudExpanded}
+          setPerformanceHudExpanded={setPerformanceHudExpanded}
+          handleCopyPerformanceRunReport={handleCopyPerformanceRunReport}
+          handleCopyPerformanceReport={handleCopyPerformanceReport}
+          adaptiveResolutionEnabled={adaptiveResolutionEnabled}
+          onAdaptiveResolutionChange={handleAdaptiveResolutionChange}
+        />} />
         {isRuntimePreview && previewSceneUrl ? (
-          <div role="dialog" aria-label="场景切换预览" className="chart-marker-scene-preview">
-            <div className="chart-marker-scene-preview-toolbar">
-              <strong>场景切换预览</strong>
-              <a href={previewSceneUrl} target="_blank" rel="noopener noreferrer">新窗口打开</a>
-              <button type="button" onClick={() => setPreviewSceneUrl('')}>返回预览</button>
-              <span>页面空白时，目标场景可能不允许嵌入。</span>
-            </div>
-            <iframe title="目标场景预览" src={previewSceneUrl} sandbox="allow-scripts allow-same-origin allow-forms allow-pointer-lock allow-popups" />
-          </div>
+          <ChartMarkerScenePreviewDialog
+            previewSceneUrl={previewSceneUrl}
+            onClose={handleClosePreviewSceneUrl}
+          />
         ) : null}
       </div>
       {entityArrayDialog ? (

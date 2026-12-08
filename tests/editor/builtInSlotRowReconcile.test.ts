@@ -15,6 +15,11 @@ const entries = [
   'src/editor/store/slices/sceneHierarchyOperations.ts',
   'src/editor/model/builtInSlotBinding.ts',
   'src/editor/commands/entityCommands.ts',
+  'src/editor/model/sceneDerivedIndex.ts',
+  'src/editor/panels/inspectorPanelSelectors.ts',
+  'src/editor/panels/projectPanelSelectors.ts',
+  'src/editor/hierarchy/hierarchyStructureCache.ts',
+  'src/editor/hierarchy/hierarchyRows.ts',
 ];
 const entryFile = path.join(temporary, 'input.ts');
 await writeFile(entryFile, entries.map((entry, index) =>
@@ -25,19 +30,43 @@ await build({ configFile: false, logLevel: 'error', ssr: { noExternal: true },
   await rm(temporary, { recursive: true, force: true });
   throw error;
 });
-(globalThis as any).window ??= {};
+(globalThis as typeof globalThis & { window?: Record<string, unknown> }).window ??= {};
 const loaded = await import(pathToFileURL(path.join(temporary, 'out/entry.mjs')).href);
+const { useEditorStore } = loaded.module0 as typeof import('../../src/editor/store/editorStore');
 const {
   applyLayerChangePlatformSideEffects,
   deleteEntitiesInScene,
   reconcileBuiltInSlotEntitiesInScene,
 } = loaded.module2 as typeof import('../../src/editor/store/slices/sceneHierarchyOperations');
 const {
+  findBuiltInSlotEntities,
   findLayerChangePlatformEntity,
   resolveBuiltInSlotFirstCellCenterX,
 } = loaded.module3 as typeof import('../../src/editor/model/builtInSlotBinding');
-const { createEmptySceneDocument, createFolderEntity, createLocatorEntity, createModelEntity } = loaded.module1 as typeof import('../../src/editor/model/SceneDocument');
-const { updateModelAssetCodeCommand } = loaded.module4 as typeof import('../../src/editor/commands/entityCommands');
+const {
+  createEmptySceneDocument,
+  createFolderEntity,
+  createLocatorEntity,
+  createModelEntity,
+  createSkyboxEntity,
+} = loaded.module1 as typeof import('../../src/editor/model/SceneDocument');
+const {
+  deleteEntityCommand,
+  updateModelAssetCodeCommand,
+} = loaded.module4 as typeof import('../../src/editor/commands/entityCommands');
+const { getSceneDerivedEntityIndex } = loaded.module5 as typeof import('../../src/editor/model/sceneDerivedIndex');
+const { createInspectorPanelSelector } = loaded.module6 as typeof import('../../src/editor/panels/inspectorPanelSelectors');
+const {
+  createProjectPanelSkyboxSelector,
+  selectProjectPanelActiveEnvironmentVariantUrl,
+  selectProjectPanelHasEnvironment,
+  selectProjectPanelSceneId,
+} = loaded.module7 as typeof import('../../src/editor/panels/projectPanelSelectors');
+const {
+  createHierarchyPanelStructureSelector,
+  createHierarchyStructureCache,
+} = loaded.module8 as typeof import('../../src/editor/hierarchy/hierarchyStructureCache');
+const { buildHierarchyRows } = loaded.module9 as typeof import('../../src/editor/hierarchy/hierarchyRows');
 
 const CONFIG = {
   enabledParam: 'enableBuiltInSlots',
@@ -275,4 +304,323 @@ test('deleteEntitiesInScene 传递删除倒序链式附属实体，并单遍提�
   assert.equal(after.entities[inst1a.id]?.components.modelArrayInstance, undefined, '首个存活实例应提升为新源');
   assert.equal(after.entities[inst1b.id]?.components.modelArrayInstance?.sourceEntityId, inst1a.id);
   assert.equal(after.entities[inst2a.id]?.components.modelArrayInstance, undefined);
+});
+
+test('SceneDocument WeakMap 派生索引同引用 O(1) 缓存命中、大场景等价及不可变更新自动失效', () => {
+  const scene = createEmptySceneDocument('派生索引一致性');
+  const folder = createFolderEntity('A区');
+  const host = createModelEntity('C:/a/rack.glb', 'editor-asset://local/rack.glb', '货架A');
+  host.parentId = folder.id;
+  host.components.modelAsset!.assetCode = 'RACK-001';
+  folder.childrenIds.push(host.id);
+  const slotRow1 = createLocatorEntity();
+  slotRow1.components.locator!.assetId = 'RACK-001';
+  slotRow1.components.locator!.builtInBinding = { hostEntityId: host.id, rowIndex: 1, originOffset: { x: 0, y: 0, z: 0 } };
+  const slotRow0 = createLocatorEntity();
+  slotRow0.components.locator!.assetId = 'RACK-001';
+  slotRow0.components.locator!.builtInBinding = { hostEntityId: host.id, rowIndex: 0, originOffset: { x: 0, y: 0, z: 0 } };
+  const platform = createLocatorEntity();
+  platform.components.locator!.builtInBinding = { hostEntityId: host.id, kind: 'layerChangePlatform', originOffset: { x: 0, y: 0, z: 0 } };
+  for (const entity of [folder, host, slotRow1, slotRow0, platform]) {
+    scene.entities[entity.id] = entity;
+    scene.entityIds.push(entity.id);
+  }
+  for (let index = 0; index < 1500; index += 1) {
+    const filler = createModelEntity('C:/a/box.glb', 'editor-asset://local/box.glb', `杂项-${index}`);
+    filler.components.modelAsset!.assetCode = `BOX-${index}`;
+    scene.entities[filler.id] = filler;
+    scene.entityIds.push(filler.id);
+  }
+
+  const first = getSceneDerivedEntityIndex(scene);
+  const second = getSceneDerivedEntityIndex(scene);
+  assert.equal(first.childrenByParentId, second.childrenByParentId, '同不可变文档引用应直接复用缓存 Map');
+  assert.equal(first.dependentsByHostId, second.dependentsByHostId);
+  assert.equal(first.entitiesByAssetCode, second.entitiesByAssetCode);
+  assert.deepEqual(findBuiltInSlotEntities(scene, host.id).map((item) => item.id), [slotRow0.id, slotRow1.id]);
+  assert.equal(findLayerChangePlatformEntity(scene, host.id)?.id, platform.id);
+  assert.equal(first.childrenByParentId.get(folder.id)?.map((item) => item.id).join(','), host.id);
+  assert.equal(first.entitiesByAssetCode.get('RACK-001')?.length, 3);
+
+  // deleteEntityCommand 删除文件夹时精准提升子实体并保留撤销一致性。
+  const deleteFolderCmd = deleteEntityCommand(folder.id);
+  const afterDelete = deleteFolderCmd.execute(scene);
+  assert.equal(afterDelete.entities[folder.id], undefined);
+  assert.equal(afterDelete.entities[host.id]?.parentId, null);
+  assert.notEqual(getSceneDerivedEntityIndex(afterDelete).childrenByParentId, first.childrenByParentId);
+  assert.equal(getSceneDerivedEntityIndex(afterDelete).childrenByParentId.get(folder.id), undefined);
+  const afterUndo = deleteFolderCmd.undo(afterDelete);
+  assert.equal(afterUndo.entities[host.id]?.parentId, folder.id);
+  assert.deepEqual(afterUndo.entities[folder.id]?.childrenIds, [host.id]);
+
+  // 防御性验证：原地向旧 scene 追加实体时，指纹守卫立即察觉并重建索引。
+  const extra = createModelEntity('C:/a/extra.glb', 'editor-asset://local/extra.glb', '原地追加');
+  extra.components.modelAsset!.assetCode = 'EXTRA-1';
+  scene.entities[extra.id] = extra;
+  scene.entityIds.push(extra.id);
+  assert.equal(getSceneDerivedEntityIndex(scene).entitiesByAssetCode.get('EXTRA-1')?.[0]?.id, extra.id);
+});
+
+test('InspectorPanel 精细 selector 阻断相机/光照/非选中实体更新引发的无谓重渲染，并精准响应真实变更', () => {
+  const scene = createEmptySceneDocument('精细订阅测试');
+  const folder = createFolderEntity('父文件夹');
+  const selected = createModelEntity('C:/a/selected.glb', 'editor-asset://local/selected.glb', '选中模型');
+  selected.parentId = folder.id;
+  folder.childrenIds.push(selected.id);
+  const bystander = createModelEntity('C:/a/other.glb', 'editor-asset://local/other.glb', '无关模型');
+  const skybox = createSkyboxEntity({
+    enabled: true,
+    packagePath: 'C:/a',
+    sourcePath: 'C:/a/sky.hdr',
+    sourceUrl: 'editor-asset://local/sky.hdr',
+    format: 'hdr',
+    resolution: 512,
+    rotationY: 0,
+    intensity: 1,
+  });
+  for (const entity of [folder, selected, bystander, skybox]) {
+    scene.entities[entity.id] = entity;
+    scene.entityIds.push(entity.id);
+  }
+  scene.selectedEntityId = selected.id;
+  useEditorStore.setState({ scene, hierarchySelectionIds: [selected.id], selectedSpawnedDeviceId: null });
+
+  const selector = createInspectorPanelSelector();
+  const snap0 = selector(useEditorStore.getState());
+  assert.equal(snap0.selectedEntity?.id, selected.id);
+  assert.equal(snap0.skyboxEnvironmentIntensity, null);
+
+  // 1) 修改全局光照强度、相机设置与非选中实体位置/名称 -> 快照引用完全不变（0 次无效重渲染）。
+  useEditorStore.setState((state) => ({
+    scene: {
+      ...state.scene,
+      sceneSettings: {
+        ...state.scene.sceneSettings,
+        lighting: { ...state.scene.sceneSettings.lighting, environmentIntensity: 2.5 },
+      },
+      entities: {
+        ...state.scene.entities,
+        [bystander.id]: { ...state.scene.entities[bystander.id], name: '无关模型-改名' },
+      },
+    },
+  }));
+  const snapAfterUnrelated = selector(useEditorStore.getState());
+  assert.equal(snapAfterUnrelated, snap0, '光照与非选中实体变化不得触发普通模型 Inspector 重渲染');
+
+  // 2) 锁定选中实体的祖先文件夹 -> 精准返回新快照。
+  useEditorStore.setState((state) => ({
+    scene: {
+      ...state.scene,
+      entities: {
+        ...state.scene.entities,
+        [folder.id]: { ...state.scene.entities[folder.id], locked: true },
+      },
+    },
+  }));
+  const snapAfterAncestorLock = selector(useEditorStore.getState());
+  assert.notEqual(snapAfterAncestorLock, snap0);
+  assert.equal(snapAfterAncestorLock.isSelectedEntityLocked, true);
+
+  // 3) 切换选中到天空盒实体后，全局 environmentIntensity 变化才触发刷新。
+  useEditorStore.setState((state) => ({
+    scene: { ...state.scene, selectedEntityId: skybox.id },
+    hierarchySelectionIds: [skybox.id],
+  }));
+  const snapSkybox0 = selector(useEditorStore.getState());
+  assert.equal(snapSkybox0.skyboxEnvironmentIntensity, 2.5);
+  useEditorStore.setState((state) => ({
+    scene: {
+      ...state.scene,
+      sceneSettings: {
+        ...state.scene.sceneSettings,
+        lighting: { ...state.scene.sceneSettings.lighting, environmentIntensity: 1.2 },
+      },
+    },
+  }));
+  const snapSkybox1 = selector(useEditorStore.getState());
+  assert.notEqual(snapSkybox1, snapSkybox0);
+  assert.equal(snapSkybox1.skyboxEnvironmentIntensity, 1.2);
+
+  // 4) 群组处于 blocked 态时，若继续增删其他子实体的锁定状态导致 lockedEntityIds 变化，必须产生新快照。
+  const groupFolder = createFolderEntity('多子项群组');
+  const childA = createModelEntity('C:/a/ca.glb', 'editor-asset://local/ca.glb', '子项A');
+  const childB = createModelEntity('C:/a/cb.glb', 'editor-asset://local/cb.glb', '子项B');
+  childA.parentId = groupFolder.id;
+  childA.locked = true;
+  childB.parentId = groupFolder.id;
+  childB.locked = false;
+  groupFolder.childrenIds.push(childA.id, childB.id);
+  useEditorStore.setState((state) => ({
+    scene: {
+      ...state.scene,
+      selectedEntityId: groupFolder.id,
+      entityIds: [...state.scene.entityIds, groupFolder.id, childA.id, childB.id],
+      entities: {
+        ...state.scene.entities,
+        [groupFolder.id]: groupFolder,
+        [childA.id]: childA,
+        [childB.id]: childB,
+      },
+    },
+    hierarchySelectionIds: [groupFolder.id],
+  }));
+  const snapBlocked1 = selector(useEditorStore.getState());
+  assert.equal(snapBlocked1.groupSelection.status, 'blocked');
+  assert.deepEqual(snapBlocked1.groupSelection.lockedEntityIds, [childA.id]);
+
+  useEditorStore.setState((state) => ({
+    scene: {
+      ...state.scene,
+      entities: {
+        ...state.scene.entities,
+        [childB.id]: { ...state.scene.entities[childB.id], locked: true },
+      },
+    },
+  }));
+  const snapBlocked2 = selector(useEditorStore.getState());
+  assert.notEqual(snapBlocked2, snapBlocked1, 'blocked 态下 lockedEntityIds 变化必须刷新快照');
+  assert.equal(snapBlocked2.groupSelection.status, 'blocked');
+  assert.deepEqual(snapBlocked2.groupSelection.lockedEntityIds, [childA.id, childB.id]);
+});
+
+test('ProjectPanel 精细 selector 浅比较记忆化天空盒，阻断无关实体/光照编辑触发重渲染', () => {
+  const scene = createEmptySceneDocument('项目面板精细订阅');
+  const model = createModelEntity('C:/a/rack.glb', 'editor-asset://local/rack.glb', '货架');
+  const skybox = createSkyboxEntity({
+    enabled: true,
+    packagePath: 'C:/a',
+    sourcePath: 'C:/a/sky.hdr',
+    sourceUrl: 'editor-asset://local/sky.hdr',
+    format: 'hdr',
+    resolution: 512,
+    rotationY: 0,
+    intensity: 1,
+  });
+  for (const entity of [model, skybox]) {
+    scene.entities[entity.id] = entity;
+    scene.entityIds.push(entity.id);
+  }
+  useEditorStore.setState({ scene });
+
+  const selectSkybox = createProjectPanelSkyboxSelector();
+  const skybox0 = selectSkybox(useEditorStore.getState());
+  assert.ok(skybox0);
+  assert.equal(selectProjectPanelSceneId(useEditorStore.getState()), scene.id);
+  assert.equal(selectProjectPanelHasEnvironment(useEditorStore.getState()), false);
+  assert.equal(selectProjectPanelActiveEnvironmentVariantUrl(useEditorStore.getState()), null);
+
+  // 移动模型与调节场景灯光生成新 SceneDocument 引用，但天空盒配置未变 -> 返回上次恒等引用。
+  useEditorStore.setState((state) => ({
+    scene: {
+      ...state.scene,
+      sceneSettings: {
+        ...state.scene.sceneSettings,
+        lighting: { ...state.scene.sceneSettings.lighting, environmentIntensity: 1.8 },
+      },
+      entities: {
+        ...state.scene.entities,
+        [model.id]: {
+          ...state.scene.entities[model.id],
+          components: {
+            ...state.scene.entities[model.id].components,
+            transform: {
+              ...state.scene.entities[model.id].components.transform,
+              position: { x: 12, y: 0, z: -4 },
+            },
+          },
+        },
+      },
+    },
+  }));
+  const skybox1 = selectSkybox(useEditorStore.getState());
+  assert.equal(skybox1, skybox0, '无关模型变换/光照变化不得改变天空盒快照引用');
+
+  // 实际变更天空盒分辨率时应返回新引用。
+  useEditorStore.setState((state) => ({
+    scene: {
+      ...state.scene,
+      entities: {
+        ...state.scene.entities,
+        [skybox.id]: {
+          ...state.scene.entities[skybox.id],
+          components: {
+            ...state.scene.entities[skybox.id].components,
+            skybox: { ...state.scene.entities[skybox.id].components.skybox!, resolution: 1024 },
+          },
+        },
+      },
+    },
+  }));
+  const skybox2 = selectSkybox(useEditorStore.getState());
+  assert.notEqual(skybox2, skybox0);
+  assert.equal(skybox2?.resolution, 1024);
+});
+
+test('HierarchyPanel 层级结构指纹缓存在仅变换/参数变更时复用拓扑与面板切片，结构变化立即失效且与全量构建等价', () => {
+  const scene = createEmptySceneDocument('层级结构缓存');
+  const folder = createFolderEntity('一楼库区');
+  const itemA = createModelEntity('C:/a/a.glb', 'editor-asset://local/a.glb', '堆垛机A');
+  const itemB = createModelEntity('C:/a/b.glb', 'editor-asset://local/b.glb', '输送线B');
+  itemA.parentId = folder.id;
+  itemB.parentId = folder.id;
+  folder.childrenIds.push(itemA.id, itemB.id);
+  for (const entity of [folder, itemA, itemB]) {
+    scene.entities[entity.id] = entity;
+    scene.entityIds.push(entity.id);
+  }
+  for (let index = 0; index < 400; index += 1) {
+    const extra = createModelEntity('C:/a/e.glb', 'editor-asset://local/e.glb', `货位-${index}`);
+    scene.entities[extra.id] = extra;
+    scene.entityIds.push(extra.id);
+  }
+  useEditorStore.setState({ scene });
+
+  const structureSelector = createHierarchyPanelStructureSelector();
+  const cache = createHierarchyStructureCache();
+  const collapsed = new Set<string>();
+
+  const slice0 = structureSelector(useEditorStore.getState());
+  const rows0 = cache.getRows(slice0.entityIds, slice0.entities, '', collapsed);
+  assert.equal(rows0.reusedTopology, false);
+  assert.deepEqual(
+    rows0.rows.map((row) => [row.entity.id, row.depth]),
+    buildHierarchyRows(slice0.entityIds, slice0.entities, '', collapsed).map((row) => [row.entity.id, row.depth]),
+  );
+
+  // 1) 高频修改实体 transform（层级展示字段未变）-> selector 返回恒等切片、cache 直接复用拓扑与 folderIds。
+  const movedEntities = {
+    ...scene.entities,
+    [itemA.id]: {
+      ...scene.entities[itemA.id],
+      components: {
+        ...scene.entities[itemA.id].components,
+        transform: {
+          ...scene.entities[itemA.id].components.transform,
+          position: { x: 9.5, y: 1.2, z: -3.4 },
+        },
+      },
+    },
+  };
+  useEditorStore.setState((state) => ({ scene: { ...state.scene, entities: movedEntities } }));
+  const sliceAfterTransform = structureSelector(useEditorStore.getState());
+  assert.equal(sliceAfterTransform, slice0, '仅变换更新不应触发 HierarchyPanel 结构切片变化');
+  const rowsAfterTransform = cache.getRows(scene.entityIds, movedEntities, '', collapsed);
+  assert.equal(rowsAfterTransform.reusedTopology, true);
+  assert.equal(rowsAfterTransform.folderIds, rows0.folderIds);
+  assert.equal(rowsAfterTransform.topology, rows0.topology);
+
+  // 2) 改名/显隐/锁定变化 -> 立即失效重算，且搜索投影与无缓存 buildHierarchyRows 完全一致。
+  const renamedEntities = {
+    ...movedEntities,
+    [itemA.id]: { ...movedEntities[itemA.id], name: '堆垛机A-已改名', locked: true },
+  };
+  useEditorStore.setState((state) => ({ scene: { ...state.scene, entities: renamedEntities } }));
+  const sliceAfterRename = structureSelector(useEditorStore.getState());
+  assert.notEqual(sliceAfterRename, slice0);
+  const rowsAfterRename = cache.getRows(scene.entityIds, renamedEntities, '已改名', collapsed);
+  assert.equal(rowsAfterRename.reusedTopology, false);
+  assert.deepEqual(
+    rowsAfterRename.rows.map((row) => [row.entity.id, row.depth, row.entity.name]),
+    buildHierarchyRows(scene.entityIds, renamedEntities, '已改名', collapsed).map((row) => [row.entity.id, row.depth, row.entity.name]),
+  );
 });

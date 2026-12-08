@@ -44,12 +44,17 @@ import {
   mergeRoamInputFrames,
   resolveKeyboardRoamInput,
 } from './manualRoamInput';
-import type { ManualRoamCollisionBoundsResolver } from './manualRoamCollisionBounds.ts';
+import type {
+  ManualRoamCollisionBounds,
+  ManualRoamCollisionBoundsResolver,
+  ManualRoamPoint,
+} from './manualRoamCollisionBounds.ts';
 import {
   MANUAL_ROAM_COLLISION_PROXY_PREFIX,
   ManualRoamCollisionProxyPool,
 } from './ManualRoamCollisionProxyPool.ts';
 import { ManualRoamLocalTriangleCollider } from './ManualRoamLocalTriangleCollider.ts';
+import { UniformSpatialHashGrid2D } from './manualRoamSpatialHashGrid.ts';
 import {
   isManualRoamPointNearWorldAabb,
   resolveManualRoamCollisionStyle,
@@ -138,6 +143,16 @@ const CAMERA_FOLLOW_RESPONSE = 20;
 const COLLISION_PROXY_QUERY_RADIUS_METERS = 24;
 const MIN_COLLISION_QUERY_RADIUS_METERS = 10;
 const COLLISION_MESH_RECONCILE_INTERVAL_MS = 180;
+const COLLISION_NEIGHBORHOOD_REFRESH_DISTANCE_SQUARED = 0.75 * 0.75;
+const SPATIAL_RAY_FAST_PATH_THRESHOLD = 8;
+const SPATIAL_GROUND_FAST_PATH_THRESHOLD = 4;
+const UP_NORMAL = Vector3.Up();
+const EDGE_SUPPORT_UNIT_OFFSETS: ReadonlyArray<readonly [number, number]> = [
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1],
+];
 const KEYBOARD_CODES = new Set([
   'KeyW',
   'KeyA',
@@ -184,6 +199,10 @@ export class ManualRoamRuntime {
   private readonly avatarMeshes = new Set<AbstractMesh>();
   private readonly collisionMeshDefaults = new Map<AbstractMesh, boolean>();
   private readonly collisionBoundingBoxDefaults = new Map<AbstractMesh, boolean>();
+  private readonly nativeMeshSpatialGrid = new UniformSpatialHashGrid2D<AbstractMesh>();
+  private readonly nativeMeshWorldMatrixObservers = new Map<AbstractMesh, Observer<TransformNode>>();
+  private readonly dirtyMovedNativeMeshes = new Set<AbstractMesh>();
+  private readonly nearbyNativeMeshSet = new Set<AbstractMesh>();
   private readonly collider: Mesh;
   private readonly facingRoot: TransformNode;
   private readonly avatarVisualRoot: TransformNode;
@@ -192,8 +211,34 @@ export class ManualRoamRuntime {
   private readonly localTriangleCollider: ManualRoamLocalTriangleCollider;
   private collisionWorldDirty = false;
   private nearbyNativeMeshes: AbstractMesh[] = [];
-  private lastSceneMeshSignature = '';
+  private lastNeighborhoodPosition: ManualRoamPoint | null = null;
+  private lastNeighborhoodRadiusMeters = 0;
+  private lastSceneMeshCount = -1;
+  private lastSceneFirstMeshId = -1;
+  private lastSceneLastMeshId = -1;
   private readonly tempRay = new Ray(Vector3.Zero(), Vector3.Down(), 1);
+  private readonly scratchNativeMeshCandidates: AbstractMesh[] = [];
+  private readonly scratchGroundNativeMeshes: AbstractMesh[] = [];
+  private readonly scratchGroundBounds: ManualRoamCollisionBounds[] = [];
+  private readonly scratchOverlapBounds: ManualRoamCollisionBounds[] = [];
+  private readonly scratchDepenetrationBounds: ManualRoamCollisionBounds[] = [];
+  private readonly scratchRayNativeMeshes: AbstractMesh[] = [];
+  private readonly scratchRayProxyMeshes: Mesh[] = [];
+  private readonly scratchQueryPoint: ManualRoamPoint = { x: 0, y: 0, z: 0 };
+  private readonly scratchDisplacement = Vector3.Zero();
+  private readonly scratchSubstepDisplacement = Vector3.Zero();
+  private readonly scratchBeforePos = Vector3.Zero();
+  private readonly scratchNormalPos = Vector3.Zero();
+  private readonly scratchStepMove = Vector3.Zero();
+  private readonly scratchSnapMove = Vector3.Zero();
+  private readonly scratchExitDelta = Vector3.Zero();
+  private readonly scratchExitStepDelta = Vector3.Zero();
+  private readonly scratchHead = Vector3.Zero();
+  private readonly scratchLookDir = Vector3.Zero();
+  private readonly scratchCamTarget = Vector3.Zero();
+  private readonly scratchDesiredPos = Vector3.Zero();
+  private readonly scratchCamRayDir = Vector3.Zero();
+  private readonly scratchCamPos = Vector3.Zero();
   private readonly beforeAnimationsObserver: Nullable<Observer<Scene>>;
   private readonly afterAnimationsObserver: Nullable<Observer<Scene>>;
   private avatarBlobShadowMesh: Mesh | null = null;
@@ -524,7 +569,9 @@ export class ManualRoamRuntime {
     this.unbindInputEvents();
     this.options.scene.onBeforeAnimationsObservable.remove(this.beforeAnimationsObserver);
     this.options.scene.onAfterAnimationsObservable.remove(this.afterAnimationsObserver);
-    if (this.collisionMeshDefaults.size > 0) this.deactivateCollisionWorld();
+    if (this.collisionMeshDefaults.size > 0 || this.nativeMeshWorldMatrixObservers.size > 0) {
+      this.deactivateCollisionWorld();
+    }
     this.disposeAvatarBlobShadow();
     this.stopCurrentAnimation();
     this.embeddedAnimator = null;
@@ -981,14 +1028,16 @@ export class ManualRoamRuntime {
     this.kinematicState.verticalVelocity = step.verticalVelocity;
     this.frameJumped ||= step.jumped;
 
-    const totalDisplacement = new Vector3(step.displacement.x, step.displacement.y, step.displacement.z);
+    this.scratchDisplacement.copyFromFloats(step.displacement.x, step.displacement.y, step.displacement.z);
     const substeps = computeCollisionSubstepCount(
-      totalDisplacement,
+      this.scratchDisplacement,
       this.snapshot.config.capsuleRadius,
     );
-    const substepDisplacement = substeps > 1
-      ? totalDisplacement.scale(1 / substeps)
-      : totalDisplacement;
+    let substepDisplacement = this.scratchDisplacement;
+    if (substeps > 1) {
+      this.scratchDisplacement.scaleToRef(1 / substeps, this.scratchSubstepDisplacement);
+      substepDisplacement = this.scratchSubstepDisplacement;
+    }
     for (let index = 0; index < substeps; index += 1) {
       if (this.snapshot.locomotionMode === 'ground' && this.kinematicState.grounded) {
         this.moveWithSafeStepAssist(substepDisplacement);
@@ -1021,7 +1070,7 @@ export class ManualRoamRuntime {
 
   private moveWithSafeStepAssist(displacement: Vector3): void {
     const requestedHoriz = Math.hypot(displacement.x, displacement.z);
-    const beforePos = this.collider.position.clone();
+    const beforePos = this.scratchBeforePos.copyFrom(this.collider.position);
     this.moveColliderWithCollisions(displacement);
     if (requestedHoriz < 1e-5) return;
 
@@ -1057,12 +1106,13 @@ export class ManualRoamRuntime {
       rise = fallbackRise;
     }
 
-    const normalPos = this.collider.position.clone();
+    const normalPos = this.scratchNormalPos.copyFrom(this.collider.position);
     const liftHeight = rise + 0.015;
     this.collider.position.copyFrom(beforePos);
     this.collider.computeWorldMatrix(true);
 
-    this.moveColliderWithCollisions(new Vector3(0, liftHeight, 0));
+    this.scratchStepMove.copyFromFloats(0, liftHeight, 0);
+    this.moveColliderWithCollisions(this.scratchStepMove);
     const actualLift = this.collider.position.y - beforePos.y;
     if (actualLift < rise * 0.85) {
       this.collider.position.copyFrom(normalPos);
@@ -1070,7 +1120,8 @@ export class ManualRoamRuntime {
       return;
     }
 
-    this.moveColliderWithCollisions(new Vector3(displacement.x, 0, displacement.z));
+    this.scratchStepMove.copyFromFloats(displacement.x, 0, displacement.z);
+    this.moveColliderWithCollisions(this.scratchStepMove);
     const stepHoriz = Math.hypot(
       this.collider.position.x - beforePos.x,
       this.collider.position.z - beforePos.z,
@@ -1081,7 +1132,8 @@ export class ManualRoamRuntime {
       return;
     }
 
-    this.moveColliderWithCollisions(new Vector3(0, -liftHeight, 0));
+    this.scratchStepMove.copyFromFloats(0, -liftHeight, 0);
+    this.moveColliderWithCollisions(this.scratchStepMove);
 
     const landedHit = this.pickGround(
       this.collider.position.x,
@@ -1102,16 +1154,7 @@ export class ManualRoamRuntime {
       return;
     }
 
-    const activeBounds = this.collisionProxyPool?.getActiveBounds() ?? [];
-    if (
-      activeBounds.length > 0
-      && findOverlappingAabbBounds(
-        vectorToRoam(this.collider.position),
-        config.capsuleRadius,
-        config.capsuleHeight,
-        activeBounds,
-      ).length > 0
-    ) {
+    if (this.hasOverlappingActiveAabbProxies(this.collider.position, config.capsuleRadius, config.capsuleHeight)) {
       this.collider.position.copyFrom(normalPos);
       this.collider.computeWorldMatrix(true);
     }
@@ -1165,7 +1208,8 @@ export class ManualRoamRuntime {
     const snapTolerance = Math.max(0.03, config.stepHeight * 0.25);
     if (Math.abs(deltaY) > 1e-4) {
       const beforeY = this.collider.position.y;
-      this.moveColliderWithCollisions(new Vector3(0, deltaY, 0));
+      this.scratchSnapMove.copyFromFloats(0, deltaY, 0);
+      this.moveColliderWithCollisions(this.scratchSnapMove);
       const movedY = this.collider.position.y - beforeY;
       if (deltaY > 0.015 && movedY < deltaY * 0.5 && Math.abs(this.collider.position.y - hit.y) > snapTolerance) {
         this.kinematicState.grounded = false;
@@ -1192,48 +1236,58 @@ export class ManualRoamRuntime {
     const snapTolerance = Math.max(0.03, config.stepHeight * 0.25);
     const originY = position.y + config.stepHeight + 0.08;
     const length = config.stepHeight + Math.max(maxProbeDistance, config.groundProbeDistance) + 0.08;
-    const offsets: ReadonlyArray<[number, number]> = [
-      [offset, 0],
-      [-offset, 0],
-      [0, offset],
-      [0, -offset],
-    ];
-    for (const [dx, dz] of offsets) {
-      const hit = this.pickGround(position.x + dx, position.z + dz, originY, length);
+    for (let index = 0; index < EDGE_SUPPORT_UNIT_OFFSETS.length; index += 1) {
+      const [ux, uz] = EDGE_SUPPORT_UNIT_OFFSETS[index];
+      const hit = this.pickGround(position.x + ux * offset, position.z + uz * offset, originY, length);
       if (hit && Math.abs(position.y - hit.y) <= snapTolerance) return true;
     }
     return false;
+  }
+
+  private hasOverlappingActiveAabbProxies(
+    position: Readonly<ManualRoamPoint>,
+    capsuleRadius: number,
+    capsuleHeight: number,
+  ): boolean {
+    const pool = this.collisionProxyPool;
+    if (!pool || pool.activeCount === 0) return false;
+    const candidates = pool.queryActiveBoundsNearCapsule(position, capsuleRadius, this.scratchOverlapBounds);
+    if (candidates.length === 0) return false;
+    const overlaps = findOverlappingAabbBounds(position, capsuleRadius, capsuleHeight, candidates);
+    this.scratchOverlapBounds.length = 0;
+    return overlaps.length > 0;
   }
 
   private depenetrateFromActiveAabbProxies(
     allowRadialFallback: boolean,
     locomotionMode: ManualRoamLocomotionMode = this.snapshot.locomotionMode,
   ): boolean {
-    if (!this.collisionProxyPool) return false;
-    const activeBounds = this.collisionProxyPool.getActiveBounds();
-    if (activeBounds.length === 0) return false;
+    const pool = this.collisionProxyPool;
+    if (!pool || pool.activeCount === 0) return false;
 
     const config = this.snapshot.config;
     const initialPos = vectorToRoam(this.collider.position);
-    const initialOverlaps = findOverlappingAabbBounds(
-      initialPos,
-      config.capsuleRadius,
-      config.capsuleHeight,
-      activeBounds,
-    );
-    if (initialOverlaps.length === 0) return false;
+    if (!this.hasOverlappingActiveAabbProxies(initialPos, config.capsuleRadius, config.capsuleHeight)) {
+      return false;
+    }
 
     const result = resolveCapsuleAabbDepenetration({
       position: initialPos,
       capsuleRadius: config.capsuleRadius,
       capsuleHeight: config.capsuleHeight,
-      bounds: activeBounds,
+      bounds: pool.getActiveBounds(),
+      queryBoundsAt: (queryPos, queryRadius) => pool.queryActiveBoundsNearCapsule(
+        queryPos,
+        queryRadius,
+        this.scratchDepenetrationBounds,
+      ),
       stepHeight: config.stepHeight,
       allowVerticalExit: locomotionMode === 'fly',
     });
+    this.scratchDepenetrationBounds.length = 0;
 
     if (result.overlappingIds.length > 0) {
-      const exitDelta = new Vector3(
+      const exitDelta = this.scratchExitDelta.copyFromFloats(
         result.position.x - this.collider.position.x,
         result.position.y - this.collider.position.y,
         result.position.z - this.collider.position.z,
@@ -1242,14 +1296,18 @@ export class ManualRoamRuntime {
         const disabledProxies: Array<{ proxy: Mesh; checkCollisions: boolean }> = [];
         try {
           for (const id of result.overlappingIds) {
-            const proxy = this.collisionProxyPool.getActiveProxyById(id);
+            const proxy = pool.getActiveProxyById(id);
             if (proxy && proxy.checkCollisions) {
               disabledProxies.push({ proxy, checkCollisions: proxy.checkCollisions });
               proxy.checkCollisions = false;
             }
           }
           const substeps = computeCollisionSubstepCount(exitDelta, config.capsuleRadius);
-          const stepDelta = substeps > 1 ? exitDelta.scale(1 / substeps) : exitDelta;
+          let stepDelta = exitDelta;
+          if (substeps > 1) {
+            exitDelta.scaleToRef(1 / substeps, this.scratchExitStepDelta);
+            stepDelta = this.scratchExitStepDelta;
+          }
           for (let index = 0; index < substeps; index += 1) {
             this.moveColliderWithCollisions(stepDelta);
           }
@@ -1261,21 +1319,16 @@ export class ManualRoamRuntime {
       }
     }
 
-    const remainingAfterMove = findOverlappingAabbBounds(
-      vectorToRoam(this.collider.position),
-      config.capsuleRadius,
-      config.capsuleHeight,
-      activeBounds,
-    );
-    if (remainingAfterMove.length === 0) return true;
+    if (!this.hasOverlappingActiveAabbProxies(this.collider.position, config.capsuleRadius, config.capsuleHeight)) {
+      return true;
+    }
 
     const hasCleanLastSafe = this.hasLastSafePosition
-      && findOverlappingAabbBounds(
-        vectorToRoam(this.lastSafePosition),
+      && !this.hasOverlappingActiveAabbProxies(
+        this.lastSafePosition,
         config.capsuleRadius,
         config.capsuleHeight,
-        activeBounds,
-      ).length === 0;
+      );
 
     if (!allowRadialFallback && hasCleanLastSafe) {
       this.collider.position.copyFrom(this.lastSafePosition);
@@ -1285,14 +1338,7 @@ export class ManualRoamRuntime {
 
     if (allowRadialFallback || !hasCleanLastSafe) {
       for (const candidate of buildSafeRadialCandidatePositions(initialPos)) {
-        if (
-          findOverlappingAabbBounds(
-            candidate,
-            config.capsuleRadius,
-            config.capsuleHeight,
-            activeBounds,
-          ).length > 0
-        ) {
+        if (this.hasOverlappingActiveAabbProxies(candidate, config.capsuleRadius, config.capsuleHeight)) {
           continue;
         }
         if (locomotionMode === 'ground') {
@@ -1304,14 +1350,7 @@ export class ManualRoamRuntime {
           );
           if (!candidateGround) continue;
           const groundedCandidate = { x: candidate.x, y: candidateGround.y, z: candidate.z };
-          if (
-            findOverlappingAabbBounds(
-              groundedCandidate,
-              config.capsuleRadius,
-              config.capsuleHeight,
-              activeBounds,
-            ).length > 0
-          ) {
+          if (this.hasOverlappingActiveAabbProxies(groundedCandidate, config.capsuleRadius, config.capsuleHeight)) {
             continue;
           }
           this.collider.position.set(groundedCandidate.x, groundedCandidate.y, groundedCandidate.z);
@@ -1333,16 +1372,11 @@ export class ManualRoamRuntime {
   }
 
   private recordSafePositionIfClean(): void {
-    const activeBounds = this.collisionProxyPool?.getActiveBounds() ?? [];
-    if (
-      activeBounds.length > 0
-      && findOverlappingAabbBounds(
-        vectorToRoam(this.collider.position),
-        this.snapshot.config.capsuleRadius,
-        this.snapshot.config.capsuleHeight,
-        activeBounds,
-      ).length > 0
-    ) {
+    if (this.hasOverlappingActiveAabbProxies(
+      this.collider.position,
+      this.snapshot.config.capsuleRadius,
+      this.snapshot.config.capsuleHeight,
+    )) {
       return;
     }
     this.lastSafePosition.copyFrom(this.collider.position);
@@ -1370,11 +1404,12 @@ export class ManualRoamRuntime {
       GROUND_SLOPE_LIMIT_COSINE,
     );
 
-    // AABB 代理盒（模型阵列、thin instance 与紧凑高模）解析求解顶面命中。
-    const activeBounds = this.collisionProxyPool?.getActiveBounds();
-    if (activeBounds) {
-      for (let index = 0; index < activeBounds.length; index += 1) {
-        const bound = activeBounds[index];
+    // AABB 代理盒（模型阵列、thin instance 与紧凑高模）：经二维空间哈希直达单格，解析求解顶面命中。
+    const pool = this.collisionProxyPool;
+    if (pool && pool.activeCount > 0) {
+      const candidateBounds = pool.queryActiveBoundsAtPointXZ(x, z, 1e-5, this.scratchGroundBounds);
+      for (let index = 0; index < candidateBounds.length; index += 1) {
+        const bound = candidateBounds[index];
         const maxY = bound.maximum.y;
         if (maxY > topMargin || maxY < bottomMargin) continue;
         if (bestHit && maxY <= bestHit.y) continue;
@@ -1384,9 +1419,10 @@ export class ManualRoamRuntime {
           && z >= bound.minimum.z - 1e-5
           && z <= bound.maximum.z + 1e-5
         ) {
-          bestHit = { y: maxY, normal: Vector3.Up() };
+          bestHit = { y: maxY, normal: UP_NORMAL };
         }
       }
+      this.scratchGroundBounds.length = 0;
     }
 
     // 备用地面解析求解（5000m×5000m 水平面）。
@@ -1399,23 +1435,33 @@ export class ManualRoamRuntime {
         && Math.abs(x - fgPos.x) <= 2500
         && Math.abs(z - fgPos.z) <= 2500
       ) {
-        bestHit = { y: fgPos.y, normal: Vector3.Up() };
+        bestHit = { y: fgPos.y, normal: UP_NORMAL };
       }
     }
 
-    // 邻域廉价网格（<=2048 顶点）：只对真正覆盖 (x, z) 列的网格做精确求交，不扫描全场景。
+    // 邻域廉价网格（<=2048 顶点）：通过二维空间哈希直达覆盖 (x, z) 列的网格做精确求交。
     if (this.nearbyNativeMeshes.length > 0) {
+      this.flushDirtyNativeCollisionMeshes();
+      const useSpatialCandidates = this.nearbyNativeMeshes.length > SPATIAL_GROUND_FAST_PATH_THRESHOLD;
+      const candidates = useSpatialCandidates
+        ? this.nativeMeshSpatialGrid.queryPointXZ(x, z, 1e-5, this.scratchGroundNativeMeshes)
+        : this.nearbyNativeMeshes;
+
       const ray = this.tempRay;
       ray.origin.copyFromFloats(x, originY, z);
       ray.direction.copyFromFloats(0, -1, 0);
       ray.length = length;
 
-      for (let index = 0; index < this.nearbyNativeMeshes.length; index += 1) {
-        const mesh = this.nearbyNativeMeshes[index];
+      for (let index = 0; index < candidates.length; index += 1) {
+        const mesh = candidates[index];
+        if (useSpatialCandidates && !this.nearbyNativeMeshSet.has(mesh)) continue;
         if (mesh.isDisposed() || !mesh.isEnabled() || !mesh.isVisible || !mesh.isPickable || !mesh.checkCollisions) {
           continue;
         }
-        if (!mesh.isSynchronized()) mesh.computeWorldMatrix(true);
+        if (!mesh.isSynchronized()) {
+          mesh.computeWorldMatrix(true);
+          this.upsertNativeCollisionMeshBounds(mesh);
+        }
         const box = mesh.getBoundingInfo().boundingBox;
         const min = box.minimumWorld;
         const max = box.maximumWorld;
@@ -1433,7 +1479,7 @@ export class ManualRoamRuntime {
         if (!hit.hit || !hit.pickedPoint) continue;
         const hitY = hit.pickedPoint.y;
         if (bestHit && hitY <= bestHit.y) continue;
-        const normal = hit.getNormal(true) ?? Vector3.Up();
+        const normal = hit.getNormal(true) ?? UP_NORMAL;
         if (normal.y >= GROUND_SLOPE_LIMIT_COSINE) {
           bestHit = { y: hitY, normal };
           continue;
@@ -1445,15 +1491,41 @@ export class ManualRoamRuntime {
           if (!candidateHit.hit || !candidateHit.pickedPoint) continue;
           const candidateY = candidateHit.pickedPoint.y;
           if (bestHit && candidateY <= bestHit.y) continue;
-          const candidateNormal = candidateHit.getNormal(true) ?? Vector3.Up();
+          const candidateNormal = candidateHit.getNormal(true) ?? UP_NORMAL;
           if (candidateNormal.y >= GROUND_SLOPE_LIMIT_COSINE) {
             bestHit = { y: candidateY, normal: candidateNormal };
           }
         }
       }
+      if (useSpatialCandidates) this.scratchGroundNativeMeshes.length = 0;
     }
 
     return bestHit;
+  }
+
+  private testCollisionRayMesh(
+    ray: Ray,
+    mesh: AbstractMesh,
+    includeFallback: boolean,
+    bestDistance: number,
+  ): number {
+    if (mesh.isDisposed() || !mesh.isEnabled() || !mesh.checkCollisions) return bestDistance;
+    if (mesh === this.fallbackGround) {
+      if (!includeFallback) return bestDistance;
+    } else if (!this.collisionProxyPool?.has(mesh) && !this.localTriangleCollider.has(mesh)) {
+      if (!mesh.isVisible || !mesh.isPickable) return bestDistance;
+    }
+    if (!mesh.isSynchronized()) {
+      mesh.computeWorldMatrix(true);
+      if (this.collisionMeshDefaults.has(mesh)) this.upsertNativeCollisionMeshBounds(mesh);
+    }
+    const box = mesh.getBoundingInfo().boundingBox;
+    if (!ray.intersectsBoxMinMax(box.minimumWorld, box.maximumWorld)) return bestDistance;
+    const pick = mesh.intersects(ray, false);
+    if (pick.hit && pick.distance < bestDistance) {
+      return pick.distance;
+    }
+    return bestDistance;
   }
 
   private pickNearestCollisionRay(
@@ -1463,38 +1535,80 @@ export class ManualRoamRuntime {
     const candidates = this.collider.surroundingMeshes;
     if (!candidates || candidates.length === 0) return null;
     let bestDistance = Number.POSITIVE_INFINITY;
-    for (let index = 0; index < candidates.length; index += 1) {
-      const mesh = candidates[index];
-      if (mesh.isDisposed() || !mesh.isEnabled() || !mesh.checkCollisions) continue;
-      if (mesh === this.fallbackGround) {
-        if (!includeFallback) continue;
-      } else if (!this.collisionProxyPool?.has(mesh) && !this.localTriangleCollider.has(mesh)) {
-        if (!mesh.isVisible || !mesh.isPickable) continue;
+
+    if (candidates.length <= SPATIAL_RAY_FAST_PATH_THRESHOLD) {
+      for (let index = 0; index < candidates.length; index += 1) {
+        bestDistance = this.testCollisionRayMesh(ray, candidates[index], includeFallback, bestDistance);
       }
-      if (!mesh.isSynchronized()) mesh.computeWorldMatrix(true);
-      const box = mesh.getBoundingInfo().boundingBox;
-      if (!ray.intersectsBoxMinMax(box.minimumWorld, box.maximumWorld)) continue;
-      const pick = mesh.intersects(ray, false);
-      if (pick.hit && pick.distance < bestDistance) {
-        bestDistance = pick.distance;
-      }
+      return Number.isFinite(bestDistance) ? { hit: true, distance: bestDistance } : null;
     }
+
+    this.flushDirtyNativeCollisionMeshes();
+    if (includeFallback && this.fallbackGround.isEnabled()) {
+      bestDistance = this.testCollisionRayMesh(ray, this.fallbackGround, true, bestDistance);
+    }
+
+    const originX = ray.origin.x;
+    const originZ = ray.origin.z;
+    const dirX = ray.direction.x;
+    const dirZ = ray.direction.z;
+    const rayLength = ray.length;
+
+    const pool = this.collisionProxyPool;
+    if (pool && pool.activeCount > 0) {
+      const proxyMeshes = pool.queryActiveProxiesForRayXZ(
+        originX,
+        originZ,
+        dirX,
+        dirZ,
+        rayLength,
+        this.scratchRayProxyMeshes,
+      );
+      for (let index = 0; index < proxyMeshes.length; index += 1) {
+        bestDistance = this.testCollisionRayMesh(ray, proxyMeshes[index], includeFallback, bestDistance);
+      }
+      this.scratchRayProxyMeshes.length = 0;
+    }
+
+    const localTriangleMeshes = this.localTriangleCollider.getActiveMeshes();
+    for (let index = 0; index < localTriangleMeshes.length; index += 1) {
+      bestDistance = this.testCollisionRayMesh(ray, localTriangleMeshes[index], includeFallback, bestDistance);
+    }
+
+    if (this.nearbyNativeMeshes.length > 0) {
+      const nativeCandidates = this.nativeMeshSpatialGrid.queryRayXZ(
+        originX,
+        originZ,
+        dirX,
+        dirZ,
+        rayLength,
+        this.scratchRayNativeMeshes,
+      );
+      for (let index = 0; index < nativeCandidates.length; index += 1) {
+        const mesh = nativeCandidates[index];
+        if (!this.nearbyNativeMeshSet.has(mesh)) continue;
+        bestDistance = this.testCollisionRayMesh(ray, mesh, includeFallback, bestDistance);
+      }
+      this.scratchRayNativeMeshes.length = 0;
+    }
+
     return Number.isFinite(bestDistance) ? { hit: true, distance: bestDistance } : null;
   }
 
   private updateCamera(deltaSeconds: number): void {
     const config = this.snapshot.config;
     const foot = this.collider.position;
-    const head = new Vector3(foot.x, foot.y + config.eyeHeight, foot.z);
+    const head = this.scratchHead.copyFromFloats(foot.x, foot.y + config.eyeHeight, foot.z);
     const cosPitch = Math.cos(this.kinematicState.pitch);
-    const lookDirection = new Vector3(
+    const lookDirection = this.scratchLookDir.copyFromFloats(
       Math.sin(this.kinematicState.yaw) * cosPitch,
       Math.sin(this.kinematicState.pitch),
       Math.cos(this.kinematicState.yaw) * cosPitch,
     ).normalize();
 
     if (this.snapshot.viewMode === 'firstPerson') {
-      this.options.camera.setTarget(head.add(lookDirection));
+      head.addToRef(lookDirection, this.scratchCamTarget);
+      this.options.camera.setTarget(this.scratchCamTarget);
       this.options.camera.setPosition(head);
       setDigitalTwinCameraNearPlaneOverride(
         this.options.camera,
@@ -1506,9 +1620,13 @@ export class ManualRoamRuntime {
       return;
     }
 
-    const target = new Vector3(foot.x, foot.y + config.thirdPersonHeight, foot.z);
-    const desiredPosition = target.subtract(lookDirection.scale(config.thirdPersonDistance));
-    const cameraRayDirection = desiredPosition.subtract(target);
+    const target = this.scratchCamTarget.copyFromFloats(foot.x, foot.y + config.thirdPersonHeight, foot.z);
+    const desiredPosition = this.scratchDesiredPos.copyFromFloats(
+      target.x - lookDirection.x * config.thirdPersonDistance,
+      target.y - lookDirection.y * config.thirdPersonDistance,
+      target.z - lookDirection.z * config.thirdPersonDistance,
+    );
+    const cameraRayDirection = desiredPosition.subtractToRef(target, this.scratchCamRayDir);
     const desiredDistance = cameraRayDirection.length();
     if (desiredDistance > 1e-5) cameraRayDirection.scaleInPlace(1 / desiredDistance);
     this.tempRay.origin.copyFrom(target);
@@ -1522,13 +1640,16 @@ export class ManualRoamRuntime {
         Math.max(0, cameraHit.distance) * 0.5,
       );
       obstructionClearanceMeters = collisionPadding;
-      desiredPosition.copyFrom(target).addInPlace(cameraRayDirection.scale(
-        Math.max(0, cameraHit.distance - collisionPadding),
-      ));
+      const clampedDistance = Math.max(0, cameraHit.distance - collisionPadding);
+      desiredPosition.copyFromFloats(
+        target.x + cameraRayDirection.x * clampedDistance,
+        target.y + cameraRayDirection.y * clampedDistance,
+        target.z + cameraRayDirection.z * clampedDistance,
+      );
     }
 
     const blend = deltaSeconds >= 1 ? 1 : 1 - Math.exp(-CAMERA_FOLLOW_RESPONSE * Math.max(0, deltaSeconds));
-    const position = Vector3.Lerp(this.options.camera.position, desiredPosition, blend);
+    const position = Vector3.LerpToRef(this.options.camera.position, desiredPosition, blend, this.scratchCamPos);
     this.options.camera.setTarget(target);
     this.options.camera.setPosition(position);
     setDigitalTwinCameraNearPlaneOverride(
@@ -1789,11 +1910,48 @@ export class ManualRoamRuntime {
     }
   }
 
+  private upsertNativeCollisionMeshBounds(mesh: AbstractMesh): boolean {
+    const box = mesh.getBoundingInfo().boundingBox;
+    return this.nativeMeshSpatialGrid.upsert(
+      mesh,
+      box.minimumWorld.x,
+      box.minimumWorld.y,
+      box.minimumWorld.z,
+      box.maximumWorld.x,
+      box.maximumWorld.y,
+      box.maximumWorld.z,
+    );
+  }
+
+  private flushDirtyNativeCollisionMeshes(): boolean {
+    if (this.dirtyMovedNativeMeshes.size === 0) return false;
+    let mutated = false;
+    for (const mesh of this.dirtyMovedNativeMeshes) {
+      if (!this.collisionMeshDefaults.has(mesh)) continue;
+      if (mesh.isDisposed()) {
+        this.unregisterCollisionMesh(mesh);
+        mutated = true;
+        continue;
+      }
+      if (this.upsertNativeCollisionMeshBounds(mesh)) {
+        mutated = true;
+      }
+    }
+    this.dirtyMovedNativeMeshes.clear();
+    if (mutated) this.collisionWorldDirty = true;
+    return mutated;
+  }
+
   private registerCollisionMesh(mesh: AbstractMesh): void {
     if (this.collisionMeshDefaults.has(mesh) || !this.shouldRegisterCollisionMesh(mesh)) return;
     if (!mesh.isSynchronized()) mesh.computeWorldMatrix(true);
     this.collisionMeshDefaults.set(mesh, mesh.checkCollisions);
     mesh.checkCollisions = true;
+    this.upsertNativeCollisionMeshBounds(mesh);
+    const observer = mesh.onAfterWorldMatrixUpdateObservable?.add(() => {
+      if (this.collisionMeshDefaults.has(mesh)) this.dirtyMovedNativeMeshes.add(mesh);
+    });
+    if (observer) this.nativeMeshWorldMatrixObservers.set(mesh, observer);
     if (this.snapshot.debugColliders) {
       this.collisionBoundingBoxDefaults.set(mesh, mesh.showBoundingBox);
       mesh.showBoundingBox = true;
@@ -1801,6 +1959,14 @@ export class ManualRoamRuntime {
   }
 
   private unregisterCollisionMesh(mesh: AbstractMesh): void {
+    const observer = this.nativeMeshWorldMatrixObservers.get(mesh);
+    if (observer) {
+      mesh.onAfterWorldMatrixUpdateObservable?.remove(observer);
+      this.nativeMeshWorldMatrixObservers.delete(mesh);
+    }
+    this.dirtyMovedNativeMeshes.delete(mesh);
+    this.nativeMeshSpatialGrid.remove(mesh);
+    this.nearbyNativeMeshSet.delete(mesh);
     if (this.collisionMeshDefaults.has(mesh)) {
       if (!mesh.isDisposed()) mesh.checkCollisions = this.collisionMeshDefaults.get(mesh) ?? false;
       this.collisionMeshDefaults.delete(mesh);
@@ -1815,7 +1981,11 @@ export class ManualRoamRuntime {
     this.previousSceneCollisionsEnabled = this.options.scene.collisionsEnabled;
     this.options.scene.collisionsEnabled = true;
     this.lastCollisionMeshReconcileMs = Number.NEGATIVE_INFINITY;
-    this.lastSceneMeshSignature = '';
+    this.lastSceneMeshCount = -1;
+    this.lastSceneFirstMeshId = -1;
+    this.lastSceneLastMeshId = -1;
+    this.lastNeighborhoodPosition = null;
+    this.lastNeighborhoodRadiusMeters = 0;
     this.collisionWorldDirty = true;
     this.reconcileCollisionMeshes(nowMilliseconds(), true);
     if (this.fallbackGroundRequired) this.fallbackGround.setEnabled(true);
@@ -1826,8 +1996,26 @@ export class ManualRoamRuntime {
     this.collisionProxyPool?.deactivate();
     this.localTriangleCollider.deactivate();
     this.lastCollisionMeshReconcileMs = Number.NEGATIVE_INFINITY;
-    this.lastSceneMeshSignature = '';
+    this.lastSceneMeshCount = -1;
+    this.lastSceneFirstMeshId = -1;
+    this.lastSceneLastMeshId = -1;
+    this.lastNeighborhoodPosition = null;
+    this.lastNeighborhoodRadiusMeters = 0;
     this.nearbyNativeMeshes = [];
+    this.nearbyNativeMeshSet.clear();
+    for (const [mesh, observer] of this.nativeMeshWorldMatrixObservers) {
+      mesh.onAfterWorldMatrixUpdateObservable?.remove(observer);
+    }
+    this.nativeMeshWorldMatrixObservers.clear();
+    this.dirtyMovedNativeMeshes.clear();
+    this.nativeMeshSpatialGrid.clear();
+    this.scratchNativeMeshCandidates.length = 0;
+    this.scratchGroundNativeMeshes.length = 0;
+    this.scratchGroundBounds.length = 0;
+    this.scratchOverlapBounds.length = 0;
+    this.scratchDepenetrationBounds.length = 0;
+    this.scratchRayNativeMeshes.length = 0;
+    this.scratchRayProxyMeshes.length = 0;
     this.restoreCollisionBoundingBoxes();
     for (const [mesh, original] of this.collisionMeshDefaults) {
       if (!mesh.isDisposed()) mesh.checkCollisions = original;
@@ -1846,10 +2034,24 @@ export class ManualRoamRuntime {
     );
   }
 
-  private getSceneMeshSignature(): string {
+  private hasSceneMeshesChanged(): boolean {
     const meshes = this.options.scene.meshes;
-    const lastId = meshes.length > 0 ? meshes[meshes.length - 1].uniqueId : 0;
-    return `${meshes.length}:${lastId}`;
+    const count = meshes.length;
+    const firstId = count > 0 ? meshes[0].uniqueId : 0;
+    const lastId = count > 0 ? meshes[count - 1].uniqueId : 0;
+    return (
+      count !== this.lastSceneMeshCount
+      || firstId !== this.lastSceneFirstMeshId
+      || lastId !== this.lastSceneLastMeshId
+    );
+  }
+
+  private recordSceneMeshesSentinel(): void {
+    const meshes = this.options.scene.meshes;
+    const count = meshes.length;
+    this.lastSceneMeshCount = count;
+    this.lastSceneFirstMeshId = count > 0 ? meshes[0].uniqueId : 0;
+    this.lastSceneLastMeshId = count > 0 ? meshes[count - 1].uniqueId : 0;
   }
 
   private shouldRegisterCollisionMesh(mesh: AbstractMesh): boolean {
@@ -1887,8 +2089,7 @@ export class ManualRoamRuntime {
   }
 
   private reconcileCollisionMeshes(nowMs: number, force = false): void {
-    const sceneSignature = this.getSceneMeshSignature();
-    const sceneMeshesChanged = sceneSignature !== this.lastSceneMeshSignature;
+    const sceneMeshesChanged = this.hasSceneMeshesChanged();
     if (
       !force
       && !sceneMeshesChanged
@@ -1897,7 +2098,7 @@ export class ManualRoamRuntime {
     this.lastCollisionMeshReconcileMs = nowMs;
 
     if (force || sceneMeshesChanged) {
-      this.lastSceneMeshSignature = sceneSignature;
+      this.recordSceneMeshesSentinel();
       const previousIndexed = this.localTriangleCollider.indexedCount;
       this.localTriangleCollider.captureScene(this.options.scene.meshes);
       if (this.localTriangleCollider.indexedCount !== previousIndexed) {
@@ -1915,7 +2116,15 @@ export class ManualRoamRuntime {
           this.collisionWorldDirty = true;
         }
       }
-      if (force) this.collisionWorldDirty = true;
+      if (force) {
+        for (const mesh of this.collisionMeshDefaults.keys()) {
+          if (!mesh.isDisposed() && !mesh.isSynchronized()) {
+            mesh.computeWorldMatrix(true);
+            this.upsertNativeCollisionMeshBounds(mesh);
+          }
+        }
+        this.collisionWorldDirty = true;
+      }
       return;
     }
 
@@ -1927,11 +2136,28 @@ export class ManualRoamRuntime {
     }
   }
 
+  private shouldRefreshNeighborhoodForMove(
+    position: Readonly<ManualRoamPoint>,
+    radiusMeters: number,
+  ): boolean {
+    if (!this.lastNeighborhoodPosition || this.lastNeighborhoodRadiusMeters !== radiusMeters) {
+      return true;
+    }
+    const dx = position.x - this.lastNeighborhoodPosition.x;
+    const dy = position.y - this.lastNeighborhoodPosition.y;
+    const dz = position.z - this.lastNeighborhoodPosition.z;
+    return dx * dx + dy * dy + dz * dz >= COLLISION_NEIGHBORHOOD_REFRESH_DISTANCE_SQUARED;
+  }
+
   private syncCollisionProxies(position: Readonly<Vector3>, force = false): boolean {
     const nowMs = nowMilliseconds();
     this.reconcileCollisionMeshes(nowMs, force);
+    this.flushDirtyNativeCollisionMeshes();
     const radiusMeters = this.getCollisionQueryRadiusMeters();
-    const queryPosition = { x: position.x, y: position.y, z: position.z };
+    const queryPosition = this.scratchQueryPoint;
+    queryPosition.x = position.x;
+    queryPosition.y = position.y;
+    queryPosition.z = position.z;
     const proxySynced = this.collisionProxyPool?.sync(
       queryPosition,
       radiusMeters,
@@ -1945,9 +2171,11 @@ export class ManualRoamRuntime {
       nowMs,
       force,
     );
-    const changed = proxyRefreshed || triangleRefreshed || this.collisionWorldDirty;
+    const movedOutsideNeighborhood = this.nativeMeshSpatialGrid.size > 0
+      && this.shouldRefreshNeighborhoodForMove(queryPosition, radiusMeters);
+    const changed = proxyRefreshed || triangleRefreshed || this.collisionWorldDirty || movedOutsideNeighborhood;
     if (changed) {
-      this.updateColliderNeighborhood(queryPosition);
+      this.updateColliderNeighborhood(queryPosition, radiusMeters);
       this.collisionWorldDirty = false;
     }
     if ((proxyRefreshed || triangleRefreshed) && this.fallbackGround.isEnabled()) {
@@ -1960,12 +2188,16 @@ export class ManualRoamRuntime {
 
   /**
    * 把人物碰撞扫描限制在邻域廉价网格、AABB 代理和局部三角代理内。
-   * Babylon 默认会遍历场景全部 checkCollisions 网格，厂区环境 GLB 会把 CPU 打满。
+   * 借助二维空间哈希网格仅访问水平邻域桶与大尺寸直查集，消除数千廉价网格的 O(N) 全量扫描。
    */
-  private updateColliderNeighborhood(position: { x: number; y: number; z: number }): void {
-    const radiusMeters = this.getCollisionQueryRadiusMeters();
+  private updateColliderNeighborhood(
+    position: Readonly<ManualRoamPoint>,
+    radiusMeters = this.getCollisionQueryRadiusMeters(),
+  ): void {
+    this.flushDirtyNativeCollisionMeshes();
     const nearby: AbstractMesh[] = [];
     const nativeMeshes: AbstractMesh[] = [];
+    this.nearbyNativeMeshSet.clear();
     if (this.fallbackGround.isEnabled()) nearby.push(this.fallbackGround);
     for (const mesh of this.collisionProxyPool?.getActiveMeshes() ?? []) {
       if (mesh.isEnabled()) nearby.push(mesh);
@@ -1973,18 +2205,39 @@ export class ManualRoamRuntime {
     for (const mesh of this.localTriangleCollider.getActiveMeshes()) {
       if (mesh.isEnabled()) nearby.push(mesh);
     }
-    for (const mesh of this.collisionMeshDefaults.keys()) {
+    const candidates = this.nativeMeshSpatialGrid.queryAabbXZ(
+      position.x - radiusMeters,
+      position.z - radiusMeters,
+      position.x + radiusMeters,
+      position.z + radiusMeters,
+      this.scratchNativeMeshCandidates,
+    );
+    for (let index = 0; index < candidates.length; index += 1) {
+      const mesh = candidates[index];
       if (mesh.isDisposed() || !mesh.isEnabled() || !mesh.checkCollisions) continue;
-      if (!mesh.isSynchronized()) mesh.computeWorldMatrix(true);
+      if (!mesh.isSynchronized()) {
+        mesh.computeWorldMatrix(true);
+        this.upsertNativeCollisionMeshBounds(mesh);
+      }
       const box = mesh.getBoundingInfo().boundingBox;
       if (!isManualRoamPointNearWorldAabb(position, box.minimumWorld, box.maximumWorld, radiusMeters)) {
         continue;
       }
       nearby.push(mesh);
       nativeMeshes.push(mesh);
+      this.nearbyNativeMeshSet.add(mesh);
     }
+    this.scratchNativeMeshCandidates.length = 0;
     this.nearbyNativeMeshes = nativeMeshes;
     this.collider.surroundingMeshes = nearby;
+    if (this.lastNeighborhoodPosition) {
+      this.lastNeighborhoodPosition.x = position.x;
+      this.lastNeighborhoodPosition.y = position.y;
+      this.lastNeighborhoodPosition.z = position.z;
+    } else {
+      this.lastNeighborhoodPosition = { x: position.x, y: position.y, z: position.z };
+    }
+    this.lastNeighborhoodRadiusMeters = radiusMeters;
   }
 
   private adjustThirdPersonDistance(delta: number): void {

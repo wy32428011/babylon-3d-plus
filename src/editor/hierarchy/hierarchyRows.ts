@@ -5,6 +5,11 @@ export type HierarchyRow = {
   depth: number;
 };
 
+export type HierarchyTopologyEntry = {
+  entityId: string;
+  depth: number;
+};
+
 type TraversalEntry = {
   entityId: string;
   depth: number;
@@ -35,18 +40,18 @@ function pushChildren(
 }
 
 /**
- * 将场景实体整理为任意深度的 Hierarchy 行。
- * 无搜索时遵循折叠状态；搜索时展示命中项的祖先路径，文件夹自身命中则展示完整子树。
+ * 仅计算 Hierarchy 的有序拓扑骨架 `{ entityId, depth }[]`，供结构指纹缓存复用，
+ * 避免仅变换/参数变更时重复执行全树 DFS 与搜索子树判定。
  */
-export function buildHierarchyRows(
+export function buildHierarchyTopology(
   entityIds: readonly string[],
   entities: Record<string, Entity>,
   searchText: string,
   collapsedFolderIds: ReadonlySet<string>,
-): HierarchyRow[] {
+): HierarchyTopologyEntry[] {
   const query = searchText.trim().toLocaleLowerCase();
   const rootIds = entityIds.filter((entityId) => entities[entityId]?.parentId === null);
-  const rows: HierarchyRow[] = [];
+  const entries: HierarchyTopologyEntry[] = [];
   const visited = new Set<string>();
 
   if (!query) {
@@ -62,12 +67,12 @@ export function buildHierarchyRows(
       if (!entity || isHiddenFromHierarchy(entity)) continue;
 
       visited.add(entity.id);
-      rows.push({ entity, depth: current.depth });
+      entries.push({ entityId: entity.id, depth: current.depth });
       if (!entity.isFolder || collapsedFolderIds.has(entity.id)) continue;
       pushChildren(stack, entity, current.depth + 1, false);
     }
 
-    return rows;
+    return entries;
   }
 
   const traversalOrder: string[] = [];
@@ -118,10 +123,39 @@ export function buildHierarchyRows(
     if (!includeWholeSubtree && subtreeMatches.get(entity.id) !== true) continue;
 
     visited.add(entity.id);
-    rows.push({ entity, depth: current.depth });
+    entries.push({ entityId: entity.id, depth: current.depth });
     pushChildren(stack, entity, current.depth + 1, includeWholeSubtree);
   }
 
+  return entries;
+}
+
+/** 将拓扑条目投影为带实体对象的 HierarchyRow 列表。 */
+export function materializeHierarchyRows(
+  topology: readonly HierarchyTopologyEntry[],
+  entities: Record<string, Entity>,
+): HierarchyRow[] {
+  const rows: HierarchyRow[] = [];
+  for (const entry of topology) {
+    const entity = entities[entry.entityId];
+    if (entity) rows.push({ entity, depth: entry.depth });
+  }
   return rows;
+}
+
+/**
+ * 将场景实体整理为任意深度的 Hierarchy 行。
+ * 无搜索时遵循折叠状态；搜索时展示命中项的祖先路径，文件夹自身命中则展示完整子树。
+ */
+export function buildHierarchyRows(
+  entityIds: readonly string[],
+  entities: Record<string, Entity>,
+  searchText: string,
+  collapsedFolderIds: ReadonlySet<string>,
+): HierarchyRow[] {
+  return materializeHierarchyRows(
+    buildHierarchyTopology(entityIds, entities, searchText, collapsedFolderIds),
+    entities,
+  );
 }
 

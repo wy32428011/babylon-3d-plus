@@ -29,6 +29,10 @@ import type { ModelParameterValues } from '../model/modelParameters';
 import type { InspectionBinding } from '../model/inspectionBinding';
 import type { Vector3Data } from '../model/math';
 import type { SceneDocument, SceneEnvironmentSettings } from '../model/SceneDocument';
+import {
+  getSceneChildrenByParentId,
+  getSceneFolderIdsByChildId,
+} from '../model/sceneDerivedIndex';
 
 export function createEntityCommand(entity: Entity): Command {
   let previousSelectedEntityId: string | null = null;
@@ -105,26 +109,25 @@ export function deleteEntityCommand(entityId: string): Command {
       const entity = scene.entities[entityId];
       if (!entity) return scene;
 
-      const { [entityId]: _removed, ...entities } = scene.entities;
-      const normalizedEntities = Object.fromEntries(
-        Object.entries(entities).map(([id, currentEntity]) => {
-          const parentId = currentEntity.parentId === entityId ? entity.parentId : currentEntity.parentId;
-          const childrenIds = currentEntity.isFolder
-            ? currentEntity.childrenIds.flatMap((childId) => (
-                childId === entityId ? entity.childrenIds : [childId]
-              ))
-            : [];
-
-          return [
-            id,
-            parentId === currentEntity.parentId
-            && childrenIds.length === currentEntity.childrenIds.length
-            && childrenIds.every((childId, index) => childId === currentEntity.childrenIds[index])
-              ? currentEntity
-              : { ...currentEntity, parentId, childrenIds },
-          ];
-        }),
-      );
+      const { [entityId]: _removed, ...normalizedEntities } = scene.entities;
+      const directChildren = getSceneChildrenByParentId(scene).get(entityId) ?? [];
+      for (const child of directChildren) {
+        if (child.id === entityId || !normalizedEntities[child.id]) continue;
+        if (child.parentId !== entity.parentId) {
+          normalizedEntities[child.id] = { ...child, parentId: entity.parentId };
+        }
+      }
+      const referencingFolderIds = new Set<string>(getSceneFolderIdsByChildId(scene).get(entityId) ?? []);
+      if (entity.parentId) referencingFolderIds.add(entity.parentId);
+      for (const folderId of referencingFolderIds) {
+        const currentEntity = normalizedEntities[folderId];
+        if (!currentEntity?.isFolder) continue;
+        if (!currentEntity.childrenIds.includes(entityId)) continue;
+        const childrenIds = currentEntity.childrenIds.flatMap((childId) => (
+          childId === entityId ? entity.childrenIds : [childId]
+        ));
+        normalizedEntities[folderId] = { ...currentEntity, childrenIds };
+      }
 
       const selectedEntityId =
         scene.selectedEntityId && scene.selectedEntityId !== entityId && normalizedEntities[scene.selectedEntityId]

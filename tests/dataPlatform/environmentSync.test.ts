@@ -15,6 +15,19 @@ const [{ listIndexedDataPlatformEnvironments }] = await importIsolatedTypeScript
 const [{ DataPlatformRollbackError, resolveDataPlatformRemoteUrl }] = await importIsolatedTypeScriptModules<[
   typeof import('../../electron/ipc/dataPlatformTransfer'),
 ]>(['electron/ipc/dataPlatformTransfer.ts'], { deferCleanup: (cleanup) => after(cleanup) });
+const [{ createDataPlatformSyncSession, createKeyedSerialQueue }] = await importIsolatedTypeScriptModules<[
+  typeof import('../../electron/ipc/dataPlatformSyncSessionCore'),
+]>(['electron/ipc/dataPlatformSyncSessionCore.ts'], { deferCleanup: (cleanup) => after(cleanup) });
+const [{
+  assertNoLocalMachinePaths,
+  auditDeploymentPackageFiles,
+  isExplicitSecretDeploymentFile,
+  isKnownNonRuntimeDeploymentFile,
+  mapWithBoundedConcurrency,
+  replaceParameterValueStrings,
+}] = await importIsolatedTypeScriptModules<[
+  typeof import('../../electron/ipc/deploymentExportAuditAndRewrite'),
+]>(['electron/ipc/deploymentExportAuditAndRewrite.ts'], { deferCleanup: (cleanup) => after(cleanup) });
 
 const SOURCE_URL = 'https://example.com/platform';
 const SOURCE_KEY = createDataPlatformSourceKey(SOURCE_URL);
@@ -258,4 +271,192 @@ test('resolveDataPlatformRemoteUrl 在 baseUrl 含 query/hash 时仍保留反代
   const rollbackError = new DataPlatformRollbackError('环境回滚不完整', { cause });
   assert.equal(rollbackError instanceof DataPlatformRollbackError, true);
   assert.equal(rollbackError.cause, cause);
+});
+
+test('dataPlatformSyncSessionCore 状态机覆盖单活复用、强制刷新升级、切范围排队与 reset/dispose 闭环', async () => {
+  type TestContext = { scope: string; forceRefresh?: boolean };
+  type TestProgress = { runId: string; phase: string };
+  const started: Array<{ scope: string; forceRefresh: boolean; runId: string; signal: AbortSignal }> = [];
+  const gates: Array<() => void> = [];
+  const broadcasted: TestProgress[] = [];
+
+  const session = createDataPlatformSyncSession<TestContext, TestProgress>({
+    getScopeKey: (context) => context.scope,
+    isForceRefresh: (context) => context.forceRefresh === true,
+    withForceRefresh: (context, forceRefresh) => ({ ...context, forceRefresh }),
+    execute: (context, runId, signal) => {
+      started.push({ scope: context.scope, forceRefresh: context.forceRefresh === true, runId, signal });
+      session.updateProgress({ runId, phase: 'running' });
+      return new Promise<void>((resolve) => {
+        gates.push(resolve);
+      });
+    },
+    broadcastProgress: (progress) => broadcasted.push(progress),
+  });
+
+  // 同范围非强制刷新复用在途任务；强制刷新升级取消旧任务并排队，后续同范围普通刷新不得降级已排队的强制刷新。
+  assert.equal(session.start({ scope: 'ws-a', forceRefresh: false }), true);
+  assert.equal(started.length, 1);
+  assert.equal(session.start({ scope: 'ws-a', forceRefresh: false }), true);
+  assert.equal(started.length, 1);
+  assert.equal(started[0].signal.aborted, false);
+
+  assert.equal(session.start({ scope: 'ws-a', forceRefresh: true }), true);
+  assert.equal(started[0].signal.aborted, true);
+  assert.equal(session.start({ scope: 'ws-a', forceRefresh: false }), true);
+  assert.equal(session.getQueued()?.forceRefresh, true);
+
+  gates.shift()!();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(started.length, 2);
+  assert.equal(started[1].scope, 'ws-a');
+  assert.equal(started[1].forceRefresh, true);
+
+  // 切换范围取消当前任务并排队启动新范围；reset 等待在途结束并清空进度。
+  assert.equal(session.start({ scope: 'ws-b', forceRefresh: false }), true);
+  assert.equal(started[1].signal.aborted, true);
+  gates.shift()!();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(started.length, 3);
+  assert.equal(started[2].scope, 'ws-b');
+
+  const resetting = session.reset();
+  assert.equal(started[2].signal.aborted, true);
+  gates.shift()!();
+  await resetting;
+  assert.equal(session.getLatestProgress(), null);
+  assert.equal(session.retry(), false);
+
+  // 正常完成后可通过 retry 重跑；dispose 后永久拒绝新启动。
+  assert.equal(session.start({ scope: 'ws-c', forceRefresh: false }), true);
+  gates.shift()!();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(session.retry(), true);
+  assert.equal(started.length, 5);
+  const disposing = session.dispose();
+  assert.equal(started[4].signal.aborted, true);
+  gates.shift()!();
+  await disposing;
+  assert.equal(session.start({ scope: 'ws-d', forceRefresh: false }), false);
+  assert.ok(broadcasted.length >= 4);
+});
+
+test('createKeyedSerialQueue 保证同键串行、前序失败不阻断及排队期中止立即拒绝', async () => {
+  const queue = createKeyedSerialQueue();
+  const order: string[] = [];
+  let releaseFirst!: () => void;
+  const first = queue.enqueue('root-a', () => new Promise<void>((_, reject) => {
+    order.push('first-start');
+    releaseFirst = () => reject(new Error('first-failed'));
+  }));
+  const canceledController = new AbortController();
+  const canceled = queue.enqueue(
+    'root-a',
+    async () => { order.push('should-not-run'); },
+    { signal: canceledController.signal, createAbortError: () => new Error('queued-canceled') },
+  );
+  const third = queue.enqueue('root-a', async () => {
+    order.push('third-run');
+    return 42;
+  });
+
+  canceledController.abort();
+  await assert.rejects(canceled, /queued-canceled/);
+  releaseFirst();
+  await assert.rejects(first, /first-failed/);
+  assert.equal(await third, 42);
+  assert.deepEqual(order, ['first-start', 'third-run']);
+});
+
+test('deploymentExportAuditAndRewrite 有界并发映射保持结果有序、最小失败下标确定性与中止优先', async () => {
+  const items = Array.from({ length: 24 }, (_, index) => index);
+  let active = 0;
+  let maxActive = 0;
+  const results = await mapWithBoundedConcurrency(
+    items,
+    8,
+    new AbortController().signal,
+    (signal) => signal.throwIfAborted(),
+    async (value) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, (value % 4) * 3));
+      active -= 1;
+      return `bundle-${value}`;
+    },
+  );
+  assert.ok(maxActive <= 8 && maxActive >= 2);
+  assert.deepEqual(results, items.map((value) => `bundle-${value}`));
+
+  // 并发多处失败时必须确定性抛出最小下标错误并停止领取后续任务。
+  let startedCount = 0;
+  await assert.rejects(
+    mapWithBoundedConcurrency(
+      items,
+      4,
+      new AbortController().signal,
+      (signal) => signal.throwIfAborted(),
+      async (value) => {
+        startedCount += 1;
+        if (value === 1) {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          throw new Error('err-index-1');
+        }
+        if (value === 2) throw new Error('err-index-2');
+        return value;
+      },
+    ),
+    /err-index-1/,
+  );
+  assert.ok(startedCount < items.length);
+
+  // 已中止信号不得启动任何任务，且优先抛出 AbortError。
+  const aborted = new AbortController();
+  aborted.abort();
+  let abortedCalls = 0;
+  await assert.rejects(
+    mapWithBoundedConcurrency(
+      items,
+      8,
+      aborted.signal,
+      (signal) => {
+        if (signal.aborted) {
+          const error = new Error('导出已取消');
+          error.name = 'AbortError';
+          throw error;
+        }
+      },
+      async () => {
+        abortedCalls += 1;
+        return 1;
+      },
+    ),
+    { name: 'AbortError' },
+  );
+  assert.equal(abortedCalls, 0);
+
+  // 审计、贴图替换与本机路径校验等价断言。
+  assert.equal(isExplicitSecretDeploymentFile('.git/config'), true);
+  assert.equal(isExplicitSecretDeploymentFile('nested/service-account-prod.json'), true);
+  assert.equal(isKnownNonRuntimeDeploymentFile('source/design.psd'), true);
+  const warnings: string[] = [];
+  auditDeploymentPackageFiles(
+    { category: 'models', copyCompleteDirectory: true },
+    [{ sourcePath: '/a/b.psd', relativePath: 'b.psd', size: 10 }],
+    warnings,
+  );
+  assert.equal(warnings.length, 1);
+  assert.throws(
+    () => auditDeploymentPackageFiles(
+      { category: 'models', copyCompleteDirectory: true },
+      [{ sourcePath: '/a/.env.local', relativePath: '.env.local', size: 10 }],
+      [],
+    ),
+    /疑似凭据或版本控制文件/,
+  );
+  const params = { nested: { tex: 'editor-image://platform/logo', list: ['editor-image://platform/logo', 'keep'] } };
+  replaceParameterValueStrings(params, 'editor-image://platform/logo', 'editor-asset://local/project%2Flogo.png');
+  assert.equal(params.nested.tex, 'editor-asset://local/project%2Flogo.png');
+  assert.deepEqual(params.nested.list, ['editor-asset://local/project%2Flogo.png', 'keep']);
+  assert.throws(() => assertNoLocalMachinePaths({ a: 'C:\\secret\\a.glb' }), /本机路径/);
 });

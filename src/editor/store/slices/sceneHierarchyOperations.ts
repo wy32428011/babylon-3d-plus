@@ -1,6 +1,10 @@
 import type { Entity } from '../../model/Entity';
 import { createFolderEntity, createLocatorEntity, type SceneDocument } from '../../model/SceneDocument';
 import { vector3 } from '../../model/math';
+import {
+  getSceneArrayInstancesBySourceId,
+  getSceneDependentsByHostId,
+} from '../../model/sceneDerivedIndex';
 import { deriveLocatorDimensionsFromBinding, deriveBuiltInSlotRowCountFromBinding, deriveLayerChangePlatformDimensionsFromBinding, findBuiltInSlotEntities, findLayerChangePlatformEntity, getBuiltInSlotBindingConfig, getLayerChangePlatformBindingConfig, patchBuiltInSlotDimensions, patchLayerChangePlatformDimensions, type BuiltInSlotBindingConfig, type LayerChangePlatformBindingConfig } from '../../model/builtInSlotBinding';
 
 function setEntitiesFlagInScene<K extends 'visible' | 'locked'>(
@@ -284,45 +288,26 @@ export function deleteEntitiesInScene(scene: SceneDocument, entityIds: string[])
   if (deletingIds.size === 0) return scene;
 
   // 内置货格和逻辑子设备是宿主模型的附属物，随宿主传递级联删除，避免乱序或链式附属遗留孤儿实体。
-  const dependentsByHostId = new Map<string, string[]>();
-  for (const entity of Object.values(scene.entities)) {
-    const hostEntityId = entity.components.locator?.builtInBinding?.hostEntityId
-      ?? entity.components.devicePartBinding?.hostEntityId
-      ?? entity.components.compositeDevice?.hostEntityId;
-    if (!hostEntityId) continue;
-    const bucket = dependentsByHostId.get(hostEntityId);
-    if (bucket) bucket.push(entity.id);
-    else dependentsByHostId.set(hostEntityId, [entity.id]);
-  }
+  const dependentsByHostId = getSceneDependentsByHostId(scene);
   const cascadeQueue = [...deletingIds];
   for (let index = 0; index < cascadeQueue.length; index += 1) {
     const dependents = dependentsByHostId.get(cascadeQueue[index]);
     if (!dependents) continue;
-    for (const dependentId of dependents) {
-      if (deletingIds.has(dependentId)) continue;
-      deletingIds.add(dependentId);
-      cascadeQueue.push(dependentId);
+    for (const dependent of dependents) {
+      if (deletingIds.has(dependent.id)) continue;
+      deletingIds.add(dependent.id);
+      cascadeQueue.push(dependent.id);
     }
   }
 
-  // 删除阵列源时提升第一个未删除实例为新源，单遍扫描 O(N) 替代按源重复遍历 O(K * N)。
-  const deletingArraySourceIds = new Set<string>();
+  // 删除阵列源时通过派生索引 O(1) 查找首个未删除实例提升为新源。
+  const arrayInstancesBySourceId = getSceneArrayInstancesBySourceId(scene);
+  const promotedSources = new Map<string, string>();
   for (const deletingId of deletingIds) {
     const deletingEntity = scene.entities[deletingId];
-    if (deletingEntity?.components.modelAsset && !deletingEntity.components.modelArrayInstance) {
-      deletingArraySourceIds.add(deletingId);
-    }
-  }
-  const promotedSources = new Map<string, string>();
-  if (deletingArraySourceIds.size > 0) {
-    for (const entityId of scene.entityIds) {
-      if (deletingIds.has(entityId)) continue;
-      const sourceEntityId = scene.entities[entityId]?.components.modelArrayInstance?.sourceEntityId;
-      if (sourceEntityId && deletingArraySourceIds.has(sourceEntityId) && !promotedSources.has(sourceEntityId)) {
-        promotedSources.set(sourceEntityId, entityId);
-        if (promotedSources.size === deletingArraySourceIds.size) break;
-      }
-    }
+    if (!deletingEntity?.components.modelAsset || deletingEntity.components.modelArrayInstance) continue;
+    const promoted = arrayInstancesBySourceId.get(deletingId)?.find((instance) => !deletingIds.has(instance.id));
+    if (promoted) promotedSources.set(deletingId, promoted.id);
   }
 
   const entities: Record<string, Entity> = {};

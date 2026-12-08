@@ -54,7 +54,15 @@ import {
 } from './ipcSharedUtils.ts';
 import { stableStringify } from './dataPlatformSidecarIndexCore.ts';
 import {
-  broadcastSyncProgressToWindows,
+  createDataPlatformSyncSession,
+  createKeyedSerialQueue,
+  createLazyElectronProgressBroadcaster,
+  createSyncAbortGuard,
+  normalizeSyncRunId,
+  promoteStagedBatchWithRollback,
+  type StagedPromotionItem,
+} from './dataPlatformSyncSessionCore.ts';
+import {
   COMBO_MODEL_QUERY_PATH,
   fileNameFromUrl,
   maxBytesForModelDownloadKind,
@@ -77,7 +85,7 @@ const MAX_CONCURRENT_PACKAGE_VALIDATIONS = 2;
 const MAX_CONCURRENT_CACHE_CHECKS = 16;
 const QUERY_TIMEOUT_MS = 20_000;
 const FILE_DOWNLOAD_TIMEOUT_MS = 5 * 60_000;
-const RUN_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const MODEL_SYNC_CANCELED_MESSAGE = '数据中台模型同步已取消。';
 const NO_THUMBNAIL_FINGERPRINT = createHash('sha256')
   .update('data-platform-model-thumbnail:none', 'utf8')
   .digest('hex');
@@ -87,14 +95,6 @@ type ModelSyncContext = {
   editorRoot: string;
   contextKey: string;
   forceRefresh?: boolean;
-};
-
-type ActiveModelSync = {
-  runId: string;
-  contextKey: string;
-  forceRefresh?: boolean;
-  controller: AbortController;
-  promise: Promise<void>;
 };
 
 type ModelRemoteVersion = {
@@ -159,14 +159,6 @@ type DownloadJob = {
   destinationPath: string;
   kind: 'model' | 'metadata' | 'script' | 'thumbnail';
   preparedPackage: PreparedPackage;
-};
-
-type PromotionItem = {
-  type: 'directory' | 'file';
-  label: string;
-  target: string;
-  staged: string;
-  backup: string;
 };
 
 type ModelSyncDependencies = {
@@ -283,126 +275,61 @@ export function getSceneModelLibraryAssets(sharedRoot: string): ProjectModelAsse
   return sceneModelLibrary?.root === comparableModelRoot(sharedRoot) ? [...sceneModelLibrary.assets.values()] : [];
 }
 
-const modelSyncExecutionQueues = new Map<string, Promise<void>>();
-let activeModelSync: ActiveModelSync | null = null;
-let queuedModelSyncContext: ModelSyncContext | null = null;
-let latestModelSyncProgress: DataPlatformModelSyncProgress | null = null;
-let lastModelSyncContext: ModelSyncContext | null = null;
-let modelSyncShuttingDown = false;
-let browserWindowLoader: (() => Promise<typeof import('electron').BrowserWindow>) | null = null;
-
-/** 后台增量同步场景低模和组合模型。切换工作区时取消旧任务并排队最新上下文。 */
-export function startDataPlatformModelSync(baseUrl: string, editorRoot: string, forceRefresh = false): boolean {
-  if (modelSyncShuttingDown) return false;
-  const context = { ...createModelSyncContext(baseUrl, editorRoot), forceRefresh };
-  // 自动刷新不能把同一工作区已排队的显式覆盖降级为缓存复用。
-  if (queuedModelSyncContext?.contextKey === context.contextKey && queuedModelSyncContext.forceRefresh) context.forceRefresh = true;
-  lastModelSyncContext = { ...context };
-  if (activeModelSync) {
-    if (
-      activeModelSync.contextKey === context.contextKey
-      && !activeModelSync.controller.signal.aborted
-      && (!context.forceRefresh || activeModelSync.forceRefresh)
-    ) {
-      lastModelSyncContext = { ...context, forceRefresh: activeModelSync.forceRefresh };
-      return true;
-    }
-    queuedModelSyncContext = context;
-    if (!activeModelSync.controller.signal.aborted) activeModelSync.controller.abort();
-    return true;
-  }
-  return launchModelSync(context);
-}
-
-export function retryDataPlatformModelSync(): boolean {
-  if (activeModelSync || !lastModelSyncContext || modelSyncShuttingDown) return false;
-  return launchModelSync(lastModelSyncContext);
-}
-
-export function getLatestDataPlatformModelSyncProgress(): DataPlatformModelSyncProgress | null {
-  return latestModelSyncProgress
-    ? {
-        ...latestModelSyncProgress,
-        runtimeChangedResourceKeys: [...(latestModelSyncProgress.runtimeChangedResourceKeys ?? [])],
-      }
-    : null;
-}
-
-export function clearDataPlatformModelSyncRetryContext(): void {
-  lastModelSyncContext = null;
-  queuedModelSyncContext = null;
-}
-
-/** 退出项目时等待旧同步释放并清空进度，允许下一项目重新启动同步。 */
-export async function resetDataPlatformModelSyncSession(): Promise<void> {
-  clearDataPlatformModelSyncRetryContext();
-  const active = activeModelSync;
-  active?.controller.abort();
-  if (active) await active.promise;
-  latestModelSyncProgress = null;
-}
-
-export async function disposeDataPlatformModelSync(): Promise<void> {
-  modelSyncShuttingDown = true;
-  queuedModelSyncContext = null;
-  const active = activeModelSync;
-  if (!active) return;
-  active.controller.abort();
-  await active.promise;
-}
-
-export function cancelDataPlatformModelSync(): boolean {
-  const requested = activeModelSync !== null || queuedModelSyncContext !== null;
-  queuedModelSyncContext = null;
-  activeModelSync?.controller.abort();
-  return requested;
-}
-
-function launchModelSync(context: ModelSyncContext): boolean {
-  if (modelSyncShuttingDown || activeModelSync) return false;
-  const runId = randomUUID();
-  const controller = new AbortController();
-  const promise = executeDataPlatformModelSync({
+const modelSyncExecutionQueue = createKeyedSerialQueue();
+const modelSyncSession = createDataPlatformSyncSession<ModelSyncContext, DataPlatformModelSyncProgress>({
+  getScopeKey: (context) => context.contextKey,
+  isForceRefresh: (context) => context.forceRefresh === true,
+  withForceRefresh: (context, forceRefresh) => ({ ...context, forceRefresh }),
+  cloneProgress: (progress) => ({
+    ...progress,
+    runtimeChangedResourceKeys: [...(progress.runtimeChangedResourceKeys ?? [])],
+  }),
+  execute: (context, runId, signal) => executeDataPlatformModelSync({
     baseUrl: context.baseUrl,
     editorRoot: context.editorRoot,
     forceRefresh: context.forceRefresh,
     runId,
-    signal: controller.signal,
-  })
-    .then(() => undefined)
-    .catch(() => undefined)
-    .finally(() => {
-      if (activeModelSync?.runId === runId) activeModelSync = null;
-      const queued = queuedModelSyncContext;
-      queuedModelSyncContext = null;
-      if (!modelSyncShuttingDown && queued) launchModelSync(queued);
-    });
-  activeModelSync = { runId, contextKey: context.contextKey, forceRefresh: context.forceRefresh, controller, promise };
-  return true;
+    signal,
+  }),
+  broadcastProgress: createLazyElectronProgressBroadcaster('data-platform:modelSyncProgress'),
+});
+
+/** 后台增量同步场景低模和组合模型。切换工作区时取消旧任务并排队最新上下文。 */
+export function startDataPlatformModelSync(baseUrl: string, editorRoot: string, forceRefresh = false): boolean {
+  if (modelSyncSession.isShuttingDown()) return false;
+  return modelSyncSession.start({ ...createModelSyncContext(baseUrl, editorRoot), forceRefresh });
+}
+
+export function retryDataPlatformModelSync(): boolean {
+  return modelSyncSession.retry();
+}
+
+export function getLatestDataPlatformModelSyncProgress(): DataPlatformModelSyncProgress | null {
+  return modelSyncSession.getLatestProgress();
+}
+
+export function clearDataPlatformModelSyncRetryContext(): void {
+  modelSyncSession.clearRetryContext();
+}
+
+/** 退出项目时等待旧同步释放并清空进度，允许下一项目重新启动同步。 */
+export async function resetDataPlatformModelSyncSession(): Promise<void> {
+  await modelSyncSession.reset();
+}
+
+export async function disposeDataPlatformModelSync(): Promise<void> {
+  await modelSyncSession.dispose();
+}
+
+export function cancelDataPlatformModelSync(): boolean {
+  return modelSyncSession.cancel(true);
 }
 
 /** 同一索引的事务串行提交；场景资源使用独立缓存，可与其他资源并行准备。 */
 function queueModelSync<T>(run: () => Promise<T>, signal?: AbortSignal, queueKey = 'shared-model-library'): Promise<T> {
-  let started = false;
-  const result = (modelSyncExecutionQueues.get(queueKey) ?? Promise.resolve()).then(() => {
-    if (signal) assertNotAborted(signal);
-    started = true;
-    return run();
-  });
-  const completion = result.then(() => undefined, () => undefined);
-  modelSyncExecutionQueues.set(queueKey, completion);
-  void completion.then(() => {
-    if (modelSyncExecutionQueues.get(queueKey) === completion) modelSyncExecutionQueues.delete(queueKey);
-  });
-  if (!signal) return result;
-  return new Promise<T>((resolve, reject) => {
-    // 已启动的事务必须等待取消清理/回滚完成，应用退出才能安全释放资源。
-    const onAbort = () => {
-      if (!started) reject(new Error('数据中台模型同步已取消。'));
-    };
-    if (signal.aborted) onAbort();
-    else signal.addEventListener('abort', onAbort, { once: true });
-    result.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  return modelSyncExecutionQueue.enqueue(queueKey, run, {
+    signal,
+    createAbortError: () => new Error(MODEL_SYNC_CANCELED_MESSAGE),
   });
 }
 
@@ -2044,8 +1971,8 @@ async function promoteModelChanges(options: {
   signal: AbortSignal;
 }): Promise<void> {
   const backupRoot = path.join(options.stagingRoot, 'rollback');
-  const items: PromotionItem[] = options.packages.map((item) => ({
-    type: 'directory',
+  const items: StagedPromotionItem[] = options.packages.map((item) => ({
+    recursive: true,
     label: `${modelKindLabel(item.prepared.record.kind)} ${item.prepared.record.id}`,
     target: resolvePackageRelativePath(options.editorRoot, item.prepared.packageRelativePath),
     staged: item.prepared.packagePath,
@@ -2053,7 +1980,6 @@ async function promoteModelChanges(options: {
   }));
   if (options.stagedAssetIndexPath) {
     items.push({
-      type: 'file',
       label: '模型资产索引',
       target: getProjectAssetIndexPath(options.editorRoot),
       staged: options.stagedAssetIndexPath,
@@ -2062,65 +1988,30 @@ async function promoteModelChanges(options: {
   }
   if (options.stagedModelIndexPath) {
     items.push({
-      type: 'file',
       label: '模型 Sidecar 索引',
       target: getDataPlatformModelIndexPath(options.editorRoot),
       staged: options.stagedModelIndexPath,
       backup: path.join(backupRoot, '.babylon-editor', 'data-platform-model-index.json'),
     });
   }
-  const states = items.map((item) => ({ item, previousMoved: false, stagedMoved: false }));
   await fs.mkdir(backupRoot, { recursive: true });
-  try {
-    for (const state of states) {
-      assertNotAborted(options.signal);
-      assertPathInside(options.editorRoot, state.item.target, `${state.item.label}目标`);
-      await fs.mkdir(path.dirname(state.item.target), { recursive: true });
-      if (await pathExists(state.item.target)) {
-        await fs.mkdir(path.dirname(state.item.backup), { recursive: true });
-        await renamePathWithWindowsRetry(state.item.target, state.item.backup);
-        state.previousMoved = true;
-      }
-      await renamePathWithWindowsRetry(state.item.staged, state.item.target);
-      state.stagedMoved = true;
-    }
-  } catch (error) {
-    const rollbackErrors: string[] = [];
-    for (const state of [...states].reverse()) {
-      try {
-        if (state.stagedMoved && await pathExists(state.item.target)) {
-          await fs.rm(state.item.target, { recursive: state.item.type === 'directory', force: true });
-        }
-        if (state.previousMoved && await pathExists(state.item.backup)) {
-          await fs.mkdir(path.dirname(state.item.target), { recursive: true });
-          await renamePathWithWindowsRetry(state.item.backup, state.item.target);
-        }
-      } catch (rollbackError) {
-        rollbackErrors.push(`${state.item.label}：${toErrorMessage(rollbackError)}`);
-      }
-    }
-    if (rollbackErrors.length > 0) {
-      throw new DataPlatformRollbackError(
-        `${toErrorMessage(error)}；模型增量同步回滚不完整：${rollbackErrors.join('；')}；已保留恢复目录：${backupRoot}`,
-      );
-    }
-    throw error;
-  }
+  await promoteStagedBatchWithRollback({
+    items,
+    signal: options.signal,
+    assertNotAborted,
+    prepareTarget: async (item) => {
+      assertPathInside(options.editorRoot, item.target, `${item.label}目标`);
+      await fs.mkdir(path.dirname(item.target), { recursive: true });
+    },
+    prepareRestoreOnRollback: async (item) => { await fs.mkdir(path.dirname(item.target), { recursive: true }); },
+    formatRollbackError: (error, rollbackErrors) => ({
+      message: `${toErrorMessage(error)}；模型增量同步回滚不完整：${rollbackErrors.join('；')}；已保留恢复目录：${backupRoot}`,
+    }),
+  });
 }
 
 function updateModelSyncProgress(progress: DataPlatformModelSyncProgress): void {
-  latestModelSyncProgress = {
-    ...progress,
-    runtimeChangedResourceKeys: [...(progress.runtimeChangedResourceKeys ?? [])],
-  };
-  const loadBrowserWindow = browserWindowLoader ??= async () => (await import('electron')).BrowserWindow;
-  void loadBrowserWindow().then((ElectronBrowserWindow) => {
-    broadcastSyncProgressToWindows(
-      () => ElectronBrowserWindow.getAllWindows(),
-      'data-platform:modelSyncProgress',
-      latestModelSyncProgress,
-    );
-  }).catch(() => undefined);
+  modelSyncSession.updateProgress(progress);
 }
 
 function assertUniqueModelRecords(records: readonly SyncModelRecord[]): void {
@@ -2172,11 +2063,5 @@ async function isFilePath(targetPath: string): Promise<boolean> {
   }
 }
 
-function normalizeRunId(value: string): string {
-  if (!RUN_ID_PATTERN.test(value)) throw new Error('模型同步 runId 无效。');
-  return value;
-}
-
-function assertNotAborted(signal: AbortSignal): void {
-  if (signal.aborted) throw new Error('数据中台模型同步已取消。');
-}
+const normalizeRunId = (value: string) => normalizeSyncRunId(value, '模型同步 runId 无效。');
+const assertNotAborted = createSyncAbortGuard(MODEL_SYNC_CANCELED_MESSAGE);

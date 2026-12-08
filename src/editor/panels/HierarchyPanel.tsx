@@ -12,7 +12,11 @@ import {
   type MouseEvent,
   type UIEvent,
 } from 'react';
-import { buildHierarchyRows, type HierarchyRow } from '../hierarchy/hierarchyRows';
+import { type HierarchyRow } from '../hierarchy/hierarchyRows';
+import {
+  createHierarchyPanelStructureSelector,
+  createHierarchyStructureCache,
+} from '../hierarchy/hierarchyStructureCache';
 import {
   calculateHierarchyVirtualWindow,
   getHierarchyScrollTopForIndex,
@@ -77,8 +81,8 @@ type HierarchyPanelProps = {
 
 export function HierarchyPanel(props: HierarchyPanelProps) {
   const sceneName = useEditorStore((state) => state.scene.name);
-  const entityIds = useEditorStore((state) => state.scene.entityIds);
-  const entities = useEditorStore((state) => state.scene.entities);
+  const structureSelector = useMemo(() => createHierarchyPanelStructureSelector(), []);
+  const { entityIds, entities, folderIds } = useEditorStore(structureSelector);
   const selectedEntityId = useEditorStore((state) => state.scene.selectedEntityId);
   const hierarchySelectionIds = useEditorStore((state) => state.hierarchySelectionIds);
   const createFolder = useEditorStore((state) => state.createFolder);
@@ -112,14 +116,11 @@ export function HierarchyPanel(props: HierarchyPanelProps) {
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
+  const hierarchyCache = useMemo(() => createHierarchyStructureCache(), []);
 
-  const folderIds = useMemo(
-    () => entityIds.filter((entityId) => entities[entityId]?.isFolder === true),
-    [entityIds, entities],
-  );
-  const rows = useMemo(
-    () => buildHierarchyRows(entityIds, entities, searchText, collapsedFolderIds),
-    [entityIds, entities, searchText, collapsedFolderIds],
+  const rows = useMemo<HierarchyRow[]>(
+    () => hierarchyCache.getRows(entityIds, entities, searchText, collapsedFolderIds).rows,
+    [hierarchyCache, entityIds, entities, searchText, collapsedFolderIds],
   );
   const hierarchySelectionIdSet = useMemo(() => new Set(hierarchySelectionIds), [hierarchySelectionIds]);
   const rowIndexByEntityId = useMemo(() => {

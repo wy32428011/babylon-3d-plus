@@ -11,6 +11,11 @@ export type CapsuleAabbDepenetrationOptions = {
   capsuleRadius: number;
   capsuleHeight: number;
   bounds: readonly ManualRoamCollisionBounds[];
+  /** 可选空间查询回调（如二维空间哈希网格）；提供时按胶囊当前位置剪枝远端无关代理盒。 */
+  queryBoundsAt?: (
+    position: Readonly<ManualRoamPoint>,
+    radiusMeters: number,
+  ) => readonly ManualRoamCollisionBounds[];
   stepHeight?: number;
   allowVerticalExit?: boolean;
   clearanceMeters?: number;
@@ -84,6 +89,7 @@ export function resolveCapsuleAabbDepenetration(
     capsuleRadius,
     capsuleHeight,
     bounds,
+    queryBoundsAt,
     stepHeight = 0.22,
     allowVerticalExit = false,
     clearanceMeters = DEFAULT_DEPENETRATION_CLEARANCE_METERS,
@@ -98,7 +104,7 @@ export function resolveCapsuleAabbDepenetration(
     || capsuleRadius <= 1e-4
     || !Number.isFinite(capsuleHeight)
     || capsuleHeight <= 1e-4
-    || bounds.length === 0
+    || (!queryBoundsAt && bounds.length === 0)
   ) {
     return { position: current, resolved: true, overlappingIds: [] };
   }
@@ -113,13 +119,15 @@ export function resolveCapsuleAabbDepenetration(
   const thresholdSquared = computePenetrationThresholdSquared(capsuleRadius, penetrationEpsilonMeters);
   const halfHeight = capsuleHeight / 2;
   const overlappingIdSet = new Set<string>();
+  const queryRadius = capsuleRadius + 1e-4;
 
   for (let iteration = 0; iteration < iterations; iteration += 1) {
+    const candidateBounds = queryBoundsAt ? queryBoundsAt(current, queryRadius) : bounds;
     const deepest = findDeepestOverlappingBound(
       current,
       capsuleRadius,
       capsuleHeight,
-      bounds,
+      candidateBounds,
       thresholdSquared,
     );
     if (!deepest) break;
@@ -151,11 +159,12 @@ export function resolveCapsuleAabbDepenetration(
     }
   }
 
+  const remainingCandidates = queryBoundsAt ? queryBoundsAt(current, queryRadius) : bounds;
   const remaining = findOverlappingAabbBounds(
     current,
     capsuleRadius,
     capsuleHeight,
-    bounds,
+    remainingCandidates,
     penetrationEpsilonMeters,
   );
   for (const bound of remaining) overlappingIdSet.add(bound.id);

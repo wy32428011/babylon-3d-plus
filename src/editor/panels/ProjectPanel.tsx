@@ -14,7 +14,7 @@ import { getSceneProjectOpenContext, beginProjectOpenRequest, completeProjectOpe
   type ProjectOpenRequestToken } from '../loading/projectOpenTrace';
 import type { ProjectOpenSpanOutcome } from '../../../electron/shared/projectOpenTrace';
 import { deserializeScene, serializeScene } from '../project/SceneSerializer';
-import { useCallback, useEffectEvent, useEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent } from 'react';
+import { memo, useCallback, useEffectEvent, useEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent } from 'react';
 
 import syncNoticeStyles from '../loading/LibrarySyncNotice.module.css';
 
@@ -42,6 +42,77 @@ import { setSyncedImageAssets } from '../../assets/syncedImageAssets';
 import { useEditorStore } from '../store/editorStore';
 import { ResourceCard } from '../ui/ResourceCard';
 import { SCENE_THEME_DRAG_MIME_TYPE } from '../model/sceneTheme';
+import {
+  createProjectPanelSkyboxSelector,
+  selectProjectPanelActiveEnvironmentVariantUrl,
+  selectProjectPanelHasEnvironment,
+  selectProjectPanelSceneId,
+} from './projectPanelSelectors';
+
+const themeDisplayItemCache = new WeakMap<ProjectLibraryItem, ProjectLibraryItem>();
+
+function getDisplayResourceCardItem(item: ProjectLibraryItem, isTheme: boolean): ProjectLibraryItem {
+  if (!isTheme) return item;
+  const cached = themeDisplayItemCache.get(item);
+  if (cached) return cached;
+  const next = { ...item, subtitle: '在光照管理器中选择预设' };
+  themeDisplayItemCache.set(item, next);
+  return next;
+}
+
+type ProjectResourceCardRowProps = {
+  item: ProjectLibraryItem;
+  displayItem: ProjectLibraryItem;
+  library: (typeof PROJECT_LIBRARIES)[number];
+  className?: string;
+  disabled: boolean;
+  draggable: boolean;
+  focused: boolean;
+  title: string;
+  onCardClick: (item: ProjectLibraryItem) => void;
+  onCardDragStart: (event: DragEvent<HTMLButtonElement>, item: ProjectLibraryItem) => void;
+  onRegisterCardRef: (itemId: string, node: HTMLButtonElement | null) => void;
+};
+
+/** 记忆化资源卡片行，避免单个卡片焦点切换或局部状态波动触发全列表卡片重绘。 */
+const ProjectResourceCardRow = memo(function ProjectResourceCardRow({
+  item,
+  displayItem,
+  library,
+  className,
+  disabled,
+  draggable,
+  focused,
+  title,
+  onCardClick,
+  onCardDragStart,
+  onRegisterCardRef,
+}: ProjectResourceCardRowProps) {
+  const handleClick = useCallback(() => onCardClick(item), [item, onCardClick]);
+  const handleDragStart = useCallback(
+    (event: DragEvent<HTMLButtonElement>) => onCardDragStart(event, item),
+    [item, onCardDragStart],
+  );
+  const handleSetRef = useCallback(
+    (node: HTMLButtonElement | null) => onRegisterCardRef(item.id, node),
+    [item.id, onRegisterCardRef],
+  );
+
+  return (
+    <ResourceCard
+      className={className}
+      disabled={disabled}
+      draggable={draggable}
+      focused={focused}
+      item={displayItem}
+      library={library}
+      onClick={handleClick}
+      onDragStart={handleDragStart}
+      setButtonRef={handleSetRef}
+      title={title}
+    />
+  );
+});
 
 type LibraryStatus = {
   message: string;
@@ -81,7 +152,12 @@ export function ProjectPanel(props: ProjectPanelProps) {
   const requestEnvironmentApply = useEditorStore((state) => state.requestEnvironmentApply);
   const updateSkyboxConfig = useEditorStore((state) => state.updateSkyboxConfig);
   const placeSkybox = useEditorStore((state) => state.placeSkybox);
-  const sceneDocument = useEditorStore((state) => state.scene);
+  const sceneId = useEditorStore(selectProjectPanelSceneId);
+  const sceneDocument = useMemo(() => ({ id: sceneId }), [sceneId]);
+  const activeEnvironmentVariantUrl = useEditorStore(selectProjectPanelActiveEnvironmentVariantUrl);
+  const hasSceneEnvironment = useEditorStore(selectProjectPanelHasEnvironment);
+  const skyboxSelector = useMemo(() => createProjectPanelSkyboxSelector(), []);
+  const currentSkybox = useEditorStore(skyboxSelector);
   const sceneSessionId = useEditorStore((state) => state.sceneSessionId);
   const sceneResourcePolicy = useEditorStore((state) => state.sceneResourcePolicy);
   const publishingSceneSessionId = useSyncExternalStore(subscribeSceneModelPublishOperation, getSceneModelPublishSession, getSceneModelPublishSession);
@@ -97,7 +173,6 @@ export function ProjectPanel(props: ProjectPanelProps) {
   const [isStartingLibrarySync, setIsStartingLibrarySync] = useState(false);
   const startingLibrarySyncSessionRef = useRef<string | null>(null);
   const environmentRuntimeSnapshot = useEditorStore((state) => state.environmentRuntimeSnapshot);
-  const currentSkybox = useMemo(() => getSceneSkyboxSettings(sceneDocument), [sceneDocument]);
   const createMesh = useEditorStore((state) => state.createMesh);
   const createLocator = useEditorStore((state) => state.createLocator);
   const createLight = useEditorStore((state) => state.createLight);
@@ -1002,18 +1077,18 @@ export function ProjectPanel(props: ProjectPanelProps) {
   }, [localResourceRetry, loadProjectAssets, pushLog, requestEnvironmentApply, sceneResourcePolicy, sceneSessionId]);
 
   useEffect(() => {
-    if (useEditorStore.getState().scene !== sceneDocument) return;
+    const currentScene = useEditorStore.getState().scene;
     if (sceneResourcePolicy !== 'preserve-snapshot' && (getScenePreparationSnapshot().assetRefreshStatus !== 'settled'
       || useEditorStore.getState().sceneStartupResourceSessionId === sceneSessionId)) return;
-    if (environmentRuntimeSnapshot.phase === 'error' && useEditorStore.getState().scene.sceneSettings.environment) {
+    if (environmentRuntimeSnapshot.phase === 'error' && hasSceneEnvironment) {
       if (sceneResourcePolicy !== 'preserve-snapshot' && environmentRuntimeSnapshot.sourceUrl
-        && environmentRuntimeSnapshot.sourceUrl !== sceneDocument.sceneSettings.environment?.activeVariantUrl) return;
+        && environmentRuntimeSnapshot.sourceUrl !== activeEnvironmentVariantUrl) return;
       const message = environmentRuntimeSnapshot.message || '环境模型初始化失败，请重试或返回首页。';
-      useEditorStore.getState().finishLatestSceneResources(sceneSessionId, sceneDocument, message, { environment: true });
+      useEditorStore.getState().finishLatestSceneResources(sceneSessionId, currentScene, message, { environment: true });
       environmentPreparationStore.fail(sceneSessionId, message);
       if (sceneResourcePolicy !== 'preserve-snapshot') settleSceneRuntimeWithWarning(sceneSessionId, message);
     }
-  }, [environmentRuntimeSnapshot, sceneDocument, sceneResourcePolicy, sceneSessionId]);
+  }, [activeEnvironmentVariantUrl, environmentRuntimeSnapshot, hasSceneEnvironment, sceneResourcePolicy, sceneSessionId]);
 
   useEffect(() => {
     const expectedContextKey = chartSyncContextKey;
@@ -1969,6 +2044,27 @@ export function ProjectPanel(props: ProjectPanelProps) {
     event.preventDefault();
   }
 
+  const handleResourceCardClickRef = useRef(handleResourceCardClick);
+  handleResourceCardClickRef.current = handleResourceCardClick;
+  const handleResourceCardDragStartRef = useRef(handleResourceCardDragStart);
+  handleResourceCardDragStartRef.current = handleResourceCardDragStart;
+  const onStableResourceCardClick = useCallback((item: ProjectLibraryItem) => {
+    handleResourceCardClickRef.current(item);
+  }, []);
+  const onStableResourceCardDragStart = useCallback(
+    (event: DragEvent<HTMLButtonElement>, item: ProjectLibraryItem) => {
+      handleResourceCardDragStartRef.current(event, item);
+    },
+    [],
+  );
+  const registerResourceCardRef = useCallback((itemId: string, node: HTMLButtonElement | null) => {
+    if (node) {
+      resourceCardRefs.current.set(itemId, node);
+    } else {
+      resourceCardRefs.current.delete(itemId);
+    }
+  }, []);
+
   const isImportButtonDisabled = props.readOnly || isImportingAsset || isLoadingProjectAssets;
   const supportsProjectImport = activeLibrary.key === 'model'
     || activeLibrary.key === 'environment'
@@ -2188,23 +2284,18 @@ export function ProjectPanel(props: ProjectPanelProps) {
           const isCardDisabled = (!isTheme && props.readOnly) || !isActionableItem;
 
           return (
-            <ResourceCard
+            <ProjectResourceCardRow
               className={isImportedAsset && item.asset.kind === 'skybox' ? 'skybox-resource-card' : undefined}
               disabled={isCardDisabled}
+              displayItem={getDisplayResourceCardItem(item, isTheme)}
               draggable={!isCardDisabled && !isEnvironmentLight}
               focused={item.id === focusedAssetId}
-              item={isTheme ? { ...item, subtitle: '在光照管理器中选择预设' } : item}
+              item={item}
               key={item.id}
               library={activeLibrary}
-              onClick={() => handleResourceCardClick(item)}
-              onDragStart={(event) => handleResourceCardDragStart(event, item)}
-              setButtonRef={(node) => {
-                if (node) {
-                  resourceCardRefs.current.set(item.id, node);
-                } else {
-                  resourceCardRefs.current.delete(item.id);
-                }
-              }}
+              onCardClick={onStableResourceCardClick}
+              onCardDragStart={onStableResourceCardDragStart}
+              onRegisterCardRef={registerResourceCardRef}
               title={
                 isEnvironmentLight
                   ? '点击进入天空盒库，导入或选择 HDR/EXR 环境贴图'
