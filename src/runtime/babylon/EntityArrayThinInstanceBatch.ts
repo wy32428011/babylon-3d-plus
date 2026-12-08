@@ -4,12 +4,13 @@ import { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh.js';
 import { Mesh } from '@babylonjs/core/Meshes/mesh.js';
 import type { Observer, Plane, Scene } from '@babylonjs/core';
 import type { Vector3Data } from '../../editor/model/math';
-import { ENTITY_ARRAY_MATRIX_INSTANCE_LIMIT, ENTITY_ARRAY_MATRIX_DETERMINANT_EPSILON, INSTANCE_SELECTION_ID_BUFFER, type EntityArrayMatrixOrientation, type EntityArrayFrustumContainment, type EntityArrayMatrixBatch, type EntityArrayMatrixCandidate, type EntityArrayMatrixSource, type CapturedEntityArrayMatrix, type PreparedEntityArraySpatialPartitions, type EntityArrayTransformPreviewBatch, type EntityArrayTranslationPreviewBatch, type EntityArrayTranslationPreviewSession, type EntityArrayRotationPreviewBatch, type EntityArrayRotationPreviewSession, type EntityArrayThinInstanceBatchOptions, type EntityArrayThinInstanceTransform, type EntityArrayLightingInstance } from './thinInstanceBatchTypes';
+import { ENTITY_ARRAY_MATRIX_INSTANCE_LIMIT, ENTITY_ARRAY_MATRIX_DETERMINANT_EPSILON, INSTANCE_SELECTION_ID_BUFFER, type EntityArrayMatrixOrientation, type EntityArrayFrustumContainment, type EntityArrayMatrixBatch, type EntityArrayMatrixCandidate, type EntityArrayMatrixSource, type CapturedEntityArrayMatrix, type PreparedEntityArraySpatialPartitions, type EntityArrayTransformPreviewBatch, type EntityArrayTranslationPreviewSession, type EntityArrayRotationPreviewSession, type EntityArrayThinInstanceBatchOptions, type EntityArrayThinInstanceTransform, type EntityArrayLightingInstance } from './thinInstanceBatchTypes';
 import { groupRepeatedStaticGeometryCandidates, mergeStaticCandidatesByMaterial } from './thinInstanceStaticGeometry';
-import { resolveBatchSourceMesh, getSourceMatrixCount, captureCandidateSourceWorldMatrices, captureSourceWorldMatrices, captureMatrixOrientations, getMatrixOrientation, createMatrixBatch, applyBatchOrientation, isCommittedBatchStateUnchanged, commitMatrixBuffer, applyBatchInteractionState, syncBatchEffectiveInteractionState, resolveFormalBatchMaxInstancesPerPartition, createSpatialMatrixPartitions, createEntityInstanceRanges, acquireIndependentFloatBuffer, acquireIndependentEntityIndexBuffer, acquireFloatBuffer, acquireDetachedFloatBuffer, acquireDetachedEntityIndexBuffer, resetInactiveBatchBuffers, applyNegativeOrientationCarrierToBuffer, acquireEntityIndexBuffer, createEntityRangeStarts, appendEntityInstanceRange, writeSelectionRange, isFiniteMatrixData, isRigidTransformMatrix, createTransformMatrix, isFiniteVector3, isFiniteTransform, isFiniteMatrix, disposeBatches } from './thinInstanceMatrixBuilder';
-import { isTransformedBoxInFrustum, isFiniteVector3Data, cloneBoundingInfo, calculateTransformedExtentToRef } from './thinInstanceFrustum';
+import { resolveBatchSourceMesh, getSourceMatrixCount, captureCandidateSourceWorldMatrices, captureSourceWorldMatrices, captureMatrixOrientations, getMatrixOrientation, createMatrixBatch, applyBatchOrientation, isCommittedBatchStateUnchanged, commitMatrixBuffer, applyBatchInteractionState, syncBatchEffectiveInteractionState, resolveFormalBatchMaxInstancesPerPartition, createSpatialMatrixPartitions, createEntityInstanceRanges, acquireIndependentFloatBuffer, acquireIndependentEntityIndexBuffer, acquireFloatBuffer, acquireDetachedFloatBuffer, acquireDetachedEntityIndexBuffer, resetInactiveBatchBuffers, applyNegativeOrientationCarrierToBuffer, acquireEntityIndexBuffer, createEntityRangeStarts, appendEntityInstanceRange, writeSelectionRange, createTransformMatrix, isFiniteVector3, isFiniteTransform, isFiniteMatrix, disposeBatches } from './thinInstanceMatrixBuilder';
+import { isTransformedBoxInFrustum } from './thinInstanceFrustum';
 import { copyMatrixRows, matrixUploadRangesForRows, sparseMatrixUploadsEnabled } from './thinInstanceSparseUpdates';
 import { captureEntityArrayTransformSnapshot, prepareEntityArrayTransformUpdate, type EntityArrayTransformSnapshot } from './thinInstanceTransformUpdates';
+import { applyEntityRotationPreview, applyEntityTranslationPreview, createEntityRotationPreviewSession, createEntityTranslationPreviewSession, restoreEntityRotationPreview, restoreEntityTranslationPreview, syncEntityTransformPreviewRenderBuffer, type EntityArrayTransformPreviewScratch } from './thinInstanceTransformPreview';
 export type { EntityArrayThinInstanceBatchOptions, EntityArrayThinInstanceTransform, EntityArrayLightingInstance } from './thinInstanceBatchTypes';
 
 
@@ -36,9 +37,15 @@ export class EntityArrayThinInstanceBatch {
   private readonly cullingInstanceMatrix = new Matrix();
   private readonly cullingWorldMatrix = new Matrix();
   private readonly cullingCenter = new Vector3();
-  private readonly transformPreviewExtent = new Vector3();
-  private readonly rotationPreviewBaselineMatrix = new Matrix();
-  private readonly rotationPreviewResultMatrix = new Matrix();
+  private readonly transformPreviewScratch: EntityArrayTransformPreviewScratch = {
+    cullingInstanceMatrix: this.cullingInstanceMatrix,
+    cullingWorldMatrix: this.cullingWorldMatrix,
+    cullingCenter: this.cullingCenter,
+    transformPreviewExtent: new Vector3(),
+    rotationPreviewDeltaMatrix: new Matrix(),
+    rotationPreviewBaselineMatrix: new Matrix(),
+    rotationPreviewResultMatrix: new Matrix(),
+  };
   private translationPreviewSession: EntityArrayTranslationPreviewSession | null = null;
   private rotationPreviewSession: EntityArrayRotationPreviewSession | null = null;
   private transformUpdateSnapshot: EntityArrayTransformSnapshot | null = null;
@@ -169,7 +176,10 @@ export class EntityArrayThinInstanceBatch {
       const sourceMatrices = captureMatrixOrientations(sourceWorldMatrices);
       if (!sourceMatrices) return false;
 
-      const positiveSourceCount = sourceMatrices.filter((entry) => entry.orientation > 0).length;
+      let positiveSourceCount = 0;
+      for (let index = 0; index < sourceMatrices.length; index += 1) {
+        if (sourceMatrices[index].orientation > 0) positiveSourceCount += 1;
+      }
       const negativeSourceCount = sourceMatrices.length - positiveSourceCount;
       const positiveCount = positiveSourceCount * offsets.length;
       const negativeCount = negativeSourceCount * offsets.length;
@@ -244,7 +254,10 @@ export class EntityArrayThinInstanceBatch {
         commitMatrixBuffer(negativeBatch, negativeBuffer, plan.negativeCount, this.interactive);
         applyBatchInteractionState(negativeBatch, true, this.interactive);
       }
-      this.deactivateUnusedBatches(plan.source, new Set(Object.values(plan.batchByOrientation)));
+      const activeBatches = new Set<EntityArrayMatrixBatch>();
+      if (positiveBatch) activeBatches.add(positiveBatch);
+      if (negativeBatch) activeBatches.add(negativeBatch);
+      this.deactivateUnusedBatches(plan.source, activeBatches);
     }
 
     this.entityIds = [];
@@ -314,7 +327,10 @@ export class EntityArrayThinInstanceBatch {
       const sourceMatrices = captureMatrixOrientations(sourceRelativeMatrices);
       if (!sourceMatrices) return false;
 
-      const positiveSourceCount = sourceMatrices.filter((entry) => entry.orientation > 0).length;
+      let positiveSourceCount = 0;
+      for (let index = 0; index < sourceMatrices.length; index += 1) {
+        if (sourceMatrices[index].orientation > 0) positiveSourceCount += 1;
+      }
       const negativeSourceCount = sourceMatrices.length - positiveSourceCount;
       const positiveCount = positiveSourceCount * positiveEntityCount
         + negativeSourceCount * negativeEntityCount;
@@ -1181,16 +1197,37 @@ export class EntityArrayThinInstanceBatch {
 
   /** 只让已由独立光照几何接管的叶实例退出主渲染，源矩阵和逻辑实体始终完整保留。 */
   setLightingHiddenInstances(hidden: ReadonlyMap<number, ReadonlySet<number>>): void {
+    if (hidden.size === 0 && this.lightingHiddenInstances.size === 0) return;
     const next = new Map<number, ReadonlySet<number>>();
     for (const [meshId, indexes] of hidden) {
       const count = this.batchByMeshUniqueId.get(meshId)?.sourceEntityIndexBuffer?.length ?? 0;
-      const valid = new Set([...indexes].filter(index => Number.isInteger(index) && index >= 0 && index < count));
-      if (valid.size) next.set(meshId, valid);
+      if (count <= 0 || indexes.size === 0) continue;
+      let valid: Set<number> | null = null;
+      for (const index of indexes) {
+        if (Number.isInteger(index) && index >= 0 && index < count) {
+          if (!valid) valid = new Set<number>();
+          valid.add(index);
+        }
+      }
+      if (valid) next.set(meshId, valid);
     }
-    const unchanged = next.size === this.lightingHiddenInstances.size && [...next].every(([meshId, indexes]) => {
-      const previous = this.lightingHiddenInstances.get(meshId);
-      return previous?.size === indexes.size && [...indexes].every(index => previous.has(index));
-    });
+    let unchanged = next.size === this.lightingHiddenInstances.size;
+    if (unchanged) {
+      for (const [meshId, indexes] of next) {
+        const previous = this.lightingHiddenInstances.get(meshId);
+        if (!previous || previous.size !== indexes.size) {
+          unchanged = false;
+          break;
+        }
+        for (const index of indexes) {
+          if (!previous.has(index)) {
+            unchanged = false;
+            break;
+          }
+        }
+        if (!unchanged) break;
+      }
+    }
     if (unchanged) return;
     this.lightingHiddenInstances = next;
     this.cullingDirty = true;
@@ -1217,74 +1254,17 @@ export class EntityArrayThinInstanceBatch {
     this.transformUpdateSnapshot = null;
     if (this.translationPreviewSession) this.endEntityTranslationPreview(true);
     if (this.rotationPreviewSession) this.endEntityRotationPreview(true);
-    const selectedEntityIndexes = new Set<number>();
-    for (const entityId of entityIds) {
-      const entityIndex = this.entityIndexById.get(entityId);
-      if (entityIndex !== undefined) selectedEntityIndexes.add(entityIndex);
-    }
-    if (selectedEntityIndexes.size === 0) return false;
-
-    const previewBatches: EntityArrayTranslationPreviewBatch[] = [];
-    for (const batch of this.batches) {
-      const sourceMatrices = batch.sourceMatrixBuffer;
-      const sourceEntityIndexes = batch.sourceEntityIndexBuffer;
-      if (!sourceMatrices || !sourceEntityIndexes) continue;
-
-      const matchingIndexes: number[] = [];
-      for (let sourceIndex = 0; sourceIndex < sourceEntityIndexes.length; sourceIndex += 1) {
-        if (selectedEntityIndexes.has(sourceEntityIndexes[sourceIndex])) matchingIndexes.push(sourceIndex);
-      }
-      if (matchingIndexes.length === 0) continue;
-
-      const sourceInstanceIndexes = Uint32Array.from(matchingIndexes);
-      const baselineTranslations = new Float64Array(sourceInstanceIndexes.length * 3);
-      for (let index = 0; index < sourceInstanceIndexes.length; index += 1) {
-        const matrixOffset = sourceInstanceIndexes[index] * 16;
-        const translationOffset = index * 3;
-        baselineTranslations[translationOffset] = sourceMatrices[matrixOffset + 12];
-        baselineTranslations[translationOffset + 1] = sourceMatrices[matrixOffset + 13];
-        baselineTranslations[translationOffset + 2] = sourceMatrices[matrixOffset + 14];
-      }
-      previewBatches.push({
-        batch,
-        sourceInstanceIndexes,
-        sourceInstanceIndexSet: new Set(sourceInstanceIndexes),
-        baselineTranslations,
-        baselineFullBoundingInfo: cloneBoundingInfo(batch.fullBoundingInfo),
-      });
-    }
-    if (previewBatches.length === 0) return false;
-
-    this.translationPreviewSession = { batches: previewBatches };
+    const session = createEntityTranslationPreviewSession(this.batches, this.entityIndexById, entityIds);
+    if (!session) return false;
+    this.translationPreviewSession = session;
     return true;
   }
 
   /** 只改写预览目标的平移分量；Geometry、分片、实体映射和选择缓冲保持不变。 */
   updateEntityTranslationPreview(delta: Vector3Data): boolean {
     const session = this.translationPreviewSession;
-    if (!session || !isFiniteVector3Data(delta)) return false;
-
-    for (const preview of session.batches) {
-      const sourceMatrices = preview.batch.sourceMatrixBuffer;
-      if (!sourceMatrices) continue;
-      for (let index = 0; index < preview.sourceInstanceIndexes.length; index += 1) {
-        const matrixOffset = preview.sourceInstanceIndexes[index] * 16;
-        const translationOffset = index * 3;
-        // 负 determinant 批次的 Mesh carrier 固定镜像 X；其局部矩阵 X 位移需反向写入，
-        // 最终与 carrier 世界矩阵相乘后才能保持同方向的世界 delta。
-        sourceMatrices[matrixOffset + 12] = preview.baselineTranslations[translationOffset]
-          + delta.x * preview.batch.orientation;
-        sourceMatrices[matrixOffset + 13] = preview.baselineTranslations[translationOffset + 1] + delta.y;
-        sourceMatrices[matrixOffset + 14] = preview.baselineTranslations[translationOffset + 2] + delta.z;
-      }
-      this.refreshEntityTransformPreviewBatch(preview);
-    }
-
-    this.lightingSourceRevision += 1;
-    this.cullingDirty = true;
-    if (!this.updateFrustumCulling()) {
-      for (const preview of session.batches) this.syncEntityTransformPreviewRenderBuffer(preview);
-    }
+    if (!session || !applyEntityTranslationPreview(session, delta, this.transformPreviewScratch)) return false;
+    this.commitTransformPreviewRefresh(session.batches);
     return true;
   }
 
@@ -1293,27 +1273,9 @@ export class EntityArrayThinInstanceBatch {
     const session = this.translationPreviewSession;
     if (!session) return;
     this.translationPreviewSession = null;
-
     if (!restore) return;
-    for (const preview of session.batches) {
-      const sourceMatrices = preview.batch.sourceMatrixBuffer;
-      if (!sourceMatrices) continue;
-      for (let index = 0; index < preview.sourceInstanceIndexes.length; index += 1) {
-        const matrixOffset = preview.sourceInstanceIndexes[index] * 16;
-        const translationOffset = index * 3;
-        sourceMatrices[matrixOffset + 12] = preview.baselineTranslations[translationOffset];
-        sourceMatrices[matrixOffset + 13] = preview.baselineTranslations[translationOffset + 1];
-        sourceMatrices[matrixOffset + 14] = preview.baselineTranslations[translationOffset + 2];
-      }
-      preview.batch.fullBoundingInfo = cloneBoundingInfo(preview.baselineFullBoundingInfo);
-      this.syncEntityTransformPreviewMeshBounds(preview.batch);
-    }
-
-    this.lightingSourceRevision += 1;
-    this.cullingDirty = true;
-    if (!this.updateFrustumCulling()) {
-      for (const preview of session.batches) this.syncEntityTransformPreviewRenderBuffer(preview);
-    }
+    restoreEntityTranslationPreview(session);
+    this.commitTransformPreviewRefresh(session.batches);
   }
 
   /** 捕获目标逻辑实体的完整矩阵基线，后续旋转预览始终按绝对世界增量矩阵重算。 */
@@ -1321,92 +1283,19 @@ export class EntityArrayThinInstanceBatch {
     this.transformUpdateSnapshot = null;
     if (this.rotationPreviewSession) this.endEntityRotationPreview(true);
     if (this.translationPreviewSession) this.endEntityTranslationPreview(true);
-    const selectedEntityIndexes = new Set<number>();
-    for (const entityId of entityIds) {
-      const entityIndex = this.entityIndexById.get(entityId);
-      if (entityIndex !== undefined) selectedEntityIndexes.add(entityIndex);
-    }
-    if (selectedEntityIndexes.size === 0) return false;
-
-    const previewBatches: EntityArrayRotationPreviewBatch[] = [];
-    for (const batch of this.batches) {
-      const sourceMatrices = batch.sourceMatrixBuffer;
-      const sourceEntityIndexes = batch.sourceEntityIndexBuffer;
-      if (!sourceMatrices || !sourceEntityIndexes) continue;
-
-      const matchingIndexes: number[] = [];
-      for (let sourceIndex = 0; sourceIndex < sourceEntityIndexes.length; sourceIndex += 1) {
-        if (selectedEntityIndexes.has(sourceEntityIndexes[sourceIndex])) matchingIndexes.push(sourceIndex);
-      }
-      if (matchingIndexes.length === 0) continue;
-
-      const sourceInstanceIndexes = Uint32Array.from(matchingIndexes);
-      const baselineMatrices = new Float64Array(sourceInstanceIndexes.length * 16);
-      for (let index = 0; index < sourceInstanceIndexes.length; index += 1) {
-        const matrixOffset = sourceInstanceIndexes[index] * 16;
-        baselineMatrices.set(sourceMatrices.subarray(matrixOffset, matrixOffset + 16), index * 16);
-      }
-      previewBatches.push({
-        batch,
-        sourceInstanceIndexes,
-        sourceInstanceIndexSet: new Set(sourceInstanceIndexes),
-        baselineMatrices,
-        baselineFullBoundingInfo: cloneBoundingInfo(batch.fullBoundingInfo),
-      });
-    }
-    if (previewBatches.length === 0) return false;
-
-    this.rotationPreviewSession = { batches: previewBatches };
+    const session = createEntityRotationPreviewSession(this.batches, this.entityIndexById, entityIds);
+    if (!session) return false;
+    this.rotationPreviewSession = session;
     return true;
   }
 
   /** 将同一刚体世界增量矩阵应用到目标实体的全部源实例，保持 determinant 分片和实体映射不变。 */
   updateEntityRotationPreview(deltaMatrixData: readonly number[]): boolean {
     const session = this.rotationPreviewSession;
-    if (!session || !isFiniteMatrixData(deltaMatrixData)) return false;
-    const deltaMatrix = Matrix.FromArray(Array.from(deltaMatrixData));
-    if (!isRigidTransformMatrix(deltaMatrix)) return false;
-
-    // 先验证全部 carrier，再统一改写源矩阵，避免后续批次不可逆时留下部分旋转结果。
-    const preparedBatches: Array<{
-      preview: EntityArrayRotationPreviewBatch;
-      sourceMatrices: Float32Array;
-      carrierLocalDelta: Matrix;
-    }> = [];
-    for (const preview of session.batches) {
-      const sourceMatrices = preview.batch.sourceMatrixBuffer;
-      if (!sourceMatrices) return false;
-
-      preview.batch.mesh.computeWorldMatrix(true);
-      const carrierWorldMatrix = preview.batch.mesh.getWorldMatrix().clone();
-      const inverseCarrierWorldMatrix = carrierWorldMatrix.clone();
-      const determinant = inverseCarrierWorldMatrix.determinant();
-      if (!Number.isFinite(determinant) || Math.abs(determinant) <= ENTITY_ARRAY_MATRIX_DETERMINANT_EPSILON) {
-        return false;
-      }
-      inverseCarrierWorldMatrix.invert();
-      const carrierLocalDelta = carrierWorldMatrix.multiply(deltaMatrix).multiply(inverseCarrierWorldMatrix);
-      if (!isFiniteMatrix(carrierLocalDelta)) return false;
-      preparedBatches.push({ preview, sourceMatrices, carrierLocalDelta });
+    if (!session || !applyEntityRotationPreview(session, deltaMatrixData, this.transformPreviewScratch)) {
+      return false;
     }
-
-    for (const { preview, sourceMatrices, carrierLocalDelta } of preparedBatches) {
-      for (let index = 0; index < preview.sourceInstanceIndexes.length; index += 1) {
-        Matrix.FromArrayToRef(preview.baselineMatrices, index * 16, this.rotationPreviewBaselineMatrix);
-        this.rotationPreviewBaselineMatrix.multiplyToRef(carrierLocalDelta, this.rotationPreviewResultMatrix);
-        this.rotationPreviewResultMatrix.copyToArray(
-          sourceMatrices,
-          preview.sourceInstanceIndexes[index] * 16,
-        );
-      }
-      this.refreshEntityTransformPreviewBatch(preview);
-    }
-
-    this.lightingSourceRevision += 1;
-    this.cullingDirty = true;
-    if (!this.updateFrustumCulling()) {
-      for (const preview of session.batches) this.syncEntityTransformPreviewRenderBuffer(preview);
-    }
+    this.commitTransformPreviewRefresh(session.batches);
     return true;
   }
 
@@ -1415,87 +1304,21 @@ export class EntityArrayThinInstanceBatch {
     const session = this.rotationPreviewSession;
     if (!session) return;
     this.rotationPreviewSession = null;
-
     if (!restore) return;
-    for (const preview of session.batches) {
-      const sourceMatrices = preview.batch.sourceMatrixBuffer;
-      if (!sourceMatrices) continue;
-      for (let index = 0; index < preview.sourceInstanceIndexes.length; index += 1) {
-        sourceMatrices.set(
-          preview.baselineMatrices.subarray(index * 16, index * 16 + 16),
-          preview.sourceInstanceIndexes[index] * 16,
-        );
-      }
-      preview.batch.fullBoundingInfo = cloneBoundingInfo(preview.baselineFullBoundingInfo);
-      this.syncEntityTransformPreviewMeshBounds(preview.batch);
-    }
+    restoreEntityRotationPreview(session);
+    this.commitTransformPreviewRefresh(session.batches);
+  }
 
+  private commitTransformPreviewRefresh(
+    previewBatches: readonly EntityArrayTransformPreviewBatch[],
+  ): void {
     this.lightingSourceRevision += 1;
     this.cullingDirty = true;
     if (!this.updateFrustumCulling()) {
-      for (const preview of session.batches) this.syncEntityTransformPreviewRenderBuffer(preview);
-    }
-  }
-
-  /** 刷新预览矩阵对应的当前可见 GPU 区间，并扩展完整分片包围盒。 */
-  private refreshEntityTransformPreviewBatch(preview: EntityArrayTransformPreviewBatch): void {
-    const baselineBounds = preview.baselineFullBoundingInfo?.boundingBox;
-    if (baselineBounds) {
-      const minimum = baselineBounds.minimumWorld.clone();
-      const maximum = baselineBounds.maximumWorld.clone();
-      const rawBounds = preview.batch.mesh.rawBoundingInfo?.boundingBox;
-      const sourceMatrices = preview.batch.sourceMatrixBuffer;
-      if (rawBounds && sourceMatrices) {
-        preview.batch.mesh.computeWorldMatrix(true);
-        const batchWorldMatrix = preview.batch.mesh.getWorldMatrix();
-        for (const sourceIndex of preview.sourceInstanceIndexes) {
-          Matrix.FromArrayToRef(sourceMatrices, sourceIndex * 16, this.cullingInstanceMatrix);
-          this.cullingInstanceMatrix.multiplyToRef(batchWorldMatrix, this.cullingWorldMatrix);
-          Vector3.TransformCoordinatesToRef(rawBounds.center, this.cullingWorldMatrix, this.cullingCenter);
-          calculateTransformedExtentToRef(rawBounds.extendSize, this.cullingWorldMatrix, this.transformPreviewExtent);
-          minimum.set(
-            Math.min(minimum.x, this.cullingCenter.x - this.transformPreviewExtent.x),
-            Math.min(minimum.y, this.cullingCenter.y - this.transformPreviewExtent.y),
-            Math.min(minimum.z, this.cullingCenter.z - this.transformPreviewExtent.z),
-          );
-          maximum.set(
-            Math.max(maximum.x, this.cullingCenter.x + this.transformPreviewExtent.x),
-            Math.max(maximum.y, this.cullingCenter.y + this.transformPreviewExtent.y),
-            Math.max(maximum.z, this.cullingCenter.z + this.transformPreviewExtent.z),
-          );
-        }
+      for (let index = 0; index < previewBatches.length; index += 1) {
+        syncEntityTransformPreviewRenderBuffer(previewBatches[index]);
       }
-      preview.batch.fullBoundingInfo = new BoundingInfo(minimum, maximum);
-      preview.batch.lastFrustumContainment = -1;
-      this.syncEntityTransformPreviewMeshBounds(preview.batch);
     }
-  }
-
-  /** 使用完整预览世界包围盒保持 Mesh active，避免视锥进出后沿用旧可见前缀边界。 */
-  private syncEntityTransformPreviewMeshBounds(batch: EntityArrayMatrixBatch): void {
-    const fullBounds = cloneBoundingInfo(batch.fullBoundingInfo);
-    if (fullBounds) batch.mesh.setBoundingInfo(fullBounds);
-  }
-
-  /** 当前相机可见前缀保持原布局时，只覆盖受影响的矩阵行。 */
-  private syncEntityTransformPreviewRenderBuffer(preview: EntityArrayTransformPreviewBatch): void {
-    const batch = preview.batch;
-    const sourceMatrices = batch.sourceMatrixBuffer;
-    const renderMatrices = batch.matrixBuffer;
-    const visibleSourceIndexes = batch.visibleSourceIndexBuffer;
-    if (!sourceMatrices || !renderMatrices || !visibleSourceIndexes) return;
-
-    let changed = false;
-    for (let visibleIndex = 0; visibleIndex < batch.visibleSourceIndexCount; visibleIndex += 1) {
-      const sourceIndex = visibleSourceIndexes[visibleIndex];
-      if (!preview.sourceInstanceIndexSet.has(sourceIndex)) continue;
-      const sourceOffset = sourceIndex * 16;
-      renderMatrices.set(sourceMatrices.subarray(sourceOffset, sourceOffset + 16), visibleIndex * 16);
-      changed = true;
-    }
-    if (!changed) return;
-
-    batch.mesh.thinInstanceBufferUpdated('matrix');
   }
 
   /**

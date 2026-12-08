@@ -34,11 +34,29 @@ import {
 import { inspectGlbModelFile } from './modelPackageScanner.js';
 import {
   assertPathInside,
+  DataPlatformRollbackError,
   downloadRemoteFile,
   requestDataPlatformJson,
+  resolveDataPlatformRemoteUrl,
   type DownloadRemoteFileOptions,
   type DownloadRemoteFileResult,
 } from './dataPlatformTransfer.js';
+import {
+  isNodeError,
+  pathExists,
+  runWithConcurrency,
+  toErrorMessage,
+} from './ipcSharedUtils.ts';
+import {
+  createDataPlatformSyncSession,
+  createLazyElectronProgressBroadcaster,
+  createStagedDownloadEntries,
+  createSyncAbortGuard,
+  normalizeRequiredSyncContextKey,
+  normalizeSyncRunId,
+  promoteStagedBatchWithRollback,
+  type StagedPromotionItem,
+} from './dataPlatformSyncSessionCore.ts';
 
 const ENVIRONMENT_MANIFEST_QUERY_PATH = 'api/v1/env-models/sync-manifest/query';
 const MANIFEST_PAGE_SIZE = 200;
@@ -49,12 +67,11 @@ const MAX_SYNC_DOWNLOAD_BYTES = 8 * 1024 * 1024 * 1024;
 const DEFAULT_CACHE_LIMIT_BYTES = 20 * 1024 * 1024 * 1024;
 const MIN_FREE_DISK_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_CONCURRENT_DOWNLOADS = 2;
+const MAX_CONCURRENT_CACHE_VALIDATIONS = 4;
+const MAX_CONCURRENT_PATH_CHECKS = 16;
 const PARTIAL_TTL_MS = 24 * 60 * 60_000;
 const QUERY_TIMEOUT_MS = 20_000;
 const DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
-const RUN_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
-const WINDOWS_RENAME_RETRY_DELAYS_MS = [50, 100, 200, 400, 800, 1_200, 1_600] as const;
-const WINDOWS_RENAME_RETRY_ERROR_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 
 type EnvironmentSyncContext = {
   baseUrl: string;
@@ -64,15 +81,6 @@ type EnvironmentSyncContext = {
   /** undefined为用户显式全库同步，数组为当前场景真正引用的环境。 */
   requiredResourceIds?: readonly string[];
   forceRefresh?: boolean;
-};
-
-type ActiveEnvironmentSync = {
-  runId: string;
-  contextKey: string;
-  scopeKey: string;
-  forceRefresh?: boolean;
-  controller: AbortController;
-  promise: Promise<void>;
 };
 
 type EnvironmentSyncDependencies = {
@@ -101,13 +109,6 @@ type StagedEnvironmentFile = {
   stagedPath: string;
 };
 
-type PromotionItem = {
-  label: string;
-  target: string;
-  staged: string;
-  backup: string;
-};
-
 const DEFAULT_DEPENDENCIES: EnvironmentSyncDependencies = {
   requestJson: requestDataPlatformJson,
   downloadFile: downloadRemoteFile,
@@ -116,12 +117,16 @@ const DEFAULT_DEPENDENCIES: EnvironmentSyncDependencies = {
   randomId: randomUUID,
 };
 
-let activeEnvironmentSync: ActiveEnvironmentSync | null = null;
-let queuedEnvironmentSyncContext: EnvironmentSyncContext | null = null;
-let latestEnvironmentSyncProgress: DataPlatformEnvironmentSyncProgress | null = null;
-let lastEnvironmentSyncContext: EnvironmentSyncContext | null = null;
-let environmentSyncShuttingDown = false;
-let browserWindowLoader: (() => Promise<typeof import('electron').BrowserWindow>) | null = null;
+const environmentSyncSession = createDataPlatformSyncSession<
+  EnvironmentSyncContext,
+  DataPlatformEnvironmentSyncProgress
+>({
+  getScopeKey: environmentScopeKey,
+  isForceRefresh: (context) => context.forceRefresh === true,
+  withForceRefresh: (context, forceRefresh) => ({ ...context, forceRefresh }),
+  execute: (context, runId, signal) => executeDataPlatformEnvironmentSync({ ...context, runId, signal }),
+  broadcastProgress: createLazyElectronProgressBroadcaster('data-platform:environmentSyncProgress'),
+});
 
 export async function executeDataPlatformEnvironmentSync(
   options: ExecuteDataPlatformEnvironmentSyncOptions,
@@ -159,9 +164,10 @@ export async function executeDataPlatformEnvironmentSync(
     }
     assertNotAborted(signal);
     if (requiredIds) {
+      const recordsById = new Map(manifest.records.map((item) => [item.id, item] as const));
       for (const id of requiredIds) {
         if (!/^[1-9]\d{0,63}$/.test(id)) throw new Error('场景环境资源ID无效。');
-        const record = manifest.records.find((item) => item.id === id);
+        const record = recordsById.get(id);
         if (!record || record.fileStatus !== 'GLB_READY') {
           throw new Error(`当前场景引用的环境 ${id} 在远端不可用：${record?.warning ?? record?.fileStatus ?? '清单中不存在'}。`);
         }
@@ -177,8 +183,13 @@ export async function executeDataPlatformEnvironmentSync(
         if (!requiredIds || requiredIds.has(entry.resourceId)) existingPaths.delete(entry.relativePath);
       }
     }
-    for (const entry of current.entries) {
-      if (entry.sourceKey !== sourceKey || (requiredIds && !requiredIds.has(entry.resourceId)) || !existingPaths.has(entry.relativePath)) continue;
+    const entriesToValidate = current.entries.filter(
+      (entry) => entry.sourceKey === sourceKey
+        && (!requiredIds || requiredIds.has(entry.resourceId))
+        && existingPaths.has(entry.relativePath),
+    );
+    await runWithConcurrency(entriesToValidate, MAX_CONCURRENT_CACHE_VALIDATIONS, async (entry) => {
+      assertNotAborted(signal);
       try {
         await validateEnvironmentFile(resolveEnvironmentIndexEntryPath(editorRoot, entry.relativePath), {
           expectedSize: entry.fileSizeBytes, expectedSha256: entry.fileSha256, signal,
@@ -188,7 +199,7 @@ export async function executeDataPlatformEnvironmentSync(
         // 不删除旧缓存；让正常下载/校验/事务提交修复损坏文件，失败仍有明确错误。
         existingPaths.delete(entry.relativePath);
       }
-    }
+    });
     const syncedAt = dependencies.now().toISOString();
     const plan = buildDataPlatformEnvironmentPlan({
       sourceKey,
@@ -312,7 +323,9 @@ export async function executeDataPlatformEnvironmentSync(
     });
     return { matchedResourceId };
   } catch (error) {
-    if (stagingRoot) await removeTrustedEnvironmentPath(editorRoot, stagingRoot, '环境模型同步暂存目录', true).catch(() => undefined);
+    if (stagingRoot && !(error instanceof DataPlatformRollbackError)) {
+      await removeTrustedEnvironmentPath(editorRoot, stagingRoot, '环境模型同步暂存目录', true).catch(() => undefined);
+    }
     const normalized = signal.aborted ? new Error('数据中台环境模型同步已取消。') : error;
     updateEnvironmentSyncProgress({ runId, contextKey, phase: 'failed', completed, total, message: '数据中台环境模型同步失败，已保留原缓存。', error: toErrorMessage(normalized) });
     throw normalized;
@@ -329,67 +342,51 @@ export function startDataPlatformEnvironmentSync(
   requiredResourceIds?: readonly string[],
   forceRefresh = false,
 ): boolean {
-  if (environmentSyncShuttingDown) return false;
-  const context = {
+  if (environmentSyncShuttingDown()) return false;
+  const context = environmentSyncSession.mergeQueuedForceRefresh({
     baseUrl: normalizeDataPlatformSourceUrl(baseUrl),
     editorRoot: path.resolve(editorRoot),
     contextKey: normalizeContextKey(contextKey),
     expectedSourceKey: expectedSourceKey?.trim() || undefined,
     requiredResourceIds: normalizeRequiredIds(requiredResourceIds),
     forceRefresh,
-  };
-  // 同范围强制打开已排队时，后续自动刷新继续保留覆盖要求。
-  if (queuedEnvironmentSyncContext && queuedEnvironmentSyncContext.forceRefresh
-    && environmentScopeKey(queuedEnvironmentSyncContext) === environmentScopeKey(context)) context.forceRefresh = true;
-  lastEnvironmentSyncContext = { ...context };
+  });
   if (context.requiredResourceIds?.length === 0) {
+    environmentSyncSession.recordLastContext(context);
     cancelDataPlatformEnvironmentSync();
     return false;
   }
-  if (activeEnvironmentSync) {
-    if (activeEnvironmentSync.scopeKey === environmentScopeKey(context)
-      && (!context.forceRefresh || activeEnvironmentSync.forceRefresh)) {
-      lastEnvironmentSyncContext = { ...context, forceRefresh: activeEnvironmentSync.forceRefresh };
-      queuedEnvironmentSyncContext = activeEnvironmentSync.controller.signal.aborted ? context : null;
-      return true;
-    }
-    queuedEnvironmentSyncContext = context;
-    activeEnvironmentSync.controller.abort();
-    return true;
-  }
-  return launchEnvironmentSync(context);
+  return environmentSyncSession.start(context);
 }
 
 export function retryDataPlatformEnvironmentSync(): boolean {
-  if (activeEnvironmentSync || !lastEnvironmentSyncContext || environmentSyncShuttingDown) return false;
-  return startDataPlatformEnvironmentSync(
-    lastEnvironmentSyncContext.baseUrl,
-    lastEnvironmentSyncContext.editorRoot,
-    lastEnvironmentSyncContext.contextKey,
-    lastEnvironmentSyncContext.expectedSourceKey,
-    lastEnvironmentSyncContext.requiredResourceIds,
-    lastEnvironmentSyncContext.forceRefresh,
-  );
+  return environmentSyncSession.retry((last) => startDataPlatformEnvironmentSync(
+    last.baseUrl,
+    last.editorRoot,
+    last.contextKey,
+    last.expectedSourceKey,
+    last.requiredResourceIds,
+    last.forceRefresh,
+  ));
 }
 
 export function getLatestDataPlatformEnvironmentSyncProgress(): DataPlatformEnvironmentSyncProgress | null {
-  return latestEnvironmentSyncProgress ? { ...latestEnvironmentSyncProgress } : null;
+  return environmentSyncSession.getLatestProgress();
 }
 
 export function isDataPlatformEnvironmentSyncPending(contextKey: string): boolean {
-  if (queuedEnvironmentSyncContext?.contextKey === contextKey) return true;
-  return activeEnvironmentSync?.contextKey === contextKey
-    && latestEnvironmentSyncProgress?.runId === activeEnvironmentSync.runId
-    && latestEnvironmentSyncProgress.phase !== 'completed'
-    && latestEnvironmentSyncProgress.phase !== 'failed';
+  if (environmentSyncSession.getQueued()?.contextKey === contextKey) return true;
+  const active = environmentSyncSession.getActive();
+  const latest = environmentSyncSession.getLatestProgress();
+  return active?.context.contextKey === contextKey
+    && latest?.runId === active.runId
+    && latest.phase !== 'completed'
+    && latest.phase !== 'failed';
 }
 
 /** 用户取消当前打开，不进入shutdown态，保留后续重试所需的同步范围。 */
 export function cancelDataPlatformEnvironmentSync(): boolean {
-  queuedEnvironmentSyncContext = null;
-  if (!activeEnvironmentSync) return false;
-  activeEnvironmentSync.controller.abort();
-  return true;
+  return environmentSyncSession.cancel(false);
 }
 
 function environmentScopeKey(context: EnvironmentSyncContext): string {
@@ -407,26 +404,20 @@ function normalizeRequiredIds(ids: readonly string[] | undefined): string[] | un
 }
 
 export function clearDataPlatformEnvironmentSyncRetryContext(): void {
-  lastEnvironmentSyncContext = null;
-  queuedEnvironmentSyncContext = null;
+  environmentSyncSession.clearRetryContext();
 }
 
 /** 退出项目时等待旧同步释放并清空进度，允许下一项目重新启动同步。 */
 export async function resetDataPlatformEnvironmentSyncSession(): Promise<void> {
-  clearDataPlatformEnvironmentSyncRetryContext();
-  const active = activeEnvironmentSync;
-  active?.controller.abort();
-  if (active) await active.promise;
-  latestEnvironmentSyncProgress = null;
+  await environmentSyncSession.reset();
 }
 
 export async function disposeDataPlatformEnvironmentSync(): Promise<void> {
-  environmentSyncShuttingDown = true;
-  queuedEnvironmentSyncContext = null;
-  const active = activeEnvironmentSync;
-  if (!active) return;
-  active.controller.abort();
-  await active.promise;
+  await environmentSyncSession.dispose();
+}
+
+function environmentSyncShuttingDown(): boolean {
+  return environmentSyncSession.isShuttingDown();
 }
 
 export function createDataPlatformSourceKey(baseUrl: string): string {
@@ -442,6 +433,7 @@ async function queryEnvironmentManifestSnapshot(
   let expectedRevision: string | null = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const records: DataPlatformEnvironmentRecord[] = [];
+    const seenRecordIds = new Set<string>();
     let cursorId: string | null = null;
     let protocolVersion: string | null = null;
     let manifestRevision: string | null = expectedRevision;
@@ -461,9 +453,14 @@ async function queryEnvironmentManifestSnapshot(
       if (page.manifestRevision !== manifestRevision) { expectedRevision = page.manifestRevision; restart = true; break; }
       if (protocolVersion === null) protocolVersion = page.protocolVersion;
       else if (page.protocolVersion !== protocolVersion) throw new Error('环境模型同步协议版本在分页过程中发生变化。');
-      records.push(...page.records);
+      for (const record of page.records) {
+        records.push(record);
+        seenRecordIds.add(record.id);
+      }
       if (records.length > MAX_MANIFEST_RECORDS) throw new Error('环境模型同步清单超过 100000 项上限。');
-      if (!page.hasMore || (requiredResourceIds && [...requiredResourceIds].every((id) => records.some((item) => item.id === id)))) {
+      const allRequiredLoaded = requiredResourceIds !== undefined
+        && [...requiredResourceIds].every((id) => seenRecordIds.has(id));
+      if (!page.hasMore || allRequiredLoaded) {
         return { protocolVersion, manifestRevision, records };
       }
       cursorId = page.nextCursorId;
@@ -471,23 +468,6 @@ async function queryEnvironmentManifestSnapshot(
     if (!restart) throw new Error(`环境模型同步清单超过 ${MAX_MANIFEST_PAGES} 页上限。`);
   }
   throw new Error('环境模型清单修订在同步期间持续变化，请稍后重试。');
-}
-
-function launchEnvironmentSync(context: EnvironmentSyncContext): boolean {
-  if (environmentSyncShuttingDown || activeEnvironmentSync) return false;
-  const runId = randomUUID();
-  const controller = new AbortController();
-  const promise = executeDataPlatformEnvironmentSync({ ...context, runId, signal: controller.signal })
-    .then(() => undefined)
-    .catch(() => undefined)
-    .finally(() => {
-      if (activeEnvironmentSync?.runId === runId) activeEnvironmentSync = null;
-      const queued = queuedEnvironmentSyncContext;
-      queuedEnvironmentSyncContext = null;
-      if (!environmentSyncShuttingDown && queued) launchEnvironmentSync(queued);
-    });
-  activeEnvironmentSync = { runId, contextKey: context.contextKey, scopeKey: environmentScopeKey(context), forceRefresh: context.forceRefresh, controller, promise };
-  return true;
 }
 
 async function calculateAdditionalDownloadBytes(
@@ -507,7 +487,7 @@ async function calculateAdditionalDownloadBytes(
     );
     const partialPath = path.join(partialDirectory, 'model-glb.partial');
     const metadataPath = `${partialPath}.json`;
-    const expectedUrl = new URL(download.record.fileUrl!, `${baseUrl.replace(/\/+$/, '')}/`).toString();
+    const expectedUrl = resolveDataPlatformRemoteUrl(baseUrl, download.record.fileUrl!).toString();
     await assertTrustedEnvironmentPath(editorRoot, partialPath, '环境模型续传文件');
     await assertTrustedEnvironmentPath(editorRoot, metadataPath, '环境模型续传元数据');
     const existingPartialBytes = await readReusablePartialBytes(partialPath, metadataPath, fileSizeBytes, expectedUrl);
@@ -598,7 +578,7 @@ function readCacheLimitBytes(): number {
 
 async function collectExistingPaths(editorRoot: string, relativePaths: readonly string[]): Promise<Set<string>> {
   const existing = new Set<string>();
-  for (const relativePath of relativePaths) {
+  await runWithConcurrency(relativePaths, MAX_CONCURRENT_PATH_CHECKS, async (relativePath) => {
     try {
       const target = resolveEnvironmentIndexEntryPath(editorRoot, relativePath);
       await assertTrustedEnvironmentPath(editorRoot, target, '环境模型缓存文件');
@@ -607,16 +587,12 @@ async function collectExistingPaths(editorRoot: string, relativePaths: readonly 
     } catch (error) {
       if (!isNodeError(error) || (error.code !== 'ENOENT' && error.code !== 'ENOTDIR')) throw error;
     }
-  }
+  });
   return existing;
 }
 
 function createStagedDownloads(stagingRoot: string, downloads: readonly DataPlatformEnvironmentDownloadPlan[]): StagedDownload[] {
-  return downloads.map((plan) => {
-    const stagedPath = path.join(stagingRoot, 'downloads', ...plan.relativePath.split('/'));
-    assertPathInside(stagingRoot, stagedPath, '环境模型 staging 文件');
-    return { plan, stagedPath };
-  });
+  return createStagedDownloadEntries(stagingRoot, downloads, '环境模型 staging 文件');
 }
 
 function getEnvironmentPartialDirectory(
@@ -743,7 +719,7 @@ async function promoteEnvironmentBatch(options: {
   signal: AbortSignal;
 }): Promise<void> {
   const backupRoot = path.join(options.stagingRoot, 'backup');
-  const items: PromotionItem[] = options.stagedFiles.map((file) => ({
+  const items: StagedPromotionItem[] = options.stagedFiles.map((file) => ({
     label: file.label,
     target: resolveEnvironmentIndexEntryPath(options.editorRoot, file.relativePath),
     staged: file.stagedPath,
@@ -755,66 +731,39 @@ async function promoteEnvironmentBatch(options: {
     staged: options.stagedIndexPath,
     backup: path.join(backupRoot, '.babylon-editor', 'data-platform-environment-index.json'),
   });
-  const states = items.map((item) => ({ item, previousMoved: false, stagedMoved: false }));
   await ensureTrustedEnvironmentDirectory(options.editorRoot, backupRoot, '环境模型备份目录');
-  try {
-    for (const state of states) {
-      assertNotAborted(options.signal);
-      assertPathInside(options.editorRoot, state.item.target, `${state.item.label}目标`);
-      await assertTrustedEnvironmentPath(options.editorRoot, state.item.staged, `${state.item.label} staging 文件`);
-      await ensureTrustedEnvironmentDirectory(options.editorRoot, path.dirname(state.item.target), `${state.item.label}目标目录`);
-      if (await pathExists(state.item.target)) {
-        await assertTrustedEnvironmentPath(options.editorRoot, state.item.target, `${state.item.label}目标`);
-        await ensureTrustedEnvironmentDirectory(options.editorRoot, path.dirname(state.item.backup), `${state.item.label}备份目录`);
-        await assertTrustedEnvironmentPath(options.editorRoot, state.item.backup, `${state.item.label}备份`);
-        await renameWithRetry(state.item.target, state.item.backup);
-        state.previousMoved = true;
-      }
-      await assertTrustedEnvironmentPath(options.editorRoot, state.item.target, `${state.item.label}目标`);
-      await renameWithRetry(state.item.staged, state.item.target);
-      state.stagedMoved = true;
-    }
-  } catch (error) {
-    const rollbackErrors: string[] = [];
-    for (const state of [...states].reverse()) {
-      try {
-        if (state.stagedMoved && await pathExists(state.item.target)) {
-          await removeTrustedEnvironmentPath(options.editorRoot, state.item.target, `${state.item.label}回滚目标`, false);
-        }
-        if (state.previousMoved && await pathExists(state.item.backup)) {
-          await assertTrustedEnvironmentPath(options.editorRoot, state.item.backup, `${state.item.label}回滚备份`);
-          await ensureTrustedEnvironmentDirectory(options.editorRoot, path.dirname(state.item.target), `${state.item.label}回滚目标目录`);
-          await assertTrustedEnvironmentPath(options.editorRoot, state.item.target, `${state.item.label}回滚目标`);
-          await renameWithRetry(state.item.backup, state.item.target);
-        }
-      } catch (rollbackError) { rollbackErrors.push(`${state.item.label}：${toErrorMessage(rollbackError)}`); }
-    }
-    if (rollbackErrors.length > 0) throw new Error(`${toErrorMessage(error)}；环境模型回滚不完整：${rollbackErrors.join('；')}`, { cause: error });
-    throw error;
-  }
+  await promoteStagedBatchWithRollback({
+    items,
+    signal: options.signal,
+    assertNotAborted,
+    prepareTarget: async (item) => {
+      assertPathInside(options.editorRoot, item.target, `${item.label}目标`);
+      await assertTrustedEnvironmentPath(options.editorRoot, item.staged, `${item.label} staging 文件`);
+      await ensureTrustedEnvironmentDirectory(options.editorRoot, path.dirname(item.target), `${item.label}目标目录`);
+    },
+    prepareBackup: async (item) => {
+      await assertTrustedEnvironmentPath(options.editorRoot, item.target, `${item.label}目标`);
+      await ensureTrustedEnvironmentDirectory(options.editorRoot, path.dirname(item.backup), `${item.label}备份目录`);
+      await assertTrustedEnvironmentPath(options.editorRoot, item.backup, `${item.label}备份`);
+    },
+    beforeMoveStaged: (item) => assertTrustedEnvironmentPath(options.editorRoot, item.target, `${item.label}目标`),
+    removeTargetOnRollback: (item) => removeTrustedEnvironmentPath(options.editorRoot, item.target, `${item.label}回滚目标`, false),
+    prepareRestoreOnRollback: async (item) => {
+      await assertTrustedEnvironmentPath(options.editorRoot, item.backup, `${item.label}回滚备份`);
+      await ensureTrustedEnvironmentDirectory(options.editorRoot, path.dirname(item.target), `${item.label}回滚目标目录`);
+      await assertTrustedEnvironmentPath(options.editorRoot, item.target, `${item.label}回滚目标`);
+    },
+    formatRollbackError: (error, rollbackErrors) => ({
+      message: `${toErrorMessage(error)}；环境模型回滚不完整：${rollbackErrors.join('；')}`,
+      includeCause: true,
+    }),
+  });
 }
-
 
 function updateEnvironmentSyncProgress(progress: DataPlatformEnvironmentSyncProgress): void {
-  latestEnvironmentSyncProgress = { ...progress };
-  const loadBrowserWindow = browserWindowLoader ??= async () => (await import('electron')).BrowserWindow;
-  void loadBrowserWindow().then((ElectronBrowserWindow) => {
-    for (const window of ElectronBrowserWindow.getAllWindows()) {
-      if (!window.isDestroyed()) window.webContents.send('data-platform:environmentSyncProgress', { ...progress });
-    }
-  }).catch(() => undefined);
+  environmentSyncSession.updateProgress(progress);
 }
-async function runWithConcurrency<T>(values: readonly T[], concurrency: number, worker: (value: T) => Promise<void>): Promise<void> {
-  let next = 0; let firstError: unknown = null;
-  const workers = Array.from({ length: Math.min(concurrency, values.length) }, async () => {
-    while (firstError === null && next < values.length) {
-      const index = next; next += 1;
-      try { await worker(values[index]); } catch (error) { if (firstError === null) firstError = error; }
-    }
-  });
-  await Promise.all(workers);
-  if (firstError !== null) throw firstError;
-}
+
 async function removeTrustedEnvironmentPath(
   editorRoot: string,
   targetPath: string,
@@ -825,19 +774,6 @@ async function removeTrustedEnvironmentPath(
   await fs.rm(targetPath, { recursive, force: true });
 }
 
-async function renameWithRetry(source: string, target: string): Promise<void> {
-  let retry = 0;
-  while (true) {
-    try { await fs.rename(source, target); return; } catch (error) {
-      const delay = WINDOWS_RENAME_RETRY_DELAYS_MS[retry];
-      if (process.platform !== 'win32' || delay === undefined || !isNodeError(error) || !WINDOWS_RENAME_RETRY_ERROR_CODES.has(error.code ?? '')) throw error;
-      retry += 1; await new Promise((resolve) => setTimeout(resolve, delay));
-    }
-  }
-}
-function normalizeRunId(value: string): string { if (!RUN_ID_PATTERN.test(value)) throw new Error('环境模型同步 runId 无效。'); return value; }
-function normalizeContextKey(value: string): string { if (typeof value !== 'string' || !value.trim() || value.length > 512) throw new Error('环境模型同步 contextKey 无效。'); return value.trim(); }
-function assertNotAborted(signal: AbortSignal): void { if (signal.aborted) throw new Error('数据中台环境模型同步已取消。'); }
-async function pathExists(value: string): Promise<boolean> { try { await fs.access(value); return true; } catch { return false; } }
-function isNodeError(error: unknown): error is NodeJS.ErrnoException { return error instanceof Error && 'code' in error; }
-function toErrorMessage(error: unknown): string { return error instanceof Error ? error.message : String(error); }
+const assertNotAborted = createSyncAbortGuard('数据中台环境模型同步已取消。');
+const normalizeRunId = (value: string) => normalizeSyncRunId(value, '环境模型同步 runId 无效。');
+const normalizeContextKey = (value: string) => normalizeRequiredSyncContextKey(value, 512, '环境模型同步 contextKey 无效。');

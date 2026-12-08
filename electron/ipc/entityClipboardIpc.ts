@@ -877,9 +877,9 @@ export function registerEntityClipboardIpc(): void {
         dataPlatformProjectId: binding?.metadata.projectId ?? validated.sourceContext.dataPlatformProjectId,
       },
     };
-    const buffer = serializeEntityClipboardPayload(enriched);
-    clipboard.writeBuffer(ENTITY_CLIPBOARD_FORMAT, buffer);
-    return { ok: true, byteLength: buffer.byteLength };
+    const bytes = serializeEntityClipboardPayload(enriched);
+    clipboard.writeBuffer(ENTITY_CLIPBOARD_FORMAT, Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+    return { ok: true, byteLength: bytes.byteLength };
   });
 
   editorIpc.handle('clipboard:hasEntities', (): boolean => {

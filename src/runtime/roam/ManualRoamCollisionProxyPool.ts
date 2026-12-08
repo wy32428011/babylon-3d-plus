@@ -8,6 +8,7 @@ import type {
   ManualRoamCollisionBoundsResolver,
   ManualRoamPoint,
 } from './manualRoamCollisionBounds';
+import { UniformSpatialHashGrid2D } from './manualRoamSpatialHashGrid.ts';
 
 export const MANUAL_ROAM_COLLISION_PROXY_PREFIX = '__manual_roam_collision_proxy__';
 
@@ -28,6 +29,8 @@ export class ManualRoamCollisionProxyPool {
   private readonly proxies: Mesh[] = [];
   private readonly proxySet = new Set<AbstractMesh>();
   private readonly activeProxyById = new Map<string, Mesh>();
+  private readonly activeBoundsSpatialGrid = new UniformSpatialHashGrid2D<ManualRoamCollisionBounds>();
+  private readonly scratchRayBounds: ManualRoamCollisionBounds[] = [];
   private readonly material: StandardMaterial;
   private readonly maxColliders: number;
   private readonly refreshIntervalMs: number;
@@ -91,6 +94,72 @@ export class ManualRoamCollisionProxyPool {
     return this.activeProxyById.get(id) ?? null;
   }
 
+  /** 通过二维空间哈希查询与胶囊 XZ 投影相交的激活代理包围盒，零分配复用 out。 */
+  queryActiveBoundsNearCapsule(
+    position: Readonly<ManualRoamPoint>,
+    capsuleRadius: number,
+    out: ManualRoamCollisionBounds[] = [],
+  ): ManualRoamCollisionBounds[] {
+    if (
+      this.activeBounds.length === 0
+      || !isFinitePoint(position)
+      || !Number.isFinite(capsuleRadius)
+      || capsuleRadius < 0
+    ) {
+      out.length = 0;
+      return out;
+    }
+    const radius = capsuleRadius + 1e-4;
+    return this.activeBoundsSpatialGrid.queryAabbXZ(
+      position.x - radius,
+      position.z - radius,
+      position.x + radius,
+      position.z + radius,
+      out,
+    );
+  }
+
+  /** 通过二维空间哈希查询覆盖水平坐标 (x, z) 的激活代理包围盒，用于垂向贴地加速。 */
+  queryActiveBoundsAtPointXZ(
+    x: number,
+    z: number,
+    epsilon = 1e-5,
+    out: ManualRoamCollisionBounds[] = [],
+  ): ManualRoamCollisionBounds[] {
+    if (this.activeBounds.length === 0 || !Number.isFinite(x) || !Number.isFinite(z)) {
+      out.length = 0;
+      return out;
+    }
+    return this.activeBoundsSpatialGrid.queryPointXZ(x, z, epsilon, out);
+  }
+
+  /** 通过二维空间哈希查询射线水平 XZ 投影经过的激活代理 Mesh，供相机与头顶遮挡检测剪枝。 */
+  queryActiveProxiesForRayXZ(
+    originX: number,
+    originZ: number,
+    dirX: number,
+    dirZ: number,
+    length: number,
+    out: Mesh[] = [],
+  ): Mesh[] {
+    out.length = 0;
+    if (this.activeBounds.length === 0) return out;
+    const hitBounds = this.activeBoundsSpatialGrid.queryRayXZ(
+      originX,
+      originZ,
+      dirX,
+      dirZ,
+      length,
+      this.scratchRayBounds,
+    );
+    for (let index = 0; index < hitBounds.length; index += 1) {
+      const proxy = this.activeProxyById.get(hitBounds[index].id);
+      if (proxy && proxy.isEnabled()) out.push(proxy);
+    }
+    this.scratchRayBounds.length = 0;
+    return out;
+  }
+
   sync(
     position: Readonly<ManualRoamPoint>,
     radiusMeters: number,
@@ -110,11 +179,24 @@ export class ManualRoamCollisionProxyPool {
       return true;
     }
     this.activeProxyById.clear();
+    this.activeBoundsSpatialGrid.clear();
     this.activeBounds = bounds.map((bound) => ({
       id: bound.id,
       minimum: { ...bound.minimum },
       maximum: { ...bound.maximum },
     }));
+    for (let index = 0; index < this.activeBounds.length; index += 1) {
+      const bound = this.activeBounds[index];
+      this.activeBoundsSpatialGrid.upsert(
+        bound,
+        bound.minimum.x,
+        bound.minimum.y,
+        bound.minimum.z,
+        bound.maximum.x,
+        bound.maximum.y,
+        bound.maximum.z,
+      );
+    }
     for (let index = 0; index < bounds.length; index += 1) {
       const proxy = this.getOrCreateProxy(index);
       const bound = bounds[index];
@@ -159,6 +241,8 @@ export class ManualRoamCollisionProxyPool {
     this.lastSyncMutated = false;
     this.activeBounds = [];
     this.activeProxyById.clear();
+    this.activeBoundsSpatialGrid.clear();
+    this.scratchRayBounds.length = 0;
     this.lastPosition = null;
     this.lastRefreshMs = Number.NEGATIVE_INFINITY;
   }
@@ -169,6 +253,8 @@ export class ManualRoamCollisionProxyPool {
     this.proxySet.clear();
     this.activeBounds = [];
     this.activeProxyById.clear();
+    this.activeBoundsSpatialGrid.clear();
+    this.scratchRayBounds.length = 0;
     this.material.dispose();
     this.currentActiveCount = 0;
   }

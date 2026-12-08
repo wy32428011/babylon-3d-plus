@@ -41,16 +41,46 @@ import { ENTITY_CLIPBOARD_SCHEMA_VERSION, type CrossSceneEntityClipboardPayload 
 import { areJsonValuesEqual } from './projectAssetRefresh';
 import { setEntitiesVisibleInScene, collectVisibilityShowTargetIds, setEntitiesLockedInScene, collectLockUnlockTargetIds, insertClipboardEntitiesInScene, groupEntitiesInScene, ungroupFoldersInScene, deleteEntitiesInScene, applyLayerChangePlatformSideEffects, applyBuiltInSlotSideEffects } from './sceneHierarchyOperations';
 import { ENTITY_ARRAY_DIRECTION_VECTORS, prepareResolvedEntityArray, createResolvedEntityArrayCommand } from './sceneEntityArrayOperations';
-import type { EntityArrayCommitResult } from './editorStoreTypes';
+import type { EditorSlice, EditorState, EntityArrayCommitResult } from './editorStoreTypes';
 import { syncDataPlatformEnvironmentsAfterWorkspaceOpen, syncDataPlatformImagesAfterLocalSceneLoad } from './sceneWorkspaceSync';
 import { setSyncedImageAssets } from '../../../assets/syncedImageAssets';
 import { beginProjectOpenSceneCommit, beginProjectOpenTask, endProjectOpenTask, bindProjectOpenScene,
   completeProjectOpenResources, finishProjectOpenTrace } from '../../loading/projectOpenTrace';
 import type { ProjectOpenSpanToken } from '../../../../electron/shared/projectOpenTrace';
-import type { EditorSlice } from './editorStoreTypes';
 
 const initialEditorScene = createEmptySceneDocument();
 const savingStores = new WeakSet<object>();
+
+function applyHistoryTransition(
+  state: EditorState,
+  step: typeof undoCommand,
+  guardAction: string,
+  logLabel: string,
+) {
+  if (isRuntimePreviewState(state)) return guardRuntimePreviewMutation(state, guardAction);
+  const result = step(state.scene, state.history);
+  if (result.history === state.history) return state;
+
+  const hierarchySelectionIds = result.scene.selectedEntityId ? [result.scene.selectedEntityId] : [];
+  const compositionEditRootId = state.compositionEditRootId && result.scene.entities[state.compositionEditRootId]?.composition
+    ? state.compositionEditRootId
+    : null;
+  return {
+    ...result,
+    compositionEditRootId,
+    hierarchySelectionIds,
+    selectedAutoPatrolWaypointId: sanitizeSelectedAutoPatrolWaypointId(
+      result.scene,
+      state.selectedAutoPatrolWaypointId,
+    ),
+    autoPatrolPlaybackRequest: { id: createId('patrol_playback'), action: 'stop' as const, routeId: null },
+    ...resolveSelectionTransformMode(state, result.scene, hierarchySelectionIds),
+    environmentApplyRequest: null,
+    environmentAdjustmentActive: false,
+    environmentFocusRequest: null,
+    logs: prependLog(state.logs, logLabel),
+  };
+}
 
 /** 文档、实体命令与历史提交的同一入口。 */
 export const createSceneDocumentSlice: EditorSlice<
@@ -1912,58 +1942,10 @@ export const createSceneDocumentSlice: EditorSlice<
     get().commitEntityTransform(selectedId, before, after);
   },
   undo: () => {
-    set((state) => {
-      if (isRuntimePreviewState(state)) return guardRuntimePreviewMutation(state, '撤销');
-      const result = undoCommand(state.scene, state.history);
-      if (result.history === state.history) return state;
-
-      const hierarchySelectionIds = result.scene.selectedEntityId ? [result.scene.selectedEntityId] : [];
-      const compositionEditRootId = state.compositionEditRootId && result.scene.entities[state.compositionEditRootId]?.composition
-        ? state.compositionEditRootId
-        : null;
-      return {
-        ...result,
-        compositionEditRootId,
-        hierarchySelectionIds,
-        selectedAutoPatrolWaypointId: sanitizeSelectedAutoPatrolWaypointId(
-          result.scene,
-          state.selectedAutoPatrolWaypointId,
-        ),
-        autoPatrolPlaybackRequest: { id: createId('patrol_playback'), action: 'stop', routeId: null },
-        ...resolveSelectionTransformMode(state, result.scene, hierarchySelectionIds),
-        environmentApplyRequest: null,
-        environmentAdjustmentActive: false,
-        environmentFocusRequest: null,
-        logs: prependLog(state.logs, 'Undo'),
-      };
-    });
+    set((state) => applyHistoryTransition(state, undoCommand, '撤销', 'Undo'));
   },
   redo: () => {
-    set((state) => {
-      if (isRuntimePreviewState(state)) return guardRuntimePreviewMutation(state, '重做');
-      const result = redoCommand(state.scene, state.history);
-      if (result.history === state.history) return state;
-
-      const hierarchySelectionIds = result.scene.selectedEntityId ? [result.scene.selectedEntityId] : [];
-      const compositionEditRootId = state.compositionEditRootId && result.scene.entities[state.compositionEditRootId]?.composition
-        ? state.compositionEditRootId
-        : null;
-      return {
-        ...result,
-        compositionEditRootId,
-        hierarchySelectionIds,
-        selectedAutoPatrolWaypointId: sanitizeSelectedAutoPatrolWaypointId(
-          result.scene,
-          state.selectedAutoPatrolWaypointId,
-        ),
-        autoPatrolPlaybackRequest: { id: createId('patrol_playback'), action: 'stop', routeId: null },
-        ...resolveSelectionTransformMode(state, result.scene, hierarchySelectionIds),
-        environmentApplyRequest: null,
-        environmentAdjustmentActive: false,
-        environmentFocusRequest: null,
-        logs: prependLog(state.logs, 'Redo'),
-      };
-    });
+    set((state) => applyHistoryTransition(state, redoCommand, '重做', 'Redo'));
   },
   newScene: () => {
     let opened = false;
@@ -2164,7 +2146,9 @@ export const createSceneDocumentSlice: EditorSlice<
       if (!confirmed) { stopTrace('stale'); return false; }
       if (!isCurrent() || get().sceneSessionId !== openingSceneSessionId) {
         // 主进程已确认，renderer 放弃应用；主进程按令牌保留任何更新的归属。
-        await window.editorApi.cancelSceneOpen({ sceneOpenToken });
+        await window.editorApi.cancelSceneOpen?.({ sceneOpenToken }).catch((error) => {
+          get().pushLog(`取消场景发布归属失败：${error instanceof Error ? error.message : String(error)}`);
+        });
         stopTrace('stale');
         return false;
       }

@@ -661,10 +661,12 @@ export class SpatialEffects {
 
   private updateDataTransitions(deltaSeconds:number): void {
     const seconds=this.number('transitionSeconds',0,0,10); if(seconds<=0) return;
-    for(const t of this.dataTransitions) {
-      t.height+=(t.desired-t.height)*(1-Math.exp(-Math.min(0.25,deltaSeconds)/seconds*5));
+    const factor=1-Math.exp(-Math.min(0.25,deltaSeconds)/seconds*5);
+    for(let index=0;index<this.dataTransitions.length;index+=1) {
+      const t=this.dataTransitions[index];
+      t.height+=(t.desired-t.height)*factor;
       t.mesh.scaling.y=t.height/t.mesh.metadata.baseHeight;t.mesh.position.y=t.baseY+t.sign*t.height*0.5;
-      const index=this.dataTransitions.indexOf(t),label=this.labelMeshes[index];if(label) label.position.y=t.baseY+t.sign*(t.height+0.4);
+      const label=this.labelMeshes[index];if(label) label.position.y=t.baseY+t.sign*(t.height+0.4);
     }
   }
 
@@ -778,10 +780,12 @@ export class SpatialEffects {
 
 function random(seed: number): number { const value = Math.sin(seed * 127.1 + 311.7) * 43758.5453; return value - Math.floor(value); }
 
+const HEAT_COLORS = [
+  new Color3(0, 0.15, 1), new Color3(0, 0.9, 1), new Color3(0.1, 1, 0.15), new Color3(1, 0.95, 0), new Color3(1, 0.08, 0),
+];
 function heatColor(value: number): Color3 {
-  const colors = [new Color3(0, 0.15, 1), new Color3(0, 0.9, 1), new Color3(0.1, 1, 0.15), new Color3(1, 0.95, 0), new Color3(1, 0.08, 0)];
   const scaled = Math.max(0, Math.min(0.99999, value)) * 4, index = Math.floor(scaled);
-  return Color3.Lerp(colors[index], colors[index + 1], scaled - index);
+  return Color3.Lerp(HEAT_COLORS[index], HEAT_COLORS[index + 1], scaled - index);
 }
 
 /** 耳切法支持凹多边形；点数已限制为 128，无法成面的轮廓只保留可用三角面。 */

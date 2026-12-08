@@ -1,9 +1,9 @@
 import { transformPreviewStore } from '../store/transformPreviewStore';
-import { useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { CompositionInspector } from '../composition/CompositionControls';
 import { AlarmManagerInspector } from './AlarmManagerInspector';
 import { ChartMarkerInspector } from './ChartMarkerInspector';
-import { useEffect, useState, type KeyboardEvent } from 'react';
 import { getBuiltInMeshMeterDescription } from '../model/builtInMeshGeometry';
 import type { DataPlatformScreenRenderMode, LightKind, MeshKind } from '../model/components';
 import type { Vector3Data } from '../model/math';
@@ -15,15 +15,9 @@ import {
   SCENE_SKYBOX_RESOLUTIONS,
   type SceneSkyboxResolution,
 } from '../model/SceneDocument';
-import {
-  isEntityEffectivelyLocked,
-  resolveHierarchyGroupTransformSelection,
-} from '../model/entityHierarchy';
-import { containsManualRoamSpawnEntity } from '../model/manualRoamSpawn';
 import { isSpecializedTelemetryDeviceType, resolveModelTelemetryDataDrivenConfig } from '../model/telemetryBinding';
-import { findBuiltInSlotEntities, findLayerChangePlatformEntity } from '../model/builtInSlotBinding';
-import { getDevicePartDeclaration } from '../model/devicePartBinding';
 import { useEditorStore } from '../store/editorStore';
+import { createInspectorPanelSelector } from './inspectorPanelSelectors';
 import { ModelGeneratorInspector } from './ModelGeneratorInspector';
 import { DeviceSpawnerInspector } from './DeviceSpawnerInspector';
 import { AgvSpawnerInspector } from './AgvSpawnerInspector';
@@ -144,42 +138,72 @@ type InspectorPanelProps = {
   readOnly?: boolean;
 };
 
+function selectInspectorActions(state: ReturnType<typeof useEditorStore.getState>) {
+  return {
+    requestSelectedGroupTransform: state.requestSelectedGroupTransform,
+    renameSelectedEntity: state.renameSelectedEntity,
+    updateSelectedTransform: state.updateSelectedTransform,
+    updateSelectedMaterialColor: state.updateSelectedMaterialColor,
+    updateSelectedDataPlatformScreen: state.updateSelectedDataPlatformScreen,
+    updateSelectedSkybox: state.updateSelectedSkybox,
+    openLightingManager: state.openLightingManager,
+    updateSelectedCadReference: state.updateSelectedCadReference,
+    updateSelectedLight: state.updateSelectedLight,
+    updateSelectedModelAssetCode: state.updateSelectedModelAssetCode,
+    updateSelectedTelemetryBinding: state.updateSelectedTelemetryBinding,
+    restoreSelectedTelemetryBindingDefault: state.restoreSelectedTelemetryBindingDefault,
+    requestRevealHierarchyEntity: state.requestRevealHierarchyEntity,
+  };
+}
+
 export function InspectorPanel(props: InspectorPanelProps) {
-  const scene = useEditorStore((state) => state.scene);
-  const sceneSessionId = useEditorStore(state => state.sceneSessionId);
-  const transformPreview = useSyncExternalStore(transformPreviewStore.subscribe, transformPreviewStore.getSnapshot, transformPreviewStore.getSnapshot);
-  const hierarchySelectionIds = useEditorStore((state) => state.hierarchySelectionIds);
-  const selectedSpawnedDeviceId = useEditorStore((state) => state.selectedSpawnedDeviceId);
+  const inspectorSelector = useMemo(() => createInspectorPanelSelector(), []);
+  const {
+    sceneSessionId,
+    selectedSpawnedDeviceId,
+    selectedEntity,
+    isSelectedEntityLocked,
+    groupSelection,
+    groupContainsManualRoamSpawn,
+    groupSpatialInfo,
+    modelMeasurement,
+    skyboxEnvironmentIntensity,
+    devicePartHostName,
+    devicePartDeclaration,
+    builtInSlotEntities,
+    layerChangePlatformEntity,
+  } = useEditorStore(inspectorSelector);
+  const selectedEntityId = selectedEntity?.id ?? null;
+  const previewTransform = useSyncExternalStore(
+    transformPreviewStore.subscribe,
+    () => {
+      const preview = transformPreviewStore.getSnapshot();
+      return preview && preview.sceneSessionId === sceneSessionId && preview.entityId === selectedEntityId
+        ? preview.transform
+        : null;
+    },
+    () => null,
+  );
   const selectedSpawnedDevice = useSyncExternalStore(
     spawnedDeviceInspectorStore.subscribe,
     () => spawnedDeviceInspectorStore.getSnapshot(selectedSpawnedDeviceId),
     () => null,
   );
-  const selectedModelMeasurement = useEditorStore((state) => state.selectedModelMeasurement);
-  const selectedGroupSpatialInfo = useEditorStore((state) => state.selectedGroupSpatialInfo);
-  const requestSelectedGroupTransform = useEditorStore((state) => state.requestSelectedGroupTransform);
-  const renameSelectedEntity = useEditorStore((state) => state.renameSelectedEntity);
-  const updateSelectedTransform = useEditorStore((state) => state.updateSelectedTransform);
-  const updateSelectedMaterialColor = useEditorStore((state) => state.updateSelectedMaterialColor);
-  const updateSelectedDataPlatformScreen = useEditorStore((state) => state.updateSelectedDataPlatformScreen);
-  const updateSelectedSkybox = useEditorStore((state) => state.updateSelectedSkybox);
-  const openLightingManager = useEditorStore((state) => state.openLightingManager);
-  const updateSelectedCadReference = useEditorStore((state) => state.updateSelectedCadReference);
-  const updateSelectedLight = useEditorStore((state) => state.updateSelectedLight);
-  const updateSelectedModelAssetCode = useEditorStore((state) => state.updateSelectedModelAssetCode);
-  const updateSelectedTelemetryBinding = useEditorStore((state) => state.updateSelectedTelemetryBinding);
-  const restoreSelectedTelemetryBindingDefault = useEditorStore((state) => state.restoreSelectedTelemetryBindingDefault);
-  const requestRevealHierarchyEntity = useEditorStore((state) => state.requestRevealHierarchyEntity);
-  const selectedEntity = scene.selectedEntityId ? scene.entities[scene.selectedEntityId] : null;
-  const groupSelection = resolveHierarchyGroupTransformSelection(scene, hierarchySelectionIds);
-  const groupContainsManualRoamSpawn = groupSelection.status === 'ready'
-    && containsManualRoamSpawnEntity(scene, groupSelection.entityIds);
-  const groupSpatialInfo = groupSelection.groupId && selectedGroupSpatialInfo?.groupId === groupSelection.groupId
-    ? selectedGroupSpatialInfo
-    : null;
-  const modelMeasurement = selectedEntity && selectedModelMeasurement?.entityId === selectedEntity.id
-    ? selectedModelMeasurement
-    : null;
+  const {
+    requestSelectedGroupTransform,
+    renameSelectedEntity,
+    updateSelectedTransform,
+    updateSelectedMaterialColor,
+    updateSelectedDataPlatformScreen,
+    updateSelectedSkybox,
+    openLightingManager,
+    updateSelectedCadReference,
+    updateSelectedLight,
+    updateSelectedModelAssetCode,
+    updateSelectedTelemetryBinding,
+    restoreSelectedTelemetryBindingDefault,
+    requestRevealHierarchyEntity,
+  } = useEditorStore(useShallow(selectInspectorActions));
   const [nameDraft, setNameDraft] = useState('');
 
   useEffect(() => {
@@ -248,7 +272,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
   }
 
   const isFolder = selectedEntity.isFolder === true;
-  const isLocked = isEntityEffectivelyLocked(scene.entities, selectedEntity) || props.readOnly === true;
+  const isLocked = isSelectedEntityLocked || props.readOnly === true;
 
   if (groupSelection.groupId) {
     const isSingleFolder = groupSelection.selectionIds.length === 1 && isFolder;
@@ -356,8 +380,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
     );
   }
 
-  const transform = transformPreview?.sceneSessionId === sceneSessionId && transformPreview.entityId === selectedEntity.id
-    ? transformPreview.transform : selectedEntity.components.transform;
+  const transform = previewTransform ?? selectedEntity.components.transform;
   const meshRenderer = selectedEntity.components.meshRenderer;
   const dataPlatformScreen = selectedEntity.components.dataPlatformScreen;
   const skybox = selectedEntity.components.skybox;
@@ -374,7 +397,6 @@ export function InspectorPanel(props: InspectorPanelProps) {
   const autoPatrol = selectedEntity.components.autoPatrol;
   const manualRoamSpawn = selectedEntity.components.manualRoamSpawn;
   const devicePart = selectedEntity.components.devicePartBinding;
-  const devicePartDeclaration = getDevicePartDeclaration(scene, selectedEntity);
   const devicePartDataDrivenConfig = devicePartDeclaration ? {
     device: devicePartDeclaration.device,
     ...(devicePartDeclaration.cargo ? { cargo: devicePartDeclaration.cargo } : {}),
@@ -385,8 +407,6 @@ export function InspectorPanel(props: InspectorPanelProps) {
   );
   const isGeneratorEntity = Boolean(modelGenerator || deviceSpawner);
   const isBuiltInBound = Boolean(locator?.builtInBinding);
-  const builtInSlotEntities = modelAsset ? findBuiltInSlotEntities(scene, selectedEntity.id) : [];
-  const layerChangePlatformEntity = modelAsset ? findLayerChangePlatformEntity(scene, selectedEntity.id) : null;
   const transformDisabled = isLocked || isBuiltInBound;
   const transformFields: readonly TransformField[] = skybox || devicePart ? [] : light
     ? getLightEditorCapabilities(light.lightKind).transformFields
@@ -529,7 +549,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
           <p className="muted">源格式：{skybox.format.toUpperCase()} · 运行格式：ENV</p>
           <div className="inspector-row">
             <span>环境反射强度</span>
-            <output aria-label="环境反射强度">{scene.sceneSettings.lighting.environmentIntensity}</output>
+            <output aria-label="环境反射强度">{skyboxEnvironmentIntensity ?? 0}</output>
           </div>
           <button type="button" onClick={() => openLightingManager({ tab: 'overview' })}>在管理器中调整</button>
           <label className="inspector-row">
@@ -716,7 +736,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
             <label className="inspector-row">
               <span>宿主模型</span>
               <button type="button" onClick={() => requestRevealHierarchyEntity(devicePart.hostEntityId)}>
-                {scene.entities[devicePart.hostEntityId]?.name ?? '宿主已删除'}
+                {devicePartHostName ?? '宿主已删除'}
               </button>
             </label>
             <p className="muted">角色：{devicePart.role}{devicePartDeclaration ? ` · ${devicePartDeclaration.displayName}` : '（模型包声明缺失）'}</p>

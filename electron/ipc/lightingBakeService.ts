@@ -5,6 +5,7 @@ import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import type { LightingBakeAsset, LightingBakeEngineStatus, LightingBakeInput, LightingBakeProgress, SceneLightingBakeSnapshot } from '../shared/sceneLightingBakeContract.js';
+import { readUtf8File } from '../shared/strictUtf8.js';
 import { matchLightingBakeSurfaceSources, safeLightingBakeChildPath } from './lightingBakeValidation.ts';
 import { inspectLightingBakeInput, assertLightingBakePreflight, type LightingBakePreflight } from '../shared/sceneLightingBakePreflight.ts';
 import { decodeLightingGeometryResource } from '../shared/sceneLightingBakeGeometryBinary.ts';
@@ -331,7 +332,7 @@ type EngineResult = {
 };
 
 async function validateAndPromote(options: LightingBakeServiceOptions, staging: string, assetsRoot: string): Promise<SceneLightingBakeSnapshot> {
-  const result = JSON.parse(await fs.readFile(path.join(staging, 'result.json'), 'utf8')) as EngineResult;
+  const result = JSON.parse(await readUtf8File(path.join(staging, 'result.json'), '光照烘焙结果文件')) as EngineResult;
   if (result.version !== 1 || result.signature !== options.input.signature || !Array.isArray(result.atlases)
     || !Array.isArray(result.meshes) || typeof result.engineVersion !== 'string' || !result.engineVersion || !result.statistics) throw new Error('烘焙结果与场景输入不匹配。');
   const sourceMeshes = matchLightingBakeSurfaceSources(options.input.meshes, result.meshes);
@@ -479,7 +480,7 @@ export async function runLightingBakeJob(options: LightingBakeServiceOptions): P
       assertActive(options);
       const budget = lightingBakeResourceBudget(freemem());
       if ((preflight.backendEstimateBytes ?? preflight.geometryBytes * 4) > budget.backendBytes) throw new Error('GPU失败后系统内存不足，未启动CPU重试；原结果保持可用。', { cause: error });
-      const prepared = JSON.parse(await fs.readFile(path.join(staging, 'input.json'), 'utf8')) as LightingBakeInput;
+      const prepared = JSON.parse(await readUtf8File(path.join(staging, 'input.json'), '光照烘焙输入文件')) as LightingBakeInput;
       prepared.settings.device = 'cpu'; await fs.writeFile(path.join(staging, 'input.json'), JSON.stringify(prepared));
       const reason = 'GPU 显存或设备失败，已重新启动独立 CPU 任务：' + error.message;
       await task.update({ device: { requested: options.input.settings.device ?? 'cpu', actual: 'CPU', name: 'CPU', backend: 'CPU', fallbackReason: reason }, message: reason });

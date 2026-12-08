@@ -805,9 +805,29 @@ test('天空盒 prepare 在项目切换与 dispose 竞态中失效并被等待�
   await fs.rm(root, { recursive: true, force: true });
 });
 
+async function createTrustedIpcEvent(): Promise<unknown> {
+  const trustedIpc = await server.ssrLoadModule('/electron/ipc/trustedEditorIpc.ts') as {
+    trustEditorWindow(window: unknown, entryUrl: string): void;
+  };
+  const entryUrl = 'http://127.0.0.1:5173/';
+  const mainFrame = { url: entryUrl };
+  const sender = {
+    isDestroyed: () => false,
+    mainFrame,
+    getURL: () => entryUrl,
+  };
+  const ownerWindow = {
+    isDestroyed: () => false,
+    webContents: sender,
+  };
+  trustedIpc.trustEditorWindow(ownerWindow, entryUrl);
+  return { sender, senderFrame: mainFrame };
+}
+
 test('数据中台天空盒 IPC 无配置时报错，有配置时使用 workspaceRoot', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'task4-ipc-'));
   const state = resetHarness(root);
+  const trustedEvent = await createTrustedIpcEvent();
   const ipcModule = await server.ssrLoadModule('/electron/ipc/dataPlatformIpc.ts') as {
     registerDataPlatformIpc(): void;
   };
@@ -815,7 +835,7 @@ test('数据中台天空盒 IPC 无配置时报错，有配置时使用 workspac
 
   const handler = state.handlers.get('data-platform:syncSkyboxes');
   assert.ok(handler);
-  await assert.rejects(Promise.resolve(handler(undefined)), /尚未配置数据中台地址。/);
+  await assert.rejects(Promise.resolve(handler(trustedEvent)), /尚未配置数据中台地址。/);
 
   const workspaceRoot = path.join(root, 'configured-workspace');
   await fs.writeFile(
@@ -823,7 +843,7 @@ test('数据中台天空盒 IPC 无配置时报错，有配置时使用 workspac
     `${JSON.stringify({ version: 2, baseUrl: 'https://platform.example.test', workspaceRoot }, null, 2)}\n`,
     'utf8',
   );
-  assert.equal(await handler(undefined), true);
+  assert.equal(await handler(trustedEvent), true);
   assert.deepEqual(state.ipcSkyboxSyncCalls, [{
     baseUrl: 'https://platform.example.test',
     workspaceRoot: path.resolve(workspaceRoot),
@@ -835,6 +855,7 @@ test('数据中台天空盒 IPC 无配置时报错，有配置时使用 workspac
 test('recent 激活持久化或列表失败时恢复 project/shared roots/binding 快照', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'task4-recent-rollback-'));
   const state = resetHarness(root);
+  const trustedEvent = await createTrustedIpcEvent();
   const projectIpc = await server.ssrLoadModule('/electron/ipc/projectIpc.ts') as {
     registerProjectIpc(): void;
   };
@@ -868,7 +889,7 @@ test('recent 激活持久化或列表失败时恢复 project/shared roots/bindin
     assert.equal(state.currentSharedAssetRoot, sharedAssetA);
     assert.equal(state.currentSharedSkyboxRoot, sharedSkyboxA);
     assert.deepEqual(state.currentBinding, bindingA);
-    const listed = await listHandler(undefined) as { projectRoot: string | null };
+    const listed = await listHandler(trustedEvent) as { projectRoot: string | null };
     assert.equal(listed.projectRoot, projectA);
   };
   const resetSnapshot = (): void => {
@@ -884,19 +905,19 @@ test('recent 激活持久化或列表失败时恢复 project/shared roots/bindin
 
   resetSnapshot();
   state.projectActivationFailure = new Error('persist failed');
-  await assert.rejects(Promise.resolve(openHandler(undefined, { projectRoot: projectB })), /persist failed/);
+  await assert.rejects(Promise.resolve(openHandler(trustedEvent, { projectRoot: projectB })), /persist failed/);
   state.projectActivationFailure = null;
   await assertSnapshotRestored();
 
   resetSnapshot();
   state.listAssetsFailure = new Error('list failed');
-  await assert.rejects(Promise.resolve(openHandler(undefined, { projectRoot: projectB })), /list failed/);
+  await assert.rejects(Promise.resolve(openHandler(trustedEvent, { projectRoot: projectB })), /list failed/);
   state.listAssetsFailure = null;
   await assertSnapshotRestored();
 
   resetSnapshot();
   state.rememberRecentFailure = new Error('remember failed');
-  await assert.rejects(Promise.resolve(openHandler(undefined, { projectRoot: projectB })), /remember failed/);
+  await assert.rejects(Promise.resolve(openHandler(trustedEvent, { projectRoot: projectB })), /remember failed/);
   state.rememberRecentFailure = null;
   await assertSnapshotRestored();
   assert.ok(state.events.includes('restoreRecentState'));
@@ -907,6 +928,7 @@ test('recent 激活持久化或列表失败时恢复 project/shared roots/bindin
 test('recent 普通项目不启动网络同步，binding 项目挂载共享根并后台启动天空盒', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'task4-recent-'));
   const state = resetHarness(root);
+  const trustedEvent = await createTrustedIpcEvent();
   const projectIpc = await server.ssrLoadModule('/electron/ipc/projectIpc.ts') as {
     registerProjectIpc(): void;
   };
@@ -915,7 +937,7 @@ test('recent 普通项目不启动网络同步，binding 项目挂载共享根�
   assert.ok(handler);
 
   const localRoot = path.join(root, 'local-project');
-  await handler(undefined, { projectRoot: localRoot });
+  await handler(trustedEvent, { projectRoot: localRoot });
   assert.equal(state.recentSkyboxSyncCalls.length, 0);
   assert.equal(state.sharedSkyboxRoots.at(-1), null);
   assert.ok(state.events.indexOf(`validateRecent:${localRoot}`) < state.events.indexOf('invalidateSkyboxPrepare'));
@@ -943,7 +965,7 @@ test('recent 普通项目不启动网络同步，binding 项目挂载共享根�
   state.recentSkyboxSyncPromise = syncGate.promise.then(() => true);
 
   const result = await Promise.race([
-    Promise.resolve(handler(undefined, { projectRoot })).then((value) => ({ kind: 'result' as const, value })),
+    Promise.resolve(handler(trustedEvent, { projectRoot })).then((value) => ({ kind: 'result' as const, value })),
     new Promise<{ kind: 'timeout' }>((resolve) => setTimeout(() => resolve({ kind: 'timeout' }), 100)),
   ]);
   assert.equal(result.kind, 'result');

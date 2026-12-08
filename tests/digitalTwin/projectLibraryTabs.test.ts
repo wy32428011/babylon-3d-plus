@@ -174,7 +174,8 @@ test('项目资源结果分离 orphaned 天空盒且无项目返回四字段空�
 
   assert.match(types, /orphanedSkyboxes:\s*ProjectSkyboxAssetEntry\[\]/);
   assert.match(rendererTypes, /orphanedSkyboxes:\s*ProjectSkyboxAssetEntry\[\]/);
-  assert.match(store, /projectRoot: null,[\s\S]*?skyboxSyncContextKey: null,[\s\S]*?orphanedSkyboxes: \[\]/);
+  assert.match(store, /projectRoot\s*\?\s*await loadProjectSkyboxAssets\(projectRoot\)\s*:\s*\{\s*skyboxes:\s*await listBuiltinSkyboxAssets\(\),\s*orphanedSkyboxes:\s*\[\],\s*localSkyboxes:\s*\[\]\s*\}/);
+  assert.match(store, /return\s*\{\s*projectRoot,[\s\S]*?skyboxSyncContextKey:\s*null,[\s\S]*?orphanedSkyboxes\s*\}/);
   assert.match(store, /\[\.\.\.skyboxes, \.\.\.orphanedSkyboxes\]/);
 });
 

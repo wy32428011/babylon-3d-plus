@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
+import { decodeUtf8Text } from '../shared/strictUtf8.js';
 
 const object = (value: unknown): Record<string, unknown> | null => value !== null && typeof value === 'object' && !Array.isArray(value)
   ? value as Record<string, unknown> : null;
@@ -24,7 +25,7 @@ export async function preserveLegacyLightingSceneBeforeWrite(filePath: string, n
     throw error;
   }
   let previous: ReturnType<typeof lightingVersion>;
-  try { previous = lightingVersion(original.toString('utf8')); }
+  try { previous = lightingVersion(decodeUtf8Text(original, '旧版场景文件')); }
   catch { return null; }
   if (!previous.scene || previous.version === 2) return null;
   const hash = createHash('sha256').update(original).digest('hex').slice(0, 12);

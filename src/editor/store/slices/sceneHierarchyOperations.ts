@@ -1,30 +1,55 @@
 import type { Entity } from '../../model/Entity';
 import { createFolderEntity, createLocatorEntity, type SceneDocument } from '../../model/SceneDocument';
 import { vector3 } from '../../model/math';
+import {
+  getSceneArrayInstancesBySourceId,
+  getSceneDependentsByHostId,
+} from '../../model/sceneDerivedIndex';
 import { deriveLocatorDimensionsFromBinding, deriveBuiltInSlotRowCountFromBinding, deriveLayerChangePlatformDimensionsFromBinding, findBuiltInSlotEntities, findLayerChangePlatformEntity, getBuiltInSlotBindingConfig, getLayerChangePlatformBindingConfig, patchBuiltInSlotDimensions, patchLayerChangePlatformDimensions, type BuiltInSlotBindingConfig, type LayerChangePlatformBindingConfig } from '../../model/builtInSlotBinding';
+
+function setEntitiesFlagInScene<K extends 'visible' | 'locked'>(
+  scene: SceneDocument,
+  entityIds: string[],
+  field: K,
+  value: boolean,
+): SceneDocument {
+  let entities: Record<string, Entity> | null = null;
+  for (const entityId of entityIds) {
+    const entity = (entities ?? scene.entities)[entityId];
+    if (!entity || entity[field] === value) continue;
+    entities ??= { ...scene.entities };
+    entities[entityId] = { ...entity, [field]: value };
+  }
+  return entities ? { ...scene, entities } : scene;
+}
+
+function collectAncestorTargetsByFlag(
+  entities: Record<string, Entity>,
+  entityId: string,
+  field: 'visible' | 'locked',
+  matchValue: boolean,
+): string[] {
+  const targetIds = [entityId];
+  const visited = new Set<string>([entityId]);
+  let currentId = entities[entityId]?.parentId ?? null;
+  while (currentId && !visited.has(currentId)) {
+    visited.add(currentId);
+    const current = entities[currentId];
+    if (!current) break;
+    if (current[field] === matchValue) targetIds.push(currentId);
+    currentId = current.parentId ?? null;
+  }
+  return targetIds;
+}
 
 /** 批量设置实体显示状态，并保持场景选择引用有效。 */
 export function setEntitiesVisibleInScene(scene: SceneDocument, entityIds: string[], visible: boolean): SceneDocument {
-  const entities = { ...scene.entities };
-  for (const entityId of entityIds) {
-    const entity = entities[entityId];
-    if (!entity || entity.visible === visible) continue;
-    entities[entityId] = { ...entity, visible };
-  }
-
-  return { ...scene, entities };
+  return setEntitiesFlagInScene(scene, entityIds, 'visible', visible);
 }
 
 /** 批量设置实体锁定状态，并保持场景选择引用有效。 */
 export function setEntitiesLockedInScene(scene: SceneDocument, entityIds: string[], locked: boolean): SceneDocument {
-  const entities = { ...scene.entities };
-  for (const entityId of entityIds) {
-    const entity = entities[entityId];
-    if (!entity || entity.locked === locked) continue;
-    entities[entityId] = { ...entity, locked };
-  }
-
-  return { ...scene, entities };
+  return setEntitiesFlagInScene(scene, entityIds, 'locked', locked);
 }
 
 /**
@@ -32,17 +57,7 @@ export function setEntitiesLockedInScene(scene: SceneDocument, entityIds: string
  * 图标展示的是继承后的有效显隐；只翻转实体自身无法让被文件夹隐藏的模型真正出现。
  */
 export function collectVisibilityShowTargetIds(entities: Record<string, Entity>, entityId: string): string[] {
-  const targetIds = [entityId];
-  const visited = new Set<string>([entityId]);
-  let currentId = entities[entityId]?.parentId ?? null;
-  while (currentId && !visited.has(currentId)) {
-    visited.add(currentId);
-    const current = entities[currentId];
-    if (!current) break;
-    if (current.visible === false) targetIds.push(currentId);
-    currentId = current.parentId ?? null;
-  }
-  return targetIds;
+  return collectAncestorTargetsByFlag(entities, entityId, 'visible', false);
 }
 
 /**
@@ -50,17 +65,7 @@ export function collectVisibilityShowTargetIds(entities: Record<string, Entity>,
  * 与显隐按钮一致：按钮按继承后的有效锁定状态切换，否则会把子实体自身 locked 反向翻转。
  */
 export function collectLockUnlockTargetIds(entities: Record<string, Entity>, entityId: string): string[] {
-  const targetIds = [entityId];
-  const visited = new Set<string>([entityId]);
-  let currentId = entities[entityId]?.parentId ?? null;
-  while (currentId && !visited.has(currentId)) {
-    visited.add(currentId);
-    const current = entities[currentId];
-    if (!current) break;
-    if (current.locked === true) targetIds.push(currentId);
-    currentId = current.parentId ?? null;
-  }
-  return targetIds;
+  return collectAncestorTargetsByFlag(entities, entityId, 'locked', true);
 }
 
 /** 沿被移除文件夹向上查找最近仍存在的父文件夹。 */
@@ -282,25 +287,27 @@ export function deleteEntitiesInScene(scene: SceneDocument, entityIds: string[])
   const deletingIds = new Set(entityIds.filter((entityId) => Boolean(scene.entities[entityId])));
   if (deletingIds.size === 0) return scene;
 
-  // 内置货格和逻辑子设备是宿主模型的附属物，随宿主一并删除而非提升为孤儿实体。
-  for (const entity of Object.values(scene.entities)) {
-    if (deletingIds.has(entity.id)) continue;
-    const hostEntityId = entity.components.locator?.builtInBinding?.hostEntityId
-      ?? entity.components.devicePartBinding?.hostEntityId
-      ?? entity.components.compositeDevice?.hostEntityId;
-    if (hostEntityId && deletingIds.has(hostEntityId)) deletingIds.add(entity.id);
+  // 内置货格和逻辑子设备是宿主模型的附属物，随宿主传递级联删除，避免乱序或链式附属遗留孤儿实体。
+  const dependentsByHostId = getSceneDependentsByHostId(scene);
+  const cascadeQueue = [...deletingIds];
+  for (let index = 0; index < cascadeQueue.length; index += 1) {
+    const dependents = dependentsByHostId.get(cascadeQueue[index]);
+    if (!dependents) continue;
+    for (const dependent of dependents) {
+      if (deletingIds.has(dependent.id)) continue;
+      deletingIds.add(dependent.id);
+      cascadeQueue.push(dependent.id);
+    }
   }
 
-  // 删除阵列源时提升第一个未删除实例为新源，避免其余独立模型因悬空引用一起消失。
+  // 删除阵列源时通过派生索引 O(1) 查找首个未删除实例提升为新源。
+  const arrayInstancesBySourceId = getSceneArrayInstancesBySourceId(scene);
   const promotedSources = new Map<string, string>();
   for (const deletingId of deletingIds) {
     const deletingEntity = scene.entities[deletingId];
     if (!deletingEntity?.components.modelAsset || deletingEntity.components.modelArrayInstance) continue;
-    const promoted = scene.entityIds.find((entityId) => (
-      !deletingIds.has(entityId)
-      && scene.entities[entityId]?.components.modelArrayInstance?.sourceEntityId === deletingId
-    ));
-    if (promoted) promotedSources.set(deletingId, promoted);
+    const promoted = arrayInstancesBySourceId.get(deletingId)?.find((instance) => !deletingIds.has(instance.id));
+    if (promoted) promotedSources.set(deletingId, promoted.id);
   }
 
   const entities: Record<string, Entity> = {};
@@ -419,9 +426,10 @@ export function insertClipboardEntitiesInScene(
   for (const [parentId, childIds] of existingParentAdditions.entries()) {
     const parent = entities[parentId];
     if (!parent?.isFolder) continue;
+    const existingChildren = new Set(parent.childrenIds);
     entities[parentId] = {
       ...parent,
-      childrenIds: [...parent.childrenIds, ...childIds.filter((childId) => !parent.childrenIds.includes(childId))],
+      childrenIds: [...parent.childrenIds, ...childIds.filter((childId) => !existingChildren.has(childId))],
     };
   }
 

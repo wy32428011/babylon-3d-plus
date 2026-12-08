@@ -213,6 +213,16 @@ export class SceneShadowRuntime {
   private readonly detachedInstanceSources = new Set<Mesh>();
   private renderSuppressedMeshes = new Set<AbstractMesh>();
   private readonly meshTransformObservers = new Map<AbstractMesh, Observer<TransformNode>>();
+  private readonly meshAddedObserver: Nullable<Observer<AbstractMesh>>;
+  private readonly meshRemovedObserver: Nullable<Observer<AbstractMesh>>;
+  private readonly hasMeshLifecycleObservers: boolean;
+  private readonly pendingAddedMeshes = new Set<AbstractMesh>();
+  private readonly pendingRemovedMeshes = new Set<AbstractMesh>();
+  private sceneMeshesDirty = true;
+  private forceFullMeshSync = true;
+  private lastSceneMeshCount = -1;
+  private lastSceneFirstMeshId = -1;
+  private lastSceneLastMeshId = -1;
   private readonly meshSyncObserver: Nullable<Observer<Scene>>;
   private readonly shadowPreparationObserver: Nullable<Observer<Scene>>;
   private shadowMembershipRevision = -1;
@@ -222,13 +232,25 @@ export class SceneShadowRuntime {
   private primaryGenerator: ShadowGenerator | null = null;
   private cascadeCameraMinZ = NaN;
   private cascadeCameraMaxZ = NaN;
-  private meshCollectionSignature = '';
   private settings: SceneShadowSettings = { ...DEFAULT_SHADOW_SETTINGS };
   private disposed = false;
 
   constructor(scene: Scene) {
     this.scene = scene;
     this.catcher = this.createCatcher();
+    this.meshAddedObserver = scene.onNewMeshAddedObservable?.add((mesh) => {
+      if (this.disposed) return;
+      this.pendingRemovedMeshes.delete(mesh);
+      this.pendingAddedMeshes.add(mesh);
+      this.sceneMeshesDirty = true;
+    }) ?? null;
+    this.meshRemovedObserver = scene.onMeshRemovedObservable?.add((mesh) => {
+      if (this.disposed) return;
+      this.pendingAddedMeshes.delete(mesh);
+      this.pendingRemovedMeshes.add(mesh);
+      this.sceneMeshesDirty = true;
+    }) ?? null;
+    this.hasMeshLifecycleObservers = Boolean(this.meshAddedObserver && this.meshRemovedObserver);
     this.refreshPrimary();
     this.syncSceneMeshes(true);
     // 在各灯的原生刷新判定之前更新分类和完整 renderList；动态关闭表示移除投射物，而非冻结旧图。
@@ -237,7 +259,9 @@ export class SceneShadowRuntime {
       this.hybridMeshState.refreshForFrame(this.scene.getRenderId());
       if (this.shadowMembershipRevision === this.hybridMeshState.membershipRevision) return;
       this.shadowMembershipRevision = this.hybridMeshState.membershipRevision;
-      for (const mesh of this.knownMeshes) this.registerMesh(mesh);
+      const generators = this.collectActiveGenerators();
+      const renderListSets = this.buildGeneratorRenderListSets(generators);
+      for (const mesh of this.knownMeshes) this.registerMesh(mesh, generators, renderListSets);
     }, -1, true);
     this.meshSyncObserver = scene.onBeforeRenderObservable.add(() => {
       if (!this.usesRealtimeShadows()) {
@@ -276,6 +300,8 @@ export class SceneShadowRuntime {
     }
     this.hybridMeshRoles = new Map([...roles].map(([mesh, role]) => [mesh, { ...role }]));
     this.hybridOptions = nextOptions;
+    this.forceFullMeshSync = true;
+    this.sceneMeshesDirty = true;
     for (const cache of this.hybridCaches.values()) cache.setEnabled(this.isHybrid() && nextOptions.cacheStaticShadows);
     if (this.isHybrid() && this.settings.enabled) this.syncSceneMeshes(true);
   }
@@ -482,7 +508,13 @@ export class SceneShadowRuntime {
       this.updateShadowAppearanceState();
       this.syncShadowAppearancePlugins();
       this.hybridMaterialsDirty = true;
-      this.meshCollectionSignature = '';
+      this.pendingAddedMeshes.clear();
+      this.pendingRemovedMeshes.clear();
+      this.lastSceneMeshCount = -1;
+      this.lastSceneFirstMeshId = -1;
+      this.lastSceneLastMeshId = -1;
+      this.forceFullMeshSync = true;
+      this.sceneMeshesDirty = true;
       this.updateHybridMaterialLights();
       return;
     }
@@ -536,6 +568,14 @@ export class SceneShadowRuntime {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.meshAddedObserver) {
+      this.scene.onNewMeshAddedObservable?.remove(this.meshAddedObserver);
+    }
+    if (this.meshRemovedObserver) {
+      this.scene.onMeshRemovedObservable?.remove(this.meshRemovedObserver);
+    }
+    this.pendingAddedMeshes.clear();
+    this.pendingRemovedMeshes.clear();
     if (this.meshSyncObserver) {
       this.scene.onBeforeRenderObservable.remove(this.meshSyncObserver);
     }
@@ -575,52 +615,68 @@ export class SceneShadowRuntime {
     for (const generator of this.localGenerators.values()) generator.getShadowMap()?.resetRefreshCounter();
   }
 
-  /**
-   * Babylon 不会为 MeshBuilder/容器加载稳定触发新增 Mesh observable，因此在渲染前用
-   * “数量 + 最后一个 uniqueId”做 O(1) 变更检测，仅在集合变化时扫描并增量注册。
-   */
-  private syncSceneMeshes(force = false): void {
-    if (this.disposed) return;
-    if (!this.usesRealtimeShadows()) return;
-    const meshes = this.scene.meshes;
-    const lastMeshId = meshes.length > 0 ? meshes[meshes.length - 1].uniqueId : 0;
-    const signature = String(meshes.length) + ':' + lastMeshId;
-    if (!force && signature === this.meshCollectionSignature) return;
-    this.meshCollectionSignature = signature;
+  private collectActiveGenerators(): ShadowGenerator[] {
+    const generators = [...this.localGenerators.values(), ...this.secondaryDirectionalGenerators.values()];
+    if (this.primaryGenerator) generators.push(this.primaryGenerator);
+    return generators;
+  }
 
-    const currentMeshes = new Set(meshes);
-    for (const knownMesh of this.knownMeshes) {
-      if (currentMeshes.has(knownMesh)) continue;
-      this.primaryGenerator?.removeShadowCaster(knownMesh, false);
-      for (const generator of this.localGenerators.values()) generator.removeShadowCaster(knownMesh, false);
-      for (const generator of this.secondaryDirectionalGenerators.values()) generator.removeShadowCaster(knownMesh, false);
-      const observer = this.meshTransformObservers.get(knownMesh);
-      if (observer) knownMesh.onAfterWorldMatrixUpdateObservable.remove(observer);
-      this.meshTransformObservers.delete(knownMesh);
-      const materialObserver = this.hybridMaterialObservers.get(knownMesh);
-      if (materialObserver) knownMesh.onMaterialChangedObservable.remove(materialObserver);
-      this.hybridMaterialObservers.delete(knownMesh);
-      this.knownMeshes.delete(knownMesh);
+  private buildGeneratorRenderListSets(
+    generators: readonly ShadowGenerator[],
+  ): Map<ShadowGenerator, Set<AbstractMesh>> {
+    const sets = new Map<ShadowGenerator, Set<AbstractMesh>>();
+    for (const generator of generators) {
+      const renderList = generator.getShadowMap()?.renderList;
+      sets.set(generator, renderList ? new Set(renderList) : new Set());
     }
+    return sets;
+  }
 
-    // 接收材质和接收面仍需同步；只有存在实际生成器时才维护 caster 分类。
-    if (this.isHybrid() && this.hybridCaches.size > 0) {
-      this.hybridMeshState.setMeshes(meshes.filter(mesh => !this.renderSuppressedMeshes.has(mesh) && isShadowCaster(mesh)), this.hybridMeshRoles);
+  private unregisterMesh(
+    mesh: AbstractMesh,
+    generators: readonly ShadowGenerator[],
+    renderListSets?: Map<ShadowGenerator, Set<AbstractMesh>>,
+  ): void {
+    for (const generator of generators) {
+      generator.removeShadowCaster(mesh, false);
+      renderListSets?.get(generator)?.delete(mesh);
     }
+    const observer = this.meshTransformObservers.get(mesh);
+    if (observer) mesh.onAfterWorldMatrixUpdateObservable.remove(observer);
+    this.meshTransformObservers.delete(mesh);
+    const materialObserver = this.hybridMaterialObservers.get(mesh);
+    if (materialObserver) mesh.onMaterialChangedObservable.remove(materialObserver);
+    this.hybridMaterialObservers.delete(mesh);
+    this.knownMeshes.delete(mesh);
+  }
+
+  private canApplyIncrementalMeshSync(meshes: readonly AbstractMesh[]): boolean {
+    if (this.pendingAddedMeshes.size === 0 && this.pendingRemovedMeshes.size === 0) return false;
+    let effectiveAdded = 0;
+    for (const mesh of this.pendingAddedMeshes) {
+      if (mesh.isDisposed()) return false;
+      if (!this.knownMeshes.has(mesh)) effectiveAdded += 1;
+    }
+    let effectiveRemoved = 0;
+    for (const mesh of this.pendingRemovedMeshes) {
+      if (this.knownMeshes.has(mesh)) effectiveRemoved += 1;
+    }
+    return this.knownMeshes.size + effectiveAdded - effectiveRemoved === meshes.length;
+  }
+
+  private syncDetachedInstanceSources(meshes: readonly AbstractMesh[], currentMeshes?: ReadonlySet<AbstractMesh>): void {
+    const sceneMeshSet = currentMeshes ?? new Set(meshes);
     const detachedReceiveDesired = new Map<Mesh, boolean>();
+    const allowAllReceivers = !this.isCachedProfile() || this.localGenerators.size > 0;
     for (const mesh of meshes) {
-      this.knownMeshes.add(mesh);
-      this.registerMesh(mesh);
-      if (mesh instanceof InstancedMesh && !this.renderSuppressedMeshes.has(mesh)) {
-        const source = mesh.sourceMesh;
-        if (!source.isDisposed() && !currentMeshes.has(source)) {
-          const role = this.hybridMeshRoles.get(mesh);
-          const wantsReceive = this.isHybrid()
-            ? isShadowReceiver(mesh, true) && role?.receiveShadows !== false
-            : isShadowReceiver(mesh, !this.isCachedProfile() || this.localGenerators.size > 0);
-          detachedReceiveDesired.set(source, (detachedReceiveDesired.get(source) ?? false) || wantsReceive);
-        }
-      }
+      if (!(mesh instanceof InstancedMesh) || this.renderSuppressedMeshes.has(mesh)) continue;
+      const source = mesh.sourceMesh;
+      if (source.isDisposed() || sceneMeshSet.has(source)) continue;
+      const role = this.hybridMeshRoles.get(mesh);
+      const wantsReceive = this.isHybrid()
+        ? isShadowReceiver(mesh, true) && role?.receiveShadows !== false
+        : isShadowReceiver(mesh, allowAllReceivers);
+      detachedReceiveDesired.set(source, (detachedReceiveDesired.get(source) ?? false) || wantsReceive);
     }
     const changedDetached = new Set<Mesh>();
     for (const [source, desired] of detachedReceiveDesired) {
@@ -631,11 +687,122 @@ export class SceneShadowRuntime {
       }
     }
     for (const source of [...this.detachedInstanceSources]) {
-      if (source.isDisposed() || currentMeshes.has(source) || !detachedReceiveDesired.has(source)) {
+      if (source.isDisposed() || sceneMeshSet.has(source) || !detachedReceiveDesired.has(source)) {
         this.detachedInstanceSources.delete(source);
       }
     }
     if (changedDetached.size > 0) refreshDetachedSourceMeshes(this.scene, changedDetached);
+  }
+
+  /**
+   * 结合事件观察者与零分配 O(1) 轻量哨兵（数量 + 首尾 uniqueId）同步阴影网格：
+   * - 静态稳态帧直接 3 次整数比较短路返回，零集合遍历、零字符串/数组分配；
+   * - 常规增删走增量 O(Δ) 路径；绕过观察者的容器/mock 修改自动回落全量校准。
+   */
+  private syncSceneMeshes(force = false): void {
+    if (this.disposed) return;
+    if (!this.usesRealtimeShadows()) return;
+    const meshes = this.scene.meshes;
+    const meshCount = meshes.length;
+    const firstMeshId = meshCount > 0 ? meshes[0].uniqueId : 0;
+    const lastMeshId = meshCount > 0 ? meshes[meshCount - 1].uniqueId : 0;
+    const sentinelChanged = meshCount !== this.lastSceneMeshCount
+      || firstMeshId !== this.lastSceneFirstMeshId
+      || lastMeshId !== this.lastSceneLastMeshId;
+    if (!force && !this.sceneMeshesDirty && !sentinelChanged) return;
+
+    const reRegisterExisting = force || this.forceFullMeshSync;
+    const useIncrementalQueue = !reRegisterExisting
+      && this.hasMeshLifecycleObservers
+      && this.canApplyIncrementalMeshSync(meshes);
+
+    this.lastSceneMeshCount = meshCount;
+    this.lastSceneFirstMeshId = firstMeshId;
+    this.lastSceneLastMeshId = lastMeshId;
+    this.sceneMeshesDirty = false;
+    this.forceFullMeshSync = false;
+
+    const generators = this.collectActiveGenerators();
+    const renderListSets = this.buildGeneratorRenderListSets(generators);
+
+    if (useIncrementalQueue) {
+      let mutated = false;
+      let touchedInstanced = false;
+      for (const removedMesh of this.pendingRemovedMeshes) {
+        if (!this.knownMeshes.has(removedMesh)) continue;
+        mutated = true;
+        if (removedMesh instanceof InstancedMesh || this.detachedInstanceSources.has(removedMesh as Mesh)) {
+          touchedInstanced = true;
+        }
+        this.unregisterMesh(removedMesh, generators, renderListSets);
+      }
+      const addedList = [...this.pendingAddedMeshes];
+      this.pendingRemovedMeshes.clear();
+      this.pendingAddedMeshes.clear();
+
+      if (this.isHybrid() && this.hybridCaches.size > 0 && (mutated || addedList.length > 0)) {
+        this.hybridMeshState.setMeshes(
+          meshes.filter(mesh => !this.renderSuppressedMeshes.has(mesh) && isShadowCaster(mesh)),
+          this.hybridMeshRoles,
+        );
+      }
+      for (const addedMesh of addedList) {
+        if (addedMesh.isDisposed() || this.knownMeshes.has(addedMesh)) continue;
+        mutated = true;
+        if (addedMesh instanceof InstancedMesh || this.detachedInstanceSources.has(addedMesh as Mesh)) {
+          touchedInstanced = true;
+        }
+        this.knownMeshes.add(addedMesh);
+        this.registerMesh(addedMesh, generators, renderListSets);
+      }
+      if (!mutated) return;
+      if (touchedInstanced || this.detachedInstanceSources.size > 0) {
+        this.syncDetachedInstanceSources(meshes);
+      }
+    } else {
+      this.pendingAddedMeshes.clear();
+      this.pendingRemovedMeshes.clear();
+      const currentMeshes = new Set(meshes);
+      let mutated = reRegisterExisting;
+      let touchedInstanced = reRegisterExisting || this.detachedInstanceSources.size > 0;
+      for (const knownMesh of [...this.knownMeshes]) {
+        if (currentMeshes.has(knownMesh)) continue;
+        mutated = true;
+        if (knownMesh instanceof InstancedMesh || this.detachedInstanceSources.has(knownMesh as Mesh)) {
+          touchedInstanced = true;
+        }
+        this.unregisterMesh(knownMesh, generators, renderListSets);
+      }
+      const newlyAdded: AbstractMesh[] = [];
+      for (const mesh of meshes) {
+        if (!this.knownMeshes.has(mesh)) {
+          newlyAdded.push(mesh);
+          mutated = true;
+          if (mesh instanceof InstancedMesh) touchedInstanced = true;
+        }
+      }
+      if (!mutated) return;
+      // 接收材质和接收面仍需同步；只有存在实际生成器时才维护 caster 分类。
+      if (this.isHybrid() && this.hybridCaches.size > 0) {
+        this.hybridMeshState.setMeshes(
+          meshes.filter(mesh => !this.renderSuppressedMeshes.has(mesh) && isShadowCaster(mesh)),
+          this.hybridMeshRoles,
+        );
+      }
+      if (reRegisterExisting) {
+        for (const mesh of meshes) {
+          this.knownMeshes.add(mesh);
+          this.registerMesh(mesh, generators, renderListSets);
+          if (!touchedInstanced && mesh instanceof InstancedMesh) touchedInstanced = true;
+        }
+      } else {
+        for (const mesh of newlyAdded) {
+          this.knownMeshes.add(mesh);
+          this.registerMesh(mesh, generators, renderListSets);
+        }
+      }
+      if (touchedInstanced) this.syncDetachedInstanceSources(meshes, currentMeshes);
+    }
 
     this.updateCatcherBounds();
     this.invalidateCachedShadow();
@@ -644,11 +811,17 @@ export class SceneShadowRuntime {
   }
 
   /** 缓存主光只让环境/地面接收；存在局部投影时受光模型也必须采样局部阴影。 */
-  private registerMesh(mesh: AbstractMesh): void {
+  private registerMesh(
+    mesh: AbstractMesh,
+    activeGenerators?: readonly ShadowGenerator[],
+    renderListSets?: Map<ShadowGenerator, Set<AbstractMesh>>,
+  ): void {
+    const generators = activeGenerators ?? this.collectActiveGenerators();
     if (this.renderSuppressedMeshes.has(mesh)) {
-      const generators = [...this.localGenerators.values(), ...this.secondaryDirectionalGenerators.values()];
-      if (this.primaryGenerator) generators.push(this.primaryGenerator);
-      for (const generator of generators) generator.removeShadowCaster(mesh, false);
+      for (const generator of generators) {
+        generator.removeShadowCaster(mesh, false);
+        renderListSets?.get(generator)?.delete(mesh);
+      }
       return;
     }
     if (this.isHybrid() && !this.hybridMaterialObservers.has(mesh)) {
@@ -672,16 +845,22 @@ export class SceneShadowRuntime {
       const observer = mesh.onAfterWorldMatrixUpdateObservable.add(() => this.invalidateCachedShadow());
       this.meshTransformObservers.set(mesh, observer);
     }
-    const generators = [...this.localGenerators.values(), ...this.secondaryDirectionalGenerators.values()];
-    if (this.primaryGenerator) generators.push(this.primaryGenerator);
+    const casterBase = isShadowCaster(mesh);
     for (const generator of generators) {
-      const cast = isShadowCaster(mesh) && (!this.isHybrid()
+      const cast = casterBase && (!this.isHybrid()
         || (role?.castShadows !== false && (this.hybridOptions.dynamicShadows || this.hybridMeshState.isStatic(mesh))));
+      const renderListSet = renderListSets?.get(generator);
       if (cast) {
-        const renderList = generator.getShadowMap()?.renderList;
-        if (!renderList?.includes(mesh)) generator.addShadowCaster(mesh, false);
+        const alreadyPresent = renderListSet
+          ? renderListSet.has(mesh)
+          : Boolean(generator.getShadowMap()?.renderList?.includes(mesh));
+        if (!alreadyPresent) {
+          generator.addShadowCaster(mesh, false);
+          renderListSet?.add(mesh);
+        }
       } else {
         generator.removeShadowCaster(mesh, false);
+        renderListSet?.delete(mesh);
       }
     }
   }
@@ -945,12 +1124,23 @@ export class SceneShadowRuntime {
   }
 
   private updateHybridMaterialLights(): void {
-    const lights = this.scene.lights.filter(light => !light.isDisposed() && light.isEnabled() && light.intensity > 0);
     const hybrid = this.isHybrid();
-    if (!hybrid && !lights.some(light => light.metadata?.glowStripLight === true)) {
-      if (this.hybridMaterialLightLimits.size || this.hybridMaterialObservers.size) this.restoreHybridMaterialLights();
-      return;
+    const sceneLights = this.scene.lights;
+    if (!hybrid) {
+      let hasActiveGlowLight = false;
+      for (let i = 0; i < sceneLights.length; i += 1) {
+        const light = sceneLights[i];
+        if (!light.isDisposed() && light.isEnabled() && light.intensity > 0 && light.metadata?.glowStripLight === true) {
+          hasActiveGlowLight = true;
+          break;
+        }
+      }
+      if (!hasActiveGlowLight) {
+        if (this.hybridMaterialLightLimits.size || this.hybridMaterialObservers.size) this.restoreHybridMaterialLights();
+        return;
+      }
     }
+    const lights = sceneLights.filter(light => !light.isDisposed() && light.isEnabled() && light.intensity > 0);
     const signature = (hybrid ? 'hybrid:' : 'glow:') + lights.map(light => `${light.uniqueId}:${(light.getShadowGenerator(this.scene.activeCamera)
       ?? light.getShadowGenerator())?.getShadowMap()?.uniqueId ?? ''}:${light.metadata?.glowStripLight === true
         ? light.includedOnlyMeshes.map(mesh => mesh.uniqueId).join('.') : ''}`).join(',');

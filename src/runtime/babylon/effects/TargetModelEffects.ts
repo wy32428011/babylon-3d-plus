@@ -5,8 +5,8 @@ import { MultiMaterial } from '@babylonjs/core/Materials/multiMaterial.js';
 import { PBRBaseMaterial } from '@babylonjs/core/Materials/PBR/pbrBaseMaterial.js';
 import { PBRMaterial } from '@babylonjs/core/Materials/PBR/pbrMaterial.js';
 import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial.js';
-import { Color3, Color4 } from '@babylonjs/core/Maths/math.color.js';
-import { Vector3 } from '@babylonjs/core/Maths/math.vector.js';
+import { Color3, type Color4 } from '@babylonjs/core/Maths/math.color.js';
+import { Matrix, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
 import { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh.js';
 import { InstancedMesh } from '@babylonjs/core/Meshes/instancedMesh.js';
 import { Mesh } from '@babylonjs/core/Meshes/mesh.js';
@@ -23,32 +23,43 @@ export type ResolveRenderMeshOverrides = (entityId: string) =>
   ReadonlyMap<AbstractMesh, ReadonlySet<AbstractMesh>> | undefined;
 
 type Visual = NonNullable<PoiEffectComponent['visual']>;
+type UniformCache = {
+  componentRef: PoiEffectComponent | null;
+  axisIndex: 0 | 1 | 2;
+  localSpace: boolean;
+  /** 打包存储 [mode, bandWidth, intensity, stopCount, axisXYZ, primaryRGB, secondaryRGB, options(3), extra(4), planeXYZW] 共 24 项与 8*4 渐变阶梯。 */
+  f: Float64Array;
+  stops: Float64Array;
+  planeFrameId: number;
+};
 type BoundEffect = {
   id: string; component: PoiEffectComponent; signature: string; animationKey: string; active: boolean;
   root: TransformNode | AbstractMesh | null; elapsed: number; meshes: Map<AbstractMesh, MeshState>;
-  motions: MotionState[]; minimum: Vector3; maximum: Vector3; glow: GlowLayer | null;
+  motions: MotionState[]; minimum: Vector3; maximum: Vector3; glow: GlowLayer | null; uniforms: UniformCache;
 };
 type MotionState = { node: TransformNode; offset: Vector3; baseline: Vector3; applied: Vector3; lastPosition: Vector3; scaleByAmount?: boolean };
 type MeshState = {
   source: Mesh | InstancedMesh; mesh: Mesh | InstancedMesh; logicalMesh?: AbstractMesh; proxy: boolean; originalEnabled: boolean;
   originalMaterial: Material | null; replacement: Material | null; releaseMaterial?: () => void; materials: Material[];
-  outline: boolean; outlineColor: Color3; outlineWidth: number;
-  edgesColor: Color4; edgesWidth: number; ownsEdges: boolean; roof: boolean;
+  outline: boolean; outlineColor: Color3; outlineWidth: number; edgesColor: Color4; edgesWidth: number; ownsEdges: boolean; roof: boolean;
   plugins: ModelSurfacePlugin[]; textures: Set<BaseTexture>; suspend?: () => void;
   materialDefaults: Map<Material, { alpha: number; transparencyMode: number | null; disableDepthWrite: boolean; backFaceCulling: boolean; emissiveColor?: Color3 }>;
 };
+type NodePathIndex = { byName: Map<string, TransformNode[]>; byPath: Map<string, TransformNode[]> };
 
 const modelEffectSuspensions = new WeakMap<AbstractMesh, number>();
 const modelEffectSuspensionCallbacks = new WeakMap<AbstractMesh, Set<() => void>>();
 
 /** 共享外观租约供入场动画与报警协调，注销仅移除本调用方。 */
 export function registerTargetModelEffectSuspension(mesh: AbstractMesh, callback: () => void): () => void {
-  const callbacks = modelEffectSuspensionCallbacks.get(mesh) ?? new Set<() => void>();
-  callbacks.add(callback); modelEffectSuspensionCallbacks.set(mesh, callbacks);
+  let callbacks = modelEffectSuspensionCallbacks.get(mesh);
+  if (!callbacks) modelEffectSuspensionCallbacks.set(mesh, (callbacks = new Set()));
+  callbacks.add(callback);
   let registered = true;
   return () => {
     if (!registered) return;
-    registered = false; callbacks.delete(callback);
+    registered = false;
+    callbacks.delete(callback);
     if (callbacks.size === 0 && modelEffectSuspensionCallbacks.get(mesh) === callbacks) modelEffectSuspensionCallbacks.delete(mesh);
   };
 }
@@ -81,96 +92,259 @@ const MODEL_KINDS = new Set([
   'hologram', 'xray', 'dissolve', 'floor-expand', 'explode', 'clip-section', 'roof-fade',
 ]);
 const STRUCTURE_KINDS = new Set(['floor-expand', 'explode']);
-const finite = (value: number | undefined, fallback: number) => Number.isFinite(value) ? value! : fallback;
+const NO_MATERIAL_KINDS = new Set(['model-outline', 'model-edges', 'floor-expand', 'explode']);
+const MODE_BY_KIND: Record<string, number> = {
+  'model-scan': 1, 'height-gradient': 2, dissolve: 3, 'clip-section': 4, hologram: 5, 'model-color': 6, 'model-flash': 6,
+};
+const HEX_RE = /^#[\da-f]{6}$/i;
+const WRAPPER_RE = /_(?:generatedM|m)odelContentRoot$/;
+const ROOF_RE = /roof|屋顶|房顶|顶盖/i;
+const PRIMITIVE_RE = /_primitive\d+$/i;
+const GRADIENT_NAMES = Array.from({ length: 8 }, (_, index) => `dtEffectGradient${index}`);
+const PLUGIN_UNIFORMS = {
+  ubo: [
+    'dtEffectParams', 'dtEffectAxis', 'dtEffectPrimary', 'dtEffectSecondary',
+    'dtEffectPlane', 'dtEffectOptions', 'dtEffectExtra', ...GRADIENT_NAMES,
+  ].map((name) => ({ name, size: 4, type: 'vec4' })),
+  fragment: `#ifndef UNIFORMBUFFERS\n${[
+    'dtEffectParams', 'dtEffectAxis', 'dtEffectPrimary', 'dtEffectSecondary',
+    'dtEffectPlane', 'dtEffectOptions', 'dtEffectExtra', ...GRADIENT_NAMES,
+  ].map((name) => `uniform vec4 ${name};`).join('\n')}\n#endif`,
+};
+const PLUGIN_CUSTOM_FRAGMENT = {
+  CUSTOM_FRAGMENT_MAIN_END: `
+    float dtHeight = clamp((dot(vPositionW, dtEffectPlane.xyz) + dtEffectPlane.w - dtEffectParams.z) / max(0.0001, dtEffectParams.w), 0.0, 1.0);
+    if (dtEffectExtra.x < 0.0 && dtEffectParams.x > 2.5 && dtEffectParams.x < 3.5) dtHeight = 1.0 - dtHeight;
+    float dtMode = dtEffectParams.x;
+    float dtBand = 1.0 - smoothstep(0.0, dtEffectAxis.w, abs(dtHeight - dtEffectParams.y));
+    if (dtMode > 0.5 && dtMode < 1.5) {
+      gl_FragColor.rgb += dtEffectPrimary.rgb * dtBand * dtEffectPrimary.a * dtEffectOptions.x;
+    } else if (dtMode > 1.5 && dtMode < 2.5) {
+      vec3 dtGradient = dtEffectGradient0.rgb;
+      ${Array.from({ length: 7 }, (_, i) => `if (dtEffectSecondary.a > ${i + 1}.0 && dtHeight >= dtEffectGradient${i}.a) dtGradient = mix(dtEffectGradient${i}.rgb, dtEffectGradient${i + 1}.rgb, clamp((dtHeight - dtEffectGradient${i}.a) / max(.00001, dtEffectGradient${i + 1}.a - dtEffectGradient${i}.a), 0.0, 1.0));`).join('\n')}
+      gl_FragColor.rgb = mix(dtGradient * dtEffectPrimary.a, gl_FragColor.rgb, dtEffectOptions.z);
+    } else if (dtMode > 2.5 && dtMode < 4.5) {
+      // 生长完成后完全退出裁剪与边缘着色；剖切继续保留自己的切面表现。
+      if (dtMode >= 3.5 || dtEffectParams.y < 1.0) {
+        float dtNoise = fract(sin(dot(vPositionW, vec3(12.9898, 78.233, 39.425))) * 43758.5453);
+        float dtEdge = dtHeight + (dtMode < 3.5 ? (dtNoise - 0.5) * dtEffectOptions.y : 0.0);
+        float dtDistance = abs(dtEdge - dtEffectParams.y);
+        if (dtMode < 3.5 || dtEffectExtra.z < .5) {
+          if (dtEffectParams.y <= 0.0 || (dtEffectParams.y < 1.0 && dtEdge > dtEffectParams.y)) discard;
+        } else if (dtEffectExtra.z < 1.5) {
+          if (dtEdge < dtEffectParams.y) discard;
+        } else {
+          if (dtDistance > dtEffectExtra.w * .5) discard;
+          dtDistance = abs(dtDistance - dtEffectExtra.w * .5);
+        }
+        gl_FragColor.rgb += dtEffectPrimary.rgb * (1.0 - smoothstep(0.0, dtEffectExtra.y, dtDistance)) * dtEffectPrimary.a;
+      }
+    } else if (dtMode > 4.5 && dtMode < 5.5) {
+      float dtLines = dtEffectOptions.w > 0.0 ? pow(max(0.0, sin(dtHeight * dtEffectOptions.w * 6.28318 - dtEffectParams.y * 6.28318)), 8.0) : 0.0;
+      gl_FragColor.rgb += dtEffectPrimary.rgb * (0.25 + 0.5 * dtLines) * dtEffectPrimary.a;
+    } else if (dtMode > 5.5) {
+      // 表面整体换色仍保留明暗层次；暗相位为零混合，直接显示原材质的贴图和光照。
+      float dtShade = clamp(dot(gl_FragColor.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+      vec3 dtTint = dtEffectPrimary.rgb * dtEffectPrimary.a * (0.55 + 0.45 * dtShade);
+      gl_FragColor.rgb = mix(gl_FragColor.rgb, dtTint, (1.0 - dtEffectOptions.z) * dtEffectOptions.x);
+    }
+  `,
+};
+
+const _scratchInverse = new Matrix();
+const _scratchVec = new Vector3();
+const _scratchColor = new Color3();
+
+const finite = (value: number | undefined, fallback: number) => (Number.isFinite(value) ? value! : fallback);
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
-const color = (value: string) => Color3.FromHexString(/^#[\da-f]{6}$/i.test(value) ? value : '#00ccff');
-const axisVector = (axis: Visual['axis']) => axis === 'x' ? Vector3.Right() : axis === 'z' ? Vector3.Forward() : Vector3.Up();
-const modeFor = (kind: string) => (({ 'model-scan': 1, 'height-gradient': 2, dissolve: 3, 'clip-section': 4, hologram: 5, 'model-color': 6, 'model-flash': 6 } as Record<string, number>)[kind] ?? 0);
+const color = (value: string) => Color3.FromHexString(HEX_RE.test(value) ? value : '#00ccff');
+const axisVector = (axis: Visual['axis']) => (axis === 'x' ? Vector3.Right() : axis === 'z' ? Vector3.Forward() : Vector3.Up());
+const modeFor = (kind: string) => MODE_BY_KIND[kind] ?? 0;
 const isColorOverlay = (kind: string) => kind === 'model-color' || kind === 'model-flash';
 const parameters = (component: PoiEffectComponent) => component.configuration?.parameters ?? {};
-const numberParameter = (component: PoiEffectComponent, key: string, fallback: number, min = -1000000, max = 1000000) => {
+const numberParameter = (component: PoiEffectComponent, key: string, fallback: number, min = -1_000_000, max = 1_000_000) => {
   const value = parameters(component)[key];
   return clamp(typeof value === 'number' && Number.isFinite(value) ? value : fallback, min, max);
 };
-const stringParameter = (component: PoiEffectComponent, key: string, fallback: string) => typeof parameters(component)[key] === 'string' ? parameters(component)[key] as string : fallback;
-function flashVisible(effect: BoundEffect): boolean {
-  if (effect.component.effectKind !== 'model-flash') return true;
-  const period = numberParameter(effect.component, 'flashPeriod', 1, 0.1, 3600);
-  return (effect.elapsed % period) / period < numberParameter(effect.component, 'dutyCycle', 0.5, 0, 1);
-}
+const stringParameter = (component: PoiEffectComponent, key: string, fallback: string) =>
+  typeof parameters(component)[key] === 'string' ? (parameters(component)[key] as string) : fallback;
 const effectAxis = (component: PoiEffectComponent): Visual['axis'] => {
   const value = stringParameter(component, 'axis', component.visual?.axis ?? 'y');
   return value === 'x' || value === 'z' ? value : 'y';
 };
 const configuredRows = (component: PoiEffectComponent, key: string): Record<string, unknown>[] => {
   const value = parameters(component)[key];
-  return Array.isArray(value) ? value.filter(row => row && typeof row === 'object' && !Array.isArray(row)).slice(0, 128) : [];
+  return Array.isArray(value) ? value.filter((row) => row && typeof row === 'object' && !Array.isArray(row)).slice(0, 128) : [];
 };
 const parsePaths = (value: unknown, splitDelimiters = true): string[] => {
   if (typeof value !== 'string') return [];
-  const entries = splitDelimiters ? value.split(/[\n;,]+/) : [value];
-  return entries.map(path => path.trim().replace(/^\/+|\/+$/g, '')).filter(Boolean).slice(0, 128);
+  return (splitDelimiters ? value.split(/[\n;,]+/) : [value]).map((path) => path.trim().replace(/^\/+|\/+$/g, '')).filter(Boolean).slice(0, 128);
 };
-const isModelWrapperNodeName = (name: string): boolean => name === '__root__' || /_(?:generatedM|m)odelContentRoot$/.test(name);
-function selectedNodes(root: TransformNode | AbstractMesh, value: unknown, splitDelimiters = true): TransformNode[] {
-  const paths = parsePaths(value, splitDelimiters);
-  const nodes = [root, ...root.getDescendants(false).filter((node): node is TransformNode => node instanceof TransformNode)];
-  return paths.flatMap(path => {
-    const matches = nodes.filter(node => {
-      if (!path.includes('/')) return node.name === path;
-      const names: string[] = []; let current: TransformNode | null = node;
-      while (current && current !== root) { names.unshift(current.name); current = current.parent instanceof TransformNode ? current.parent : null; }
-      if (current !== root) return false;
-      if (names.join('/') === path || [root.name, ...names].join('/') === path) return true;
-      let stripped = names;
-      if (stripped.length > 0 && isModelWrapperNodeName(stripped[0])) stripped = stripped.slice(1);
-      if (stripped.length > 0 && stripped[0] === '__root__') stripped = stripped.slice(1);
-      return stripped.length > 0 && stripped.join('/') === path;
-    });
-    // 重名部件必须填写完整路径，避免静默命中多台设备或多个楼层。
-    return matches.length === 1 ? matches : [];
-  });
+const isModelWrapperNodeName = (name: string): boolean => name === '__root__' || WRAPPER_RE.test(name);
+
+function flashVisible(effect: BoundEffect): boolean {
+  if (effect.component.effectKind !== 'model-flash') return true;
+  const period = numberParameter(effect.component, 'flashPeriod', 1, 0.1, 3600);
+  return (effect.elapsed % period) / period < numberParameter(effect.component, 'dutyCycle', 0.5, 0, 1);
 }
+
+function createUniformCache(): UniformCache {
+  return { componentRef: null, axisIndex: 1, localSpace: false, f: new Float64Array(24), stops: new Float64Array(32), planeFrameId: -1 };
+}
+
+/** component 变更时才重建静态着色参数与渐变表；同帧内按 frameId 缓存 local 逆矩阵，消除逐 SubMesh 分配与求逆。 */
+function syncUniformCache(effect: BoundEffect, scene: Scene): UniformCache {
+  const cache = effect.uniforms, component = effect.component, f = cache.f;
+  if (cache.componentRef !== component) {
+    cache.componentRef = component;
+    const visual = component.visual!, p = parameters(component), axis = effectAxis(component);
+    const primary = color(stringParameter(component, 'color', component.primaryColor));
+    const secondary = color(component.secondaryColor);
+    cache.axisIndex = axis === 'x' ? 0 : axis === 'z' ? 2 : 1;
+    cache.localSpace = p.coordinateSpace === 'local';
+    // f: 0=mode 1=bandWidth 2=intensity 3=stopCount | 4..6=axis | 7..9=primary | 10..12=secondary | 13..15=noise/mix/scan | 16..19=extra | 20..23=plane
+    f[0] = modeFor(component.effectKind);
+    f[1] = numberParameter(component, 'bandWidth', finite(visual.width, 0.15), 0.001, 1000);
+    f[2] = clamp(finite(component.intensity, 1), 0, 10);
+    f[4] = axis === 'x' ? 1 : 0; f[5] = axis === 'y' ? 1 : 0; f[6] = axis === 'z' ? 1 : 0;
+    f[7] = primary.r; f[8] = primary.g; f[9] = primary.b;
+    f[10] = secondary.r; f[11] = secondary.g; f[12] = secondary.b;
+    f[13] = numberParameter(component, 'noiseStrength', 0.04, 0, 0.5);
+    f[14] = numberParameter(component, 'originalMix', 0, 0, 1);
+    f[15] = numberParameter(component, 'scanLines', 90 / (2 * Math.PI), 0, 256);
+    f[16] = p.direction === 'reverse' ? -1 : 1;
+    f[17] = numberParameter(component, 'edgeWidth', 0.035, 0.001, 0.5);
+    f[18] = p.clipSide === 'above' ? 1 : p.clipSide === 'slice' ? 2 : 0;
+    f[19] = numberParameter(component, 'sliceThickness', 0.1, 0.001, 1);
+    const parsed: Array<[number, number, number, number]> = [];
+    for (const stop of configuredRows(component, 'gradientStops')) {
+      if (parsed.length >= 8) break;
+      if (typeof stop.position === 'number' && Number.isFinite(stop.position) && typeof stop.color === 'string' && HEX_RE.test(stop.color)) {
+        const c = Color3.FromHexString(stop.color);
+        parsed.push([c.r, c.g, c.b, clamp(stop.position, 0, 1)]);
+      }
+    }
+    parsed.sort((a, b) => a[3] - b[3]);
+    if (!parsed.length) parsed.push([primary.r, primary.g, primary.b, 0], [secondary.r, secondary.g, secondary.b, 1]);
+    f[3] = parsed.length;
+    for (let i = 0; i < 8; i += 1) cache.stops.set(parsed[i] ?? parsed[parsed.length - 1], i * 4);
+    cache.planeFrameId = -1;
+  }
+  const frameId = scene.getFrameId();
+  if (cache.planeFrameId !== frameId) {
+    cache.planeFrameId = frameId;
+    if (cache.localSpace && effect.root && !effect.root.isDisposed()) {
+      const world = effect.root.computeWorldMatrix(true), det = world.determinant();
+      if (Number.isFinite(det) && Math.abs(det) > 1e-12) {
+        world.invertToRef(_scratchInverse);
+        const m = _scratchInverse.m, idx = cache.axisIndex;
+        if (Number.isFinite(m[idx]) && Number.isFinite(m[idx + 4]) && Number.isFinite(m[idx + 8]) && Number.isFinite(m[idx + 12])) {
+          f[20] = m[idx]; f[21] = m[idx + 4]; f[22] = m[idx + 8]; f[23] = m[idx + 12];
+          return cache;
+        }
+      }
+    }
+    f[20] = f[4]; f[21] = f[5]; f[22] = f[6]; f[23] = 0;
+  }
+  return cache;
+}
+
+/** 单次 DFS 预索引目标子树全部节点名称与路径变体，把多路径/多分组查找从 O(P*N*D) 降为 O(N + P)。 */
+function buildNodePathIndex(root: TransformNode | AbstractMesh): NodePathIndex {
+  const byName = new Map<string, TransformNode[]>();
+  const byPath = new Map<string, TransformNode[]>();
+  const add = (map: Map<string, TransformNode[]>, key: string, node: TransformNode): void => {
+    let list = map.get(key);
+    if (!list) map.set(key, (list = []));
+    list.push(node);
+  };
+  const register = (node: TransformNode, segments: string[]): void => {
+    add(byName, node.name, node);
+    if (!segments.length) return;
+    const rel = segments.join('/');
+    const withRoot = `${root.name}/${rel}`;
+    add(byPath, rel, node);
+    if (withRoot !== rel) add(byPath, withRoot, node);
+    let start = isModelWrapperNodeName(segments[0]) ? 1 : 0;
+    if (start < segments.length && segments[start] === '__root__') start += 1;
+    if (start > 0 && start < segments.length) {
+      const stripped = segments.slice(start).join('/');
+      if (stripped !== rel && stripped !== withRoot) add(byPath, stripped, node);
+    }
+  };
+  register(root, []);
+  const segments: string[] = [];
+  const visit = (parent: TransformNode): void => {
+    for (const child of parent.getChildren(undefined, true)) {
+      if (!(child instanceof TransformNode)) continue;
+      segments.push(child.name);
+      register(child, segments);
+      visit(child);
+      segments.pop();
+    }
+  };
+  visit(root);
+  return { byName, byPath };
+}
+
+function queryNodePaths(index: NodePathIndex, value: unknown, splitDelimiters = true): TransformNode[] {
+  const result: TransformNode[] = [];
+  for (const path of parsePaths(value, splitDelimiters)) {
+    const matches = path.includes('/') ? index.byPath.get(path) : index.byName.get(path);
+    // 重名部件必须填写完整路径，避免静默命中多台设备或多个楼层。
+    if (matches?.length === 1) result.push(matches[0]);
+  }
+  return result;
+}
+
+function withinSelectionSet(node: TransformNode, selected: ReadonlySet<TransformNode>): boolean {
+  for (let current: Node | null = node; current; current = current.parent) {
+    if (selected.has(current as TransformNode)) return true;
+  }
+  return false;
+}
+
 function safeTransformNormalToParentLocal(worldOffset: Vector3, parent: Node | null): Vector3 {
   if (!(parent instanceof TransformNode)) return worldOffset;
   const world = parent.computeWorldMatrix(true);
   const det = world.determinant();
   if (!Number.isFinite(det) || Math.abs(det) <= 1e-12) return Vector3.Zero();
-  const local = Vector3.TransformNormal(worldOffset, world.clone().invert());
+  world.invertToRef(_scratchInverse);
+  const local = Vector3.TransformNormal(worldOffset, _scratchInverse);
   return Number.isFinite(local.x) && Number.isFinite(local.y) && Number.isFinite(local.z) ? local : Vector3.Zero();
 }
+
 function computeNodeWorldBoundsCenter(node: TransformNode): Vector3 | null {
-  let min = new Vector3(Infinity, Infinity, Infinity);
-  let max = new Vector3(-Infinity, -Infinity, -Infinity);
-  const meshes: AbstractMesh[] = [
-    ...(node instanceof AbstractMesh ? [node] : []),
-    ...node.getChildMeshes(false),
-  ];
+  const min = new Vector3(Infinity, Infinity, Infinity);
+  const max = new Vector3(-Infinity, -Infinity, -Infinity);
+  const childMeshes = node.getChildMeshes(false);
+  const meshes = node instanceof AbstractMesh ? [node, ...childMeshes] : childMeshes;
   for (const mesh of meshes) {
     if (mesh.isDisposed() || mesh.getTotalVertices() === 0) continue;
     mesh.computeWorldMatrix(true);
     const box = mesh.getBoundingInfo().boundingBox;
-    min = Vector3.Minimize(min, box.minimumWorld);
-    max = Vector3.Maximize(max, box.maximumWorld);
+    min.minimizeInPlace(box.minimumWorld);
+    max.maximizeInPlace(box.maximumWorld);
   }
-  if (Number.isFinite(min.x)) return min.add(max).scale(0.5);
+  if (Number.isFinite(min.x)) return min.addInPlace(max).scaleInPlace(0.5);
   node.computeWorldMatrix(true);
   const pos = node.getAbsolutePosition();
   return Number.isFinite(pos.x) && Number.isFinite(pos.y) && Number.isFinite(pos.z) ? pos : null;
 }
-function withinSelection(node: TransformNode, selected: TransformNode[]): boolean {
-  return selected.some(parent => node === parent || node.isDescendantOf(parent));
-}
 
 function structuralSignature(component: PoiEffectComponent): string {
   const p = parameters(component);
-  return JSON.stringify([component.effectKind, component.visual?.targetEntityId, p.nodePaths, p.materialNames, p.edgeThreshold, p.edgeEnabled, p.wireframe, p.structureGroups, p.roofPaths, p.glowRadius !== undefined || p.glowIntensity !== undefined, STRUCTURE_KINDS.has(component.effectKind) ? [p.axis, component.visual?.axis] : null]);
+  return JSON.stringify([
+    component.effectKind, component.visual?.targetEntityId, p.nodePaths, p.materialNames,
+    p.edgeThreshold, p.edgeEnabled, p.wireframe, p.structureGroups, p.roofPaths,
+    p.glowRadius !== undefined || p.glowIntensity !== undefined,
+    STRUCTURE_KINDS.has(component.effectKind) ? [p.axis, component.visual?.axis] : null,
+  ]);
 }
 
 /** 循环生长须经过可见的完成状态，不能在达到 100% 的同一帧直接取模归零。 */
 function resolveDissolvePhase(elapsed: number, duration: number, loop: boolean, completedHold = clamp(duration * 0.2, 0.25, 1)): number {
-  const cycleTime = loop ? elapsed % (duration + completedHold) : elapsed;
-  const phase = cycleTime / duration;
+  const phase = (loop ? elapsed % (duration + completedHold) : elapsed) / duration;
   // 累加逐帧时间可能略低于整周期，完成边界归一到精确的 1。
   return phase >= 1 - 1e-7 ? 1 : Math.max(0, phase);
 }
@@ -181,96 +355,28 @@ class ModelSurfacePlugin extends MaterialPluginBase {
   minimum = 0;
   range = 1;
   active = true;
-  constructor(material: Material, private readonly effect: BoundEffect) {
+  constructor(material: Material, private readonly effect: BoundEffect, private readonly scene: Scene) {
     super(material, 'DigitalTwinModelSurface', 220, undefined, true, false);
     this.doNotSerialize = true;
     this.registerForExtraEvents = true;
     this._enable(true);
   }
-  override getUniforms() {
-    return {
-      ubo: [
-        { name: 'dtEffectParams', size: 4, type: 'vec4' },
-        { name: 'dtEffectAxis', size: 4, type: 'vec4' },
-        { name: 'dtEffectPrimary', size: 4, type: 'vec4' },
-        { name: 'dtEffectSecondary', size: 4, type: 'vec4' },
-        { name: 'dtEffectPlane', size: 4, type: 'vec4' },
-        { name: 'dtEffectOptions', size: 4, type: 'vec4' },
-        { name: 'dtEffectExtra', size: 4, type: 'vec4' },
-        ...Array.from({ length: 8 }, (_, index) => ({ name: `dtEffectGradient${index}`, size: 4, type: 'vec4' })),
-      ],
-      fragment: '#ifndef UNIFORMBUFFERS\n' + ['dtEffectParams', 'dtEffectAxis', 'dtEffectPrimary', 'dtEffectSecondary', 'dtEffectPlane', 'dtEffectOptions', 'dtEffectExtra', ...Array.from({ length: 8 }, (_, index) => `dtEffectGradient${index}`)].map(name => `uniform vec4 ${name};`).join('\n') + '\n#endif',
-    };
-  }
+  override getUniforms() { return PLUGIN_UNIFORMS; }
   override hardBindForSubMesh(buffer: UniformBuffer) {
-    const component = this.effect.component;
-    const visual = component.visual!;
-    const axis = axisVector(effectAxis(component));
-    const primary = color(stringParameter(component, 'color', component.primaryColor));
-    const secondary = color(component.secondaryColor);
-    const p = parameters(component);
-    let plane = [axis.x, axis.y, axis.z, 0];
-    if (p.coordinateSpace === 'local' && this.effect.root) {
-      const inverse = this.effect.root.computeWorldMatrix(true).clone().invert().m;
-      const index = effectAxis(component) === 'x' ? 0 : effectAxis(component) === 'z' ? 2 : 1;
-      plane = [inverse[index], inverse[index + 4], inverse[index + 8], inverse[index + 12]];
-    }
-    const stops = configuredRows(component, 'gradientStops').filter(stop => typeof stop.position === 'number' && Number.isFinite(stop.position) && typeof stop.color === 'string' && /^#[\da-f]{6}$/i.test(stop.color)).slice(0, 8).map(stop => ({ position: clamp(stop.position as number, 0, 1), color: color(stop.color as string) })).sort((a, b) => a.position - b.position);
-    if (stops.length === 0) stops.push({ position: 0, color: primary }, { position: 1, color: secondary });
-    buffer.updateFloat4('dtEffectParams', modeFor(component.effectKind), this.phase, this.minimum, this.range);
-    buffer.updateFloat4('dtEffectAxis', axis.x, axis.y, axis.z, clamp(numberParameter(component, 'bandWidth', finite(visual.width, .15), .001, 1000) / this.range, .00001, 1));
-    buffer.updateFloat4('dtEffectPrimary', primary.r, primary.g, primary.b, clamp(finite(component.intensity, 1), 0, 10));
-    buffer.updateFloat4('dtEffectSecondary', secondary.r, secondary.g, secondary.b, stops.length);
-    buffer.updateFloat4('dtEffectPlane', plane[0], plane[1], plane[2], plane[3]);
-    buffer.updateFloat4('dtEffectOptions', this.active ? 1 : 0, numberParameter(component, 'noiseStrength', .04, 0, .5), numberParameter(component, 'originalMix', 0, 0, 1), numberParameter(component, 'scanLines', 90 / (2 * Math.PI), 0, 256));
-    buffer.updateFloat4('dtEffectExtra', p.direction === 'reverse' ? -1 : 1, numberParameter(component, 'edgeWidth', .035, .001, .5), p.clipSide === 'above' ? 1 : p.clipSide === 'slice' ? 2 : 0, numberParameter(component, 'sliceThickness', .1, .001, 1));
-    for (let index = 0; index < 8; index++) {
-      const stop = stops[index] ?? stops[stops.length - 1];
-      buffer.updateFloat4(`dtEffectGradient${index}`, stop.color.r, stop.color.g, stop.color.b, stop.position);
+    const { f, stops } = syncUniformCache(this.effect, this.scene);
+    buffer.updateFloat4('dtEffectParams', f[0], this.phase, this.minimum, this.range);
+    buffer.updateFloat4('dtEffectAxis', f[4], f[5], f[6], clamp(f[1] / this.range, 0.00001, 1));
+    buffer.updateFloat4('dtEffectPrimary', f[7], f[8], f[9], f[2]);
+    buffer.updateFloat4('dtEffectSecondary', f[10], f[11], f[12], f[3]);
+    buffer.updateFloat4('dtEffectPlane', f[20], f[21], f[22], f[23]);
+    buffer.updateFloat4('dtEffectOptions', this.active ? 1 : 0, f[13], f[14], f[15]);
+    buffer.updateFloat4('dtEffectExtra', f[16], f[17], f[18], f[19]);
+    for (let i = 0; i < 8; i += 1) {
+      const o = i * 4;
+      buffer.updateFloat4(GRADIENT_NAMES[i], stops[o], stops[o + 1], stops[o + 2], stops[o + 3]);
     }
   }
-  override getCustomCode(shaderType: string) {
-    if (shaderType !== 'fragment') return null;
-    return {
-      CUSTOM_FRAGMENT_MAIN_END: `
-        float dtHeight = clamp((dot(vPositionW, dtEffectPlane.xyz) + dtEffectPlane.w - dtEffectParams.z) / max(0.0001, dtEffectParams.w), 0.0, 1.0);
-        if (dtEffectExtra.x < 0.0 && dtEffectParams.x > 2.5 && dtEffectParams.x < 3.5) dtHeight = 1.0 - dtHeight;
-        float dtMode = dtEffectParams.x;
-        float dtBand = 1.0 - smoothstep(0.0, dtEffectAxis.w, abs(dtHeight - dtEffectParams.y));
-        if (dtMode > 0.5 && dtMode < 1.5) {
-          gl_FragColor.rgb += dtEffectPrimary.rgb * dtBand * dtEffectPrimary.a * dtEffectOptions.x;
-        } else if (dtMode > 1.5 && dtMode < 2.5) {
-          vec3 dtGradient = dtEffectGradient0.rgb;
-          ${Array.from({ length: 7 }, (_, index) => `if (dtEffectSecondary.a > ${index + 1}.0 && dtHeight >= dtEffectGradient${index}.a) dtGradient = mix(dtEffectGradient${index}.rgb, dtEffectGradient${index + 1}.rgb, clamp((dtHeight - dtEffectGradient${index}.a) / max(.00001, dtEffectGradient${index + 1}.a - dtEffectGradient${index}.a), 0.0, 1.0));`).join('\n')}
-          gl_FragColor.rgb = mix(dtGradient * dtEffectPrimary.a, gl_FragColor.rgb, dtEffectOptions.z);
-        } else if (dtMode > 2.5 && dtMode < 4.5) {
-          // 生长完成后完全退出裁剪与边缘着色；剖切继续保留自己的切面表现。
-          if (dtMode >= 3.5 || dtEffectParams.y < 1.0) {
-            float dtNoise = fract(sin(dot(vPositionW, vec3(12.9898, 78.233, 39.425))) * 43758.5453);
-            float dtEdge = dtHeight + (dtMode < 3.5 ? (dtNoise - 0.5) * dtEffectOptions.y : 0.0);
-            float dtDistance = abs(dtEdge - dtEffectParams.y);
-            if (dtMode < 3.5 || dtEffectExtra.z < .5) {
-              if (dtEffectParams.y <= 0.0 || (dtEffectParams.y < 1.0 && dtEdge > dtEffectParams.y)) discard;
-            } else if (dtEffectExtra.z < 1.5) {
-              if (dtEdge < dtEffectParams.y) discard;
-            } else {
-              if (dtDistance > dtEffectExtra.w * .5) discard;
-              dtDistance = abs(dtDistance - dtEffectExtra.w * .5);
-            }
-            gl_FragColor.rgb += dtEffectPrimary.rgb * (1.0 - smoothstep(0.0, dtEffectExtra.y, dtDistance)) * dtEffectPrimary.a;
-          }
-        } else if (dtMode > 4.5 && dtMode < 5.5) {
-          float dtLines = dtEffectOptions.w > 0.0 ? pow(max(0.0, sin(dtHeight * dtEffectOptions.w * 6.28318 - dtEffectParams.y * 6.28318)), 8.0) : 0.0;
-          gl_FragColor.rgb += dtEffectPrimary.rgb * (0.25 + 0.5 * dtLines) * dtEffectPrimary.a;
-        } else if (dtMode > 5.5) {
-          // 表面整体换色仍保留明暗层次；暗相位为零混合，直接显示原材质的贴图和光照。
-          float dtShade = clamp(dot(gl_FragColor.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-          vec3 dtTint = dtEffectPrimary.rgb * dtEffectPrimary.a * (0.55 + 0.45 * dtShade);
-          gl_FragColor.rgb = mix(gl_FragColor.rgb, dtTint, (1.0 - dtEffectOptions.z) * dtEffectOptions.x);
-        }
-      `,
-    };
-  }
+  override getCustomCode(shaderType: string) { return shaderType === 'fragment' ? PLUGIN_CUSTOM_FRAGMENT : null; }
 }
 
 /** 模型外观特效与结构特效按独立通道互斥占用；外观特效与结构特效可在同一目标上并存。 */
@@ -281,31 +387,44 @@ export class TargetModelEffects {
   private refreshSeconds = 0;
   private glowIntensity = 1;
   private sharedGlow: GlowLayer | null = null;
+
+  constructor(
+    private readonly scene: Scene,
+    private readonly resolveTarget: (id: string) => TransformNode | AbstractMesh | null,
+    private readonly alarmAppearance = false,
+    private readonly getRenderMeshOverrides?: ResolveRenderMeshOverrides,
+  ) {}
+
   setGlowIntensity(value: number | null): void {
     this.glowIntensity = value ?? 1;
     for (const effect of this.effects.values()) if (effect.glow) effect.glow.intensity = this.effectGlowIntensity(effect);
   }
+
   private effectGlowIntensity(effect: BoundEffect): number {
     const blend = isColorOverlay(effect.component.effectKind) ? 1 - numberParameter(effect.component, 'originalMix', 0, 0, 1) : 1;
     return this.glowIntensity * numberParameter(effect.component, 'glowIntensity', 1, 0, 5) * blend * (flashVisible(effect) ? 1 : 0);
   }
-  constructor(private readonly scene: Scene, private readonly resolveTarget: (id: string) => TransformNode | AbstractMesh | null, private readonly alarmAppearance = false, private readonly getRenderMeshOverrides?: ResolveRenderMeshOverrides) {}
 
   getStatus(id: string): { status: 'active' | 'inactive' | 'loading' | 'occupied' | 'invalid'; message: string } {
-    const effect=this.effects.get(id);
-    if(!effect?.active)return{status:'inactive',message:'模型特效未启用'};
-    if(effect.meshes.size){
-      const needsMaterial=!['model-outline','model-edges','floor-expand','explode'].includes(effect.component.effectKind);
-      if(needsMaterial&&![...effect.meshes.values()].some(state=>state.replacement))return{status:'invalid',message:'目标材质不支持该效果，请使用 Standard / PBR 材质'};
-      return{status:'active',message:`已作用于 ${effect.meshes.size} 个网格`};
+    const effect = this.effects.get(id);
+    if (!effect?.active) return { status: 'inactive', message: '模型特效未启用' };
+    if (effect.meshes.size) {
+      if (!NO_MATERIAL_KINDS.has(effect.component.effectKind)) {
+        let hasReplacement = false;
+        for (const state of effect.meshes.values()) if (state.replacement) { hasReplacement = true; break; }
+        if (!hasReplacement) return { status: 'invalid', message: '目标材质不支持该效果，请使用 Standard / PBR 材质' };
+      }
+      return { status: 'active', message: `已作用于 ${effect.meshes.size} 个网格` };
     }
-    const root=effect.component.visual?.targetEntityId?this.resolveTarget(effect.component.visual.targetEntityId):null;
-    if(!root||root.isDisposed())return{status:'loading',message:'等待目标模型加载'};
-    const structural=STRUCTURE_KINDS.has(effect.component.effectKind);
-    const ownerMap=structural?this.structureOwners:this.owners;
-    const meshes=[...(root instanceof AbstractMesh?[root]:[]),...root.getChildMeshes()];
-    if(meshes.some(mesh=>ownerMap.has(mesh)||(!structural&&modelEffectSuspensions.has(mesh))))return{status:'occupied',message:structural?'目标当前由其他结构特效占用':'目标当前由报警或其他模型特效占用'};
-    return{status:'invalid',message:'未找到可作用的网格，请检查部件路径和材质筛选'};
+    const root = effect.component.visual?.targetEntityId ? this.resolveTarget(effect.component.visual.targetEntityId) : null;
+    if (!root || root.isDisposed()) return { status: 'loading', message: '等待目标模型加载' };
+    const structural = STRUCTURE_KINDS.has(effect.component.effectKind);
+    const ownerMap = structural ? this.structureOwners : this.owners;
+    const meshes = root instanceof AbstractMesh ? [root, ...root.getChildMeshes()] : root.getChildMeshes();
+    if (meshes.some((mesh) => ownerMap.has(mesh) || (!structural && modelEffectSuspensions.has(mesh)))) {
+      return { status: 'occupied', message: structural ? '目标当前由其他结构特效占用' : '目标当前由报警或其他模型特效占用' };
+    }
+    return { status: 'invalid', message: '未找到可作用的网格，请检查部件路径和材质筛选' };
   }
 
   sync(id: string, component: PoiEffectComponent, active: boolean): void {
@@ -313,7 +432,7 @@ export class TargetModelEffects {
     const enabled = active && component.enabled && MODEL_KINDS.has(component.effectKind) && !!targetId
       && (targetId !== ENVIRONMENT_EFFECT_TARGET_ID || isEnvironmentBuildingEffectKind(component.effectKind));
     const signature = structuralSignature(component);
-    const animationKey = `${component.effectKind}/${component.visual?.targetEntityId ?? ''}`;
+    const animationKey = `${component.effectKind}/${targetId ?? ''}`;
     const previous = this.effects.get(id);
     if (previous && previous.signature === signature && previous.active === enabled) {
       previous.component = component;
@@ -324,7 +443,7 @@ export class TargetModelEffects {
     if (previous) this.release(previous);
     const effect: BoundEffect = previous ?? {
       id, component, signature, animationKey, active: enabled, root: null, elapsed: 0,
-      meshes: new Map(), motions: [], minimum: Vector3.Zero(), maximum: Vector3.One(), glow: null,
+      meshes: new Map(), motions: [], minimum: Vector3.Zero(), maximum: Vector3.One(), glow: null, uniforms: createUniformCache(),
     };
     effect.component = component;
     effect.signature = signature;
@@ -351,7 +470,8 @@ export class TargetModelEffects {
 
   /** 外观同步先落到真实原材质，再恢复特效覆盖，保留当前动画时间。 */
   withTargetMutation(targetId: string, mutate: () => void): void {
-    const affected = [...this.effects.values()].filter(effect => effect.component.visual?.targetEntityId === targetId);
+    const affected: BoundEffect[] = [];
+    for (const effect of this.effects.values()) if (effect.component.visual?.targetEntityId === targetId) affected.push(effect);
     if (affected.length === 0) { mutate(); return; }
     for (const effect of affected) this.release(effect);
     try { mutate(); } finally { this.reconcile(); }
@@ -368,33 +488,38 @@ export class TargetModelEffects {
 
   dispose(): void {
     for (const effect of this.effects.values()) this.release(effect);
+    this.sharedGlow?.dispose();
+    this.sharedGlow = null;
     this.effects.clear();
     this.owners.clear();
     this.structureOwners.clear();
   }
 
   private reconcile(): void {
-    const claimedAppearanceTargets = new Set<string>();
-    const claimedStructureTargets = new Set<string>();
+    const claimedAppearance = new Set<string>();
+    const claimedStructure = new Set<string>();
     for (const effect of this.effects.values()) {
       const targetId = effect.component.visual?.targetEntityId;
       const structural = STRUCTURE_KINDS.has(effect.component.effectKind);
-      const claimedTargets = structural ? claimedStructureTargets : claimedAppearanceTargets;
+      const claimed = structural ? claimedStructure : claimedAppearance;
       const ownerMap = structural ? this.structureOwners : this.owners;
-      const root = effect.active && targetId && !claimedTargets.has(targetId) ? this.resolveTarget(targetId) : null;
-      if (targetId && effect.active) claimedTargets.add(targetId);
+      const root = effect.active && targetId && !claimed.has(targetId) ? this.resolveTarget(targetId) : null;
+      if (targetId && effect.active) claimed.add(targetId);
       if (!root || root.isDisposed()) { this.release(effect); continue; }
       if (root !== effect.root) { this.release(effect); effect.root = root; }
+
       let candidates = new Set<AbstractMesh>(root.getChildMeshes(false));
       if (root instanceof AbstractMesh) candidates.add(root);
-      if (parsePaths(parameters(effect.component).nodePaths).length > 0) {
-        const selected = selectedNodes(root, parameters(effect.component).nodePaths);
-        for (const mesh of candidates) if (!withinSelection(mesh, selected)) candidates.delete(mesh);
+      const nodePathsRaw = parameters(effect.component).nodePaths;
+      let pathIndex: NodePathIndex | null = null;
+      if (parsePaths(nodePathsRaw).length > 0) {
+        pathIndex = buildNodePathIndex(root);
+        const selected = new Set(queryNodePaths(pathIndex, nodePathsRaw));
+        for (const mesh of candidates) if (!withinSelectionSet(mesh, selected)) candidates.delete(mesh);
       }
-      // 先用原模型层级筛选 nodePaths，再将外观应用到真正绘制的光照表面。
-      // 拆层和爆炸仍移动业务节点，由光照运行时跟随源节点姿态。
-      const overrides = !structural && targetId
-        ? this.getRenderMeshOverrides?.(targetId) : undefined;
+
+      // 先用原模型层级筛选 nodePaths，再将外观应用到真正绘制的光照表面；拆层/爆炸仍移动业务节点。
+      const overrides = !structural && targetId ? this.getRenderMeshOverrides?.(targetId) : undefined;
       let logicalMeshes: Map<AbstractMesh, AbstractMesh> | undefined;
       if (overrides) {
         logicalMeshes = new Map();
@@ -402,15 +527,18 @@ export class TargetModelEffects {
         for (const source of candidates) {
           const surfaces = overrides.get(source);
           if (!surfaces) rendered.add(source);
-          else for (const mesh of surfaces) {
-            rendered.add(mesh);
-            logicalMeshes.set(mesh, source);
-          }
+          else for (const mesh of surfaces) { rendered.add(mesh); logicalMeshes.set(mesh, source); }
         }
         candidates = rendered;
       }
+
       // 同一模型的任一部件被报警接管时仅暂停外观特效；结构特效不改材质，保持节点位置不变。
-      if (!this.alarmAppearance && !structural && [...candidates].some(mesh => modelEffectSuspensions.has(mesh))) { this.release(effect); continue; }
+      if (!this.alarmAppearance && !structural) {
+        let suspended = false;
+        for (const mesh of candidates) if (modelEffectSuspensions.has(mesh)) { suspended = true; break; }
+        if (suspended) { this.release(effect); continue; }
+      }
+
       let changed = false;
       for (const [source, state] of effect.meshes) {
         if (candidates.has(source) && !source.isDisposed()) continue;
@@ -420,26 +548,18 @@ export class TargetModelEffects {
       }
       for (const source of candidates) {
         if (effect.meshes.has(source) || ownerMap.has(source) || source.isDisposed() || source.getTotalVertices() === 0) continue;
-        // 代理网格以及共享源网格不再次加入，避免实例材质影响其他实体。
-        if (source.metadata?.digitalTwinEffectProxy) continue;
-        if (!(source instanceof Mesh || source instanceof InstancedMesh)) continue;
+        if (source.metadata?.digitalTwinEffectProxy || !(source instanceof Mesh || source instanceof InstancedMesh)) continue;
         if (source instanceof Mesh && (source.hasThinInstances || source.instances.length > 0) && !source.metadata?.editorEnvironmentMesh) continue;
         const state = this.attachMesh(effect, source);
         if (!state) continue;
         state.logicalMesh = logicalMeshes?.get(source);
         effect.meshes.set(source, state);
         ownerMap.set(source, effect.id);
-        // 报警外观拥有暂停租约，结构特效不改材质不参与材质挂起；普通外观特效仍遵守暂停规则。
-        if (!this.alarmAppearance && !structural) {
-          state.suspend = () => this.release(effect);
-          const callbacks = modelEffectSuspensionCallbacks.get(source) ?? new Set<() => void>();
-          callbacks.add(state.suspend);
-          modelEffectSuspensionCallbacks.set(source, callbacks);
-        }
+        if (!this.alarmAppearance && !structural) state.suspend = registerTargetModelEffectSuspension(source, () => this.release(effect));
         changed = true;
       }
       this.updateBounds(effect);
-      if (changed) this.prepareStructure(effect);
+      if (changed) this.prepareStructure(effect, pathIndex);
       this.update(effect);
     }
   }
@@ -454,18 +574,17 @@ export class TargetModelEffects {
     const proxy = source instanceof InstancedMesh && !structural;
     const mesh = proxy ? source.sourceMesh.clone(`${source.name}_digitalTwinEffect`, source.parent, true, false) : source;
     if (!(mesh instanceof Mesh)) {
-      // 结构特效可以直接移动实例，其源材质与几何完全不变。
       return {
-        source, mesh: source, proxy: false, originalEnabled: source.isEnabled(false),
-        originalMaterial: source.material, replacement: null, materials: [], plugins: [], textures: new Set(), materialDefaults: new Map(),
+        source, mesh: source, proxy: false, originalEnabled: source.isEnabled(false), originalMaterial: source.material,
+        replacement: null, materials: [], plugins: [], textures: new Set(), materialDefaults: new Map(),
         outline: false, outlineColor: Color3.Black(), outlineWidth: 0,
         edgesColor: source.edgesColor.clone(), edgesWidth: source.edgesWidth, ownsEdges: false, roof: false,
       };
     }
     const state: MeshState = {
       source, mesh, proxy, originalEnabled: source.isEnabled(false), originalMaterial,
-      replacement: null, materials: [], plugins: [], textures: new Set(), materialDefaults: new Map(), outline: mesh.renderOutline,
-      outlineColor: mesh.outlineColor.clone(), outlineWidth: mesh.outlineWidth,
+      replacement: null, materials: [], plugins: [], textures: new Set(), materialDefaults: new Map(),
+      outline: mesh.renderOutline, outlineColor: mesh.outlineColor.clone(), outlineWidth: mesh.outlineWidth,
       edgesColor: mesh.edgesColor.clone(), edgesWidth: mesh.edgesWidth, ownsEdges: false, roof: false,
     };
     if (proxy) {
@@ -479,7 +598,7 @@ export class TargetModelEffects {
       mesh.renderOutline = true;
     } else if (kind === 'model-edges') {
       state.ownsEdges = !mesh.edgesRenderer;
-      if (state.ownsEdges) mesh.enableEdgesRendering(numberParameter(effect.component, 'edgeThreshold', .95, 0, 1));
+      if (state.ownsEdges) mesh.enableEdgesRendering(numberParameter(effect.component, 'edgeThreshold', 0.95, 0, 1));
     } else if (!structural) {
       const clone = this.cloneMaterial(effect, state, originalMaterial);
       if (clone) {
@@ -490,13 +609,16 @@ export class TargetModelEffects {
     }
     if ((kind === 'xray' || kind === 'hologram') && parameters(effect.component).edgeEnabled === true) {
       state.ownsEdges = !mesh.edgesRenderer;
-      if (state.ownsEdges) mesh.enableEdgesRendering(numberParameter(effect.component, 'edgeThreshold', .95, 0, 1));
+      if (state.ownsEdges) mesh.enableEdgesRendering(numberParameter(effect.component, 'edgeThreshold', 0.95, 0, 1));
     }
-    if ((kind === 'model-emissive' || isColorOverlay(kind)) && mesh instanceof Mesh) {
+    if (kind === 'model-emissive' || isColorOverlay(kind)) {
       const p = parameters(effect.component);
       // 未配置独立光晕的效果仍复用旧共享后处理，避免为每台设备增加一次全屏模糊。
-      if (!isColorOverlay(kind) && p.glowRadius === undefined && p.glowIntensity === undefined) effect.glow = this.sharedGlow ??= new GlowLayer('digitalTwinModelGlow', this.scene, { blurKernelSize: 32 });
-      else effect.glow ??= new GlowLayer(`digitalTwinModelGlow_${effect.id}`, this.scene, { blurKernelSize: numberParameter(effect.component, 'glowRadius', 32, 1, 128) });
+      if (!isColorOverlay(kind) && p.glowRadius === undefined && p.glowIntensity === undefined) {
+        effect.glow = this.sharedGlow ??= new GlowLayer('digitalTwinModelGlow', this.scene, { blurKernelSize: 32 });
+      } else {
+        effect.glow ??= new GlowLayer(`digitalTwinModelGlow_${effect.id}`, this.scene, { blurKernelSize: numberParameter(effect.component, 'glowRadius', 32, 1, 128) });
+      }
       effect.glow.intensity = this.effectGlowIntensity(effect);
       effect.glow.addIncludedOnlyMesh(mesh);
     }
@@ -507,41 +629,38 @@ export class TargetModelEffects {
     if (original instanceof MultiMaterial) {
       const multi = new MultiMaterial(`${original.name}_${effect.id}_effect`, this.scene);
       state.materials.push(multi);
-      multi.subMaterials = original.subMaterials.map(material => this.cloneMaterial(effect, state, material) ?? material);
+      multi.subMaterials = original.subMaterials.map((material) => this.cloneMaterial(effect, state, material) ?? material);
       return multi;
     }
     const materialNames = parsePaths(parameters(effect.component).materialNames);
     if (materialNames.length > 0 && (!original || !materialNames.includes(original.name))) {
-      const sourceName = this.alarmAppearance && original
-        ? resolveLightingMaterialDirect(original, state.source).material?.name : undefined;
+      const sourceName = this.alarmAppearance && original ? resolveLightingMaterialDirect(original, state.source).material?.name : undefined;
       if (!sourceName || !materialNames.includes(sourceName)) return null;
     }
     // 自定义 Shader/Node 材质不能安全注入本插件，保持其原样。
     if (original && !(original instanceof StandardMaterial || original instanceof PBRBaseMaterial)) return null;
     const material = original
       ? (state.source.metadata?.editorEnvironmentMesh
-          ? cloneEnvironmentMaterial(original, `${original.name}_${effect.id}_effect`)
-          : cloneMaterialWithSharedTexturePixels(original, `${original.name}_${effect.id}_effect`))
+        ? cloneEnvironmentMaterial(original, `${original.name}_${effect.id}_effect`)
+        : cloneMaterialWithSharedTexturePixels(original, `${original.name}_${effect.id}_effect`))
       : new StandardMaterial(`${effect.id}_effect`, this.scene);
     if (!material) return null;
     state.materials.push(material);
     const originalTextures = new Set(original?.getActiveTextures() ?? []);
     for (const texture of material.getActiveTextures()) if (!originalTextures.has(texture)) state.textures.add(texture);
-    state.materialDefaults.set(material, { alpha: material.alpha, transparencyMode: material.transparencyMode, disableDepthWrite: material.disableDepthWrite, backFaceCulling: material.backFaceCulling,
-      ...('emissiveColor' in material && material.emissiveColor instanceof Color3 ? { emissiveColor: material.emissiveColor.clone() } : {}) });
+    state.materialDefaults.set(material, {
+      alpha: material.alpha, transparencyMode: material.transparencyMode,
+      disableDepthWrite: material.disableDepthWrite, backFaceCulling: material.backFaceCulling,
+      ...('emissiveColor' in material && material.emissiveColor instanceof Color3 ? { emissiveColor: material.emissiveColor.clone() } : {}),
+    });
     material.unfreeze();
     const kind = effect.component.effectKind;
-    if (state.source.metadata?.editorEnvironmentMesh) {
+    if (state.source.metadata?.editorEnvironmentMesh && kind === 'model-emissive' && material instanceof PBRMaterial) {
       // PBR unlit 分支忽略 emissiveColor；副本保留灯光隔离，释放后仍恢复原 unlit 材质。
-      if (kind === 'model-emissive' && material instanceof PBRMaterial) {
-        material.unlit = false;
-        material.disableLighting = true;
-      }
+      material.unlit = false;
+      material.disableLighting = true;
     }
-    if (modeFor(kind)) {
-      const plugin = new ModelSurfacePlugin(material, effect);
-      state.plugins.push(plugin);
-    }
+    if (modeFor(kind)) state.plugins.push(new ModelSurfacePlugin(material, effect, this.scene));
     if (kind === 'xray' || kind === 'hologram') {
       material.transparencyMode = Material.MATERIAL_ALPHABLEND;
       material.disableDepthWrite = true;
@@ -552,125 +671,134 @@ export class TargetModelEffects {
   }
 
   private updateBounds(effect: BoundEffect): void {
-    let minimum = new Vector3(Infinity, Infinity, Infinity);
-    let maximum = new Vector3(-Infinity, -Infinity, -Infinity);
+    const minimum = new Vector3(Infinity, Infinity, Infinity);
+    const maximum = new Vector3(-Infinity, -Infinity, -Infinity);
+    let useLocal = false;
+    if (parameters(effect.component).coordinateSpace === 'local' && effect.root && !effect.root.isDisposed()) {
+      const world = effect.root.computeWorldMatrix(true);
+      const det = world.determinant();
+      if (Number.isFinite(det) && Math.abs(det) > 1e-12) { world.invertToRef(_scratchInverse); useLocal = true; }
+    }
     for (const state of effect.meshes.values()) {
       if (state.source.isDisposed()) continue;
       state.source.computeWorldMatrix(true);
       const bounds = state.source.getBoundingInfo().boundingBox;
-      if (parameters(effect.component).coordinateSpace === 'local' && effect.root) {
-        const inverse = effect.root.computeWorldMatrix(true).clone().invert();
+      if (useLocal) {
         for (const vertex of bounds.vectorsWorld) {
-          const local = Vector3.TransformCoordinates(vertex, inverse);
-          minimum = Vector3.Minimize(minimum, local); maximum = Vector3.Maximize(maximum, local);
+          Vector3.TransformCoordinatesToRef(vertex, _scratchInverse, _scratchVec);
+          minimum.minimizeInPlace(_scratchVec);
+          maximum.maximizeInPlace(_scratchVec);
         }
       } else {
-        minimum = Vector3.Minimize(minimum, bounds.minimumWorld);
-        maximum = Vector3.Maximize(maximum, bounds.maximumWorld);
+        minimum.minimizeInPlace(bounds.minimumWorld);
+        maximum.maximizeInPlace(bounds.maximumWorld);
       }
     }
-    if (!Number.isFinite(minimum.x)) { minimum = Vector3.Zero(); maximum = Vector3.One(); }
-    effect.minimum = minimum;
-    effect.maximum = maximum;
+    if (!Number.isFinite(minimum.x)) { effect.minimum.set(0, 0, 0); effect.maximum.set(1, 1, 1); }
+    else { effect.minimum.copyFrom(minimum); effect.maximum.copyFrom(maximum); }
   }
 
-  private prepareStructure(effect: BoundEffect): void {
+  private prepareStructure(effect: BoundEffect, existingIndex?: NodePathIndex | null): void {
     this.restoreMotions(effect);
     const kind = effect.component.effectKind;
     if (kind === 'roof-fade') {
       const states = [...effect.meshes.values()];
-      const named = states.filter(state => /roof|屋顶|房顶|顶盖/i.test((state.logicalMesh ?? state.source).name));
-      const highest = Math.max(...states.map(state => state.source.getBoundingInfo().boundingBox.centerWorld.y));
-      const configured = parsePaths(parameters(effect.component).roofPaths);
-      const selected = effect.root ? selectedNodes(effect.root, parameters(effect.component).roofPaths) : [];
-      for (const state of states) state.roof = configured.length > 0 ? withinSelection(state.logicalMesh ?? state.source, selected) : named.length > 0 ? named.includes(state) : state.source.getBoundingInfo().boundingBox.centerWorld.y >= highest - 0.01;
+      const namedSet = new Set<MeshState>();
+      let highest = -Infinity;
+      for (const state of states) {
+        if (ROOF_RE.test((state.logicalMesh ?? state.source).name)) namedSet.add(state);
+        const y = state.source.getBoundingInfo().boundingBox.centerWorld.y;
+        if (y > highest) highest = y;
+      }
+      const roofPathsRaw = parameters(effect.component).roofPaths;
+      const selected = parsePaths(roofPathsRaw).length > 0 && effect.root
+        ? new Set(queryNodePaths(existingIndex ?? buildNodePathIndex(effect.root), roofPathsRaw))
+        : null;
+      for (const state of states) {
+        state.roof = selected ? withinSelectionSet(state.logicalMesh ?? state.source, selected)
+          : namedSet.size > 0 ? namedSet.has(state) : state.source.getBoundingInfo().boundingBox.centerWorld.y >= highest - 0.01;
+      }
     }
     if (!STRUCTURE_KINDS.has(kind) || !effect.root) return;
-    const overallCenter = effect.minimum.add(effect.maximum).scale(0.5);
+    const overallCenter = effect.minimum.add(effect.maximum).scaleInPlace(0.5);
     const groups = configuredRows(effect.component, 'structureGroups');
     if (groups.length > 0) {
-      const entries = groups.flatMap((group, index) => selectedNodes(effect.root!, group.nodePath, false).map(node => ({ group, node, order: typeof group.order === 'number' && Number.isFinite(group.order) ? group.order : index }))).sort((a, b) => a.order - b.order);
-      const roots = new Set(entries.map(entry => entry.node));
+      const pathIndex = existingIndex ?? buildNodePathIndex(effect.root);
+      const entries = groups.flatMap((group, index) => queryNodePaths(pathIndex, group.nodePath, false).map((node) => ({
+        group, node, order: typeof group.order === 'number' && Number.isFinite(group.order) ? group.order : index,
+      }))).sort((a, b) => a.order - b.order);
+      const roots = new Set(entries.map((entry) => entry.node));
+      const addedNodes = new Set<TransformNode>();
       for (const { group, node, order } of entries) {
-        if (node === effect.root || group.fixed === true || effect.motions.some(motion => motion.node === node)) continue;
+        if (node === effect.root || group.fixed === true || addedNodes.has(node)) continue;
         // 父子组不叠加位移，包含 fixed 父组时同样保持父组完整。
-        let ancestor: Node | null = node.parent; let nested = false;
-        while (ancestor instanceof TransformNode && ancestor !== effect.root) { if (roots.has(ancestor)) nested = true; ancestor = ancestor.parent; }
+        let nested = false;
+        for (let ancestor: Node | null = node.parent; ancestor instanceof TransformNode && ancestor !== effect.root; ancestor = ancestor.parent) {
+          if (roots.has(ancestor)) { nested = true; break; }
+        }
         if (nested) continue;
         const offsetData = group.offset as { x?: unknown; y?: unknown; z?: unknown } | undefined;
-        const hasExplicitOffset = Boolean(offsetData && [offsetData.x, offsetData.y, offsetData.z].every(value => typeof value === 'number' && Number.isFinite(value)));
-        const hasExplicitDistance = typeof group.distance === 'number' && Number.isFinite(group.distance);
+        const hasOffset = Boolean(offsetData && typeof offsetData.x === 'number' && Number.isFinite(offsetData.x)
+          && typeof offsetData.y === 'number' && Number.isFinite(offsetData.y) && typeof offsetData.z === 'number' && Number.isFinite(offsetData.z));
+        const hasDistance = typeof group.distance === 'number' && Number.isFinite(group.distance);
         let offset: Vector3;
         let scaleByAmount = false;
-        if (hasExplicitOffset) {
-          offset = new Vector3(clamp(offsetData!.x as number, -100000, 100000), clamp(offsetData!.y as number, -100000, 100000), clamp(offsetData!.z as number, -100000, 100000));
+        if (hasOffset) {
+          offset = new Vector3(clamp(offsetData!.x as number, -100_000, 100_000), clamp(offsetData!.y as number, -100_000, 100_000), clamp(offsetData!.z as number, -100_000, 100_000));
         } else {
           let direction: Vector3;
-          if (group.axis === 'x' || group.axis === 'y' || group.axis === 'z') {
-            direction = axisVector(group.axis);
-          } else if (kind === 'floor-expand') {
-            direction = axisVector(effectAxis(effect.component));
-          } else {
+          if (group.axis === 'x' || group.axis === 'y' || group.axis === 'z') direction = axisVector(group.axis);
+          else if (kind === 'floor-expand') direction = axisVector(effectAxis(effect.component));
+          else {
             const nodeCenter = computeNodeWorldBoundsCenter(node);
             const radial = nodeCenter ? nodeCenter.subtract(overallCenter) : Vector3.Up();
             direction = radial.lengthSquared() > 1e-12 ? radial.normalize() : Vector3.Up();
           }
-          if (hasExplicitDistance) {
-            offset = direction.scale(clamp(group.distance as number, -100000, 100000));
-          } else {
-            offset = direction.scale(kind === 'floor-expand' ? order : 1);
-            scaleByAmount = true;
-          }
+          if (hasDistance) offset = direction.scale(clamp(group.distance as number, -100_000, 100_000));
+          else { offset = direction.scale(kind === 'floor-expand' ? order : 1); scaleByAmount = true; }
         }
         offset = safeTransformNormalToParentLocal(offset, node.parent);
         const baseline = node.position.clone();
+        addedNodes.add(node);
         effect.motions.push({ node, offset, baseline, applied: Vector3.Zero(), lastPosition: baseline.clone(), scaleByAmount });
       }
       return;
     }
+
     const branches = new Map<TransformNode, { min: Vector3; max: Vector3 }>();
     for (const state of effect.meshes.values()) {
       let branch: TransformNode = state.source;
-      let ancestor: Node | null = branch.parent;
       // 忽略 glTF 的空包装节点；只合并已有几何的父部件，避免父子网格重复位移。
-      while (ancestor instanceof TransformNode && ancestor !== effect.root) {
+      for (let ancestor: Node | null = branch.parent; ancestor instanceof TransformNode && ancestor !== effect.root; ancestor = ancestor.parent) {
         if (ancestor instanceof AbstractMesh && ancestor.getTotalVertices() > 0 && effect.meshes.has(ancestor)) branch = ancestor;
-        ancestor = ancestor.parent;
       }
       // 轻爆炸分支把 glTF 多材质拆出的 *_primitiveN 子图元合并回其所属零件父节点，防止单零件撕裂。
       if (kind === 'explode' && branch === state.source && branch.parent instanceof TransformNode
-        && branch.parent !== effect.root && !isModelWrapperNodeName(branch.parent.name)
-        && /_primitive\d+$/i.test(branch.name)) {
+        && branch.parent !== effect.root && !isModelWrapperNodeName(branch.parent.name) && PRIMITIVE_RE.test(branch.name)) {
         branch = branch.parent;
       }
       if (branch === effect.root) continue;
       state.source.computeWorldMatrix(true);
       const box = state.source.getBoundingInfo().boundingBox;
       const entry = branches.get(branch);
-      if (entry) {
-        entry.min = Vector3.Minimize(entry.min, box.minimumWorld);
-        entry.max = Vector3.Maximize(entry.max, box.maximumWorld);
-      } else {
-        branches.set(branch, { min: box.minimumWorld.clone(), max: box.maximumWorld.clone() });
-      }
+      if (entry) { entry.min.minimizeInPlace(box.minimumWorld); entry.max.maximizeInPlace(box.maximumWorld); }
+      else branches.set(branch, { min: box.minimumWorld.clone(), max: box.maximumWorld.clone() });
     }
-    const nodes = [...branches].map(([node, box]) => ({ node, center: box.min.add(box.max).scale(0.5) }));
+    const nodes = [...branches].map(([node, box]) => ({ node, center: box.min.addInPlace(box.max).scaleInPlace(0.5) }));
     const axis = effectAxis(effect.component);
     nodes.sort((a, b) => a.center[axis] - b.center[axis] || a.node.uniqueId - b.node.uniqueId);
     const base = nodes[0]?.center[axis] ?? 0;
     const span = Math.max(0.001, (nodes.at(-1)?.center[axis] ?? base) - base);
-    const maxRadius = kind === 'explode'
-      ? nodes.reduce((best, entry) => Math.max(best, entry.center.subtract(overallCenter).length()), 0)
-      : 0;
+    let maxRadius = 0;
+    if (kind === 'explode') for (const entry of nodes) maxRadius = Math.max(maxRadius, Vector3.Distance(entry.center, overallCenter));
     for (const entry of nodes) {
-      const { node } = entry;
       let offset = kind === 'floor-expand'
         ? axisVector(axis).scale((entry.center[axis] - base) / span)
-        : maxRadius > 1e-6 ? entry.center.subtract(overallCenter).scale(1 / maxRadius) : Vector3.Zero();
+        : maxRadius > 1e-6 ? entry.center.subtract(overallCenter).scaleInPlace(1 / maxRadius) : Vector3.Zero();
       // 世界米偏移转换成父节点局部偏移，兼容已缩放和旋转的模型实体，并防零缩放奇异矩阵。
-      offset = safeTransformNormalToParentLocal(offset, node.parent);
-      const baseline = node.position.clone();
-      effect.motions.push({ node, offset, baseline, applied: Vector3.Zero(), lastPosition: baseline.clone(), scaleByAmount: true });
+      offset = safeTransformNormalToParentLocal(offset, entry.node.parent);
+      const baseline = entry.node.position.clone();
+      effect.motions.push({ node: entry.node, offset, baseline, applied: Vector3.Zero(), lastPosition: baseline.clone(), scaleByAmount: true });
     }
   }
 
@@ -679,87 +807,98 @@ export class TargetModelEffects {
     const visual = component.visual!;
     const kind = component.effectKind;
     const p = parameters(component);
+    effect.uniforms.planeFrameId = -1;
     const primary = color(stringParameter(component, 'color', component.primaryColor));
     const intensity = numberParameter(component, 'emissiveIntensity', finite(component.intensity, 1), 0, 10);
-    const opacity = numberParameter(component, kind === 'hologram' ? 'surfaceOpacity' : 'opacity', finite(visual.opacity, .3), 0, 1);
-    const duration = numberParameter(component, 'duration', finite(visual.duration, 5), .1, 3600);
-    const progress = numberParameter(component, 'progress', finite(visual.progress, .5), 0, 1);
+    const opacity = numberParameter(component, kind === 'hologram' ? 'surfaceOpacity' : 'opacity', finite(visual.opacity, 0.3), 0, 1);
+    const duration = numberParameter(component, 'duration', finite(visual.duration, 5), 0.1, 3600);
+    const progress = numberParameter(component, 'progress', finite(visual.progress, 0.5), 0, 1);
     const delay = numberParameter(component, 'delay', 0, 0, 3600);
     const elapsed = Math.max(0, effect.elapsed - delay);
     let phase = kind === 'clip-section' ? progress : kind === 'dissolve'
-      ? p.progressMode === 'external' ? progress : resolveDissolvePhase(elapsed, duration, visual.loop, numberParameter(component, 'completedHold', clamp(duration * .2, .25, 1), 0, 3600)) * progress
+      ? (p.progressMode === 'external' ? progress : resolveDissolvePhase(elapsed, duration, visual.loop, numberParameter(component, 'completedHold', clamp(duration * 0.2, 0.25, 1), 0, 3600)) * progress)
       : (effect.elapsed / duration) % 1;
     let active = flashVisible(effect);
     if (kind === 'model-scan') {
       const interval = numberParameter(component, 'interval', 0, 0, 3600);
-      // 旧扫光一直循环；V2 只通过显式时间/范围扩展，保持旧场景节奏。
       const scanTime = elapsed % (duration + interval);
       active = effect.elapsed >= delay && scanTime < duration;
       const from = numberParameter(component, 'scanStart', 0, 0, 1), to = numberParameter(component, 'scanEnd', 1, 0, 1);
       const ratio = Math.min(1, scanTime / duration);
       phase = p.direction === 'reverse' ? to + (from - to) * ratio : from + (to - from) * ratio;
     }
-    if (kind === 'hologram') phase = effect.elapsed / duration * numberParameter(component, 'scanLineSpeed', 1, -20, 20);
+    if (kind === 'hologram') phase = (effect.elapsed / duration) * numberParameter(component, 'scanLineSpeed', 1, -20, 20);
     if (effect.glow) {
       effect.glow.intensity = this.effectGlowIntensity(effect);
       const radius = numberParameter(component, 'glowRadius', 32, 1, 128);
       if (effect.glow.blurKernelSize !== radius) effect.glow.blurKernelSize = radius;
     }
+
+    const isOutline = kind === 'model-outline';
+    const outlineWidth = isOutline ? numberParameter(component, 'lineWidth', finite(visual.width, 0.05), 0.001, 5) : 0;
+    const hasEdges = kind === 'model-edges' || ((kind === 'hologram' || kind === 'xray') && p.edgeEnabled === true);
+    const edgeColor = hasEdges ? color(stringParameter(component, 'edgeColor', stringParameter(component, 'color', component.primaryColor))) : null;
+    const edgesWidth = hasEdges ? numberParameter(component, 'edgeWidth', finite(visual.width, 0.15) * 10, 0.1, 20) : 0;
+    const emissiveKind = kind === 'model-emissive' || kind === 'hologram' || kind === 'xray';
+    const overlayKind = isColorOverlay(kind);
+    const overlayMix = overlayKind ? (active ? 1 - numberParameter(component, 'originalMix', 0, 0, 1) : 0) : 0;
+    const xrayOrHolo = kind === 'xray' || kind === 'hologram';
+    const disableDepthWrite = p.depthWrite !== true;
+    const backFaceCulling = p.backFaceCulling === true;
+    const isRoofFade = kind === 'roof-fade';
+    const fadeDuration = isRoofFade ? numberParameter(component, 'fadeDuration', 0, 0, 3600) : 0;
+    const roofBlend = isRoofFade ? (fadeDuration > 0 ? clamp(effect.elapsed / fadeDuration, 0, 1) : 1) : 0;
+    _scratchColor.set(primary.r * intensity, primary.g * intensity, primary.b * intensity);
+    const axis = effectAxis(component);
+    const pluginMin = p.rangeMode === 'manual' ? numberParameter(component, 'rangeMin', effect.minimum[axis]) : effect.minimum[axis];
+    const pluginMax = p.rangeMode === 'manual' ? numberParameter(component, 'rangeMax', effect.maximum[axis]) : effect.maximum[axis];
+    const pluginRange = Math.max(0.0001, pluginMax - pluginMin);
+
     for (const state of effect.meshes.values()) {
       if (state.source.isDisposed() || state.mesh.isDisposed()) continue;
       if (state.proxy) this.copyInstanceTransform(state);
       const mesh = state.mesh;
-      if (kind === 'model-outline') { mesh.outlineColor.copyFrom(primary); mesh.outlineWidth = numberParameter(component, 'lineWidth', finite(visual.width, .05), .001, 5); }
-      if (kind === 'model-edges' || ((kind === 'hologram' || kind === 'xray') && p.edgeEnabled === true)) {
-        const environmentAlpha = state.source.metadata?.editorEnvironmentMesh ? state.originalMaterial?.alpha ?? 1 : 1;
-        const edgeColor = color(stringParameter(component, 'edgeColor', stringParameter(component, 'color', component.primaryColor)));
-        mesh.edgesColor = new Color4(edgeColor.r * intensity, edgeColor.g * intensity, edgeColor.b * intensity, opacity * environmentAlpha);
-        mesh.edgesWidth = numberParameter(component, 'edgeWidth', finite(visual.width, .15) * 10, .1, 20);
+      if (isOutline) { mesh.outlineColor.copyFrom(primary); mesh.outlineWidth = outlineWidth; }
+      if (edgeColor) {
+        const envAlpha = state.source.metadata?.editorEnvironmentMesh ? state.originalMaterial?.alpha ?? 1 : 1;
+        mesh.edgesColor.set(edgeColor.r * intensity, edgeColor.g * intensity, edgeColor.b * intensity, opacity * envAlpha);
+        mesh.edgesWidth = edgesWidth;
       }
       for (const material of state.materials) {
         if (!(material instanceof StandardMaterial || material instanceof PBRBaseMaterial)) continue;
-        if ((kind === 'model-emissive' || kind === 'hologram' || kind === 'xray') && 'emissiveColor' in material && material.emissiveColor instanceof Color3) material.emissiveColor.copyFrom(primary.scale(intensity));
-        if (isColorOverlay(kind) && 'emissiveColor' in material && material.emissiveColor instanceof Color3) {
-          const original = state.materialDefaults.get(material)?.emissiveColor ?? Color3.Black();
-          // 同一副本贯穿亮暗两相，原材质和兄弟实例从不被改写。
-          const mix = active ? 1 - numberParameter(component, 'originalMix', 0, 0, 1) : 0;
-          Color3.LerpToRef(original, primary.scale(intensity), mix, material.emissiveColor);
+        if (emissiveKind && 'emissiveColor' in material && material.emissiveColor instanceof Color3) material.emissiveColor.copyFrom(_scratchColor);
+        if (overlayKind && 'emissiveColor' in material && material.emissiveColor instanceof Color3) {
+          Color3.LerpToRef(state.materialDefaults.get(material)?.emissiveColor ?? Color3.BlackReadOnly, _scratchColor, overlayMix, material.emissiveColor);
         }
-        if (kind === 'xray' || kind === 'hologram') {
-          const environmentAlpha = state.source.metadata?.editorEnvironmentMesh ? state.materialDefaults.get(material)?.alpha ?? 1 : 1;
-          material.alpha = opacity * environmentAlpha;
-          material.disableDepthWrite = p.depthWrite !== true;
-          material.backFaceCulling = p.backFaceCulling === true;
+        if (xrayOrHolo) {
+          const envAlpha = state.source.metadata?.editorEnvironmentMesh ? state.materialDefaults.get(material)?.alpha ?? 1 : 1;
+          material.alpha = opacity * envAlpha;
+          material.disableDepthWrite = disableDepthWrite;
+          material.backFaceCulling = backFaceCulling;
         }
-        if (kind === 'roof-fade') {
+        if (isRoofFade) {
           const defaults = state.materialDefaults.get(material)!;
-          const fadeDuration = numberParameter(component, 'fadeDuration', 0, 0, 3600);
-          const blend = fadeDuration > 0 ? clamp(effect.elapsed / fadeDuration, 0, 1) : 1;
-          material.alpha = state.roof ? blend >= 1 ? opacity : defaults.alpha + (opacity - defaults.alpha) * blend : defaults.alpha;
+          material.alpha = state.roof ? (roofBlend >= 1 ? opacity : defaults.alpha + (opacity - defaults.alpha) * roofBlend) : defaults.alpha;
           material.transparencyMode = state.roof ? Material.MATERIAL_ALPHABLEND : defaults.transparencyMode;
           material.disableDepthWrite = state.roof ? true : defaults.disableDepthWrite;
           material.backFaceCulling = state.roof ? false : defaults.backFaceCulling;
         }
       }
       for (const plugin of state.plugins) {
-        const axis = effectAxis(component);
-        plugin.minimum = p.rangeMode === 'manual' ? numberParameter(component, 'rangeMin', effect.minimum[axis]) : effect.minimum[axis];
-        const maximum = p.rangeMode === 'manual' ? numberParameter(component, 'rangeMax', effect.maximum[axis]) : effect.maximum[axis];
-        plugin.range = Math.max(.0001, maximum - plugin.minimum);
+        plugin.minimum = pluginMin;
+        plugin.range = pluginRange;
         plugin.phase = phase;
         plugin.active = active;
       }
     }
-    const amount = numberParameter(component, 'amount', finite(visual.amount, 3), 0, 10000) * progress;
+
+    const amount = numberParameter(component, 'amount', finite(visual.amount, 3), 0, 10_000) * progress;
     for (const motion of effect.motions) {
       if (motion.node.isDisposed()) continue;
-      const next = motion.offset.scale(motion.scaleByAmount ? amount : progress);
-      // 外部绝对位置覆写（遥测/关键帧动画/面板编辑）更新基准；其余情况基于 baseline 绝对计算，避免浮点漂移。
-      if (!motion.node.position.equalsWithEpsilon(motion.lastPosition, 1e-8)) {
-        motion.baseline.copyFrom(motion.node.position);
-      }
-      motion.node.position.copyFrom(motion.baseline).addInPlace(next);
-      motion.applied.copyFrom(next);
+      motion.offset.scaleToRef(motion.scaleByAmount ? amount : progress, _scratchVec);
+      if (!motion.node.position.equalsWithEpsilon(motion.lastPosition, 1e-8)) motion.baseline.copyFrom(motion.node.position);
+      motion.node.position.copyFrom(motion.baseline).addInPlace(_scratchVec);
+      motion.applied.copyFrom(_scratchVec);
       motion.lastPosition.copyFrom(motion.node.position);
     }
   }
@@ -770,28 +909,25 @@ export class TargetModelEffects {
     mesh.position.copyFrom(source.position);
     mesh.scaling.copyFrom(source.scaling);
     mesh.rotation.copyFrom(source.rotation);
-    mesh.rotationQuaternion = source.rotationQuaternion?.clone() ?? null;
+    if (source.rotationQuaternion) {
+      if (mesh.rotationQuaternion) mesh.rotationQuaternion.copyFrom(source.rotationQuaternion);
+      else mesh.rotationQuaternion = source.rotationQuaternion.clone();
+    } else mesh.rotationQuaternion = null;
     mesh.visibility = source.visibility;
     mesh.isVisible = source.isVisible;
   }
 
   private restoreMotions(effect: BoundEffect): void {
     for (const motion of effect.motions) {
-      if (!motion.node.isDisposed() && motion.node.position.equalsWithEpsilon(motion.lastPosition, 1e-8)) {
-        motion.node.position.copyFrom(motion.baseline);
-      }
+      if (!motion.node.isDisposed() && motion.node.position.equalsWithEpsilon(motion.lastPosition, 1e-8)) motion.node.position.copyFrom(motion.baseline);
     }
     effect.motions = [];
   }
 
   private restoreMesh(effect: BoundEffect, state: MeshState): void {
     const { source, mesh } = state;
-    if (state.suspend) {
-      const callbacks = modelEffectSuspensionCallbacks.get(source);
-      callbacks?.delete(state.suspend);
-      if (callbacks?.size === 0) modelEffectSuspensionCallbacks.delete(source);
-      state.suspend = undefined;
-    }
+    state.suspend?.();
+    state.suspend = undefined;
     if (mesh instanceof Mesh) effect.glow?.removeIncludedOnlyMesh(mesh);
     if (!source.isDisposed() && state.proxy) source.setEnabled(state.originalEnabled);
     state.releaseMaterial?.();
@@ -807,6 +943,7 @@ export class TargetModelEffects {
     }
     for (const material of state.materials) material.dispose(false, false);
     for (const texture of state.textures) texture.dispose();
+    state.materials.length = 0; state.plugins.length = 0; state.textures.clear(); state.materialDefaults.clear();
     const ownerMap = STRUCTURE_KINDS.has(effect.component.effectKind) ? this.structureOwners : this.owners;
     if (ownerMap.get(source) === effect.id) ownerMap.delete(source);
   }
@@ -817,9 +954,15 @@ export class TargetModelEffects {
     effect.meshes.clear();
     effect.root = null;
     const glow = effect.glow;
-    if (glow && (glow !== this.sharedGlow || ![...this.effects.values()].some(other => other !== effect && other.glow === glow && other.meshes.size > 0))) {
-      glow.dispose();
-      if (glow === this.sharedGlow) this.sharedGlow = null;
+    if (glow) {
+      let stillShared = false;
+      if (glow === this.sharedGlow) {
+        for (const other of this.effects.values()) if (other !== effect && other.glow === glow && other.meshes.size > 0) { stillShared = true; break; }
+      }
+      if (!stillShared) {
+        glow.dispose();
+        if (glow === this.sharedGlow) this.sharedGlow = null;
+      }
     }
     effect.glow = null;
   }

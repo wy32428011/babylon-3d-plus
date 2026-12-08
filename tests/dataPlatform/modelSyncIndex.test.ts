@@ -225,3 +225,27 @@ test('仅设备类型编码变化更新索引元数据而不下载模型包，�
     assert.equal(plan.reused[0].nextEntry.runtimeRevision, RUNTIME_REVISION);
   }
 });
+
+test('Sidecar 索引采用原子替换写盘：覆写无临时残留、拒绝覆盖目录、严格拒绝非法 UTF-8 字节', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'model-sync-atomic-'));
+  t.after(async () => fs.rm(root, { recursive: true, force: true }));
+  const indexPath = getDataPlatformModelIndexPath(root);
+  const first = createIndex([createEntry({ displayName: '旧水泵' })]);
+  const second = createIndex([createEntry({ displayName: '新水泵' })]);
+
+  await writeDataPlatformModelIndexFile(indexPath, first);
+  await writeDataPlatformModelIndexFile(indexPath, second);
+  assert.deepEqual(await readDataPlatformModelIndex(root), second);
+  const siblings = await fs.readdir(path.dirname(indexPath));
+  assert.equal(siblings.some((name) => name.includes('.tmp-') || name.includes('.backup-')), false);
+
+  await fs.writeFile(indexPath, Buffer.from([0x7b, 0xff, 0x7d]));
+  await assert.rejects(readDataPlatformModelIndex(root), /UTF-8/);
+
+  const dirTarget = path.join(root, '.babylon-editor', 'dir-target');
+  await fs.mkdir(dirTarget, { recursive: true });
+  await assert.rejects(writeDataPlatformModelIndexFile(dirTarget, second), /普通文件|EISDIR|EPERM|EACCES|拒绝替换/);
+  assert.equal((await fs.lstat(dirTarget)).isDirectory(), true);
+  const afterDirFail = await fs.readdir(path.dirname(dirTarget));
+  assert.equal(afterDirFail.some((name) => name.includes('.tmp-')), false);
+});

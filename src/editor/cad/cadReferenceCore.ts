@@ -1,4 +1,4 @@
-import type { Block as DxfBlock, Entity as DxfEntity, ParsedDXF, Transform as DxfTransform } from '@linkiez/dxf-renew';
+import type { Block as DxfBlock, Entity as DxfEntity, ParsedDXF } from '@linkiez/dxf-renew';
 import type {
   CadReferenceBounds,
   CadReferenceComponent,
@@ -199,9 +199,20 @@ type CadRawLayer = {
   pointCount: number;
 };
 
+type CadAffine2D = {
+  a: number;
+  b: number;
+  c: number;
+  d: number;
+  e: number;
+  f: number;
+};
+
+const IDENTITY_CAD_AFFINE: CadAffine2D = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+
 type CadInsertTraversalItem = {
   entities: DxfEntityRecord[];
-  transforms: DxfTransform[];
+  affine: CadAffine2D;
   blockBasePoint: CadReferencePoint2D;
   layerOverride: string | null;
   depth: number;
@@ -234,7 +245,7 @@ export function convertParsedCadReferenceDxf(parsed: ParsedDXF, options: CadRefe
     for (const rawPoints of convertDxfEntityToPolylines(entity, traversal.blockBasePoint)) {
       if (rawPoints.length < 2) continue;
 
-      let points = transformCadPolyline(rawPoints, traversal.transforms);
+      let points = transformCadPolyline(rawPoints, traversal.affine);
       if (points.length < 2) continue;
 
       if (geometryBudget) {
@@ -446,7 +457,7 @@ function traverseDxfEntities(
   const blocksByName = createBlocksByName(parsed.blocks);
   const stack: CadInsertTraversalItem[] = [{
     entities: normalizeDxfEntityArray(parsed.entities),
-    transforms: [],
+    affine: IDENTITY_CAD_AFFINE,
     blockBasePoint: { x: 0, y: 0 },
     layerOverride: null,
     depth: 0,
@@ -513,27 +524,40 @@ function pushInsertTraversalItems(
   const childBlockPath = [...parent.blockPath, blockName];
 
   const totalInstanceCount = rowCount * columnCount;
+  const scaleX = readFiniteNumber(insert.scaleX, 1);
+  const scaleY = readFiniteNumber(insert.scaleY, 1);
+  const rotation = readFiniteNumber(insert.rotation, 0);
+  const mirrorX = readOptionalFiniteNumber(insert.extrusionZ) === -1 ? -1 : 1;
+  const angle = rotation ? (rotation / 180) * Math.PI : 0;
+  const cos = rotation ? Math.cos(angle) : 1;
+  const sin = rotation ? Math.sin(angle) : 0;
+  const localA = mirrorX * scaleX * cos;
+  const localB = mirrorX * (-scaleY * sin);
+  const localC = scaleX * sin;
+  const localD = scaleY * cos;
+  const parentAffine = parent.affine;
   let pushedInstanceCount = 0;
   for (let rowIndex = rowCount - 1; rowIndex >= 0; rowIndex -= 1) {
     for (let columnIndex = columnCount - 1; columnIndex >= 0; columnIndex -= 1) {
       if (pushedInstanceCount >= CAD_REFERENCE_MAX_INSERT_ARRAY_INSTANCES) {
         return totalInstanceCount > pushedInstanceCount;
       }
-      const transform: DxfTransform = {
-        x: insertX + rowVec.x * rowIndex + colVec.x * columnIndex,
-        y: insertY + rowVec.y * rowIndex + colVec.y * columnIndex,
-        scaleX: readFiniteNumber(insert.scaleX, 1),
-        scaleY: readFiniteNumber(insert.scaleY, 1),
-        scaleZ: readFiniteNumber(insert.scaleZ, 1),
-        rotation: readFiniteNumber(insert.rotation, 0),
-        extrusionX: readOptionalFiniteNumber(insert.extrusionX),
-        extrusionY: readOptionalFiniteNumber(insert.extrusionY),
-        extrusionZ: readOptionalFiniteNumber(insert.extrusionZ),
-      };
+      const localE = mirrorX * (insertX + rowVec.x * rowIndex + colVec.x * columnIndex);
+      const localF = insertY + rowVec.y * rowIndex + colVec.y * columnIndex;
+      const affine: CadAffine2D = parentAffine === IDENTITY_CAD_AFFINE
+        ? { a: localA, b: localB, c: localC, d: localD, e: localE, f: localF }
+        : {
+          a: parentAffine.a * localA + parentAffine.b * localC,
+          b: parentAffine.a * localB + parentAffine.b * localD,
+          c: parentAffine.c * localA + parentAffine.d * localC,
+          d: parentAffine.c * localB + parentAffine.d * localD,
+          e: parentAffine.a * localE + parentAffine.b * localF + parentAffine.e,
+          f: parentAffine.c * localE + parentAffine.d * localF + parentAffine.f,
+        };
 
       stack.push({
         entities: childEntities,
-        transforms: [transform, ...parent.transforms],
+        affine,
         blockBasePoint: childBlockBasePoint,
         layerOverride: insertLayer,
         depth: parent.depth + 1,
@@ -996,40 +1020,18 @@ function applyEntityExtrusion(points: CadReferencePoint2D[], entity: DxfEntityRe
     .filter(isFinitePoint2D);
 }
 
-/** 将块 INSERT 累积 Transform 应用到折线点。 */
-function transformCadPolyline(points: CadReferencePoint2D[], transforms: DxfTransform[]): CadReferencePoint2D[] {
-  return points
-    .map((point) => transformCadPoint(point, transforms))
-    .filter(isFinitePoint2D);
-}
-
-/** 将单个点依次应用从内到外的 INSERT Transform。 */
-function transformCadPoint(point: CadReferencePoint2D, transforms: DxfTransform[]): CadReferencePoint2D {
-  let x = point.x;
-  let y = point.y;
-
-  for (const transform of transforms) {
-    x *= readFiniteNumber(transform.scaleX, 1);
-    y *= readFiniteNumber(transform.scaleY, 1);
-
-    const rotation = readFiniteNumber(transform.rotation, 0);
-    if (rotation) {
-      const angle = (rotation / 180) * Math.PI;
-      const nextX = x * Math.cos(angle) - y * Math.sin(angle);
-      const nextY = y * Math.cos(angle) + x * Math.sin(angle);
-      x = nextX;
-      y = nextY;
-    }
-
-    x += readFiniteNumber(transform.x, 0);
-    y += readFiniteNumber(transform.y, 0);
-
-    if (readOptionalFiniteNumber(transform.extrusionZ) === -1) {
-      x = -x;
-    }
+/** 将块 INSERT 预合成 2D 仿射矩阵应用到折线点；顶层非块实体走恒等快路径零乘法。 */
+function transformCadPolyline(points: CadReferencePoint2D[], affine: CadAffine2D): CadReferencePoint2D[] {
+  if (affine === IDENTITY_CAD_AFFINE) return points.filter(isFinitePoint2D);
+  const result: CadReferencePoint2D[] = [];
+  for (const point of points) {
+    const transformed = {
+      x: affine.a * point.x + affine.b * point.y + affine.e,
+      y: affine.c * point.x + affine.d * point.y + affine.f,
+    };
+    if (isFinitePoint2D(transformed)) result.push(transformed);
   }
-
-  return { x, y };
+  return result;
 }
 
 /** 判断二维点是否可安全传给 Babylon LineSystem。 */
@@ -1039,23 +1041,16 @@ function isFinitePoint2D(point: CadReferencePoint2D): boolean {
     && Math.abs(point.y) <= CAD_REFERENCE_MAX_ABSOLUTE_COORDINATE;
 }
 
-/** 扩展原始 DXF 二维包围盒。 */
+/** 扩展原始 DXF 二维包围盒（原地更新以避免数十万顶点的短命对象分配）。 */
 function expandBounds2D(bounds: Bounds2D | null, point: CadReferencePoint2D): Bounds2D {
   if (!bounds) {
-    return {
-      minX: point.x,
-      minY: point.y,
-      maxX: point.x,
-      maxY: point.y,
-    };
+    return { minX: point.x, minY: point.y, maxX: point.x, maxY: point.y };
   }
-
-  return {
-    minX: Math.min(bounds.minX, point.x),
-    minY: Math.min(bounds.minY, point.y),
-    maxX: Math.max(bounds.maxX, point.x),
-    maxY: Math.max(bounds.maxY, point.y),
-  };
+  if (point.x < bounds.minX) bounds.minX = point.x;
+  if (point.y < bounds.minY) bounds.minY = point.y;
+  if (point.x > bounds.maxX) bounds.maxX = point.x;
+  if (point.y > bounds.maxY) bounds.maxY = point.y;
+  return bounds;
 }
 
 /** 判断未知值是否为可安全读取的普通对象。 */

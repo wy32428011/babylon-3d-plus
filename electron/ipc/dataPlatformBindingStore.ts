@@ -3,6 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { readUtf8File } from '../shared/strictUtf8.js';
+import {
+  isNodeError,
+  isPlainRecord as isPlainObject,
+  replaceFileSafely,
+} from './ipcSharedUtils.ts';
 
 const BINDING_FILE_NAME = 'data-platform-binding.json';
 const PROJECT_ID_PATTERN = /^[1-9]\d{0,63}$/;
@@ -380,52 +385,5 @@ function normalizeTimestamp(value: string): string {
 }
 
 async function replaceFile(sourcePath: string, targetPath: string): Promise<void> {
-  let initialError: unknown;
-  try {
-    await fs.rename(sourcePath, targetPath);
-    return;
-  } catch (error) {
-    if (!isNodeError(error) || !['EEXIST', 'EPERM', 'EACCES', 'EISDIR'].includes(error.code ?? '')) throw error;
-    initialError = error;
-  }
-
-  let targetStat: Awaited<ReturnType<typeof fs.lstat>>;
-  try {
-    targetStat = await fs.lstat(targetPath);
-  } catch (error) {
-    if (isNodeError(error) && error.code === 'ENOENT') throw initialError;
-    throw error;
-  }
-  if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
-    throw new Error(`目标路径不是安全普通文件，拒绝替换：${targetPath}`, { cause: initialError });
-  }
-
-  const backupPath = `${targetPath}.backup-${randomUUID()}`;
-  let backupMoved = false;
-  try {
-    await fs.rename(targetPath, backupPath);
-    backupMoved = true;
-    await fs.rename(sourcePath, targetPath);
-  } catch (error) {
-    if (backupMoved) {
-      try {
-        await fs.rename(backupPath, targetPath);
-        backupMoved = false;
-      } catch (rollbackError) {
-        const originalMessage = error instanceof Error ? error.message : String(error);
-        const rollbackMessage = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
-        throw new Error(`替换文件失败且旧文件回滚失败：${originalMessage}；旧文件保留在 ${backupPath}；回滚错误：${rollbackMessage}`, { cause: rollbackError });
-      }
-    }
-    throw error;
-  }
-  if (backupMoved) await fs.rm(backupPath, { force: true }).catch(() => undefined);
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isNodeError(value: unknown): value is NodeJS.ErrnoException {
-  return value instanceof Error && typeof (value as NodeJS.ErrnoException).code === 'string';
+  await replaceFileSafely(sourcePath, targetPath, { windowsRetry: true, includeEisdir: true });
 }

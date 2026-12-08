@@ -6,6 +6,7 @@ import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { decodeUtf8Text, readUtf8File } from '../shared/strictUtf8.js';
 import type { FileDownloadProgress } from '../shared/remoteDownloadProgress.js';
+import { isPlainObject, replaceFileSafely } from './ipcSharedUtils.ts';
 
 const require = createRequire(import.meta.url);
 
@@ -70,8 +71,8 @@ function getUnzipper(): UnzipperModule {
 
 /** 回滚不完整时要求调用方保留 staging/backup，避免清理掉唯一可恢复副本。 */
 export class DataPlatformRollbackError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = 'DataPlatformRollbackError';
   }
 }
@@ -98,7 +99,11 @@ export function resolveDataPlatformRemoteUrl(baseUrl: string, value: string): UR
   let resolved: URL;
   try {
     base = new URL(baseUrl);
-    resolved = new URL(value.trim(), `${baseUrl.replace(/\/+$/, '')}/`);
+    const normalizedBase = new URL(base.toString());
+    normalizedBase.search = '';
+    normalizedBase.hash = '';
+    normalizedBase.pathname = `${normalizedBase.pathname.replace(/\/+$/, '')}/`;
+    resolved = new URL(value.trim(), normalizedBase);
   } catch {
     throw new Error('数据中台文件地址格式不正确。');
   }
@@ -216,6 +221,8 @@ export async function downloadRemoteFile(options: DownloadRemoteFileOptions): Pr
   const metadataPath = `${partialPath}.json`;
   let handle: Awaited<ReturnType<typeof fs.open>> | null = null;
   let responseEtag: string | null = null;
+  let activeResponseBody: ReadableStream<Uint8Array> | null = null;
+  let bodyConsumed = false;
 
   try {
     if (options.signal.aborted) throw createCanceledError();
@@ -250,7 +257,10 @@ export async function downloadRemoteFile(options: DownloadRemoteFileOptions): Pr
         method: 'GET', redirect: 'error', headers: baseHeaders, signal: requestController.signal,
       });
       await assertDownloadResponse(response, options.context);
-      if (response.status === 206) throw new Error(`${options.context}无法从文件起点重新下载。`);
+      if (response.status === 206) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error(`${options.context}无法从文件起点重新下载。`);
+      }
       responseEtag = normalizeStrongEtag(response.headers.get('etag'));
       resumed = false;
     } else if (resume && !resumed) {
@@ -259,6 +269,7 @@ export async function downloadRemoteFile(options: DownloadRemoteFileOptions): Pr
     }
 
     if (!response.body) throw new Error(`${options.context}响应没有文件内容。`);
+    activeResponseBody = response.body;
     const diskWriteBudget = await resolveDiskWriteBudget(partialRoot, options.context);
     const resumedBytes = resumed ? resume!.bytes : 0;
     const declaredLengthHeader = response.headers.get('content-length');
@@ -289,6 +300,7 @@ export async function downloadRemoteFile(options: DownloadRemoteFileOptions): Pr
     let totalBytes = resumedBytes;
     let streamedBytes = 0n;
     options.onProgress?.({ downloadedBytes: totalBytes, totalBytes: expectedTotalBytes });
+    bodyConsumed = true;
     for await (const rawChunk of response.body as unknown as AsyncIterable<Uint8Array>) {
       if (options.signal.aborted) throw createCanceledError();
       const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
@@ -304,11 +316,11 @@ export async function downloadRemoteFile(options: DownloadRemoteFileOptions): Pr
       options.onProgress?.({ downloadedBytes: totalBytes,
         totalBytes: expectedTotalBytes !== null && totalBytes <= expectedTotalBytes ? expectedTotalBytes : null });
     }
+    activeResponseBody = null;
     await handle.sync();
     await handle.close();
     handle = null;
-    await fs.rm(options.destinationPath, { force: true });
-    await fs.rename(partialPath, options.destinationPath);
+    await replaceFileSafely(partialPath, options.destinationPath, { windowsRetry: true });
     await fs.rm(metadataPath, { force: true });
     options.onProgress?.({ downloadedBytes: totalBytes, totalBytes });
     return {
@@ -319,6 +331,9 @@ export async function downloadRemoteFile(options: DownloadRemoteFileOptions): Pr
       resumedBytes,
     };
   } catch (error) {
+    if (activeResponseBody && !bodyConsumed) {
+      await activeResponseBody.cancel(error).catch(() => undefined);
+    }
     if (handle) await handle.close().catch(() => undefined);
     if (!options.resumeKey) {
       await fs.rm(partialPath, { force: true }).catch(() => undefined);
@@ -606,8 +621,4 @@ async function resolveElectronFetch(): Promise<typeof globalThis.fetch> {
 
 function createCanceledError(): Error {
   return new Error('数据中台任务已取消。');
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && Object.getPrototypeOf(value) === Object.prototype;
 }

@@ -1306,3 +1306,66 @@ test('零件命令携带因果并取消旧选择，人工选择不带因果', as
     assert.equal(latest?.payload.causeRequestId, 'new');
   } finally { detail.dispose(); }
 });
+
+test('撤销 Origin 信任重置会话时不再向旧 Origin 发取消回执，且 onError 异常不阻断清理', () => {
+  const f = createFixture();
+  const crossOrigin = 'https://screen.example.com';
+  let cancelledTransitions = 0;
+  const runtime = Object.assign(new FakeRuntime([{ assetCode: 'PUMP', entityIds: ['entity'] }]), {
+    getRegionViews: () => [{ id: 'v1', name: '一区' }],
+    applyRegionView: (_viewId: string) => {},
+    cancelCameraTransition: () => { cancelledTransitions += 1; return true; },
+  });
+  const env = { channel: DIGITAL_TWIN_BRIDGE_CHANNEL, version: 1, sessionId };
+  try {
+    f.controller.setAllowedParentOrigins([crossOrigin]);
+    f.controller.markViewerReady(runtime);
+    dispatch(f.bus, hostHello(), crossOrigin);
+    dispatch(f.bus, { ...env, type: 'host.regionViews', requestId: 'rv-list' }, crossOrigin);
+    dispatch(f.bus, { ...env, type: 'command.regionView', requestId: 'rv-1', payload: { viewId: 'v1', animate: true } }, crossOrigin);
+    assert.equal(f.controller.navigateScene('https://next.example/scene', () => { throw new Error('boom'); }), true);
+    assert.ok(f.scheduler.pendingCount() > 0);
+    f.posted.length = 0;
+
+    assert.throws(() => f.controller.setAllowedParentOrigins([]), /boom/);
+    assert.equal(cancelledTransitions, 1);
+    assert.equal(f.posted.length, 0, '已被撤销的旧 Origin 不得收到任何 postMessage');
+    assert.equal(f.scheduler.pendingCount(), 0, '导航超时定时器必须在 onError 异常前已被清理');
+  } finally { f.controller.dispose(); }
+});
+
+test('dispose 在区域视角取消异常时仍彻底解绑监听与定时器，且详情控制器拒绝 null Origin', async () => {
+  const { DigitalTwinInspectionController } = await viteServer.ssrLoadModule('/src/player/DigitalTwinInteractionController.ts') as typeof import('../../src/player/DigitalTwinInteractionController.ts');
+  const f = createFixture();
+  const runtime = Object.assign(new FakeRuntime([{ assetCode: 'PUMP', entityIds: ['entity'] }]), {
+    getRegionViews: () => [{ id: 'v1', name: '一区' }],
+    applyRegionView: () => {},
+    cancelCameraTransition: () => { throw new Error('cancel fail'); },
+  });
+  const env = { channel: DIGITAL_TWIN_BRIDGE_CHANNEL, version: 1, sessionId };
+  f.controller.markViewerReady(runtime);
+  dispatch(f.bus, hostHello());
+  dispatch(f.bus, { ...env, type: 'host.regionViews', requestId: 'rv-list' });
+  dispatch(f.bus, { ...env, type: 'command.regionView', requestId: 'rv-1', payload: { viewId: 'v1', animate: true } });
+  assert.equal(f.controller.navigateScene('https://next.example/scene', () => {}), true);
+  assert.throws(() => f.controller.dispose(), /cancel fail/);
+  assert.equal(f.bus.listenerCount(), 0);
+  assert.equal(f.scheduler.pendingCount(), 0);
+
+  const bus = new FakeMessageBus();
+  const posted: unknown[] = [];
+  const detail = new DigitalTwinInspectionController({
+    parentWindow, viewerOrigin: sameOrigin, subscribeToMessages: bus.subscribe,
+    postToParent: (message) => posted.push(message),
+    load: () => {}, selectPart: () => {}, setProgress: () => {}, reset: () => {},
+  });
+  try {
+    detail.setAllowedParentOrigins(['*']);
+    detail.markViewerReady();
+    dispatch(bus, hostHello(), 'null');
+    dispatch(bus, hostHello(), '');
+    assert.equal(posted.length, 0, '详情控制器即使在 * 白名单下也必须拒绝 null 与空 Origin');
+  } finally { detail.dispose(); }
+  assert.equal(detail.notifyPartSelected({ loadId: 'x', assetCode: 'A', partKey: 'p' }), false);
+  assert.equal(detail.notifyClosed({ loadId: 'x', assetCode: 'A' }), false);
+});

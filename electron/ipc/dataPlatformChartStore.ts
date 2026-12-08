@@ -3,6 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { readUtf8File } from '../shared/strictUtf8.js';
+import {
+  isNodeError,
+  isPlainRecord as isPlainObject,
+  replaceFileSafely,
+} from './ipcSharedUtils.ts';
 
 const INDEX_FILE_NAME = 'data-platform-charts.json';
 const DEFAULT_PAGE_SIZE = 100;
@@ -600,52 +605,9 @@ function normalizeOptionalText(value: unknown, maxLength = 1024): string | undef
 }
 
 async function replaceFile(sourcePath: string, targetPath: string): Promise<void> {
-  let initialError: unknown;
-  try {
-    await fs.rename(sourcePath, targetPath);
-    return;
-  } catch (error) {
-    if (!isNodeError(error) || !['EEXIST', 'EPERM', 'EACCES'].includes(error.code ?? '')) throw error;
-    initialError = error;
-  }
-
-  let targetStat: Awaited<ReturnType<typeof fs.lstat>>;
-  try {
-    targetStat = await fs.lstat(targetPath);
-  } catch (error) {
-    if (isNodeError(error) && error.code === 'ENOENT') throw initialError;
-    throw error;
-  }
-  if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
-    throw new Error(`图表索引目标路径不是安全普通文件，拒绝替换：${targetPath}`);
-  }
-
-  const backupPath = `${targetPath}.backup-${randomUUID()}`;
-  let backupMoved = false;
-  try {
-    await fs.rename(targetPath, backupPath);
-    backupMoved = true;
-    await fs.rename(sourcePath, targetPath);
-  } catch (error) {
-    if (backupMoved) {
-      try {
-        await fs.rename(backupPath, targetPath);
-        backupMoved = false;
-      } catch (rollbackError) {
-        const originalMessage = error instanceof Error ? error.message : String(error);
-        const rollbackMessage = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
-        throw new Error(`替换图表索引失败且旧文件回滚失败：${originalMessage}；旧文件保留在 ${backupPath}；回滚错误：${rollbackMessage}`, { cause: rollbackError });
-      }
-    }
-    throw error;
-  }
-  if (backupMoved) await fs.rm(backupPath, { force: true }).catch(() => undefined);
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isNodeError(value: unknown): value is NodeJS.ErrnoException {
-  return value instanceof Error && typeof (value as NodeJS.ErrnoException).code === 'string';
+  await replaceFileSafely(sourcePath, targetPath, {
+    targetLabel: '图表索引目标路径',
+    actionLabel: '替换图表索引',
+    windowsRetry: true,
+  });
 }

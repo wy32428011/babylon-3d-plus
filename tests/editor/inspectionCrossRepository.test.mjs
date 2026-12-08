@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
@@ -468,4 +469,41 @@ test('平台版本加载与普通低模上下文跨仓兼容，快速切换丢�
     bridges.scene.dispose(); bridges.detail.dispose(); scene.dispose(); detail.dispose();
     assert.equal(scheduler.tasks.size, 0);
   }
+});
+
+function normalizedFileSha256(filePath) {
+  assert.equal(existsSync(filePath), true, `跨仓镜像文件不存在：${filePath}`);
+  const normalized = readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
+  return createHash('sha256').update(normalized, 'utf8').digest('hex');
+}
+
+test('跨仓单一事实源协议内核与三端契约测试向量 SHA-256 严格一致防漂移', () => {
+  const b3dCorePath = path.resolve(editorRoot, 'src/shared/digitalTwinBridgeProtocolCore.ts');
+  const cdpCorePath = path.resolve(centralRoot, 'frontend/src/shared/digitalTwinBridgeProtocolCore.ts');
+  assert.equal(
+    normalizedFileSha256(cdpCorePath),
+    normalizedFileSha256(b3dCorePath),
+    `协议内核发生跨仓漂移：请将 ${b3dCorePath} 同步镜像至 ${cdpCorePath}`,
+  );
+
+  const b3dVectorsPath = path.resolve(editorRoot, 'tests/fixtures/digitalTwinBridgeContractVectors.json');
+  const cdpFrontendVectorsPath = path.resolve(
+    centralRoot,
+    'frontend/src/shared/digitalTwinBridgeContractVectors.json',
+  );
+  const cdpBackendVectorsPath = path.resolve(
+    centralRoot,
+    'backend/twin-module-model/src/test/resources/digitalTwinBridgeContractVectors.json',
+  );
+  const expectedVectorsSha = normalizedFileSha256(b3dVectorsPath);
+  assert.equal(
+    normalizedFileSha256(cdpFrontendVectorsPath),
+    expectedVectorsSha,
+    `中台前端契约向量发生漂移：请将 ${b3dVectorsPath} 同步镜像至 ${cdpFrontendVectorsPath}`,
+  );
+  assert.equal(
+    normalizedFileSha256(cdpBackendVectorsPath),
+    expectedVectorsSha,
+    `中台后端契约向量发生漂移：请将 ${b3dVectorsPath} 同步镜像至 ${cdpBackendVectorsPath}`,
+  );
 });

@@ -18,8 +18,9 @@ export function decodeUtf8Text(bytes, context) {
  * 严格读取 UTF-8 文件，避免 Node 宽松解码把损坏字节静默变成页面中的替换字符。
  * @param {string} filePath
  * @param {string} context
+ * @param {{ signal?: AbortSignal }} [options]
  * @returns {Promise<string>}
  */
-export async function readUtf8File(filePath, context) {
-  return decodeUtf8Text(await fs.readFile(filePath), context);
+export async function readUtf8File(filePath, context, options) {
+  return decodeUtf8Text(await fs.readFile(filePath, options), context);
 }

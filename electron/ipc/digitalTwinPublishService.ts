@@ -1,5 +1,6 @@
 import { replaceAsciiControlCharacters } from '../shared/asciiControlCharacters.ts';
 import { isSupportedSceneFileVersion } from '../shared/sceneFileVersion.js';
+import { decodeUtf8Text } from '../shared/strictUtf8.js';
 import { assertPublishSceneModelsReady } from './digitalTwinModelRecovery.js';
 import { assertPublishResourceIdentities } from './digitalTwinPublishResourceIdentity.js';
 import { isAuthorizedAssetFile, authorizeAssetFile, authorizeAssetRoot, encodeAssetUrl } from './assetRegistry.js';
@@ -19,7 +20,20 @@ import type {
   DigitalTwinPublishScenePreparationResult,
   ProjectModelAssetEntry,
 } from '../types.js';
-import { capturePublishSceneSnapshots, validatePreparedPublishScenes, assertPublishSceneParameterTemplates, type PublishSceneSnapshot } from './publishSceneSnapshots.js';
+import {
+  assertPublishSceneParameterTemplatesParsed,
+  assertPublishScenesDiskUnchanged,
+  capturePublishSceneSnapshots,
+  validatePreparedPublishScenes,
+  type PublishSceneSnapshot,
+} from './publishSceneSnapshots.js';
+import {
+  isNodeError,
+  isPlainRecord as isPlainObject,
+  isSameFilePath,
+  replaceFileSafely,
+  runWithConcurrency,
+} from './ipcSharedUtils.ts';
 import { planSceneModelUpdates, matchSceneModelUpdates, getSceneEnvironmentUpdateReference } from '../shared/sceneModelUpdatePlan.js';
 import { collectPublishModelReferences } from '../shared/publishModelRecovery.js';
 import { collectSceneResourceReferences } from '../shared/sceneResourceTraversal.js';
@@ -120,44 +134,80 @@ async function synchronizeSnapshotModels(baseUrl: string, sharedResourcesRoot: s
   }
 }
 
-function inspectionModelFingerprints(content: string): string[] {
-  const document = JSON.parse(content) as { scene: unknown };
-  return collectSceneResourceReferences(document.scene).inspections.map(({ model }) => {
+function inspectionModelFingerprintsFromScene(scene: unknown): string[] {
+  return collectSceneResourceReferences(scene).inspections.map(({ model }) => {
     const identity = isPlainObject(model.dataPlatformModel) ? model.dataPlatformModel : {};
     return JSON.stringify([identity.sourceKey, identity.kind, identity.resourceId, identity.modelPath,
       model.versionId, model.contentSha256, model.sourcePath, model.sourceUrl, model.metaPath, model.metaUrl, model.unitScaleToMeters]);
   }).sort();
 }
 
-/** 发布准备时恢复指定高模，并只在全部下载和内容校验成功后更新内存快照。 */
+/** 发布准备时并发恢复指定高模，并只在全部下载和内容校验成功后更新内存快照。 */
 async function synchronizeInspectionSnapshots(scenes: PublishSceneSnapshot[], baseUrl: string, sharedResourcesRoot: string,
   snapshot: DigitalTwinResourceSnapshot, signal: AbortSignal): Promise<void> {
   const sourceKey = createDataPlatformModelSourceKey(baseUrl);
   const parsed = scenes.map(scene => JSON.parse(scene.sceneContent) as { scene: unknown });
-  const jobs = new Map<string, Promise<ProjectModelAssetEntry>>();
+  const snapshotVersions = new Map<string, DigitalTwinResourceSnapshot['resources'][number]>();
+  for (const resource of snapshot.resources) {
+    if (resource.kind === 'modelVersion' && resource.versionId) {
+      snapshotVersions.set(`${resource.resourceId}\0${resource.versionId}`, resource);
+    }
+  }
+  const uniqueTasks = new Map<string, {
+    modelId: string;
+    versionId: string;
+    contentSha256: string;
+    expectedFiles: ModelSnapshotExpectedFile[];
+  }>();
+  const refs: Array<{ model: Record<string, unknown>; modelPath: string; key: string }> = [];
+  for (const document of parsed) {
+    for (const { model } of collectSceneResourceReferences(document.scene, 'strict').inspections) {
+      const identity = model.dataPlatformModel;
+      if (!isPlainObject(identity) || identity.kind !== 'model' || identity.sourceKey !== sourceKey
+        || typeof identity.resourceId !== 'string' || typeof identity.modelPath !== 'string'
+        || typeof model.versionId !== 'string' || typeof model.contentSha256 !== 'string') {
+        throw new Error('巡检高模固定版本来源与当前数据中台不一致。');
+      }
+      const captured = snapshotVersions.get(`${identity.resourceId}\0${model.versionId}`);
+      if (!captured) throw new Error('数据中台资源快照缺少巡检高模固定版本。');
+      const key = JSON.stringify([sourceKey, identity.resourceId, model.versionId, model.contentSha256]);
+      if (!uniqueTasks.has(key)) {
+        uniqueTasks.set(key, {
+          modelId: identity.resourceId,
+          versionId: model.versionId,
+          contentSha256: model.contentSha256,
+          expectedFiles: captured.files.map(file => ({
+            kind: 'model',
+            resourceId: identity.resourceId as string,
+            role: file.role,
+            fileUrl: file.fileUrl,
+            sha256: file.sha256,
+            size: file.size,
+          })),
+        });
+      }
+      refs.push({ model, modelPath: identity.modelPath, key });
+    }
+  }
+  const assetsByKey = new Map<string, ProjectModelAssetEntry>();
+  await runWithConcurrency([...uniqueTasks.entries()], 4, async ([key, task]) => {
+    const asset = await syncInspectionModelVersion({
+      baseUrl,
+      sharedResourcesRoot,
+      sourceKey,
+      modelId: task.modelId,
+      versionId: task.versionId,
+      contentSha256: task.contentSha256,
+      signal,
+      expectedFiles: task.expectedFiles,
+    });
+    assetsByKey.set(key, asset);
+  });
   const updates: Array<{ model: Record<string, unknown>; asset: ProjectModelAssetEntry }> = [];
-  for (const document of parsed) for (const { model } of collectSceneResourceReferences(document.scene, 'strict').inspections) {
-    const identity = model.dataPlatformModel;
-    if (!isPlainObject(identity) || identity.kind !== 'model' || identity.sourceKey !== sourceKey
-      || typeof identity.resourceId !== 'string' || typeof identity.modelPath !== 'string'
-      || typeof model.versionId !== 'string' || typeof model.contentSha256 !== 'string') {
-      throw new Error('巡检高模固定版本来源与当前数据中台不一致。');
-    }
-    const captured = snapshot.resources.find(resource => resource.kind === 'modelVersion'
-      && resource.resourceId === identity.resourceId && resource.versionId === model.versionId);
-    if (!captured) throw new Error('数据中台资源快照缺少巡检高模固定版本。');
-    const key = JSON.stringify([sourceKey, identity.resourceId, model.versionId, model.contentSha256]);
-    let pending = jobs.get(key);
-    if (!pending) {
-      pending = syncInspectionModelVersion({ baseUrl, sharedResourcesRoot, sourceKey,
-        modelId: identity.resourceId, versionId: model.versionId, contentSha256: model.contentSha256, signal,
-        expectedFiles: captured.files.map(file => ({ kind: 'model', resourceId: identity.resourceId as string,
-          role: file.role, fileUrl: file.fileUrl, sha256: file.sha256, size: file.size })) });
-      jobs.set(key, pending);
-    }
-    const asset = await pending;
+  for (const { model, modelPath, key } of refs) {
+    const asset = assetsByKey.get(key)!;
     if (!asset.packagePath || !asset.metadataPath
-      || path.relative(asset.packagePath, asset.path).replace(/\\/g, '/') !== identity.modelPath.replace(/\\/g, '/')) {
+      || path.relative(asset.packagePath, asset.path).replace(/\\/g, '/') !== modelPath.replace(/\\/g, '/')) {
       throw new Error('巡检高模下载后的模型路径与固定身份不一致。');
     }
     updates.push({ model, asset });
@@ -176,18 +226,25 @@ async function resolvePublishDigitalTwinResourceIds(
   sceneContents: readonly string[],
   roots: readonly (string | null | undefined)[],
   baseUrl: string,
+  parsedScenes?: readonly (Record<string, unknown> | null)[],
 ): Promise<DigitalTwinResourceIds> {
   const uniqueRefs = new Map<string, { libraryId: string; revision: string }>();
-  for (const content of sceneContents) {
-    if (typeof content !== 'string' || !content) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(content) as unknown;
-    } catch {
-      continue;
+  for (let index = 0; index < sceneContents.length; index += 1) {
+    let sceneObj: Record<string, unknown> | null = null;
+    if (parsedScenes) {
+      sceneObj = parsedScenes[index] ?? null;
+    } else {
+      const content = sceneContents[index];
+      if (typeof content !== 'string' || !content) continue;
+      try {
+        const parsed = JSON.parse(content) as unknown;
+        if (isPlainObject(parsed) && isPlainObject(parsed.scene)) sceneObj = parsed.scene;
+      } catch {
+        continue;
+      }
     }
-    if (!isPlainObject(parsed) || !isPlainObject(parsed.scene)) continue;
-    for (const ref of collectSceneResourceReferences(parsed.scene, 'tolerant').generatorCompositions) {
+    if (!sceneObj) continue;
+    for (const ref of collectSceneResourceReferences(sceneObj, 'tolerant').generatorCompositions) {
       uniqueRefs.set(`${ref.libraryId}:${ref.revision}`, { libraryId: ref.libraryId, revision: ref.revision });
     }
   }
@@ -202,15 +259,15 @@ async function resolvePublishDigitalTwinResourceIds(
     }
   }
   const resolvedMetadata = new Map<string, GeneratorCompositionProtocolInfo>();
-  for (const [key, { libraryId, revision }] of uniqueRefs) {
+  await runWithConcurrency([...uniqueRefs.entries()], 8, async ([key, { libraryId, revision }]) => {
     const summary = await readCompositionRevisionMetadata(roots, libraryId, revision).catch(() => null);
-    if (!summary?.resourceId) continue;
-    if (expectedSourceKey && summary.sourceKey && summary.sourceKey !== expectedSourceKey) continue;
+    if (!summary?.resourceId) return;
+    if (expectedSourceKey && summary.sourceKey && summary.sourceKey !== expectedSourceKey) return;
     resolvedMetadata.set(key, {
       resourceId: summary.resourceId,
       contentSha256: summary.contentSha256,
     });
-  }
+  });
   return collectDigitalTwinResourceIds(sceneContents, {
     resolveGeneratorComposition: (libraryId, revision) => resolvedMetadata.get(`${libraryId}:${revision}`),
   });
@@ -237,9 +294,18 @@ export async function prepareDigitalTwinPublishSceneSnapshots(request: DigitalTw
   try {
     const snapshot = await client.captureResourceSnapshot(target.metadata.projectId, requestedResources, signal);
     assertSnapshotModelVersions(requestedResources.modelVersions ?? [], snapshot);
-    for (const reference of requestedResources.compositionVersions ?? []) {
-      const captured = snapshot.resources.find(r => r.kind === 'composition' && r.resourceId === reference.id + ':' + reference.revision);
-      if (!captured || captured.revision !== reference.contentSha256) throw new Error('数据中台未确认组合固定版本内容，请升级中台或重新同步组合。');
+    if (requestedResources.compositionVersions?.length) {
+      const compositionById = new Map(
+        snapshot.resources
+          .filter((resource) => resource.kind === 'composition')
+          .map((resource) => [resource.resourceId, resource] as const),
+      );
+      for (const reference of requestedResources.compositionVersions) {
+        const captured = compositionById.get(`${reference.id}:${reference.revision}`);
+        if (!captured || captured.revision !== reference.contentSha256) {
+          throw new Error('数据中台未确认组合固定版本内容，请升级中台或重新同步组合。');
+        }
+      }
     }
     resourceRevision = snapshot.resourceRevision;
     resourceSnapshotToken = snapshot.resourceSnapshotToken;
@@ -281,70 +347,101 @@ async function validatePublishScenePreparation(request: DigitalTwinPublishReques
   const overlays = await validatePreparedPublishScenes(preparation.scenes, request.preparedScenes, target.projectRoot,
     entry.sourcePath ?? path.join(target.projectRoot, 'Scenes', '__entry_prepared__.scene.json'), signal);
   const contents = [...overlays.values()];
-  const preparationRoots = [
-    resolveDataPlatformBindingSharedResourcesRoot(target.projectRoot, target.metadata),
-    target.projectRoot,
-    resolveDataPlatformBindingWorkspaceRoot(target.projectRoot, target.metadata),
-  ];
+  // 单次解析准备前后全部场景并贯穿复用，消除对大场景 JSON 的 10+ 次重复解析。
+  const parsedPreparedScenes = contents.map((content) => JSON.parse(content).scene as Record<string, unknown>);
+  const parsedOriginalScenes = preparation.scenes.map((scene) => JSON.parse(scene.sceneContent).scene as Record<string, unknown>);
+  const sharedRoot = resolveDataPlatformBindingSharedResourcesRoot(target.projectRoot, target.metadata);
+  const legacyWorkspaceRoot = resolveDataPlatformBindingWorkspaceRoot(target.projectRoot, target.metadata);
+  const preparationRoots = [sharedRoot, target.projectRoot, legacyWorkspaceRoot];
   const [preparedIds, originalIds] = await Promise.all([
-    resolvePublishDigitalTwinResourceIds(contents, preparationRoots, target.metadata.baseUrl),
-    resolvePublishDigitalTwinResourceIds(preparation.scenes.map(s => s.sceneContent), preparationRoots, target.metadata.baseUrl),
+    resolvePublishDigitalTwinResourceIds(contents, preparationRoots, target.metadata.baseUrl, parsedPreparedScenes),
+    resolvePublishDigitalTwinResourceIds(preparation.scenes.map(s => s.sceneContent), preparationRoots, target.metadata.baseUrl, parsedOriginalScenes),
   ]);
   if (JSON.stringify(preparedIds) !== JSON.stringify(originalIds)) throw new Error('发布准备期间模型资源身份集合发生变化，请重新准备。');
   for (let index = 0; index < contents.length; index++) {
-    if (JSON.stringify(inspectionModelFingerprints(contents[index])) !== JSON.stringify(inspectionModelFingerprints(preparation.scenes[index].sceneContent))) {
+    if (JSON.stringify(inspectionModelFingerprintsFromScene(parsedPreparedScenes[index]))
+      !== JSON.stringify(inspectionModelFingerprintsFromScene(parsedOriginalScenes[index]))) {
       throw new Error('发布准备期间巡检高模固定版本或路径发生变化，请重新准备。');
     }
   }
-  for (const content of contents) await assertPublishSceneModelsReady(content, signal, {
-    projectRoot: target.projectRoot,
-    sharedResourcesRoot: resolveDataPlatformBindingSharedResourcesRoot(target.projectRoot, target.metadata),
-    legacyWorkspaceRoot: resolveDataPlatformBindingWorkspaceRoot(target.projectRoot, target.metadata),
+  await runWithConcurrency(contents, 4, async (content) => {
+    await assertPublishSceneModelsReady(content, signal, {
+      projectRoot: target.projectRoot,
+      sharedResourcesRoot: sharedRoot,
+      legacyWorkspaceRoot,
+    });
   });
   const client = new DigitalTwinUploadClient(target.metadata.baseUrl);
   // 不能只相信 renderer 回传的版本号：再次使用固定缓存完整校验确认所有模型实际已替换。
   const sourceKey = createDataPlatformModelSourceKey(target.metadata.baseUrl);
-  const plans = contents.map(content => planSceneModelUpdates(JSON.parse(content).scene, sourceKey, { allowSourceRebind: true }));
+  const plans = parsedPreparedScenes.map((scene) => planSceneModelUpdates(scene, sourceKey, { allowSourceRebind: true }));
   const resources = [...new Map(plans.flat().map(item => [`${item.kind}:${item.resourceId}`, item])).values()];
-  const assets = await synchronizeSnapshotModels(target.metadata.baseUrl,
-    resolveDataPlatformBindingSharedResourcesRoot(target.projectRoot, target.metadata), resources, signal, preparation.resourceSnapshot);
+  const assets = await synchronizeSnapshotModels(target.metadata.baseUrl, sharedRoot, resources, signal, preparation.resourceSnapshot);
+  const assetsByResourcePrefix = new Map<string, ProjectModelAssetEntry[]>();
+  for (const asset of assets) {
+    const resourceKey = getClickEventModelResourceKey(asset.sourceUrl);
+    if (!resourceKey) continue;
+    const parts = resourceKey.split(':');
+    if (parts.length < 2) continue;
+    const prefix = `${parts[0]}:${parts[1]}`;
+    const bucket = assetsByResourcePrefix.get(prefix);
+    if (bucket) bucket.push(asset);
+    else assetsByResourcePrefix.set(prefix, [asset]);
+  }
   for (let index = 0; index < contents.length; index++) {
     const sceneAssets: ProjectModelAssetEntry[] = [];
-    for (const item of plans[index]) sceneAssets.push(...await includeSceneModelPackageVariants(item,
-      assets.filter(asset => getClickEventModelResourceKey(asset.sourceUrl)?.startsWith(`${item.kind}:${item.resourceId}:`)), signal));
+    for (const item of plans[index]) {
+      sceneAssets.push(...await includeSceneModelPackageVariants(
+        item,
+        assetsByResourcePrefix.get(`${item.kind}:${item.resourceId}`) ?? [],
+        signal,
+      ));
+    }
     const expected = new Map(matchSceneModelUpdates(plans[index], sceneAssets).flatMap(item => item.sourceUrls.map(url => [url, item.asset] as const)));
-    const references = collectPublishModelReferences(JSON.parse(contents[index]).scene);
+    const references = collectPublishModelReferences(parsedPreparedScenes[index]);
     for (const asset of [...references.models.map(reference => reference.asset), ...references.devices]) {
       const latest = expected.get(String(asset.sourceUrl));
       if (latest && (asset.assetRevision !== latest.assetRevision || asset.sourceUrl !== latest.sourceUrl)) {
         throw new DigitalTwinApiError('DIGITAL_TWIN_RESOURCE_SNAPSHOT_CONFLICT', '发布场景仍含旧模型版本，正在重新对齐。', null, 409);
       }
     }
-    assertPublishSceneParameterTemplates(preparation.scenes[index].sceneContent, contents[index], expected);
+    assertPublishSceneParameterTemplatesParsed(parsedOriginalScenes[index], parsedPreparedScenes[index], expected);
   }
-  const environments = contents.flatMap(content => {
-    const scene = JSON.parse(content).scene;
+  const environments = parsedPreparedScenes.flatMap((scene) => {
     const reference = getSceneEnvironmentUpdateReference(scene);
-    return reference ? [{ resourceId: reference.resourceId, environment: scene.sceneSettings.environment }] : [];
+    const settings = isPlainObject(scene.sceneSettings) ? scene.sceneSettings : null;
+    return reference && settings ? [{ resourceId: reference.resourceId, environment: settings.environment as Record<string, unknown> }] : [];
   });
-  const sharedRoot = resolveDataPlatformBindingSharedResourcesRoot(target.projectRoot, target.metadata);
-  for (const resourceId of new Set(environments.map(item => item.resourceId))) {
+  const environmentResourceIds = new Set(environments.map(item => item.resourceId));
+  for (const resourceId of environmentResourceIds) {
     await executeDataPlatformEnvironmentSync({ baseUrl: target.metadata.baseUrl, editorRoot: sharedRoot,
       contextKey: `publish:${target.metadata.projectId}`, localSceneEnvironment: { resourceId }, signal });
   }
   if (environments.length) {
     const index = await readDataPlatformEnvironmentIndex(sharedRoot);
     const loaded = await listIndexedDataPlatformEnvironments(sharedRoot,
-      { ...index, entries: index.entries.filter(entry => entry.sourceKey === sourceKey && environments.some(item => item.resourceId === entry.resourceId)) });
+      { ...index, entries: index.entries.filter(entry => entry.sourceKey === sourceKey && environmentResourceIds.has(entry.resourceId)) });
     if (loaded.errors.length) throw new Error(`发布环境缓存校验失败：${loaded.errors.join('；')}`);
+    const latestEnvById = new Map(
+      loaded.assets
+        .filter((asset) => asset.dataPlatformSourceKey === sourceKey && asset.dataPlatformResourceId)
+        .map((asset) => [asset.dataPlatformResourceId!, asset] as const),
+    );
+    const snapshotEnvById = preparation.resourceSnapshot
+      ? new Map(
+        preparation.resourceSnapshot.resources
+          .filter((resource) => resource.kind === 'environment')
+          .map((resource) => [resource.resourceId, resource] as const),
+      )
+      : null;
     for (const { resourceId, environment } of environments) {
-      const latest = loaded.assets.find(asset => asset.dataPlatformSourceKey === sourceKey && asset.dataPlatformResourceId === resourceId);
+      const latest = latestEnvById.get(resourceId);
       if (!latest || environment.dataPlatformRevision !== latest.dataPlatformRevision
-        || !isSameFilePath(environment.packagePath, latest.packagePath ?? latest.path)) {
+        || !isSameFilePath(String(environment.packagePath ?? ''), latest.packagePath ?? latest.path)) {
         throw new DigitalTwinApiError('DIGITAL_TWIN_RESOURCE_SNAPSHOT_CONFLICT', '发布场景仍含旧环境版本，正在重新对齐。', null, 409);
       }
-      if (preparation.resourceSnapshot) {
-        const files = preparation.resourceSnapshot.resources.find(resource => resource.kind === 'environment' && resource.resourceId === resourceId)?.files.filter(file => file.role === 'model');
+      if (snapshotEnvById) {
+        const files = snapshotEnvById.get(resourceId)?.files.filter(file => file.role === 'model');
         if (files?.length !== 1 || latest.fileSha256 !== files[0].sha256 || String(latest.fileSizeBytes) !== files[0].size) {
           throw new DigitalTwinApiError('DIGITAL_TWIN_RESOURCE_SNAPSHOT_CONFLICT', '环境模型实际文件与服务端快照摘要不一致，正在重新对齐。', null, 409);
         }
@@ -597,8 +694,7 @@ export async function publishDigitalTwin(
 
   await assertPublishTargetCurrent(selected);
   emit(onProgress, validated.requestId, 'saving', '正在保存当前场景…', 2);
-  if (prepared) await validatePreparedPublishScenes(prepared.preparation.scenes, validated.preparedScenes!, current.projectRoot,
-    prepared.entry.sourcePath ?? path.join(current.projectRoot, 'Scenes', '__entry_prepared__.scene.json'), signal);
+  if (prepared) await assertPublishScenesDiskUnchanged(prepared.preparation.scenes, current.projectRoot, signal);
   const savedScene = await saveCurrentScene(current.projectRoot, current.metadata.entryScenePath, validated.sceneContent,
     prepared ? { diskHash: prepared.entry.diskHash } : undefined, signal);
   const savedBinding = await updateDataPlatformBinding(current.projectRoot, current.metadata.projectId, { entryScenePath: savedScene.entryScenePath,
@@ -929,7 +1025,7 @@ async function validateDataPlatformEnvironmentPublishReferences(
   const sharedResourcesRoot = resolveDataPlatformSharedResourcesRoot(workspaceRoot);
   const indexed = await listIndexedDataPlatformEnvironments(sharedResourcesRoot);
   if (indexed.errors.length > 0) throw new Error(`环境模型缓存校验失败：${indexed.errors.join('；')}`);
-  const expectedSourceKey = createHash('sha256').update(normalizePublishBaseUrl(expectedBaseUrl), 'utf8').digest('hex');
+  const expectedSourceKey = createHash('sha256').update(normalizeDataPlatformSourceUrl(expectedBaseUrl), 'utf8').digest('hex');
   const byId = new Map(indexed.assets.map((asset) => [asset.dataPlatformResourceId, asset]));
   for (const id of envModelIds) {
     const asset = byId.get(id);
@@ -939,16 +1035,6 @@ async function validateDataPlatformEnvironmentPublishReferences(
       throw new Error(`环境模型 ${id} 缺少文件摘要或修订信息，禁止发布。`);
     }
   }
-}
-
-function normalizePublishBaseUrl(value: string): string {
-  const url = new URL(value);
-  url.protocol = url.protocol.toLowerCase();
-  url.hostname = url.hostname.toLowerCase();
-  if ((url.protocol === 'http:' && url.port === '80') || (url.protocol === 'https:' && url.port === '443')) url.port = '';
-  url.search = '';
-  url.hash = '';
-  return url.toString().replace(/\/+$/, '');
 }
 
 /**
@@ -1003,7 +1089,7 @@ async function saveCurrentScene(
   try {
     if (expected) {
       const current = await fs.readFile(filePath).catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return null; throw error; });
-      const actualHash = current === null ? null : createHash('sha256').update(new TextDecoder('utf-8', { fatal: true }).decode(current)).digest('hex');
+      const actualHash = current === null ? null : createHash('sha256').update(decodeUtf8Text(current, '入口场景文件')).digest('hex');
       if (actualHash !== expected.diskHash) throw new Error('入口场景在发布准备后发生变化，已保留最新保存内容，请重新发布。');
     }
     signal?.throwIfAborted();
@@ -1021,21 +1107,6 @@ async function saveCurrentScene(
 
 const WINDOWS_FS_RETRY_DELAYS_MS = [50, 100, 200, 400, 800, 1_200, 1_600] as const;
 const WINDOWS_FS_RETRY_ERROR_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
-
-async function runWithWindowsFsRetry<T>(operation: () => Promise<T>): Promise<T> {
-  for (let retry = 0; ; retry += 1) {
-    try {
-      return await operation();
-    } catch (error) {
-      const retryable = process.platform === 'win32'
-        && isNodeError(error)
-        && WINDOWS_FS_RETRY_ERROR_CODES.has(error.code ?? '');
-      const delay = WINDOWS_FS_RETRY_DELAYS_MS[retry];
-      if (!retryable || delay === undefined) throw error;
-      await waitForFsRetry(delay);
-    }
-  }
-}
 
 async function preserveConflictPackage(
   workspaceRoot: string,
@@ -1165,46 +1236,7 @@ function emit(
 }
 
 async function replaceFile(sourcePath: string, targetPath: string): Promise<void> {
-  let initialError: unknown;
-  try {
-    await runWithWindowsFsRetry(() => fs.rename(sourcePath, targetPath));
-    return;
-  } catch (error) {
-    if (!isNodeError(error) || !['EEXIST', 'EPERM', 'EACCES', 'EBUSY'].includes(error.code ?? '')) throw error;
-    initialError = error;
-  }
-
-  let targetStat: Awaited<ReturnType<typeof fs.lstat>>;
-  try {
-    targetStat = await fs.lstat(targetPath);
-  } catch (error) {
-    if (isNodeError(error) && error.code === 'ENOENT') throw initialError;
-    throw error;
-  }
-  if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
-    throw new Error(`目标路径不是安全普通文件，拒绝替换：${targetPath}`);
-  }
-
-  const backupPath = `${targetPath}.backup-${randomUUID()}`;
-  let backupMoved = false;
-  try {
-    await runWithWindowsFsRetry(() => fs.rename(targetPath, backupPath));
-    backupMoved = true;
-    await runWithWindowsFsRetry(() => fs.rename(sourcePath, targetPath));
-  } catch (error) {
-    if (backupMoved) {
-      try {
-        await runWithWindowsFsRetry(() => fs.rename(backupPath, targetPath));
-        backupMoved = false;
-      } catch (rollbackError) {
-        const originalMessage = error instanceof Error ? error.message : String(error);
-        const rollbackMessage = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
-        throw new Error(`替换文件失败且旧文件回滚失败：${originalMessage}；旧文件保留在 ${backupPath}；回滚错误：${rollbackMessage}`, { cause: rollbackError });
-      }
-    }
-    throw error;
-  }
-  if (backupMoved) await fs.rm(backupPath, { force: true, maxRetries: 5, retryDelay: 100 }).catch(() => undefined);
+  await replaceFileSafely(sourcePath, targetPath, { windowsRetry: true });
 }
 
 function createSafeSceneFileName(value: string): string {
@@ -1246,20 +1278,4 @@ async function ensureSafeDirectoryWithin(root: string, directory: string, label:
 function isPathInside(root: string, candidate: string): boolean {
   const relative = path.relative(path.resolve(root), path.resolve(candidate));
   return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
-}
-
-function isSameFilePath(left: string, right: string): boolean {
-  const normalizedLeft = path.resolve(left);
-  const normalizedRight = path.resolve(right);
-  return process.platform === 'win32'
-    ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
-    : normalizedLeft === normalizedRight;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isNodeError(value: unknown): value is NodeJS.ErrnoException {
-  return value instanceof Error && typeof (value as NodeJS.ErrnoException).code === 'string';
 }

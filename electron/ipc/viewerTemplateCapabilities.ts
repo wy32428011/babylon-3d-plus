@@ -6,6 +6,7 @@ import { createReadStream, promises as fs } from 'node:fs';
 import { normalizeSceneAppearanceConfig, normalizeSceneLightingConfig } from '../shared/sceneLightingConfig.ts';
 import { getRequestedLightingLightmapEncoding, getRequestedLightingLightmapMipLevels, getLightingLightmapBaseEncoding, LIGHTING_LIGHTMAP_MIP_RECIPE } from '../shared/sceneLightingTextureCodec.ts';
 import { isLightingLightmapMipEncoding } from '../shared/sceneLightingLightmapMips.ts';
+import { decodeUtf8Text, readUtf8File } from '../shared/strictUtf8.js';
 
 export const VIEWER_TEMPLATE_CAPABILITIES_PATH = 'viewer-capabilities.json';
 const OPENING_TEMPLATE = 'reference-huishan';
@@ -189,7 +190,7 @@ async function checkTemplate(
   try {
     const content = await fs.readFile(manifestFile.sourcePath, { signal });
     if (content.byteLength > MAX_MANIFEST_BYTES) throw invalidManifest();
-    manifest = parseCapabilities(JSON.parse(content.toString('utf8')));
+    manifest = parseCapabilities(JSON.parse(decodeUtf8Text(content, 'Viewer 模板能力清单')));
     manifestFile.expectedSize = content.byteLength;
     manifestFile.expectedSha256 = createHash('sha256').update(content).digest('hex');
     manifestFile.integrityLabel = 'Viewer 开场动画能力清单';
@@ -281,7 +282,7 @@ export async function selectRuntimeTemplateFiles<T extends TemplateFile>(files: 
   const source = runtimeFiles.find(file => file.destinationRelativePath === VIEWER_TEMPLATE_CAPABILITIES_PATH);
   if (!source) return runtimeFiles;
   assertNotAborted(signal);
-  const manifest = parseCapabilities(JSON.parse(await fs.readFile(source.sourcePath, { encoding: 'utf8', signal })));
+  const manifest = parseCapabilities(JSON.parse(await readUtf8File(source.sourcePath, 'Viewer 模板能力清单', { signal })));
   const excluded = new Set([VIEWER_TEMPLATE_CAPABILITIES_PATH, ...manifest.openingAnimation.assets.map(asset => asset.path)]);
   return runtimeFiles.filter(file => !excluded.has(file.destinationRelativePath));
 }

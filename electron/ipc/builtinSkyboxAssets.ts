@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ProjectSkyboxAssetEntry } from '../types.js';
+import { readUtf8File } from '../shared/strictUtf8.js';
 
 const require = createRequire(import.meta.url);
 const extension = import.meta.url.endsWith('.ts') ? '.ts' : '.js';
@@ -55,7 +56,7 @@ export async function getBuiltinSkyboxEnvironment(faceSize: SkyboxEnvironmentFac
     if (stat.isSymbolicLink() || path.resolve(await fs.realpath(candidate)).toLowerCase() !== path.resolve(candidate).toLowerCase()) throw new Error('内置 ENV 路径不能通过链接重定向。');
     if (candidate === manifestPath && (!stat.isFile() || stat.size > 64 * 1024)) throw new Error('内置 ENV 清单无效。');
   }
-  const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8')) as { version?: unknown; sourceSha256?: unknown; resources?: Array<Record<string, unknown>> };
+  const manifest = JSON.parse(await readUtf8File(manifestPath, '内置天空盒环境清单')) as { version?: unknown; sourceSha256?: unknown; resources?: Array<Record<string, unknown>> };
   const matches = manifest.resources?.filter(resource => resource?.faceSize === faceSize) ?? [];
   if (manifest.version !== 1 || manifest.sourceSha256 !== BUILTIN_SKYBOX_SHA256 || matches.length !== 1 || matches[0].file !== `${faceSize}.env`) throw new Error('内置 ENV 清单未登记所需规格。');
   const file = path.join(root, `${faceSize}.env`);

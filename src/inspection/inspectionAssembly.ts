@@ -40,49 +40,62 @@ interface Entry {
   worldOffset: Vector3;
   baseline: Vector3;
 }
+interface ParentInverseSlot {
+  matrix: Matrix;
+  stamp: number;
+}
 
 // Weak keys avoid keeping a model alive. Counts allow overlapping hierarchies to be
 // rejected without traversing a high-detail model for every group.
 const ownedNodes = new WeakMap<Node, object>();
 const ownedSubtreeCounts = new WeakMap<Node, number>();
-
-function isFiniteVector(value: InspectionAssemblyOffset): boolean {
-  return Number.isFinite(value.x) && Number.isFinite(value.y) && Number.isFinite(value.z);
-}
+const isFiniteVector = (v: InspectionAssemblyOffset): boolean =>
+  Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z);
 
 function assertLiveHierarchy(parents: ReadonlyMap<Node, Node | null>): void {
   for (const [node, parent] of parents) {
-    if (node.isDisposed()) {
-      throw new Error(`Inspection assembly node "${node.name}" has been disposed`);
-    }
-    if (node.parent !== parent) {
-      throw new Error(`Inspection assembly hierarchy changed at "${node.name}"`);
-    }
+    if (node.isDisposed()) throw new Error(`Inspection assembly node "${node.name}" has been disposed`);
+    if (node.parent !== parent) throw new Error(`Inspection assembly hierarchy changed at "${node.name}"`);
   }
 }
 
-function calculatePosition(entry: Entry, fraction: number): Vector3 {
-  if (fraction === 0) return entry.baseline.clone();
-
-  let localOffset = entry.worldOffset;
+function calculatePositionInto(
+  entry: Entry,
+  fraction: number,
+  target: Vector3,
+  scratchLocal: Vector3,
+  parentSlots: Map<Node, ParentInverseSlot>,
+  stamp: number,
+): void {
+  if (fraction === 0) {
+    target.copyFrom(entry.baseline);
+    return;
+  }
   const parent = entry.node.parent;
   if (parent) {
-    const matrix = parent.computeWorldMatrix(true);
-    const determinant = matrix.determinant();
-    if (!Number.isFinite(determinant) || determinant === 0) {
-      throw new Error(
-        `Inspection assembly parent of "${entry.node.name}" has a singular world matrix`,
-      );
+    let slot = parentSlots.get(parent);
+    if (!slot) parentSlots.set(parent, (slot = { matrix: new Matrix(), stamp: -1 }));
+    if (slot.stamp !== stamp) {
+      const world = parent.computeWorldMatrix(true);
+      const determinant = world.determinant();
+      if (!Number.isFinite(determinant) || determinant === 0) {
+        throw new Error(`Inspection assembly parent of "${entry.node.name}" has a singular world matrix`);
+      }
+      world.invertToRef(slot.matrix);
+      slot.stamp = stamp;
     }
-    const inverse = Matrix.Identity();
-    matrix.invertToRef(inverse);
-    localOffset = Vector3.TransformNormal(entry.worldOffset, inverse);
+    Vector3.TransformNormalToRef(entry.worldOffset, slot.matrix, scratchLocal);
+  } else {
+    scratchLocal.copyFrom(entry.worldOffset);
   }
-  const result = entry.baseline.add(localOffset.scale(fraction));
-  if (!isFiniteVector(result)) {
+  target.set(
+    entry.baseline.x + scratchLocal.x * fraction,
+    entry.baseline.y + scratchLocal.y * fraction,
+    entry.baseline.z + scratchLocal.z * fraction,
+  );
+  if (!isFiniteVector(target)) {
     throw new Error(`Inspection assembly position of "${entry.node.name}" is not finite`);
   }
-  return result;
 }
 
 /**
@@ -114,6 +127,7 @@ export function createInspectionAssemblyController(
   const byNode = new Map<Node, Entry>();
   const groupIds = new Set<string>();
   const parents = new Map<Node, Node | null>();
+  const rootScene = options.root.getScene();
 
   for (const group of options.groups) {
     if (!group || typeof group.id !== 'string' || !group.id.trim()) {
@@ -142,7 +156,7 @@ export function createInspectionAssemblyController(
         throw new Error(`Inspection assembly group "${id}" requires live TransformNode entries`);
       }
       if (
-        node.getScene() !== options.root.getScene() ||
+        node.getScene() !== rootScene ||
         (node !== options.root && !node.isDescendantOf(options.root))
       ) {
         throw new Error(`Inspection assembly node "${node.name}" is outside the root`);
@@ -185,7 +199,6 @@ export function createInspectionAssemblyController(
       ancestor = ancestor.parent;
     }
     if (!entry.fixed) effectiveWithDepth.push({ entry, depth });
-
     // Remember the entire original ancestry for both hierarchy checks and lock cleanup.
     for (const node of visited) parents.set(node, node.parent);
   }
@@ -204,14 +217,22 @@ export function createInspectionAssemblyController(
       }
     }
   }
-  for (const entry of effective) {
+
+  // 预分配每轮复用缓冲区，滑块拖动期间按唯一父节点共享逆矩阵且零对象分配。
+  const parentInverseSlots = new Map<Node, ParentInverseSlot>();
+  const computedPositions = effective.map(() => new Vector3());
+  const scratchLocal = new Vector3();
+  let applyStamp = 0;
+
+  for (let i = 0; i < effective.length; i += 1) {
+    const entry = effective[i];
     // A frozen descendant would remain visually behind when its parent moves.
     for (const node of [entry.node, ...entry.node.getDescendants()]) {
       if (node instanceof TransformNode && node.isWorldMatrixFrozen) {
         throw new Error(`Inspection assembly node "${node.name}" has a frozen world matrix`);
       }
     }
-    calculatePosition(entry, 1);
+    calculatePositionInto(entry, 1, computedPositions[i], scratchLocal, parentInverseSlots, applyStamp);
   }
 
   const owner = {};
@@ -234,17 +255,20 @@ export function createInspectionAssemblyController(
       throw new Error('Inspection assembly percent must be finite and between 0 and 100');
     }
     assertLiveHierarchy(parents);
-    const positions = effective.map((entry) => {
+    const stamp = ++applyStamp;
+    const fraction = value / 100;
+    for (let i = 0; i < effective.length; i += 1) {
+      const entry = effective[i];
       if (entry.node.isWorldMatrixFrozen) {
         throw new Error(`Inspection assembly node "${entry.node.name}" has a frozen world matrix`);
       }
-      return calculatePosition(entry, value / 100);
-    });
+      calculatePositionInto(entry, fraction, computedPositions[i], scratchLocal, parentInverseSlots, stamp);
+    }
     let changed = false;
-    for (let index = 0; index < effective.length; index += 1) {
-      const node = effective[index].node;
-      if (!node.position.equals(positions[index])) {
-        node.position.copyFrom(positions[index]);
+    for (let i = 0; i < effective.length; i += 1) {
+      const node = effective[i].node;
+      if (!node.position.equals(computedPositions[i])) {
+        node.position.copyFrom(computedPositions[i]);
         changed = true;
       }
     }
@@ -271,6 +295,7 @@ export function createInspectionAssemblyController(
       }
       disposed = true;
       percent = 0;
+      parentInverseSlots.clear();
       for (const [index, entry] of entries.entries()) {
         if (ownedNodes.get(entry.node) === owner) ownedNodes.delete(entry.node);
         for (const node of lockedPaths[index]) {

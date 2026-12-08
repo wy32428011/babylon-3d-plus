@@ -127,9 +127,12 @@ export function serializeScene(scene: SceneDocument, options: { includePreparedS
 
 let comparisonInput: string | null = null;
 let comparisonContent = '';
+const sceneChangeResultCache = new WeakMap<SceneDocument, { persistedContent: string; changed: boolean }>();
 
-/** 派生缓存回填不是业务编辑；保存基线仅在内容变化时解析一次，避免每次查询重复迁移整场景。 */
+/** 派生缓存回填不是业务编辑；保存基线仅在内容变化时解析一次，并对同引用文档缓存判定结果。 */
 export function hasSceneDocumentChanges(scene: SceneDocument, persistedContent: string): boolean {
+  const cached = sceneChangeResultCache.get(scene);
+  if (cached && cached.persistedContent === persistedContent) return cached.changed;
   if (persistedContent !== comparisonInput) {
     comparisonInput = persistedContent;
     comparisonContent = persistedContent;
@@ -142,7 +145,9 @@ export function hasSceneDocumentChanges(scene: SceneDocument, persistedContent: 
       if (changed) comparisonContent = JSON.stringify(file, null, 2);
     } catch { /* 无有效保存基线时保持原字符串，当前文档仍应显示为未保存。 */ }
   }
-  return serializeScene(scene, { includePreparedSkybox: false }) !== comparisonContent;
+  const changed = serializeScene(scene, { includePreparedSkybox: false }) !== comparisonContent;
+  sceneChangeResultCache.set(scene, { persistedContent, changed });
+  return changed;
 }
 
 function preparedSkyboxSnapshot<T extends object | null>(value: T, includePrepared: boolean): T {

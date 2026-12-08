@@ -388,3 +388,33 @@ test('non-finite baseline and frozen motion targets are rejected', (t) => {
   const controller = createInspectionAssemblyController({ root, groups });
   controller.dispose();
 });
+
+test('shared parent inverse cache stays accurate across repeated drag steps and dynamic parent transforms', (t) => {
+  const { root } = fixture(t);
+  const frame = child(root, 'frame', 2, 1, -3);
+  frame.rotation.set(0.25, -0.5, 0.3);
+  frame.scaling.set(2, 0.5, -1.5);
+  const parts = Array.from({ length: 12 }, (_, i) => child(frame, `bolt-${i}`, i, -i * 0.5, i * 0.25));
+  const refs = Array.from({ length: 12 }, (_, i) => child(frame, `ref-${i}`, i, -i * 0.5, i * 0.25));
+  const offsets = parts.map((_, i) => new Vector3(i + 1, -(i % 3) - 0.5, (i % 5) + 0.2));
+  const controller = createInspectionAssemblyController({
+    root,
+    groups: parts.map((node, i) => ({ id: `bolt-${i}`, nodes: [node], worldOffset: offsets[i] })),
+  });
+  for (const pct of [25, 60, 100, 40]) {
+    controller.setPercent(pct);
+    for (let i = 0; i < parts.length; i += 1) {
+      close(world(parts[i]).subtract(world(refs[i])), offsets[i].scale(pct / 100), `p${i}@${pct}`);
+    }
+  }
+  frame.rotation.z += 0.6;
+  frame.scaling.set(0.75, 1.25, 2);
+  controller.setPercent(80);
+  for (let i = 0; i < parts.length; i += 1) {
+    close(world(parts[i]).subtract(world(refs[i])), offsets[i].scale(0.8), `rotated-${i}`);
+  }
+  controller.dispose();
+  for (let i = 0; i < parts.length; i += 1) {
+    close(parts[i].position, new Vector3(i, -i * 0.5, i * 0.25), `restored-${i}`);
+  }
+});

@@ -1,28 +1,92 @@
-import { type ScenePerformanceSnapshot } from '../../../runtime/babylon/ScenePerformanceMonitor';
-import { type EditorPerformanceRunSnapshot } from '../../runtime/editorPerformanceRunSession';
-import type { Dispatch, SetStateAction } from 'react';
+import { memo, useCallback, useSyncExternalStore, type Dispatch, type SetStateAction } from 'react';
+import type { ScenePerformanceSnapshot } from '../../../runtime/babylon/ScenePerformanceMonitor';
+import type { EditorPerformanceRunSnapshot } from '../../runtime/editorPerformanceRunSession';
+import type {
+  ScenePerformanceHudStore,
+  ScenePerformanceHudStoreSnapshot,
+} from './scenePerformanceHudStore';
+
 type Props = {
-  showPerformanceHud: boolean;
-  hasStoppedPerformanceReport: boolean;
+  /** 外部性能监控存储；提供时由本叶组件门控订阅，阻断 1Hz 采样引发 SceneViewPanel 顶层重绘。 */
+  store?: ScenePerformanceHudStore;
+  performanceHudVisible?: boolean;
+  /** 兼容直传快照的单测与旧调用方；传入 store 时由 store 自动派生。 */
+  showPerformanceHud?: boolean;
+  hasStoppedPerformanceReport?: boolean;
   isPerformanceHudExpanded: boolean;
-  performanceSnapshot: ScenePerformanceSnapshot | null;
+  performanceSnapshot?: ScenePerformanceSnapshot | null;
   isPerformanceRun: boolean;
   setPerformanceRunHudExpanded: Dispatch<SetStateAction<boolean>>;
   setPerformanceHudExpanded: Dispatch<SetStateAction<boolean>>;
-  performanceRunSnapshot: EditorPerformanceRunSnapshot | null;
+  performanceRunSnapshot?: EditorPerformanceRunSnapshot | null;
   handleCopyPerformanceRunReport: () => Promise<void>;
   handleCopyPerformanceReport: () => Promise<void>;
   adaptiveResolutionEnabled?: boolean;
   onAdaptiveResolutionChange?: (enabled: boolean) => void;
 };
 
+const EMPTY_HUD_STORE_SNAPSHOT: ScenePerformanceHudStoreSnapshot = Object.freeze({
+  performanceSnapshot: null,
+  performanceRunSnapshot: null,
+});
+
+const NOOP_SUBSCRIBE = (): (() => void) => () => {};
+
 /** HUD 只展示两位以内的稳定数字，原始报告仍保留完整精度。 */
 function formatPerformanceMetric(value: number | null, digits = 1): string {
   return value !== null && Number.isFinite(value) ? value.toFixed(digits) : 'N/A';
 }
 
-/** 性能 HUD 保持使用主面板的原有采样快照与展开状态。 */
-export function ScenePerformanceHud({ showPerformanceHud, hasStoppedPerformanceReport, isPerformanceHudExpanded, performanceSnapshot, isPerformanceRun, setPerformanceRunHudExpanded, setPerformanceHudExpanded, performanceRunSnapshot, handleCopyPerformanceRunReport, handleCopyPerformanceReport, adaptiveResolutionEnabled, onAdaptiveResolutionChange }: Props) {
+/** 性能 HUD 叶组件：通过门控外部订阅承接 1Hz 采样更新，未打开 HUD 且无停止报告时零重绘。 */
+export const ScenePerformanceHud = memo(function ScenePerformanceHud({
+  store,
+  performanceHudVisible = false,
+  showPerformanceHud: explicitShowPerformanceHud,
+  hasStoppedPerformanceReport: explicitHasStoppedPerformanceReport,
+  isPerformanceHudExpanded,
+  performanceSnapshot: explicitPerformanceSnapshot,
+  isPerformanceRun,
+  setPerformanceRunHudExpanded,
+  setPerformanceHudExpanded,
+  performanceRunSnapshot: explicitPerformanceRunSnapshot,
+  handleCopyPerformanceRunReport,
+  handleCopyPerformanceReport,
+  adaptiveResolutionEnabled,
+  onAdaptiveResolutionChange,
+}: Props) {
+  const subscribe = store ? store.subscribe : NOOP_SUBSCRIBE;
+  const getEffectiveStoreSnapshot = useCallback((): ScenePerformanceHudStoreSnapshot => {
+    if (!store) return EMPTY_HUD_STORE_SNAPSHOT;
+    const current = store.getSnapshot();
+    const hudRequested = performanceHudVisible || isPerformanceRun;
+    if (!hudRequested) {
+      // HUD 隐藏时：若无已停止报告返回全局空快照；若仅展示已停止报告按钮返回剥离 1Hz 采样的稳定快照。
+      return current.performanceRunSnapshot?.phase === 'stopped'
+        ? store.getStoppedReportOnlySnapshot()
+        : EMPTY_HUD_STORE_SNAPSHOT;
+    }
+    return current;
+  }, [store, performanceHudVisible, isPerformanceRun]);
+
+  const storeSnapshot = useSyncExternalStore(
+    subscribe,
+    getEffectiveStoreSnapshot,
+    getEffectiveStoreSnapshot,
+  );
+
+  const performanceSnapshot = store
+    ? storeSnapshot.performanceSnapshot
+    : (explicitPerformanceSnapshot ?? null);
+  const performanceRunSnapshot = store
+    ? storeSnapshot.performanceRunSnapshot
+    : (explicitPerformanceRunSnapshot ?? null);
+  const showPerformanceHud = store
+    ? Boolean(performanceSnapshot && (performanceHudVisible || isPerformanceRun))
+    : Boolean(explicitShowPerformanceHud);
+  const hasStoppedPerformanceReport = store
+    ? (!isPerformanceRun && performanceRunSnapshot?.phase === 'stopped')
+    : Boolean(explicitHasStoppedPerformanceReport);
+
   return <>
         {showPerformanceHud || hasStoppedPerformanceReport ? (
           <div className={showPerformanceHud && isPerformanceHudExpanded ? 'scene-performance-hud expanded' : 'scene-performance-hud'}>
@@ -102,4 +166,4 @@ export function ScenePerformanceHud({ showPerformanceHud, hasStoppedPerformanceR
           </div>
         ) : null}
   </>;
-}
+});

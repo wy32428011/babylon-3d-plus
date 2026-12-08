@@ -1,6 +1,5 @@
-import type { Scene } from '@babylonjs/core';
 import { Vector3 } from '@babylonjs/core/Maths/math.vector.js';
-import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
+import type { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import {
   clampNumber,
   computeRootRelativeWorldMatrix,
@@ -8,7 +7,6 @@ import {
   findModelNodes,
   getHorizontalModelAxis,
   getModelAxis,
-  getModelTransformNodes,
   getNodesWorldBounds,
   getThinInstanceMeshWorldBounds,
   mergeWorldBounds,
@@ -16,7 +14,7 @@ import {
   transformWorldBounds,
   type RuntimeWorldBounds,
 } from '../../runtimeNodeGeometry';
-import { isPlainRecord, sanitizeBabylonName } from '../../runtimeValueUtils';
+import { sanitizeBabylonName } from '../../runtimeValueUtils';
 import { isMeasurableModelMesh } from '../../modelMeasurement';
 import {
   readBooleanField,
@@ -31,6 +29,13 @@ import type { LocatorRuntimeEntry, ModelRuntimeEntry } from '../../SceneRuntime'
 import { readConveyorCargoSignalFields, readConveyorCargoSurfaceOffset, readConveyorCargoTravelConfig, isConveyorRuntimeModel, isRgvRuntimeModel, isLiftRuntimeModel } from './specializedModelAssets';
 import { writeDeviceTelemetryMetadata } from './telemetryMetadata';
 import {
+  SpecializedKinematicDriverBase,
+  disposeCargoEntriesByAssetCode,
+  findConfiguredParametricMotionNodes,
+  getOrCreateGeneratedCargoEntry,
+  reportDeviceFaultState,
+} from './kinematicDriverShared';
+import {
   type ConveyorCargoRuntimeEntry,
   type ConveyorCargoTravelConfig,
   type ConveyorCargoTravelPlan,
@@ -43,9 +48,6 @@ import {
   type GeneratedCargoRuntimeEntry,
   normalizeCargoTask,
   resolveCargoHandoffPose,
-  type SpecializedTelemetryDriverContext,
-  type SpecializedTelemetryHost,
-  type SpecializedTelemetrySharedState,
 } from './types';
 
 /** 输送线运行时单货物固定身份键：刷出与走行不依赖光电信号，位置只由 movement_x 方向决定。 */
@@ -116,15 +118,13 @@ type ConveyorLinkMessage = {
   visited: string[];
 };
 
-export class ConveyorTelemetryDriver {
+export class ConveyorTelemetryDriver extends SpecializedKinematicDriverBase {
   /** assetCode→model 索引：帧内首次使用时懒构建，帧尾 pullExternalHolderCargo 结束清空，下一帧重建。 */
   private modelIndex: Map<string, ModelRuntimeEntry> | null = null;
   /** 专用邻居模型的就绪快照：仅在集合或 ready 变化时重建几何拓扑。 */
   private linkTopology: Map<ModelRuntimeEntry, boolean> | null = null;
   /** store 已接受但尚未被帧消费的非零 task，按完整设备主键隔离。 */
   private readonly taskPulseQueues = new Map<string, string[]>();
-
-  constructor(private readonly context: SpecializedTelemetryDriverContext) {}
 
   bufferTaskPulse(snapshot: DeviceTelemetrySnapshot): void {
     const task = normalizeCargoTask(readIntegerField(snapshot.fields, 'task'));
@@ -179,18 +179,6 @@ export class ConveyorTelemetryDriver {
   private trace(message: string): void {
     if (!CONVEYOR_LINK_TRACE || typeof window === 'undefined') return;
     console.log(`[CVTRACE] +${Math.round(performance.now())}ms ${message}`);
-  }
-
-  private get scene(): Scene {
-    return this.context.scene;
-  }
-
-  private get state(): SpecializedTelemetrySharedState {
-    return this.context.state;
-  }
-
-  private get host(): SpecializedTelemetryHost {
-    return this.context.host;
   }
 
   /** 预热当前逻辑设备的双向缓存，避免首个货物事件的级联把全场景几何扫描挤在一帧。 */
@@ -1573,38 +1561,12 @@ export class ConveyorTelemetryDriver {
   /** 查找 cargo.travel 声明的行程节点，优先精确名称，失败后按 fallbackPattern 兜底。 */
   private findConveyorCargoSpanNodes(model: ModelRuntimeEntry, config: ConveyorCargoTravelConfig): TransformNode[] {
     const configuredNodes = config.nodes.length > 0
-      ? this.findConfiguredConveyorMotionNodes(model, config.nodes)
+      ? findConfiguredParametricMotionNodes(model, this.scene, config.nodes)
       : [];
     if (configuredNodes.length > 0) return filterTopLevelMotionNodes(configuredNodes);
 
     const fallbackPattern = this.createConveyorFallbackPattern(config.fallbackPattern);
     return fallbackPattern ? filterTopLevelMotionNodes(findModelNodes(model, this.scene, fallbackPattern)) : [];
-  }
-
-  /**
-   * 按 motion.nodes 收集原始节点及其参数化运行时克隆。
-   * 参数脚本通过 metadata.motionSourceNodeName 声明克隆继承哪个源节点的遥测动作，
-   * 同时兼容旧脚本已经写入的 metadata.sourceNodeName。
-   */
-  private findConfiguredConveyorMotionNodes(model: ModelRuntimeEntry, names: string[]): TransformNode[] {
-    const nameSet = new Set(names);
-    return getModelTransformNodes(model, this.scene).filter((node) => {
-      if (nameSet.has(String(node.name ?? ''))) return true;
-      const sourceNodeName = this.readParametricMotionSourceNodeName(node);
-      return sourceNodeName !== null && nameSet.has(sourceNodeName);
-    });
-  }
-
-  /** 读取参数化克隆继承的源运动节点名，普通场景节点不会进入该兼容链路。 */
-  private readParametricMotionSourceNodeName(node: TransformNode): string | null {
-    if (!isPlainRecord(node.metadata) || node.metadata.generatedByParametricRuntime !== true) return null;
-    const sourceNodeName = typeof node.metadata.motionSourceNodeName === 'string'
-      ? node.metadata.motionSourceNodeName
-      : typeof node.metadata.sourceNodeName === 'string'
-        ? node.metadata.sourceNodeName
-        : '';
-    const normalizedName = sourceNodeName.trim();
-    return normalizedName || null;
   }
 
   /** 创建模型脚本显式声明的兜底正则；未声明或非法时跳过，避免猜中静态结构。 */
@@ -1619,37 +1581,19 @@ export class ConveyorTelemetryDriver {
 
   /** 创建或复用输送线运行时货物；可视模板不写入场景文档。 */
   getOrCreateConveyorCargo(assetCode: string, containerCode: string): ConveyorCargoRuntimeEntry {
-    const key = this.getConveyorCargoKey(assetCode, containerCode);
-    const existing = this.state.conveyorCargoMeshes.get(key);
-    if (existing) return existing;
-
-    const root = new TransformNode(
+    return getOrCreateGeneratedCargoEntry(
+      this.state.conveyorCargoMeshes,
+      this.getConveyorCargoKey(assetCode, containerCode),
       `conveyor_cargo_root_${sanitizeBabylonName(assetCode)}_${sanitizeBabylonName(containerCode)}`,
       this.scene,
-    );
-    const entry: ConveyorCargoRuntimeEntry = {
       assetCode,
       containerCode,
-      task: '',
-      root,
-      outputOwner: null,
-      fallback: null,
-      generatorEntityId: null,
-      handoff: null,
-      axialLengthCache: null,
-      lockedWorldRotation: null,
-    };
-    this.state.conveyorCargoMeshes.set(key, entry);
-    return entry;
+    );
   }
 
   /** 删除指定输送线实例生成的运行时货物，不影响其他设备。 */
   disposeConveyorCargoForAssetCode(assetCode: string): void {
-    for (const [key, cargo] of this.state.conveyorCargoMeshes.entries()) {
-      if (cargo.assetCode !== assetCode) continue;
-      this.disposeConveyorCargo(cargo);
-      this.state.conveyorCargoMeshes.delete(key);
-    }
+    disposeCargoEntriesByAssetCode(this.state.conveyorCargoMeshes, assetCode, (cargo) => this.disposeConveyorCargo(cargo));
   }
 
   /** 其他设备凭同一 task 接管本货物：清理引用该货物的模型遥测引用后从表中取出（不销毁），实例交给接管方保持视觉连续。 */
@@ -2015,16 +1959,8 @@ export class ConveyorTelemetryDriver {
 
   /** 输送线故障做节流日志，实时字段仍完整写入 metadata；info 类状态不进编辑器 Console。 */
   private reportConveyorRuntimeState(snapshot: DeviceTelemetrySnapshot): void {
-    const deviceKey = `${snapshot.sourceId}:${snapshot.deviceType}:${snapshot.assetCode}`;
-    if (!snapshot.faulted) {
-      this.state.reportedFaults.delete(deviceKey);
-      return;
-    }
-
-    const faultMessage = snapshot.message || `errorCode=${readIntegerField(snapshot.fields, 'errorCode') ?? 0}`;
-    if (this.state.reportedFaults.get(deviceKey) === faultMessage) return;
-
-    this.state.reportedFaults.set(deviceKey, faultMessage);
-    this.host.pushLog(`Conveyor ${snapshot.assetCode} 故障：${faultMessage}`);
+    reportDeviceFaultState(this.state.reportedFaults, (msg) => this.host.pushLog(msg), snapshot, 'Conveyor', {
+      faultKind: '故障',
+    });
   }
 }

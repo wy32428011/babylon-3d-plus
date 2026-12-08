@@ -1,6 +1,5 @@
 import { replaceAsciiControlCharacters } from '../shared/asciiControlCharacters.ts';
 import { BrowserWindow } from 'electron';
-import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type {
@@ -8,42 +7,56 @@ import type {
   ProjectAssetIndex,
   ProjectModelAssetEntry,
 } from '../types.js';
-import { readUtf8File } from '../shared/strictUtf8.js';
 import { RemoteDownloadTracker } from '../shared/remoteDownloadProgress.js';
-import {
-  DEFAULT_MODEL_LENGTH_UNIT_INFO,
-} from '../modelUnits.js';
 import { encodeAssetUrl } from './assetRegistry.js';
 import {
   getProjectAssetIndexPath,
   getProjectModelsRoot,
 } from './projectAssetStore.js';
-import { scanModelPackage, validateGlbModelFile } from './modelPackageScanner.js';
+import { scanModelPackage } from './modelPackageScanner.js';
 import {
   assertPathInside,
   DataPlatformRollbackError,
   downloadRemoteFile,
   requestDataPlatformJson,
 } from './dataPlatformTransfer.js';
+import {
+  isPlainObject,
+  runWithConcurrency,
+  toErrorMessage,
+} from './ipcSharedUtils.ts';
+import {
+  createDataPlatformSyncSession,
+  promoteStagedBatchWithRollback,
+  type StagedPromotionItem,
+} from './dataPlatformSyncSessionCore.ts';
+import {
+  avoidWindowsReservedName,
+  broadcastSyncProgressToWindows,
+  COMBO_MODEL_QUERY_PATH,
+  maxBytesForModelDownloadKind,
+  MAX_SYNC_DOWNLOAD_BYTES,
+  MODEL_QUERY_PATH,
+  modelKindLabel,
+  normalizeLocalModelMetadata,
+  normalizeModelFileName,
+  normalizeOptionalModelString as normalizeOptionalString,
+  normalizeOptionalTypeScriptFileName,
+  normalizeRequiredModelId as normalizeRequiredId,
+  normalizeRequiredModelUrl as normalizeRequiredUrl,
+  requireModelRecord as requireRecord,
+  splitLegacyScriptField,
+  validateDownloadedModelFile as validateModelFile,
+} from './dataPlatformModelCommon.ts';
 
-const MODEL_QUERY_PATH = 'api/v1/models/query';
-const COMBO_MODEL_QUERY_PATH = 'api/v1/combo-models/query';
 const MODEL_QUERY_PAGE_SIZE = 100;
 const MAX_MODEL_QUERY_PAGES = 1_000;
 const MAX_MODEL_RECORDS = 100_000;
 const MAX_CONCURRENT_DOWNLOADS = 4;
 const QUERY_TIMEOUT_MS = 20_000;
 const FILE_DOWNLOAD_TIMEOUT_MS = 5 * 60_000;
-const MAX_MODEL_FILE_BYTES = 512 * 1024 * 1024;
-const MAX_METADATA_FILE_BYTES = 10 * 1024 * 1024;
-const MAX_SCRIPT_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_THUMBNAIL_FILE_BYTES = 20 * 1024 * 1024;
-const MAX_SYNC_DOWNLOAD_BYTES = 8 * 1024 * 1024 * 1024;
 const THUMBNAIL_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
-const MODEL_EXTENSIONS = new Set(['.glb', '.gltf']);
-// Windows 杀毒或索引进程可能短暂持有模型文件且不共享删除权限，只对这类占用错误做有限退避。
-const WINDOWS_RENAME_RETRY_DELAYS_MS = [50, 100, 200, 400, 800, 1_200, 1_600] as const;
-const WINDOWS_RENAME_RETRY_ERROR_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 
 const MIME_THUMBNAIL_EXTENSIONS: Record<string, string> = {
   'image/png': '.png',
@@ -54,12 +67,6 @@ const MIME_THUMBNAIL_EXTENSIONS: Record<string, string> = {
 type ModelSyncContext = {
   baseUrl: string;
   editorRoot: string;
-};
-
-type ActiveModelSync = {
-  runId: string;
-  controller: AbortController;
-  promise: Promise<void>;
 };
 
 type NormalModelRecord = {
@@ -101,64 +108,58 @@ type DownloadJob = {
   preparedPackage: PreparedPackage;
 };
 
-let activeModelSync: ActiveModelSync | null = null;
-let latestModelSyncProgress: DataPlatformModelSyncProgress | null = null;
-let lastModelSyncContext: ModelSyncContext | null = null;
-let modelSyncShuttingDown = false;
-
-/** 启动全局模型同步；已有任务运行时直接复用，不创建并发覆盖任务。 */
-export function startDataPlatformModelSync(baseUrl: string, editorRoot: string): boolean {
-  if (modelSyncShuttingDown) return false;
-  if (activeModelSync) return true;
-
-  const context = { baseUrl, editorRoot };
-  lastModelSyncContext = context;
-  const runId = randomUUID();
-  const controller = new AbortController();
-  const promise = runDataPlatformModelSync(runId, context, controller.signal)
-    .catch((error: unknown) => {
-      if (controller.signal.aborted && modelSyncShuttingDown) return;
-      const message = toErrorMessage(error);
+const modelSyncSession = createDataPlatformSyncSession<ModelSyncContext, DataPlatformModelSyncProgress>({
+  getScopeKey: () => 'global',
+  execute: async (context, runId, signal) => {
+    try {
+      await runDataPlatformModelSync(runId, context, signal);
+    } catch (error: unknown) {
+      if (signal.aborted && modelSyncSession.isShuttingDown()) return;
+      const latest = modelSyncSession.getLatestProgress();
       updateModelSyncProgress({
         runId,
         phase: 'failed',
-        completed: latestModelSyncProgress?.runId === runId ? latestModelSyncProgress.completed : 0,
-        total: latestModelSyncProgress?.runId === runId ? latestModelSyncProgress.total : 0,
+        completed: latest?.runId === runId ? latest.completed : 0,
+        total: latest?.runId === runId ? latest.total : 0,
         message: '数据中台模型同步失败，已保留原模型库。',
-        error: message,
+        error: toErrorMessage(error),
       });
-    })
-    .finally(() => {
-      if (activeModelSync?.runId === runId) activeModelSync = null;
-    });
+    }
+  },
+  broadcastProgress: (progress) => {
+    broadcastSyncProgressToWindows(
+      () => BrowserWindow.getAllWindows(),
+      'data-platform:modelSyncProgress',
+      progress,
+    );
+  },
+});
 
-  activeModelSync = { runId, controller, promise };
-  return true;
+/** 启动全局模型同步；已有任务运行时直接复用，不创建并发覆盖任务。 */
+export function startDataPlatformModelSync(baseUrl: string, editorRoot: string): boolean {
+  if (modelSyncSession.isShuttingDown()) return false;
+  if (modelSyncSession.getActive()) return true;
+  return modelSyncSession.start({ baseUrl, editorRoot });
 }
 
 /** 失败后按最近一次 Base URL 与编辑器目录重新发起同步。 */
 export function retryDataPlatformModelSync(): boolean {
-  if (activeModelSync || !lastModelSyncContext || modelSyncShuttingDown) return false;
-  return startDataPlatformModelSync(lastModelSyncContext.baseUrl, lastModelSyncContext.editorRoot);
+  return modelSyncSession.retry((last) => startDataPlatformModelSync(last.baseUrl, last.editorRoot));
 }
 
 /** 返回最近进度快照，供晚于任务启动挂载的 renderer 补读。 */
 export function getLatestDataPlatformModelSyncProgress(): DataPlatformModelSyncProgress | null {
-  return latestModelSyncProgress ? { ...latestModelSyncProgress } : null;
+  return modelSyncSession.getLatestProgress();
 }
 
 /** 配置地址变化后清除失败任务的重试上下文，运行中的任务不受影响。 */
 export function clearDataPlatformModelSyncRetryContext(): void {
-  lastModelSyncContext = null;
+  modelSyncSession.clearRetryContext();
 }
 
 /** 应用退出时取消并等待当前同步任务，避免 staging 残留或推广事务中断。 */
 export async function disposeDataPlatformModelSync(): Promise<void> {
-  modelSyncShuttingDown = true;
-  const active = activeModelSync;
-  if (!active) return;
-  active.controller.abort();
-  await active.promise.catch(() => undefined);
+  await modelSyncSession.dispose();
 }
 
 async function runDataPlatformModelSync(
@@ -182,14 +183,6 @@ async function runDataPlatformModelSync(
     completed: 0,
     total: 0,
     message: `已查询 ${normalModels.length} 个普通模型，环境模型由独立同步任务处理，正在查询组合模型…`,
-    error: null,
-  });
-  updateModelSyncProgress({
-    runId,
-    phase: 'querying',
-    completed: 0,
-    total: 0,
-    message: '环境模型由独立同步任务处理，正在查询组合模型…',
     error: null,
   });
   const comboModels = await queryAllComboModels(context.baseUrl, signal);
@@ -434,13 +427,6 @@ function normalizeModelScripts(record: Record<string, unknown>, index: number): 
   return scripts;
 }
 
-function splitLegacyScriptField(value: unknown): string[] {
-  const normalized = normalizeOptionalString(value);
-  return normalized
-    ? normalized.split(/\r?\n/).map((item) => item.trim()).filter(Boolean)
-    : [];
-}
-
 async function prepareDownloadPlan(
   stagingRoot: string,
   records: SyncModelRecord[],
@@ -579,48 +565,13 @@ async function validatePreparedPackages(
 }
 
 async function normalizeLocalMetadata(prepared: PreparedPackage): Promise<void> {
-  let metadata: Record<string, unknown> = {};
-  try {
-    const content = await readUtf8File(prepared.metadataPath, '模型资源断点元数据');
-    const parsed = JSON.parse(content) as unknown;
-    if (!isPlainObject(parsed)) throw new Error('meta.json 根节点必须是对象。');
-    metadata = parsed;
-  } catch (error) {
-    if (!isNodeError(error) || error.code !== 'ENOENT') {
-      const message = error instanceof Error ? error.message : String(error);
-      throw new Error(`${modelKindLabel(prepared.record.kind)}“${prepared.record.name}” meta.json 无效：${message}`, { cause: error });
-    }
-  }
-
-  const metadataLengthUnit = metadata.lengthUnit;
-  if (metadataLengthUnit === undefined
-    || metadataLengthUnit === null
-    || (typeof metadataLengthUnit === 'string' && !metadataLengthUnit.trim())) {
-    metadata.lengthUnit = DEFAULT_MODEL_LENGTH_UNIT_INFO.lengthUnit;
-  }
-  if (prepared.thumbnailPath) {
-    metadata.thumbnail = path.basename(prepared.thumbnailPath);
-  }
-
-  await fs.writeFile(prepared.metadataPath, `${JSON.stringify(metadata, null, 2)}\n`, 'utf-8');
-}
-
-async function validateModelFile(filePath: string): Promise<void> {
-  const extension = path.extname(filePath).toLowerCase();
-  if (!MODEL_EXTENSIONS.has(extension)) throw new Error(`模型扩展名不受支持：${extension || '无扩展名'}`);
-
-  if (extension === '.glb') {
-    if (!(await validateGlbModelFile(filePath))) throw new Error(`GLB 文件结构无效或已损坏：${path.basename(filePath)}`);
-    return;
-  }
-
-  try {
-    const parsed = JSON.parse(await readUtf8File(filePath, '模型资源元数据')) as unknown;
-    if (!isPlainObject(parsed) || !isPlainObject(parsed.asset)) throw new Error('缺少 glTF asset 节点。');
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`glTF 文件无效：${path.basename(filePath)}（${message}）`, { cause: error });
-  }
+  await normalizeLocalModelMetadata({
+    metadataPath: prepared.metadataPath,
+    thumbnailPath: prepared.thumbnailPath,
+    kind: prepared.record.kind,
+    name: prepared.record.name,
+    deleteMissingThumbnail: false,
+  });
 }
 
 function relocateAssetEntry(asset: ProjectModelAssetEntry, stagingRoot: string, editorRoot: string): ProjectModelAssetEntry {
@@ -664,128 +615,37 @@ async function promoteModelLibrary(options: {
   runId: string;
 }): Promise<void> {
   const backupRoot = path.join(options.stagingRoot, 'rollback');
-  const items = [
+  const items: StagedPromotionItem[] = [
     {
-      type: 'directory' as const,
+      label: '模型库目录',
+      recursive: true,
       target: getProjectModelsRoot(options.editorRoot),
       staged: options.stagedModelsRoot,
       backup: path.join(backupRoot, 'Models'),
     },
     {
-      type: 'file' as const,
+      label: '模型资产索引',
       target: getProjectAssetIndexPath(options.editorRoot),
       staged: options.stagedIndexPath,
       backup: path.join(backupRoot, 'asset-index.json'),
     },
   ];
-  const states = items.map((item) => ({ item, previousMoved: false, stagedMoved: false }));
   await fs.mkdir(backupRoot, { recursive: true });
-
-  try {
-    for (const state of states) {
-      assertPathInside(options.editorRoot, state.item.target, '全局模型推广目标');
-      await fs.mkdir(path.dirname(state.item.target), { recursive: true });
-      if (await pathExists(state.item.target)) {
-        await fs.mkdir(path.dirname(state.item.backup), { recursive: true });
-        await renamePathWithWindowsRetry(state.item.target, state.item.backup);
-        state.previousMoved = true;
-      }
-      await renamePathWithWindowsRetry(state.item.staged, state.item.target);
-      state.stagedMoved = true;
-    }
-  } catch (error) {
-    const rollbackErrors: string[] = [];
-    for (const state of [...states].reverse()) {
-      try {
-        if (state.stagedMoved && await pathExists(state.item.target)) {
-          await fs.rm(state.item.target, { recursive: state.item.type === 'directory', force: true });
-        }
-        if (state.previousMoved && await pathExists(state.item.backup)) {
-          await renamePathWithWindowsRetry(state.item.backup, state.item.target);
-        }
-      } catch (rollbackError) {
-        rollbackErrors.push(toErrorMessage(rollbackError));
-      }
-    }
-
-    const message = toErrorMessage(error);
-    if (rollbackErrors.length > 0) {
-      throw new DataPlatformRollbackError(
-        `${message}；模型库回滚不完整：${rollbackErrors.join('；')}；已保留恢复目录：${backupRoot}`,
-      );
-    }
-    throw error;
-  }
+  await promoteStagedBatchWithRollback({
+    items,
+    prepareTarget: async (item) => {
+      assertPathInside(options.editorRoot, item.target, '全局模型推广目标');
+      await fs.mkdir(path.dirname(item.target), { recursive: true });
+    },
+    formatRollbackItemError: (_item, rollbackError) => toErrorMessage(rollbackError),
+    formatRollbackError: (error, rollbackErrors) => ({
+      message: `${toErrorMessage(error)}；模型库回滚不完整：${rollbackErrors.join('；')}；已保留恢复目录：${backupRoot}`,
+    }),
+  });
 }
 
 function updateModelSyncProgress(progress: DataPlatformModelSyncProgress): void {
-  latestModelSyncProgress = { ...progress };
-  for (const window of BrowserWindow.getAllWindows()) {
-    if (!window.isDestroyed()) {
-      window.webContents.send('data-platform:modelSyncProgress', progress);
-    }
-  }
-}
-
-async function runWithConcurrency<T>(
-  values: T[],
-  concurrency: number,
-  worker: (value: T) => Promise<void>,
-): Promise<void> {
-  let nextIndex = 0;
-  let firstError: unknown = null;
-  const workers = Array.from({ length: Math.min(concurrency, values.length) }, async () => {
-    while (firstError === null && nextIndex < values.length) {
-      const currentIndex = nextIndex;
-      nextIndex += 1;
-      try {
-        await worker(values[currentIndex]);
-      } catch (error) {
-        if (firstError === null) firstError = error;
-      }
-    }
-  });
-  await Promise.all(workers);
-  if (firstError !== null) throw firstError;
-}
-
-function normalizeModelFileName(fileName: string | null, fileUrl: string, id: string): string {
-  const fromField = fileName ? sanitizeFileName(fileName) : '';
-  const fromUrl = sanitizeFileName(fileNameFromUrl(fileUrl));
-  const candidate = fromField || fromUrl || `model-${id}.glb`;
-  const extension = path.extname(candidate).toLowerCase();
-  if (!MODEL_EXTENSIONS.has(extension)) {
-    throw new Error(`数据中台模型主文件扩展名不受支持：${candidate}`);
-  }
-  return candidate;
-}
-
-/** 判断文件名是否为可执行 TypeScript 模型脚本，声明文件不会下载或进入运行时。 */
-function isRuntimeTypeScriptFileName(fileName: string): boolean {
-  const normalizedFileName = fileName.toLowerCase();
-  return normalizedFileName.endsWith('.ts') && !normalizedFileName.endsWith('.d.ts');
-}
-
-function normalizeOptionalTypeScriptFileName(
-  fileName: string | null,
-  fileUrl: string,
-  index: number,
-  usedNames: Set<string>,
-): string | null {
-  const fromField = fileName ? sanitizeFileName(fileName) : '';
-  const fromUrl = sanitizeFileName(fileNameFromUrl(fileUrl));
-  const candidate = [fromField, fromUrl].find(isRuntimeTypeScriptFileName);
-  if (!candidate) return null;
-
-  const base = path.parse(candidate).name || `script-${index + 1}`;
-  let uniqueName = `${base}.ts`;
-  let suffix = 2;
-  while (usedNames.has(uniqueName.toLowerCase())) {
-    uniqueName = `${base}-${suffix}.ts`;
-    suffix += 1;
-  }
-  usedNames.add(uniqueName.toLowerCase());
-  return uniqueName;
+  modelSyncSession.updateProgress(progress);
 }
 
 function thumbnailExtensionFromUrl(value: string): string | null {
@@ -797,23 +657,6 @@ function thumbnailExtensionFromUrl(value: string): string | null {
   }
 }
 
-function fileNameFromUrl(value: string): string {
-  try {
-    return decodeURIComponent(path.posix.basename(new URL(value, 'http://placeholder.invalid/').pathname));
-  } catch {
-    return '';
-  }
-}
-
-function sanitizeFileName(value: string): string {
-  const baseName = path.posix.basename(value.replace(/\\/g, '/'));
-  const normalized = replaceAsciiControlCharacters(baseName, '_').replace(/[<>:"/\\|?*]/g, '_')
-    .trim()
-    .replace(/[. ]+$/g, '')
-    .slice(0, 180);
-  return avoidWindowsReservedName(normalized);
-}
-
 function sanitizePathSegment(value: string): string {
   const normalized = replaceAsciiControlCharacters(value, '_').replace(/[<>:"/\\|?*]/g, '_')
     .replace(/\s+/g, ' ')
@@ -823,20 +666,8 @@ function sanitizePathSegment(value: string): string {
   return avoidWindowsReservedName(normalized || '未命名');
 }
 
-function avoidWindowsReservedName(value: string): string {
-  const stem = value.split('.', 1)[0]?.toUpperCase() ?? '';
-  return /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/.test(stem) ? `_${value}` : value;
-}
-
 function maxBytesForDownloadKind(kind: DownloadJob['kind']): number {
-  if (kind === 'model') return MAX_MODEL_FILE_BYTES;
-  if (kind === 'metadata') return MAX_METADATA_FILE_BYTES;
-  if (kind === 'script') return MAX_SCRIPT_FILE_BYTES;
-  return MAX_THUMBNAIL_FILE_BYTES;
-}
-
-function modelKindLabel(kind: SyncModelRecord['kind']): string {
-  return kind === 'model' ? '普通模型' : '组合模型';
+  return maxBytesForModelDownloadKind(kind, MAX_THUMBNAIL_FILE_BYTES);
 }
 
 function assertUniqueModelRecords(records: SyncModelRecord[]): void {
@@ -846,32 +677,6 @@ function assertUniqueModelRecords(records: SyncModelRecord[]): void {
     if (keys.has(key)) throw new Error(`数据中台${modelKindLabel(record.kind)}存在重复 ID：${record.id}`);
     keys.add(key);
   }
-}
-
-function requireRecord(value: unknown, label: string, index: number): Record<string, unknown> {
-  if (!isPlainObject(value)) throw new Error(`数据中台${label}第 ${index + 1} 项不是对象。`);
-  return value;
-}
-
-function normalizeRequiredId(value: unknown, label: string, index: number): string {
-  if (typeof value === 'string') {
-    const normalized = value.trim();
-    if (/^\d{1,64}$/.test(normalized)) return normalized;
-  }
-  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
-    return String(value);
-  }
-  throw new Error(`数据中台${label}第 ${index + 1} 项 id 无效。`);
-}
-
-function normalizeRequiredUrl(value: unknown, label: string, index: number): string {
-  const normalized = normalizeOptionalString(value);
-  if (!normalized) throw new Error(`数据中台${label}第 ${index + 1} 项 fileUrl 为空。`);
-  return normalized;
-}
-
-function normalizeOptionalString(value: unknown): string | null {
-  return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
 function normalizeNonNegativeInteger(value: unknown, fallback: number): number {
@@ -886,50 +691,4 @@ function toFiniteNumber(value: unknown): number | null {
       ? Number(value)
       : Number.NaN;
   return Number.isFinite(normalized) ? normalized : null;
-}
-
-async function renamePathWithWindowsRetry(sourcePath: string, targetPath: string): Promise<void> {
-  let retryIndex = 0;
-
-  while (true) {
-    try {
-      await fs.rename(sourcePath, targetPath);
-      return;
-    } catch (error) {
-      const retryDelayMs = WINDOWS_RENAME_RETRY_DELAYS_MS[retryIndex];
-      if (
-        process.platform !== 'win32'
-        || retryDelayMs === undefined
-        || !isNodeError(error)
-        || typeof error.code !== 'string'
-        || !WINDOWS_RENAME_RETRY_ERROR_CODES.has(error.code)
-      ) {
-        throw error;
-      }
-
-      retryIndex += 1;
-      await new Promise<void>((resolve) => setTimeout(resolve, retryDelayMs));
-    }
-  }
-}
-
-async function pathExists(targetPath: string): Promise<boolean> {
-  try {
-    await fs.access(targetPath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function toErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && Object.getPrototypeOf(value) === Object.prototype;
-}
-
-function isNodeError(error: unknown): error is NodeJS.ErrnoException {
-  return error instanceof Error && 'code' in error;
 }

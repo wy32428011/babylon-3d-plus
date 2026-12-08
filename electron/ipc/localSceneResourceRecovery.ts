@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { collectSceneResourceReferences, collectLightingPolicyResourceModels, collectLocalSceneResourceFields, visitSceneResourceValues } from '../shared/sceneResourceTraversal.js';
 import { migrateSceneLightingDocument } from '../shared/sceneLightingConfig.js';
+import { readUtf8File } from '../shared/strictUtf8.js';
 import { captureSceneLightingBakeRelocation } from '../shared/sceneLightingBakeRelocation.js';
 import { validateSceneLightingBakeSnapshot } from '../shared/sceneLightingBakeContract.js';
 import { isLightingLightmapMipEncoding } from '../shared/sceneLightingLightmapMips.ts';
@@ -483,7 +484,7 @@ class ResourceResolver {
     try {
       const { real, size } = await this.requireFile(path.dirname(packageRoot), file, false);
       if (size > 1024 * 1024) throw new Error('固定模型脚本顺序记录超出大小限制。');
-      const names = normalizePinnedScriptNames(JSON.parse(await fs.readFile(real, 'utf8')));
+      const names = normalizePinnedScriptNames(JSON.parse(await readUtf8File(real, '固定模型脚本顺序记录')));
       if (!names) throw new Error('固定模型脚本顺序记录格式无效。');
       return names;
     } catch (error) {
@@ -509,7 +510,7 @@ class ResourceResolver {
     if (!result) {
       result = (async () => {
         if (size > 64 * 1024 * 1024) throw new Error('glTF JSON 超过 64 MiB 限制。');
-        const document = object(JSON.parse(await fs.readFile(file, { encoding: 'utf8', signal: this.options.signal })));
+        const document = object(JSON.parse(await readUtf8File(file, '候选 glTF 文件', { signal: this.options.signal })));
         if (!document || object(document.asset)?.version !== '2.0') throw new Error('候选 glTF 文件格式无效。');
         const root = path.dirname(file), dependencies = new Set<string>();
         for (const key of ['buffers', 'images']) for (const entry of Array.isArray(document[key]) ? document[key] : []) {

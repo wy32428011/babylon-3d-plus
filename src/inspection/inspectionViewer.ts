@@ -70,15 +70,11 @@ export interface InspectionViewerController {
 
 // 与 src/runtime/babylon/createEngine.ts 的发布视口规则保持一致，避免引入完整视口模块。
 const SOFTWARE_WEBGL_RENDERER_PATTERNS = [
-  /swiftshader/i,
-  /llvmpipe/i,
-  /lavapipe/i,
-  /softpipe/i,
-  /software (?:adapter|rasterizer|renderer)/i,
-  /microsoft basic render driver/i,
-  /\bwarp\b/i,
+  /swiftshader/i, /llvmpipe/i, /lavapipe/i, /softpipe/i,
+  /software (?:adapter|rasterizer|renderer)/i, /microsoft basic render driver/i, /\bwarp\b/i,
 ];
 const UNKNOWN_WEBGL_RENDERER_PATTERN = /^unknown(?:\s+renderer)?$/i;
+const INVALID_NODE_PATH_RE = /[,;\r\n]/;
 
 function assertInspectionHardwareWebGL(canvas: HTMLCanvasElement): void {
   // 从当前上下文读取，不能依赖 getGlInfo() 在恢复后仍可能保留的旧 renderer 缓存。
@@ -120,9 +116,12 @@ type AssemblyController = {
 
 type ModelState = {
   readonly container: AssetContainer;
+  readonly root: TransformNode;
   readonly nodes: Map<string, TransformNode>;
+  readonly nodeMeshes: Map<TransformNode, AbstractMesh[]>;
   readonly meshParts: Map<AbstractMesh, string>;
   readonly meshes: Set<AbstractMesh>;
+  movableMeshes: AbstractMesh[];
   assembly: AssemblyController | null;
   isolatedVisibility: Map<AbstractMesh, boolean> | null;
   isolatedMeshes: Set<AbstractMesh> | null;
@@ -132,9 +131,8 @@ type ModelState = {
   initialBeta?: number;
 };
 
-function aborted(): DOMException {
-  return new DOMException('Inspection viewer operation was superseded or disposed.', 'AbortError');
-}
+const aborted = (): DOMException =>
+  new DOMException('Inspection viewer operation was superseded or disposed.', 'AbortError');
 
 function requirePartKey(value: unknown): string {
   if (typeof value !== 'string' || value.length === 0 || value.trim() !== value) {
@@ -153,58 +151,65 @@ function getNodePartKey(node: TransformNode): string | undefined {
   return requirePartKey(extras.partKey);
 }
 
-function getModelRoot(container: AssetContainer): TransformNode {
-  const nodes = new Set<TransformNode>([...container.transformNodes, ...container.meshes]);
-  const roots = [...nodes].filter((node) => !node.parent || !nodes.has(node.parent as TransformNode));
-  if (roots.length !== 1) throw new Error('Inspection model must have exactly one loaded root.');
-  return roots[0];
-}
+const isFiniteVec3 = (v: { x: number; y: number; z: number }): boolean =>
+  Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z);
 
+/** 单次遍历容器节点构建根定位、路径索引、零件映射与节点->后代网格预索引。 */
 function buildModelState(
   container: AssetContainer,
-  root: TransformNode,
   parts: readonly InspectionPartConfiguration[],
+  unitScale: number,
 ): ModelState {
   const allNodes = new Set<TransformNode>([...container.transformNodes, ...container.meshes]);
+  const roots: TransformNode[] = [];
   const extrasNodes = new Map<string, TransformNode>();
   const children = new Map<TransformNode, Map<string, TransformNode[]>>();
   for (const node of allNodes) {
+    const parent = node.parent as TransformNode | null;
+    if (!parent || !allNodes.has(parent)) {
+      roots.push(node);
+    } else {
+      let byName = children.get(parent);
+      if (!byName) children.set(parent, (byName = new Map()));
+      let matches = byName.get(node.name);
+      if (!matches) byName.set(node.name, (matches = []));
+      matches.push(node);
+    }
     const key = getNodePartKey(node);
     if (key !== undefined) {
       if (extrasNodes.has(key)) throw new Error(`Duplicate glTF partKey: ${key}`);
       extrasNodes.set(key, node);
     }
-    const parent = node.parent as TransformNode | null;
-    if (parent && allNodes.has(parent)) {
-      const byName = children.get(parent) ?? new Map<string, TransformNode[]>();
-      const matches = byName.get(node.name) ?? [];
-      matches.push(node);
-      byName.set(node.name, matches);
-      children.set(parent, byName);
-    }
   }
+  if (roots.length !== 1) throw new Error('Inspection model must have exactly one loaded root.');
+  const root = roots[0];
+  if (!isFiniteVec3({ x: root.scaling.x * unitScale, y: root.scaling.y * unitScale, z: root.scaling.z * unitScale })
+    || root.scaling.x * unitScale === 0 || root.scaling.y * unitScale === 0 || root.scaling.z * unitScale === 0) {
+    throw new Error('Inspection model root has an invalid unit scale.');
+  }
+  root.scaling.scaleInPlace(unitScale);
+  root.computeWorldMatrix(true);
 
   const resolvePath = (path: string): TransformNode => {
     if (path === '.') return root;
-    if (typeof path !== 'string' || !path || /[,;\r\n]/.test(path)) {
+    if (typeof path !== 'string' || !path || INVALID_NODE_PATH_RE.test(path)) {
       throw new Error(`Invalid inspection nodePath: ${String(path)}`);
     }
-    const segments = path.split('/');
-    if (segments.some((segment) => !segment || segment === '.' || segment === '..')) {
-      throw new Error(`Invalid inspection nodePath: ${path}`);
-    }
     let current = root;
-    for (const segment of segments) {
-      const matches = children.get(current)?.get(segment) ?? [];
-      if (matches.length !== 1) {
-        throw new Error(`Inspection nodePath is ${matches.length ? 'ambiguous' : 'absent'}: ${path}`);
+    for (const segment of path.split('/')) {
+      if (!segment || segment === '.' || segment === '..') throw new Error(`Invalid inspection nodePath: ${path}`);
+      const matches = children.get(current)?.get(segment);
+      if (!matches || matches.length !== 1) {
+        throw new Error(`Inspection nodePath is ${matches?.length ? 'ambiguous' : 'absent'}: ${path}`);
       }
       current = matches[0];
     }
     return current;
   };
+
   const nodes = new Map<string, TransformNode>();
   const keysByNode = new Map<TransformNode, string>();
+  const nodeMeshes = new Map<TransformNode, AbstractMesh[]>();
   for (const part of parts) {
     const key = requirePartKey(part.partKey);
     if (nodes.has(key)) throw new Error(`Duplicate configured partKey: ${key}`);
@@ -216,63 +221,40 @@ function buildModelState(
     }
     if (!node) throw new Error(`Configured partKey is absent from the model: ${key}`);
     const nodeKey = getNodePartKey(node);
-    if (nodeKey !== undefined && nodeKey !== key) {
-      throw new Error(`nodePath conflicts with glTF partKey: ${key}`);
-    }
-    if (keysByNode.has(node)) {
-      throw new Error(`Multiple inspection partKeys map to the same node: ${key}`);
-    }
+    if (nodeKey !== undefined && nodeKey !== key) throw new Error(`nodePath conflicts with glTF partKey: ${key}`);
+    if (keysByNode.has(node)) throw new Error(`Multiple inspection partKeys map to the same node: ${key}`);
     nodes.set(key, node);
     keysByNode.set(node, key);
+    nodeMeshes.set(node, []);
   }
   if (nodes.size === 0) throw new Error('Inspection model configuration contains no parts.');
   for (const key of extrasNodes.keys()) {
     if (!nodes.has(key)) throw new Error(`Model partKey is absent from the configuration: ${key}`);
   }
 
+  // 一次上溯父链同步建立 mesh -> 最近零件映射 与 零件节点 -> 全后代网格索引，避免交互时 O(M*K*D) 扫描。
   const meshes = new Set(container.meshes);
   const meshParts = new Map<AbstractMesh, string>();
   for (const mesh of meshes) {
-    let node: TransformNode | null = mesh;
-    while (node && allNodes.has(node)) {
+    if (!mesh.isDisposed() && mesh.getTotalVertices() > 0) {
+      mesh.refreshBoundingInfo({ applySkeleton: true, applyMorph: true });
+      mesh.computeWorldMatrix(true);
+    }
+    let nearestKey: string | undefined;
+    for (let node: TransformNode | null = mesh; node && allNodes.has(node); node = node.parent as TransformNode | null) {
       const key = keysByNode.get(node);
       if (key !== undefined) {
-        meshParts.set(mesh, key);
-        break;
+        if (nearestKey === undefined) nearestKey = key;
+        nodeMeshes.get(node)!.push(mesh);
       }
-      node = node.parent as TransformNode | null;
     }
+    if (nearestKey !== undefined) meshParts.set(mesh, nearestKey);
   }
+
   return {
-    container,
-    nodes,
-    meshParts,
-    meshes,
-    assembly: null,
-    isolatedVisibility: null,
-    isolatedMeshes: null,
-    selectedBoxes: new Map(),
+    container, root, nodes, nodeMeshes, meshParts, meshes, movableMeshes: [],
+    assembly: null, isolatedVisibility: null, isolatedMeshes: null, selectedBoxes: new Map(),
   };
-}
-
-function isUnderNode(mesh: AbstractMesh, root: TransformNode): boolean {
-  return mesh === root || mesh.isDescendantOf(root);
-}
-
-function findAssemblyRoot(container: AssetContainer, nodes: readonly TransformNode[]): TransformNode {
-  const modelNodes = new Set<TransformNode>([...container.transformNodes, ...container.meshes]);
-  const topmost = (node: TransformNode): TransformNode => {
-    let current = node;
-    while (current.parent && modelNodes.has(current.parent as TransformNode)) {
-      current = current.parent as TransformNode;
-    }
-    return current;
-  };
-  const root = nodes[0] && topmost(nodes[0]);
-  if (!root || nodes.some((node) => topmost(node) !== root)) {
-    throw new Error('Inspection assembly groups must belong to one model root.');
-  }
-  return root;
 }
 
 function requirePercent(percent: number): void {
@@ -282,8 +264,8 @@ function requirePercent(percent: number): void {
 }
 
 function resolveAssemblyGroups(options: InspectionViewerModelOptions): readonly InspectionViewerAssemblyGroup[] {
-  const hasPartMotion = options.parts.some((part) =>
-    part.axis !== undefined || part.distanceMeters !== undefined || part.fixed !== undefined,
+  const hasPartMotion = options.parts.some(
+    (part) => part.axis !== undefined || part.distanceMeters !== undefined || part.fixed !== undefined,
   );
   if (options.groups !== undefined) {
     if (hasPartMotion) throw new Error('Specify inspection motion on parts or groups, not both.');
@@ -296,35 +278,32 @@ function resolveAssemblyGroups(options: InspectionViewerModelOptions): readonly 
     }
     const axis = part.axis;
     const distance = part.distanceMeters ?? (part.fixed ? 0 : undefined);
-    if (axis !== undefined && ![axis.x, axis.y, axis.z].every(Number.isFinite)) {
+    if (
+      axis !== undefined &&
+      (!axis || typeof axis !== 'object' || !Number.isFinite(axis.x) || !Number.isFinite(axis.y) || !Number.isFinite(axis.z))
+    ) {
       throw new Error(`Invalid inspection motion configuration for partKey: ${part.partKey}`);
     }
-    if (!Number.isFinite(distance) || distance === undefined || distance < 0) {
+    if (typeof distance !== 'number' || !Number.isFinite(distance) || distance < 0) {
       throw new Error(`Invalid inspection motion configuration for partKey: ${part.partKey}`);
     }
     if (part.fixed) {
-      return {
-        id: part.partKey,
-        partKeys: [part.partKey],
-        fixed: true,
-        worldOffset: { x: 0, y: 0, z: 0 },
-      };
+      return { id: part.partKey, partKeys: [part.partKey], fixed: true, worldOffset: { x: 0, y: 0, z: 0 } };
     }
-    if (!axis) {
-      throw new Error(`Invalid inspection motion configuration for partKey: ${part.partKey}`);
-    }
+    if (!axis) throw new Error(`Invalid inspection motion configuration for partKey: ${part.partKey}`);
     const scale = Math.max(Math.abs(axis.x), Math.abs(axis.y), Math.abs(axis.z));
     if (scale === 0) throw new Error(`Inspection axis must be nonzero: ${part.partKey}`);
     const x = axis.x / scale;
     const y = axis.y / scale;
     const z = axis.z / scale;
     const length = Math.hypot(x, y, z);
-    return {
-      id: part.partKey,
-      partKeys: [part.partKey],
-      fixed: false,
-      worldOffset: { x: x / length * distance, y: y / length * distance, z: z / length * distance },
-    };
+    const ox = (x / length) * distance;
+    const oy = (y / length) * distance;
+    const oz = (z / length) * distance;
+    if (!Number.isFinite(ox) || !Number.isFinite(oy) || !Number.isFinite(oz)) {
+      throw new Error(`Invalid inspection motion configuration for partKey: ${part.partKey}`);
+    }
+    return { id: part.partKey, partKeys: [part.partKey], fixed: false, worldOffset: { x: ox, y: oy, z: oz } };
   });
 }
 
@@ -406,42 +385,9 @@ export async function createInspectionViewer(
   const details = initialized;
   const { scene, camera } = details;
   const engine = scene.getEngine();
-  const lostObserver = engine.onContextLostObservable.add(() => {
-    if (disposed || faulted) return;
-    try {
-      options.onFaulted?.(new Error('WebGL 上下文已丢失，正在等待显卡恢复…'));
-    } catch (callbackError) {
-      console.error('[Inspection] 详情上下文丢失回调失败。', callbackError);
-    }
-  });
-  const restoredObserver = engine.onContextRestoredObservable.add(() => {
-    if (disposed || faulted) return;
-    try {
-      assertInspectionHardwareWebGL(canvas);
-      options.onRecovered?.();
-    } catch (error) {
-      faulted = new Error(`设备详情的 WebGL 上下文恢复失败：${error instanceof Error ? error.message : String(error)}`, { cause: error });
-      // 保留暂停令牌，并停止引擎循环，防止 SDK 之后恢复软件渲染。
-      for (const stop of [
-        () => engine.stopRenderLoop(),
-        () => details.suspendRendering(),
-        () => camera.detachControl(),
-      ]) {
-        try {
-          stop();
-        } catch (stopError) {
-          console.error('[Inspection] 停止故障中的详情视口失败。', stopError);
-        }
-      }
-      try {
-        options.onFaulted?.(faulted);
-      } catch (callbackError) {
-        console.error('[Inspection] 详情故障回调失败。', callbackError);
-      }
-    }
-  });
   const { Vector3 } = vectorModule;
   const { PointerEventTypes } = pointerModule;
+
   let state: ModelState | null = null;
   let selectedPartKey: string | null = null;
   let generation = 0;
@@ -463,6 +409,9 @@ export async function createInspectionViewer(
     if (!node) throw new Error(`Unknown inspection partKey: ${key}`);
     return node;
   };
+  const isVisible = (mesh: AbstractMesh): boolean =>
+    !mesh.isDisposed() && mesh.isEnabled() && mesh.isVisible && mesh.visibility > 0
+    && (mesh.layerMask & camera.layerMask) !== 0;
   const visualMutation = (): void => {
     details.model?.resetWorldBounds();
     details.markSceneMutated();
@@ -477,8 +426,8 @@ export async function createInspectionViewer(
     restoreBoxes(current);
     const node = selectedPartKey === null ? undefined : current.nodes.get(selectedPartKey);
     if (!node) return;
-    for (const mesh of current.meshes) {
-      if (isVisible(mesh) && mesh.getTotalVertices() > 0 && isUnderNode(mesh, node)) {
+    for (const mesh of current.nodeMeshes.get(node) ?? []) {
+      if (isVisible(mesh) && mesh.getTotalVertices() > 0) {
         current.selectedBoxes.set(mesh, mesh.showBoundingBox);
         mesh.showBoundingBox = true;
       }
@@ -511,50 +460,51 @@ export async function createInspectionViewer(
     details.markSceneMutated();
     options.onSelectionChange?.(key);
   };
-  const isVisible = (mesh: AbstractMesh): boolean =>
-    !mesh.isDisposed() && mesh.isEnabled() && mesh.isVisible && mesh.visibility > 0 &&
-    (mesh.layerMask & camera.layerMask) !== 0;
   const pickPart = (x: number, y: number): string | null => {
     const current = requireState();
     if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError('Invalid pick coordinates.');
     const result = scene.pick(x, y, (mesh) =>
-      current.meshes.has(mesh) && current.meshParts.has(mesh) &&
-      (!current.isolatedMeshes || current.isolatedMeshes.has(mesh)) &&
-      isVisible(mesh) && mesh.isPickable,
+      current.meshes.has(mesh) && current.meshParts.has(mesh)
+      && (!current.isolatedMeshes || current.isolatedMeshes.has(mesh))
+      && isVisible(mesh) && mesh.isPickable,
     );
     return result?.hit && result.pickedMesh ? current.meshParts.get(result.pickedMesh) ?? null : null;
   };
   const frame = (root?: TransformNode): boolean => {
     const current = requireState();
+    const candidates: Iterable<AbstractMesh> = root ? (current.nodeMeshes.get(root) ?? []) : current.meshes;
     let minimum: InstanceType<typeof Vector3> | null = null;
     let maximum: InstanceType<typeof Vector3> | null = null;
-    for (const mesh of current.meshes) {
-      if (!isVisible(mesh) || mesh.getTotalVertices() === 0 ||
-          (current.isolatedMeshes && !current.isolatedMeshes.has(mesh)) ||
-          (root && !isUnderNode(mesh, root))) continue;
-      mesh.refreshBoundingInfo({ applySkeleton: true, applyMorph: true });
+    for (const mesh of candidates) {
+      if (!isVisible(mesh) || mesh.getTotalVertices() === 0
+        || (current.isolatedMeshes && !current.isolatedMeshes.has(mesh))) continue;
       mesh.computeWorldMatrix(true);
       const box = mesh.getBoundingInfo().boundingBox;
       const min = box.minimumWorld;
       const max = box.maximumWorld;
-      if (![min.x, min.y, min.z, max.x, max.y, max.z].every(Number.isFinite)) continue;
-      minimum = minimum ? Vector3.Minimize(minimum, min) : min.clone();
-      maximum = maximum ? Vector3.Maximize(maximum, max) : max.clone();
+      if (!isFiniteVec3(min) || !isFiniteVec3(max)) continue;
+      if (!minimum || !maximum) {
+        minimum = min.clone();
+        maximum = max.clone();
+      } else {
+        minimum.minimizeInPlace(min);
+        maximum.maximizeInPlace(max);
+      }
     }
     if (!minimum || !maximum) return false;
 
-    const center = minimum.add(maximum).scale(0.5);
-    const halfDiagonal = Math.max(maximum.subtract(minimum).length() * 0.5, 0.001);
-    const engine = scene.getEngine();
+    const center = minimum.add(maximum).scaleInPlace(0.5);
+    const halfDiagonal = Math.max(Vector3.Distance(maximum, minimum) * 0.5, 0.001);
+    if (!Number.isFinite(halfDiagonal)) return false;
     const width = engine.getRenderWidth() * camera.viewport.width;
     const height = engine.getRenderHeight() * camera.viewport.height;
-    const aspect = width > 0 && height > 0 ? width / height : 1;
-    const halfFov = Math.max(0.001, Math.min(camera.fov * 0.5, Math.PI * 0.499));
+    const aspect = Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0 ? width / height : 1;
+    const rawFov = Number.isFinite(camera.fov) && camera.fov > 0 ? camera.fov : 0.8;
+    const halfFov = Math.max(0.001, Math.min(rawFov * 0.5, Math.PI * 0.499));
     const otherHalfFov = Math.atan(Math.tan(halfFov) * (camera.fovMode === 0 ? aspect : 1 / aspect));
-    const radius = halfDiagonal / Math.sin(Math.min(halfFov, otherHalfFov)) * 1.1;
-    if (!root && current.initialRadius === undefined) {
-      current.initialRadius = radius;
-    }
+    const radius = (halfDiagonal / Math.sin(Math.min(halfFov, otherHalfFov))) * 1.1;
+    if (!Number.isFinite(radius) || radius <= 0) return false;
+    if (!root && current.initialRadius === undefined) current.initialRadius = radius;
     const maxBaseRadius = Math.max(radius, current.initialRadius ?? radius);
     camera.stopInterpolation();
     camera.inertialAlphaOffset = 0;
@@ -573,29 +523,38 @@ export async function createInspectionViewer(
   };
   const frameAll = (): boolean => frame();
   const focusPart = (key: string): boolean => frame(requireNode(requireState(), key));
-  const isolateParts = (keys: readonly string[] | null): void => {
-    const current = requireState();
+  const applyIsolation = (current: ModelState, keys: readonly string[] | null, notifyMutation: boolean): void => {
     if (keys !== null && keys.length === 0) throw new Error('Use null to clear inspection isolation.');
     const roots = keys?.map((key) => requireNode(current, key)) ?? null;
     if (roots && !current.isolatedVisibility) {
       current.isolatedVisibility = new Map([...current.meshes].map((mesh) => [mesh, mesh.isVisible]));
     }
-    current.isolatedMeshes = roots
-      ? new Set([...current.meshes].filter((mesh) => roots.some((root) => isUnderNode(mesh, root))))
-      : null;
+    if (roots) {
+      const visibleSet = new Set<AbstractMesh>();
+      for (const root of roots) {
+        for (const mesh of current.nodeMeshes.get(root) ?? []) visibleSet.add(mesh);
+      }
+      current.isolatedMeshes = visibleSet;
+    } else {
+      current.isolatedMeshes = null;
+    }
     if (current.isolatedVisibility) {
       for (const [mesh, original] of current.isolatedVisibility) {
-        mesh.isVisible = original && (!current.isolatedMeshes || current.isolatedMeshes.has(mesh));
+        if (!mesh.isDisposed()) {
+          mesh.isVisible = original && (!current.isolatedMeshes || current.isolatedMeshes.has(mesh));
+        }
       }
       if (!roots) current.isolatedVisibility = null;
     }
-    visualMutation();
+    if (notifyMutation) visualMutation();
   };
-  const refreshPickBounds = (current: ModelState): void => {
-    for (const mesh of current.meshes) {
+  const isolateParts = (keys: readonly string[] | null): void => applyIsolation(requireState(), keys, true);
+  // 静态详情已停止骨骼和形变动画；爆炸仅平移刚体节点，只需 O(1) 刷新受位移影响网格的世界矩阵与包围盒。
+  const refreshMovablePickBounds = (current: ModelState): void => {
+    for (const mesh of current.movableMeshes) {
       if (!mesh.isDisposed() && mesh.getTotalVertices() > 0) {
         mesh.computeWorldMatrix(true);
-        mesh.refreshBoundingInfo({ applySkeleton: true, applyMorph: true });
+        mesh.getBoundingInfo();
       }
     }
   };
@@ -607,33 +566,89 @@ export async function createInspectionViewer(
       return;
     }
     current.assembly.setPercent(percent);
-    refreshPickBounds(current);
+    refreshMovablePickBounds(current);
     visualMutation();
   };
 
-  // Viewer 内部先 start 再 pause；必须 stop 才不会保留可采样的动画组。
-  const modelObserver = viewer.onModelChanged.add(() => {
-    details.model?.assetContainer.animationGroups.forEach((group) => group.stop());
-  });
-  const pointerObserver = scene.onPointerObservable.add((info) => {
-    if (!disposed && !faulted && state && info.event.button === 0) {
-      selectPart(pickPart(scene.pointerX, scene.pointerY));
-    }
-  }, PointerEventTypes.POINTERTAP);
-  const prePointerObserver = scene.onPrePointerObservable.add((info) => {
-    if (info.event.button !== 0) return;
-    info.skipOnPointerObservable = true;
-    if (!disposed && !faulted && state) {
-      const key = pickPart(scene.pointerX, scene.pointerY);
-      if (key === null) frameAll();
-      else {
-        selectPart(key);
-        focusPart(key);
+  const cleanupObservers: Array<() => void> = [];
+  const registerObservers = (): void => {
+    const lostObserver = engine.onContextLostObservable.add(() => {
+      if (disposed || faulted) return;
+      try {
+        options.onFaulted?.(new Error('WebGL 上下文已丢失，正在等待显卡恢复…'));
+      } catch (callbackError) {
+        console.error('[Inspection] 详情上下文丢失回调失败。', callbackError);
       }
-    }
-  }, PointerEventTypes.POINTERDOUBLETAP);
+    });
+    cleanupObservers.push(() => engine.onContextLostObservable.remove(lostObserver));
 
-  const controller: InspectionViewerController = {
+    const restoredObserver = engine.onContextRestoredObservable.add(() => {
+      if (disposed || faulted) return;
+      try {
+        assertInspectionHardwareWebGL(canvas);
+        options.onRecovered?.();
+      } catch (error) {
+        faulted = new Error(
+          `设备详情的 WebGL 上下文恢复失败：${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
+        activeLoadAbort?.abort();
+        activeLoadAbort = null;
+        // 保留暂停令牌，并停止引擎循环，防止 SDK 之后恢复软件渲染。
+        for (const stop of [
+          () => engine.stopRenderLoop(),
+          () => details.suspendRendering(),
+          () => camera.detachControl(),
+        ]) {
+          try { stop(); } catch (stopError) {
+            console.error('[Inspection] 停止故障中的详情视口失败。', stopError);
+          }
+        }
+        try { options.onFaulted?.(faulted); } catch (callbackError) {
+          console.error('[Inspection] 详情故障回调失败。', callbackError);
+        }
+      }
+    });
+    cleanupObservers.push(() => engine.onContextRestoredObservable.remove(restoredObserver));
+
+    // Viewer 内部先 start 再 pause；必须 stop 才不会保留可采样的动画组。
+    const modelObserver = viewer.onModelChanged.add(() => {
+      details.model?.assetContainer.animationGroups.forEach((group) => group.stop());
+    });
+    cleanupObservers.push(() => viewer.onModelChanged.remove(modelObserver));
+
+    const pointerObserver = scene.onPointerObservable.add((info) => {
+      if (!disposed && !faulted && state && info.event.button === 0) {
+        selectPart(pickPart(scene.pointerX, scene.pointerY));
+      }
+    }, PointerEventTypes.POINTERTAP);
+    cleanupObservers.push(() => scene.onPointerObservable.remove(pointerObserver));
+
+    const prePointerObserver = scene.onPrePointerObservable.add((info) => {
+      if (info.event.button !== 0) return;
+      info.skipOnPointerObservable = true;
+      if (!disposed && !faulted && state) {
+        const key = pickPart(scene.pointerX, scene.pointerY);
+        if (key === null) frameAll();
+        else {
+          selectPart(key);
+          focusPart(key);
+        }
+      }
+    }, PointerEventTypes.POINTERDOUBLETAP);
+    cleanupObservers.push(() => scene.onPrePointerObservable.remove(prePointerObserver));
+  };
+
+  try {
+    registerObservers();
+  } catch (error) {
+    disposed = true;
+    for (const remove of cleanupObservers) remove();
+    viewer.dispose();
+    throw inspectionViewerStartupError(error);
+  }
+
+  return {
     clear() {
       if (disposed) return;
       generation++;
@@ -665,6 +680,7 @@ export async function createInspectionViewer(
       const operation = queue.then(async () => {
         if (faulted) throw faulted;
         if (disposed || request !== generation || loadAbort.signal.aborted) throw aborted();
+        let next: ModelState | null = null;
         try {
           // 串行加载避免 Viewer 在内部加载完成前被销毁或被新请求中断后遗留容器。
           await viewer.loadModel(url, {
@@ -676,44 +692,49 @@ export async function createInspectionViewer(
           if (disposed || request !== generation || loadAbort.signal.aborted) throw aborted();
           const model = details.model;
           if (!model) throw new Error('Babylon Viewer did not expose the loaded model.');
-          const root = getModelRoot(model.assetContainer);
-          if (![root.scaling.x, root.scaling.y, root.scaling.z].every((value) =>
-            Number.isFinite(value * unitScale) && value * unitScale !== 0,
-          )) throw new Error('Inspection model root has an invalid unit scale.');
-          root.scaling.scaleInPlace(unitScale);
-          root.computeWorldMatrix(true);
-          const next = buildModelState(model.assetContainer, root, modelOptions.parts);
+          const built = buildModelState(model.assetContainer, modelOptions.parts, unitScale);
+          next = built;
           if (groups.length) {
             const resolved = groups.map((group) => ({
               id: group.id,
-              nodes: group.partKeys.map((key) => requireNode(next, key)),
+              nodes: group.partKeys.map((key) => requireNode(built, key)),
               fixed: group.fixed,
               worldOffset: group.worldOffset,
             }));
-            const root = findAssemblyRoot(next.container, resolved.flatMap((group) => group.nodes));
+            const movableSet = new Set<AbstractMesh>();
+            for (const group of resolved) {
+              if (group.fixed) continue;
+              for (const node of group.nodes) {
+                for (const mesh of built.nodeMeshes.get(node) ?? []) movableSet.add(mesh);
+              }
+            }
+            built.movableMeshes = [...movableSet];
             const { createInspectionAssemblyController } = await import('./inspectionAssembly');
             if (faulted) throw faulted;
             if (disposed || request !== generation || loadAbort.signal.aborted) throw aborted();
-            next.assembly = createInspectionAssemblyController({
-              root,
+            built.assembly = createInspectionAssemblyController({
+              root: built.root,
               groups: resolved,
               onChange: () => {
                 if (!disposed && request === generation) visualMutation();
               },
             });
           }
-          next.initialAlpha = camera.alpha;
-          next.initialBeta = camera.beta;
-          state = next;
-          setExplodePercent(modelOptions.initialPercent ?? 0);
-          visualMutation();
+          built.initialAlpha = camera.alpha;
+          built.initialBeta = camera.beta;
+          state = built;
+          const initialPercent = modelOptions.initialPercent ?? 0;
+          if (initialPercent > 0 || built.assembly) setExplodePercent(initialPercent);
+          else visualMutation();
           frameAll();
         } catch (error) {
+          if (next && next !== state) next.assembly?.dispose();
           if (request === generation) clearState(false);
           // 队列保证此时还没有后续请求取得模型所有权。
           details.model?.dispose();
-          if (disposed || request !== generation || loadAbort.signal.aborted) throw aborted();
+          if (disposed || request !== generation || signal?.aborted) throw aborted();
           if (faulted) throw faulted;
+          if (loadAbort.signal.aborted) throw aborted();
           throw error;
         } finally {
           signal?.removeEventListener('abort', onExternalAbort);
@@ -736,8 +757,8 @@ export async function createInspectionViewer(
     reset() {
       const current = requireState();
       current.assembly?.reset();
-      refreshPickBounds(current);
-      isolateParts(null);
+      refreshMovablePickBounds(current);
+      applyIsolation(current, null, false);
       selectPart(null);
       if (current.initialAlpha !== undefined && Number.isFinite(current.initialAlpha)) {
         camera.alpha = current.initialAlpha;
@@ -754,11 +775,8 @@ export async function createInspectionViewer(
       generation++;
       activeLoadAbort?.abort();
       activeLoadAbort = null;
-      engine.onContextLostObservable.remove(lostObserver);
-      engine.onContextRestoredObservable.remove(restoredObserver);
-      scene.onPointerObservable.remove(pointerObserver);
-      scene.onPrePointerObservable.remove(prePointerObserver);
-      viewer.onModelChanged.remove(modelObserver);
+      for (const remove of cleanupObservers) remove();
+      cleanupObservers.length = 0;
       clearState(false);
       camera.detachControl();
       // 不释放这个暂停令牌：释放会重新启动已关闭的渲染循环。
@@ -767,5 +785,4 @@ export async function createInspectionViewer(
       return disposal;
     },
   };
-  return controller;
 }

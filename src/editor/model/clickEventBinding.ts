@@ -2,6 +2,7 @@ import type { ClickEventBindingComponent, ClickEventBindingDeviceSlot, ClickEven
 import { normalizeDataPlatformScreenUrl } from './dataPlatformScreen';
 import { buildDeviceContext, type ModelDeviceContext } from './deviceContext';
 import type { SceneDocument } from './SceneDocument';
+import { getSceneClickEventBindingEntities } from './sceneDerivedIndex';
 import { createId } from '../../shared/ids';
 import { getClickEventModelResourceKey, matchesClickEventModelIdentity, normalizeClickEventModelResourceKey } from '../../../electron/shared/clickEventModelIdentity';
 import { normalizeDataPlatformModelIdentity, type DataPlatformModelIdentity } from '../../../electron/shared/sceneModelUpdatePlan';
@@ -255,7 +256,7 @@ export function findClickEventBindingForEntity(
   const modelAsset = scene.entities[entityId]?.components.modelAsset;
   if (!modelAsset?.sourceUrl) return null;
 
-  for (const entity of Object.values(scene.entities)) {
+  for (const entity of getSceneClickEventBindingEntities(scene)) {
     const component = entity.components.clickEventBinding;
     if (!component) continue;
     if (component.deviceSlots.some((slot) => slot.deviceType && matchesClickEventModelIdentity(modelAsset, slot.deviceType))) {
@@ -320,7 +321,7 @@ export function resolveClickEventBindingClick(
   pickedEntityId: string | null,
   pickedCell?: ClickEventBindingPickedCell | null,
 ): ClickEventBindingClickResolution {
-  const takeoverActive = Object.values(scene.entities).some((entity) => (
+  const takeoverActive = getSceneClickEventBindingEntities(scene).some((entity) => (
     entity.components.clickEventBinding?.deviceSlots.some((slot) => slot.deviceType !== null) ?? false
   ));
   if (!takeoverActive) return { kind: 'pass-through' };

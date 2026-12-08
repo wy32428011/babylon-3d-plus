@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { LightingBakeInput } from '../shared/sceneLightingBakeContract.ts';
 import type { LightingBakePreflight } from '../shared/sceneLightingBakePreflight.ts';
 import { isLightingBakePreprocessDiagnostic, type LightingBakeTaskRecord, type LightingBakeTaskStatus, type LightingBakeTaskHistory, type LightingBakeTaskCleanup } from '../shared/sceneLightingBakeTasks.ts';
+import { readUtf8File } from '../shared/strictUtf8.js';
 const activeTasks = new Set<string>();
 const terminal = new Set<LightingBakeTaskStatus>(['completed', 'cancelled', 'error', 'interrupted']);
 const taskIdPattern = /^[A-Za-z0-9_-]{1,160}$/;
@@ -45,7 +46,7 @@ async function taskDirectory(projectRoot: string, taskId: string): Promise<strin
 async function readRecord(directory: string): Promise<LightingBakeTaskRecord> {
   const file = path.join(directory, 'task.json'), stat = await fs.lstat(file);
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 * 1024) throw new Error('烘焙任务记录归属无效。');
-  const record = JSON.parse(await fs.readFile(file, 'utf8')) as LightingBakeTaskRecord;
+  const record = JSON.parse(await readUtf8File(file, '烘焙任务记录')) as LightingBakeTaskRecord;
   if (!record || typeof record !== 'object') throw new Error('烘焙任务记录归属无效。');
   if (record.version !== 1 || record.format !== 'babylon-lighting-bake-task' || record.taskId !== path.basename(directory)
     || typeof record.jobId !== 'string' || !taskIdPattern.test(record.jobId) || !(record.taskId.startsWith(record.jobId + '-') || record.taskId.startsWith(taskDirectoryPrefix(record.jobId))) || !['preparing','baking','applying',...terminal].includes(record.status)

@@ -158,6 +158,9 @@ export function registerAssetIpc(): void {
       throw new Error('请选择有效的环境 GLB 文件。');
     }
 
+    if (getCurrentProjectRoot() !== projectRoot) {
+      throw new Error('项目已切换，请在当前项目重新导入环境模型。');
+    }
     const { importedAsset, projectAssets } = await importEnvironmentModelFileIntoProject(filePath);
     return {
       canceled: false,
@@ -190,6 +193,9 @@ export function registerAssetIpc(): void {
       throw new Error('天空盒仅支持直接导入 .hdr 或 .exr 文件。');
     }
 
+    if (getCurrentProjectRoot() !== projectRoot) {
+      throw new Error('项目已切换，请在当前项目重新导入天空盒。');
+    }
     const { importedAsset, skyboxes, orphanedSkyboxes } = await importSkyboxFileIntoProject(filePath);
     return {
       canceled: false,
@@ -221,6 +227,9 @@ export function registerAssetIpc(): void {
       return { canceled: true, rootPath: null, projectRoot, importedAssets: [], projectAssets: [], skipped: [] };
     }
 
+    if (getCurrentProjectRoot() !== projectRoot) {
+      throw new Error('项目已切换，请在当前项目重新导入模型文件夹。');
+    }
     authorizeAssetRoot(rootPath);
     const { assets: scannedAssets, skipped: scanSkipped } = await scanModelFolder(rootPath);
     const { importedAssets, projectAssets, skipped: copySkipped } = await importModelPackagesIntoProject(scannedAssets, libraryKind);

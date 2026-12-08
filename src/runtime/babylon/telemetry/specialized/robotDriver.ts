@@ -3,6 +3,7 @@ import type { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import type { DeviceTelemetryFields, DeviceTelemetrySnapshot } from '../../../mqtt/deviceTelemetry';
 import type { ModelRuntimeEntry } from '../../SceneRuntime';
 import { findModelNodesByName } from '../../runtimeNodeGeometry';
+import { readTelemetrySnapshotTime, resolveTelemetrySegmentDuration } from './kinematicDriverShared';
 
 export const ROBOT_ARM_JOINT_COUNT = 7;
 export const ROBOT_WAIST_JOINT_COUNT = 1;
@@ -233,22 +234,18 @@ function captureBaselineRotation(node: TransformNode): Quaternion {
 
 const ROBOT_MOTION_MIN_SEGMENT_SECONDS = 1 / 60;
 
-function readSnapshotTime(snapshot: DeviceTelemetrySnapshot): number {
-  return snapshot.sourceTimestamp ?? snapshot.receivedAt;
-}
-
-function resolveSegmentDuration(
+const readSnapshotTime = readTelemetrySnapshotTime;
+const resolveSegmentDuration = (
   model: ModelRuntimeEntry,
   previousTimeMs: number,
   nextTimeMs: number,
-): number {
-  const measuredSeconds = (nextTimeMs - previousTimeMs) / 1000;
-  if (Number.isFinite(measuredSeconds) && measuredSeconds > 0) {
-    return Math.max(ROBOT_MOTION_MIN_SEGMENT_SECONDS, measuredSeconds);
-  }
-  const expectedSeconds = (model.telemetryBinding?.expectedIntervalMs ?? 500) / 1000;
-  return Math.max(ROBOT_MOTION_MIN_SEGMENT_SECONDS, expectedSeconds);
-}
+): number => resolveTelemetrySegmentDuration(
+  model,
+  previousTimeMs,
+  nextTimeMs,
+  0.5,
+  ROBOT_MOTION_MIN_SEGMENT_SECONDS,
+);
 
 export class RobotTelemetryDriver {
   private modelStates = new WeakMap<ModelRuntimeEntry, RobotModelRuntime>();

@@ -30,9 +30,18 @@ test('无绑定缓存部分迁移时合并两处独有图片，同引用共享�
 
 const imageSource = await fs.readFile('electron/ipc/dataPlatformImageSync.ts', 'utf8');
 const imageAst = ts.createSourceFile('images.ts', imageSource, ts.ScriptTarget.Latest, true);
-const names = new Set(['listSyncedImages', 'readImageIndex', 'getImageIndexPath', 'isPlainObject', 'isNodeError']);
-const imageCode = ts.transpileModule(imageAst.statements.filter(node => ts.isFunctionDeclaration(node) && names.has(node.name?.text))
-  .map(node => node.getText(imageAst).replace(/^export /, '')).join('\n') + '\n({listSyncedImages})',
+const sharedUtilsSource = await fs.readFile('electron/ipc/ipcSharedUtils.ts', 'utf8');
+const sharedUtilsAst = ts.createSourceFile('ipcSharedUtils.ts', sharedUtilsSource, ts.ScriptTarget.Latest, true);
+const imageFunctionNames = new Set(['listSyncedImages', 'readImageIndex', 'getImageIndexPath']);
+const sharedUtilNames = new Set(['isPlainObject', 'isNodeError']);
+const imageDeclarations = imageAst.statements.filter(node => ts.isFunctionDeclaration(node) && imageFunctionNames.has(node.name?.text));
+const sharedUtilDeclarations = sharedUtilsAst.statements.filter(node => ts.isFunctionDeclaration(node) && sharedUtilNames.has(node.name?.text));
+assert.equal(imageDeclarations.length, imageFunctionNames.size);
+assert.equal(sharedUtilDeclarations.length, sharedUtilNames.size);
+const imageCode = ts.transpileModule([
+  ...sharedUtilDeclarations.map(node => node.getText(sharedUtilsAst).replace(/^export /, '')),
+  ...imageDeclarations.map(node => node.getText(imageAst).replace(/^export /, '')),
+].join('\n') + '\n({listSyncedImages})',
 { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
 
 async function imagesFixture(t) {

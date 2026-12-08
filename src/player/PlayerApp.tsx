@@ -13,10 +13,19 @@ import type { AlarmActivation } from '../runtime/babylon/AlarmManagerRuntime';
 import { executeChartMarkerClick } from '../runtime/babylon/chartMarkerClick';
 import { openChartMarkerSceneInNewWindow } from '../runtime/babylon/chartMarkerNavigation';
 import { CHART_MARKER_REFRESH_EVENT } from '../shared/chartMarkerEmbed';
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type MutableRefObject,
+  type RefObject,
+} from 'react';
 import { deserializeScene } from '../editor/project/SceneSerializer';
 import { clearDeploymentAssetManifest, installDeploymentAssetManifest } from '../runtime/assets/editorAssetUrl';
-import { fetchRuntimeAsset } from '../runtime/assets/runtimeAssetFetch';
 import { clearCompositionCache } from '../runtime/babylon/composition/compositionCargoCache';
 import type { PublishedReleaseCacheState } from './publishedReleasePrefetch';
 import { PublishedCacheStatus } from './PublishedCacheStatus';
@@ -34,7 +43,6 @@ import type { DataPlatformScreenOverlayItem } from '../runtime/babylon/SceneRunt
 import { findDigitalTwinAsset, buildDigitalTwinAssetIndex, type DigitalTwinAssetIndex } from '../shared/digitalTwinAssetCodes';
 import { buildDigitalTwinSlotIndex, type DigitalTwinSlotCoordinate } from '../shared/digitalTwinSlotCodes';
 import { bindSceneModelSelectionPointer } from '../shared/sceneModelSelectionPointer';
-import { readUtf8ResponseText } from '../shared/text/strictUtf8';
 import {
   AutoPatrolPlaybackController,
   collectAutoPatrolPlaybackRoutes,
@@ -54,10 +62,8 @@ import { MqttStackerTelemetryClient } from '../runtime/mqtt/MqttStackerTelemetry
 import {
   parseDeploymentAssetManifest,
   parseDigitalTwinAllowedParentOrigins,
-  parseDigitalTwinProjectRuntimeConfig,
   parsePlayerRuntimeConfig,
   resolveEffectDataServiceBaseUrl,
-  type DigitalTwinProjectRuntimeConfig,
   type PlayerRuntimeConfig,
 } from './runtimeConfig';
 import { DigitalTwinInteractionController, resolveViewerInspectionTarget } from './DigitalTwinInteractionController';
@@ -121,125 +127,186 @@ import {
   type PlayerPerformanceSample,
 } from './playerPerformanceDiagnostics';
 import { resolvePublishedFetchConfig, startPublishedFetchDrive } from './publishedFetchDrive';
+import { normalizeHistoryReplaySettings } from '../runtime/history/historyReplayContract';
 import {
-  normalizeHistoryReplaySettings,
-  type HistoryReplaySettings,
-  type HistoryTimeRange,
-} from '../runtime/history/historyReplayContract';
-import type { TelemetryAdapterConfig } from '../runtime/mqtt/deviceTelemetry';
-import { TwinHistoryReadApi } from './history/historyReadClient';
-import { HistoryReplayController } from './history/HistoryReplayController';
-import { HistoryReplayPanel } from './history/HistoryReplayPanel';
+  applyDigitalTwinRuntimeConfig,
+  applySceneBackground,
+  bindAutoPatrolManualInputListeners,
+  createExternalValueStore,
+  fetchDigitalTwinRuntimeConfig,
+  fetchJson,
+  fetchText,
+  getErrorMessage,
+  IDLE_AUTO_PATROL_SNAPSHOT,
+  type ExternalValueStore,
+  type PlayerPhase,
+} from './playerBootstrapHelpers';
+import { PlayerHistoryReplayHost, type PlayerTwinHistoryConfig } from './PlayerHistoryReplayHost';
 import './player.css';
 
-type PlayerPhase = 'loading' | 'ready' | 'blocked';
+const selectMqttLastError = (): string | null => mqttRuntimeStatusStore.getSnapshot().lastError;
 
-const IDLE_AUTO_PATROL_SNAPSHOT: AutoPatrolPlaybackSnapshot = {
-  phase: 'idle',
-  routeId: null,
-  routeName: null,
-  currentWaypointIndex: null,
-  waypointCount: 0,
-  pausedByManualInput: false,
-  canReturnToStart: false,
-  playbackRate: 1,
-  viewMode: 'orbit',
-  automaticViewMode: 'orbit',
-  manualCameraOverride: false,
-  taskId: null,
-  eventCount: 0,
-  lastEvent: null,
-};
+/** 隔离每秒 FPS 采样，避免运行状态层刷新触发整棵 PlayerApp（含大屏、漫游与巡检）重渲染。 */
+export const PlayerStatusFpsIndicator = memo(function PlayerStatusFpsIndicator({
+  phase,
+  showOverlay,
+  viewportRef,
+}: {
+  phase: PlayerPhase;
+  showOverlay: boolean;
+  viewportRef: RefObject<BabylonViewport | null>;
+}) {
+  const [playerFps, setPlayerFps] = useState<number | null>(null);
 
-/** 将未知异常转换成状态层可展示消息。 */
-function getErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
+  useEffect(() => {
+    if (phase !== 'ready' || !showOverlay) {
+      setPlayerFps(null);
+      return undefined;
+    }
 
-/** 入口配置始终读取网络；只有已确认发布版本的静态文件允许持久缓存。 */
-async function fetchJson(url: URL, signal: AbortSignal): Promise<unknown> {
-  const response = await fetchRuntimeAsset(url.href, { cache: 'no-store', signal });
-  if (!response.ok) throw new Error(`读取 ${url.pathname} 失败：HTTP ${response.status}。`);
-  return JSON.parse(await readUtf8ResponseText(response, `文件 ${url.pathname}`)) as unknown;
-}
+    const sampleFps = (): void => {
+      setPlayerFps(viewportRef.current?.engine.getFps() ?? null);
+    };
+    sampleFps();
+    const timer = window.setInterval(sampleFps, PLAYER_STATUS_FPS_SAMPLE_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [phase, showOverlay, viewportRef]);
 
-/** 数字孪生部署每次启动都从数据中台读取项目级配置，因此回滚版本不会回滚运行配置。 */
-async function fetchDigitalTwinRuntimeConfig(
-  config: PlayerRuntimeConfig,
-  signal: AbortSignal,
-): Promise<DigitalTwinProjectRuntimeConfig | null> {
-  if (!config.digitalTwin) return null;
-  const endpoint = new URL(config.digitalTwin.runtimeConfigEndpoint, document.baseURI);
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    cache: 'no-store',
-    headers: {
-      Accept: 'application/json',
-      'Cache-Control': 'no-store',
-      'Content-Type': 'application/json; charset=utf-8',
-    },
-    body: JSON.stringify({ projectId: config.digitalTwin.projectId }),
-    signal,
-  });
-  if (!response.ok) throw new Error(`读取项目运行配置失败：HTTP ${response.status}。`);
-  const runtimeConfig = parseDigitalTwinProjectRuntimeConfig(JSON.parse(
-    await readUtf8ResponseText(response, '项目运行配置响应'),
-  ) as unknown);
-  if (runtimeConfig.projectId !== config.digitalTwin.projectId) throw new Error('项目运行配置与部署项目不匹配。');
-  return runtimeConfig;
-}
+  return phase === 'ready' ? <p aria-hidden="true">FPS：{formatPlayerStatusFps(playerFps)}</p> : null;
+});
 
-function applyDigitalTwinRuntimeConfig(
-  config: PlayerRuntimeConfig,
-  runtimeConfig: DigitalTwinProjectRuntimeConfig | null,
-): PlayerRuntimeConfig {
-  if (!runtimeConfig) return config;
-  if (!runtimeConfig.runtimeEnabled) throw new Error('该数字孪生项目当前已在数据中台停用。');
-  // 中台未配置地址时沿用已校验的发布包地址，避免空值覆盖导致 MQTT 被禁用。
-  const address = runtimeConfig.mqttBrokerUrl ?? config.mqtt.address;
-  return {
-    ...config,
-    mqtt: {
-      ...config.mqtt,
-      address,
-      enabled: config.mqtt.enabled && Boolean(address) && config.mqtt.subscriptions.length > 0,
-    },
-  };
-}
-/** 按已确认的发布版本读取场景，保留 SceneSerializer 的统一校验入口。 */
-async function fetchText(url: URL, signal: AbortSignal): Promise<string> {
-  const response = await fetchRuntimeAsset(url.href, { cache: 'no-store', signal });
-  if (!response.ok) throw new Error(`读取 ${url.pathname} 失败：HTTP ${response.status}。`);
-  return readUtf8ResponseText(response, `文件 ${url.pathname}`);
-}
-
-/** 解析 URL 参数中的起止时间（毫秒时间戳），否则按默认回溯跨度构建范围。 */
-function resolveInitialHistoryRange(search: string, defaultRangeMinutes: number): HistoryTimeRange {
-  const params = new URLSearchParams(search);
-  const rawFrom = Number(params.get('from'));
-  const rawTo = Number(params.get('to'));
-  if (
-    Number.isSafeInteger(rawFrom) &&
-    Number.isSafeInteger(rawTo) &&
-    rawFrom > 0 &&
-    rawTo > rawFrom
-  ) {
-    return { from: rawFrom, to: rawTo };
-  }
-  const to = Date.now();
-  const spanMs = Math.max(5, Math.min(43_200, defaultRangeMinutes || 60)) * 60_000;
-  return { from: to - spanMs, to };
-}
-
-/** 把 #RRGGBB 同步到 Babylon 清屏色。 */
-function applySceneBackground(viewport: BabylonViewport, color: string): void {
-  viewport.scene.clearColor.set(
-    Number.parseInt(color.slice(1, 3), 16) / 255,
-    Number.parseInt(color.slice(3, 5), 16) / 255,
-    Number.parseInt(color.slice(5, 7), 16) / 255,
-    1,
+/** 仅在运行状态层可见时订阅完整 MQTT 连接状态，阻断普通连接波动引发根组件重渲染。 */
+const PlayerMqttStatusLine = memo(function PlayerMqttStatusLine() {
+  const mqttStatus = useSyncExternalStore(
+    mqttRuntimeStatusStore.subscribe,
+    mqttRuntimeStatusStore.getSnapshot,
+    mqttRuntimeStatusStore.getSnapshot,
   );
-}
+  return <p>MQTT：{mqttStatus.state}{mqttStatus.lastError ? `（${mqttStatus.lastError}）` : ''}</p>;
+});
+
+/** 隔离 60fps 开场进度流，开场播放期间 PlayerApp 顶层零重渲染。 */
+export const PlayerOpeningOverlayHost = memo(function PlayerOpeningOverlayHost({
+  settings,
+  snapshotStore,
+  onSkip,
+}: {
+  settings: ReturnType<typeof resolvePackageOpeningSettings>;
+  snapshotStore: ExternalValueStore<OpeningSnapshot | null>;
+  onSkip: () => void;
+}) {
+  const snapshot = useSyncExternalStore(
+    snapshotStore.subscribe,
+    snapshotStore.getSnapshot,
+    snapshotStore.getSnapshot,
+  );
+  return <OpeningAnimationOverlay settings={settings} snapshot={snapshot} onSkip={onSkip} />;
+});
+
+/** 隔离 ?performance=1 每秒全量性能采样与报告状态，避免性能诊断本身污染 PlayerApp 渲染耗时。 */
+export const PlayerPerformanceDiagnosticsOverlay = memo(function PlayerPerformanceDiagnosticsOverlay({
+  phase,
+  viewportRef,
+  runtimeRef,
+  performanceSessionRef,
+}: {
+  phase: PlayerPhase;
+  viewportRef: RefObject<BabylonViewport | null>;
+  runtimeRef: RefObject<SceneRuntime | null>;
+  performanceSessionRef: MutableRefObject<PlayerPerformanceSession | null>;
+}) {
+  const [performanceEnabled, setPerformanceEnabled] = useState(() => isPlayerPerformanceEnabled(window.location.search));
+  const [performanceSnapshot, setPerformanceSnapshot] = useState<PlayerPerformanceSample | null>(null);
+  const [performanceMessage, setPerformanceMessage] = useState('');
+  const [manualPerformanceReport, setManualPerformanceReport] = useState('');
+
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    const runtime = runtimeRef.current;
+    if (!performanceEnabled || phase !== 'ready' || !viewport || !runtime) return undefined;
+    let session: PlayerPerformanceSession | null = null;
+    try {
+      runtime.setTelemetryPerformanceTimingEnabled(true);
+      session = runtime.withControlledSceneObservers(() => startPlayerPerformanceSession(true, () => new ScenePerformanceMonitor(viewport.engine, viewport.scene, {
+        withControlledSceneObservers: initialize => runtime.withControlledSceneObservers(initialize),
+        getRuntimeMetrics: () => runtime.getPerformanceMetrics(),
+        getEditThinInstancePlanMetrics: () => ({
+          planCount: 0, lastDurationMs: 0, maxDurationMs: 0,
+          entityCount: 0, groupCount: 0, thinInstanceEntityCount: 0,
+        }),
+        collectDetailedGpuWorkloads: false,
+        captureFrameTimings: true,
+        captureGpuFrameTime: true,
+      }), setPerformanceSnapshot, Date.now, () => runtime.getTelemetryPerformanceMetrics()));
+      performanceSessionRef.current = session;
+    } catch (error) {
+      runtime.setTelemetryPerformanceTimingEnabled(false);
+      console.warn('Viewer 性能诊断初始化失败。', error);
+      setPerformanceMessage('性能采样未能启动，请查看浏览器控制台。');
+    }
+    return () => {
+      session?.dispose();
+      runtime.setTelemetryPerformanceTimingEnabled(false);
+      if (performanceSessionRef.current === session) performanceSessionRef.current = null;
+    };
+  }, [performanceEnabled, phase, viewportRef, runtimeRef, performanceSessionRef]);
+
+  const copyPerformanceReport = useCallback(async (): Promise<void> => {
+    const session = performanceSessionRef.current;
+    if (!session) return;
+    const report = session.createReport();
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard API unavailable');
+      await navigator.clipboard.writeText(report);
+      if (performanceSessionRef.current !== session) return;
+      setManualPerformanceReport('');
+      setPerformanceMessage('最近一分钟的性能报告已复制。');
+    } catch {
+      if (performanceSessionRef.current !== session) return;
+      setManualPerformanceReport(report);
+      setPerformanceMessage('浏览器未允许自动复制，请选中下方报告手动复制。');
+    }
+  }, [performanceSessionRef]);
+
+  if (!performanceEnabled || phase !== 'ready') return null;
+
+  return (
+    <section className="player-performance" aria-label="场景性能诊断">
+      <div className="player-performance-heading">
+        <strong>性能诊断 · 每秒采样</strong>
+        <button type="button" onClick={() => setPerformanceEnabled(false)} aria-label="停止性能采样">关闭</button>
+      </div>
+      {performanceSnapshot ? (
+        <>
+          <p>FPS {formatPlayerStatusFps(performanceSnapshot.fps)} · CPU 帧 {performanceSnapshot.frameTimeMs?.toFixed(2) ?? '不可用'} ms</p>
+          <p>绘制 {performanceSnapshot.renderTimeMs?.toFixed(2) ?? '不可用'} ms · GPU {performanceSnapshot.gpuFrameTimeMs === null ? '不可用' : `${performanceSnapshot.gpuFrameTimeMs.toFixed(2)} ms`}</p>
+          <p>活动网格评估 {performanceSnapshot.activeMeshesEvaluationMs?.toFixed(2) ?? '不可用'} ms</p>
+          {performanceSnapshot.renderPasses ? (
+            <>
+              <p>阴影 Draw Call {performanceSnapshot.renderPasses.shadowDrawCallsPerFrame ?? '不可用'} · 其他 Draw Call {performanceSnapshot.renderPasses.otherDrawCallsPerFrame ?? '不可用'}</p>
+              <p>CPU（包含式，不相加）：Render Targets {performanceSnapshot.renderPasses.cpuMs.renderTargets?.toFixed(2) ?? '不可用'} ms · Draw {performanceSnapshot.renderPasses.cpuMs.draw?.toFixed(2) ?? '不可用'} ms</p>
+            </>
+          ) : null}
+          <p>Draw Call {performanceSnapshot.drawCalls ?? '不可用'} · Mesh {performanceSnapshot.activeMeshes}/{performanceSnapshot.totalMeshes}</p>
+          <p>长任务 {performanceSnapshot.longTaskCount} 次 / {performanceSnapshot.longTaskDurationMs.toFixed(1)} ms</p>
+          {performanceSnapshot.telemetry ? (
+            <p>遥测帧 {performanceSnapshot.telemetry.lastFrameTimeMs?.toFixed(2) ?? '--'} ms · 本次峰值 {performanceSnapshot.telemetry.maxFrameTimeMs?.toFixed(2) ?? '--'} ms</p>
+          ) : null}
+          <button type="button" onClick={() => void copyPerformanceReport()}>复制最近一分钟报告</button>
+        </>
+      ) : <p>等待采样…</p>}
+      {performanceMessage ? <p role="status">{performanceMessage}</p> : null}
+      {manualPerformanceReport ? (
+        <textarea
+          aria-label="可手动复制的性能报告"
+          readOnly
+          value={manualPerformanceReport}
+          onFocus={(event) => event.currentTarget.select()}
+        />
+      ) : null}
+    </section>
+  );
+});
 
 /** 独立 Web Viewer 根组件，负责配置、资源、场景、遥测和完整释放生命周期。 */
 export function PlayerApp() {
@@ -271,15 +338,8 @@ export function PlayerApp() {
   const [isHistoryUrlMode] = useState(() =>
     new URL(window.location.href).searchParams.getAll('mode').includes('history'),
   );
-  const [twinHistoryConfig, setTwinHistoryConfig] = useState<{
-    settings: HistoryReplaySettings;
-    projectId: string;
-    apiBaseUrl: string | null;
-    mqttAdapter: TelemetryAdapterConfig;
-  } | null>(null);
-  const twinHistoryControllerRef = useRef<HistoryReplayController | null>(null);
-  const [twinHistoryController, setTwinHistoryController] = useState<HistoryReplayController | null>(null);
-  const twinHistoryAutoOpenedRef = useRef(false);
+  const [twinHistoryConfig, setTwinHistoryConfig] = useState<PlayerTwinHistoryConfig | null>(null);
+  const disposeTwinHistoryRef = useRef<(() => void) | null>(null);
   const [runtimeMessage, setRuntimeMessage] = useState<string | null>(null);
   const [lightingRuntimeStatus, setLightingRuntimeStatus] = useState<string | null>(null);
   const [chartMarkerError, setChartMarkerError] = useState('');
@@ -290,11 +350,6 @@ export function PlayerApp() {
   const [dismissedStatusIssue, setDismissedStatusIssue] = useState<string | null>(null);
   const openedDigitalTwinFloatingControlRef = useRef<PlayerFloatingControl | null>(null);
   const [openedDigitalTwinFloatingControl, setOpenedDigitalTwinFloatingControl] = useState<PlayerFloatingControl | null>(null);
-  const [playerFps, setPlayerFps] = useState<number | null>(null);
-  const [performanceEnabled, setPerformanceEnabled] = useState(() => isPlayerPerformanceEnabled(window.location.search));
-  const [performanceSnapshot, setPerformanceSnapshot] = useState<PlayerPerformanceSample | null>(null);
-  const [performanceMessage, setPerformanceMessage] = useState('');
-  const [manualPerformanceReport, setManualPerformanceReport] = useState('');
   const [config, setConfig] = useState<PlayerRuntimeConfig | null>(null);
   const [startupPercent, setStartupPercent] = useState(6);
   const [modelLoadProgress, setModelLoadProgress] = useState<SceneRuntimeModelLoadProgress | null>(null);
@@ -304,7 +359,11 @@ export function PlayerApp() {
   const [openingActive, setOpeningActive] = useState(false);
   const openingActiveRef = useRef(false);
   openingActiveRef.current = openingActive;
-  const [openingSnapshot, setOpeningSnapshot] = useState<OpeningSnapshot | null>(null);
+  const openingSnapshotStoreRef = useRef<ExternalValueStore<OpeningSnapshot | null> | null>(null);
+  if (!openingSnapshotStoreRef.current) {
+    openingSnapshotStoreRef.current = createExternalValueStore<OpeningSnapshot | null>(null);
+  }
+  const openingSnapshotStore = openingSnapshotStoreRef.current;
   const [openingSettings, setOpeningSettings] = useState(() => resolvePackageOpeningSettings(undefined));
   const openingPlaybackRef = useRef<OpeningPlaybackCoordinator | null>(null);
   const replayOpeningRef = useRef<() => void>(() => {});
@@ -332,10 +391,10 @@ export function PlayerApp() {
     }, 1_000);
     return () => window.clearInterval(timer);
   }, [initialLoadingInProgress]);
-  const mqttStatus = useSyncExternalStore(
+  const mqttLastError = useSyncExternalStore(
     mqttRuntimeStatusStore.subscribe,
-    mqttRuntimeStatusStore.getSnapshot,
-    mqttRuntimeStatusStore.getSnapshot,
+    selectMqttLastError,
+    selectMqttLastError,
   );
   const applyHistoryReplayCamera = useCallback((camera: AutoPatrolInspectionReplayCamera): void => {
     viewportRef.current?.applyCameraPose(createSceneCameraPoseFromReplayCamera(camera), { animate: false });
@@ -435,7 +494,7 @@ export function PlayerApp() {
     let openingPlaybackRunning = false;
     let openingPlaybackGeneration = 0;
     setOpeningActive(false);
-    setOpeningSnapshot(null);
+    openingSnapshotStore.set(null);
     const cancelOpeningForCommand = (): void => {
       if (openingFinished || openingSuppressed || !sceneOpeningSettings.enabled) return;
       openingSuppressed = true;
@@ -468,7 +527,7 @@ export function PlayerApp() {
       openingPlaybackRunning = true;
       openingSuppressed = false;
       openingFinished = false;
-      setOpeningSnapshot(null);
+      openingSnapshotStore.set(null);
       openingBridge?.setPhase('waiting');
       const isCurrentPlayback = () => !disposed && generation === openingPlaybackGeneration;
       const playback = createSceneOpeningPlayback({
@@ -489,7 +548,7 @@ export function PlayerApp() {
         onActiveChange: active => { if (isCurrentPlayback()) setOpeningActive(active); },
         onProgress: snapshot => {
           if (!isCurrentPlayback()) return;
-          setOpeningSnapshot(snapshot);
+          openingSnapshotStore.set(snapshot);
           // 完成帧紧接着进入 onTerminal，不能把 handoff 再误报成一次 playing。
           if (snapshot.phase !== 'complete') openingBridge?.setPhase(snapshot.phase === 'handoff' ? 'handoff' : 'playing');
         },
@@ -499,7 +558,7 @@ export function PlayerApp() {
           openingFinished = true;
           if (sceneOpeningSettings.enabled) console.info('[Viewer opening] 开场结束', { result, template: sceneOpeningSettings.template });
           setOpeningActive(false);
-          setOpeningSnapshot(null);
+          openingSnapshotStore.set(null);
           openingBridge?.setPhase(result === 'cancelled' ? 'skipped' : result);
           // 展示层会暂时隐藏入口；恢复布局后再归还键盘焦点，避免落到页面根节点。
           if (replayTrigger) requestAnimationFrame(() => {
@@ -620,6 +679,60 @@ export function PlayerApp() {
       if (!recovered && openingActiveRef.current) openingPlaybackRef.current?.fail(new Error(status.message));
       setRuntimeMessage(recovered ? null : status.message);
       if (status.type === 'context-restored') resize?.();
+    };
+
+    const disposeViewerSession = (markOpeningFailed: boolean): void => {
+      modelEntrancePlayback?.dispose();
+      openingPlaybackRef.current?.dispose();
+      openingPlaybackRef.current = null;
+      if (markOpeningFailed) {
+        openingBridge?.setPhase('failed');
+        setOpeningActive(false);
+      }
+      openingBridge?.dispose();
+      openingSnapshotStore.set(null);
+      cancelOpeningForCommandRef.current = () => {};
+      replayOpeningRef.current = () => {};
+      canvasResizeObserver?.disconnect();
+      canvasResizeObserver = null;
+      if (resize) window.removeEventListener('resize', resize);
+      window.removeEventListener('message', handleHostDisplayMessage);
+      interactionController?.dispose();
+      interactionController = null;
+      initialLoadGate.dispose();
+      autoPatrolStartGate.dispose();
+      if (autoPatrolStartGateRef.current === autoPatrolStartGate) {
+        autoPatrolStartGateRef.current = null;
+      }
+      if (initialLoadMonitorRef.current === checkInitialLoad) {
+        initialLoadMonitorRef.current = null;
+      }
+      disposeTwinHistoryRef.current?.();
+      mqttClient?.dispose();
+      unsubscribeManualRoamSnapshot?.();
+      manualRoam?.dispose();
+      manualRoamRef.current = null;
+      removeModelSelectionListeners?.();
+      removeAutoPatrolManualInputListeners?.();
+      unsubscribeAutoPatrolSnapshot?.();
+      autoPatrolPlayback?.dispose();
+      autoPatrolIntegration?.dispose();
+      setAutoPatrolRecordStore(null);
+      autoPatrolPlaybackRef.current = null;
+      dataPlatformScreenContextRef.current = null;
+      chartMarkerClickRef.current = null;
+      setViewportScreen(null);
+      runtimeRef.current = null;
+      viewportRef.current = null;
+      performanceSessionRef.current?.dispose();
+      performanceSessionRef.current = null;
+      runtime?.setTelemetryPerformanceTimingEnabled(false);
+      runtime?.dispose();
+      viewport?.dispose();
+      clearDeploymentAssetManifest();
+      clearCompositionCache();
+      publishedCache?.dispose();
+      configureEffectDataTransport(null);
     };
 
     /** 按部署契约顺序启动 Viewer，manifest 必须先于场景反序列化安装。 */
@@ -1083,28 +1196,7 @@ export function PlayerApp() {
         });
 
         if (parsedConfig.viewer.allowCameraControl) {
-          const handlePointerMove = (event: globalThis.PointerEvent): void => {
-            const secondaryOrAdditionalPointerDrag = event.buttons !== 0
-              && ((event.buttons & 1) === 0 || !event.isPrimary);
-            if (secondaryOrAdditionalPointerDrag) notifyManualInput();
-          };
-          const handleWheel = (): void => notifyManualInput();
-          const handleKeyDown = (event: KeyboardEvent): void => {
-            if (!['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'KeyC'].includes(event.code)) return;
-            const target = event.target;
-            const interactiveControlFocused = target instanceof HTMLElement
-              && Boolean(target.closest('input, textarea, select, button, a, [role="button"], [contenteditable="true"]'));
-            if (interactiveControlFocused) return;
-            notifyManualInput();
-          };
-          canvas.addEventListener('pointermove', handlePointerMove);
-          canvas.addEventListener('wheel', handleWheel, { passive: true });
-          window.addEventListener('keydown', handleKeyDown, true);
-          removeAutoPatrolManualInputListeners = () => {
-            canvas.removeEventListener('pointermove', handlePointerMove);
-            canvas.removeEventListener('wheel', handleWheel);
-            window.removeEventListener('keydown', handleKeyDown, true);
-          };
+          removeAutoPatrolManualInputListeners = bindAutoPatrolManualInputListeners(canvas, notifyManualInput);
         }
 
         const autoStartRoute = findAutoStartPatrolRoute(patrolRoutes);
@@ -1264,56 +1356,9 @@ export function PlayerApp() {
       } catch (error) {
         if (disposed || abortController.signal.aborted) return;
         console.error('Web Viewer 启动失败。', error);
-        modelEntrancePlayback?.dispose();
         setPhase('blocked');
         setMessage(`Web Viewer 启动失败：${getErrorMessage(error)}`);
-        openingPlaybackRef.current?.dispose();
-        openingPlaybackRef.current = null;
-        openingBridge?.setPhase('failed');
-        openingBridge?.dispose();
-        setOpeningActive(false);
-        interactionController?.dispose();
-        interactionController = null;
-        initialLoadGate.dispose();
-        autoPatrolStartGate.dispose();
-        if (autoPatrolStartGateRef.current === autoPatrolStartGate) {
-          autoPatrolStartGateRef.current = null;
-        }
-        if (initialLoadMonitorRef.current === checkInitialLoad) {
-          initialLoadMonitorRef.current = null;
-        }
-        twinHistoryControllerRef.current?.dispose();
-      twinHistoryControllerRef.current = null;
-      setTwinHistoryController(null);
-      mqttClient?.dispose();
-        unsubscribeManualRoamSnapshot?.();
-        manualRoam?.dispose();
-        manualRoamRef.current = null;
-        removeModelSelectionListeners?.();
-        removeAutoPatrolManualInputListeners?.();
-        unsubscribeAutoPatrolSnapshot?.();
-        autoPatrolPlayback?.dispose();
-        autoPatrolIntegration?.dispose();
-        setAutoPatrolRecordStore(null);
-        autoPatrolPlaybackRef.current = null;
-        dataPlatformScreenContextRef.current = null;
-        chartMarkerClickRef.current = null;
-        setViewportScreen(null);
-        runtimeRef.current = null;
-        viewportRef.current = null;
-        canvasResizeObserver?.disconnect();
-        canvasResizeObserver = null;
-        if (resize) window.removeEventListener('resize', resize);
-        window.removeEventListener('message', handleHostDisplayMessage);
-        performanceSessionRef.current?.dispose();
-        performanceSessionRef.current = null;
-        runtime?.setTelemetryPerformanceTimingEnabled(false);
-        runtime?.dispose();
-        viewport?.dispose();
-        clearDeploymentAssetManifest();
-        clearCompositionCache();
-        publishedCache?.dispose();
-      configureEffectDataTransport(null);
+        disposeViewerSession(true);
       }
     };
 
@@ -1321,62 +1366,16 @@ export function PlayerApp() {
     return () => {
       disposed = true;
       abortController.abort();
-      modelEntrancePlayback?.dispose();
-      openingPlaybackRef.current?.dispose();
-      openingPlaybackRef.current = null;
-      openingBridge?.dispose();
-      cancelOpeningForCommandRef.current = () => {};
-      replayOpeningRef.current = () => {};
-      canvasResizeObserver?.disconnect();
-      canvasResizeObserver = null;
-      if (resize) window.removeEventListener('resize', resize);
-      window.removeEventListener('message', handleHostDisplayMessage);
-      interactionController?.dispose();
-      interactionController = null;
-      initialLoadGate.dispose();
-      autoPatrolStartGate.dispose();
-      if (autoPatrolStartGateRef.current === autoPatrolStartGate) {
-        autoPatrolStartGateRef.current = null;
-      }
-      if (initialLoadMonitorRef.current === checkInitialLoad) {
-        initialLoadMonitorRef.current = null;
-      }
-      twinHistoryControllerRef.current?.dispose();
-      twinHistoryControllerRef.current = null;
-      setTwinHistoryController(null);
-      mqttClient?.dispose();
-      unsubscribeManualRoamSnapshot?.();
-      manualRoam?.dispose();
-      manualRoamRef.current = null;
-      removeModelSelectionListeners?.();
-      removeAutoPatrolManualInputListeners?.();
-      unsubscribeAutoPatrolSnapshot?.();
-      autoPatrolPlayback?.dispose();
-      autoPatrolIntegration?.dispose();
-      setAutoPatrolRecordStore(null);
-      autoPatrolPlaybackRef.current = null;
-      dataPlatformScreenContextRef.current = null;
-      chartMarkerClickRef.current = null;
-      setViewportScreen(null);
-      runtimeRef.current = null;
-      viewportRef.current = null;
-      performanceSessionRef.current?.dispose();
-      performanceSessionRef.current = null;
-      runtime?.setTelemetryPerformanceTimingEnabled(false);
-      runtime?.dispose();
-      viewport?.dispose();
-      clearDeploymentAssetManifest();
-      clearCompositionCache();
-      publishedCache?.dispose();
+      disposeViewerSession(false);
     };
-  }, [isHistoryUrlMode, pauseHistoryReplay, updateOpenedDigitalTwinFloatingControl, replaceCanvas]);
+  }, [isHistoryUrlMode, openingSnapshotStore, pauseHistoryReplay, updateOpenedDigitalTwinFloatingControl, replaceCanvas]);
 
   const isDigitalTwin = Boolean(config?.digitalTwin);
-  function handleAutoPatrolAction(
+  const handleAutoPatrolAction = useCallback((
     action: AutoPatrolControlAction,
     routeId: string | null,
     payload?: AutoPatrolControlPayload,
-  ): void {
+  ): void => {
     pauseHistoryReplay();
     const controller = autoPatrolPlaybackRef.current;
     if (!controller) return;
@@ -1443,33 +1442,59 @@ export function PlayerApp() {
         break;
     }
     if (result && !result.ok) setRuntimeMessage(result.error);
-  }
+  }, [pauseHistoryReplay]);
 
   /** 启用或关闭 Viewer 手动漫游；场景没有出生点 POI 时拒绝启用。 */
-  function handleManualRoamEnabled(enabled: boolean): void {
+  const handleManualRoamEnabled = useCallback((enabled: boolean): void => {
     if (enabled && !hasManualRoamSpawn) return;
     if (enabled) {
       autoPatrolStartGateRef.current?.cancelPending();
       pauseHistoryReplay();
     }
     manualRoamRef.current?.setEnabled(enabled);
-  }
+  }, [hasManualRoamSpawn, pauseHistoryReplay]);
 
-  function handleManualRoamViewMode(viewMode: ManualRoamViewMode): void {
-    manualRoamRef.current?.setViewMode(viewMode);
-  }
+  const manualRoamHandlers = useMemo(() => ({
+    onViewModeChange: (viewMode: ManualRoamViewMode): void => {
+      manualRoamRef.current?.setViewMode(viewMode);
+    },
+    onLocomotionModeChange: (mode: ManualRoamLocomotionMode): void => {
+      manualRoamRef.current?.setLocomotionMode(mode);
+    },
+    onConfigChange: (patch: Partial<ManualRoamConfig>): void => {
+      manualRoamRef.current?.updateConfig(patch);
+    },
+    onTouchAction: (action: ManualRoamTouchAction, pressed: boolean): void => {
+      manualRoamRef.current?.setTouchAction(action, pressed);
+    },
+    onDebugCollidersChange: (visible: boolean): void => {
+      manualRoamRef.current?.setDebugColliders(visible);
+    },
+    onPointerLock: (): void => {
+      manualRoamRef.current?.requestPointerLock();
+    },
+    onReset: (): void => {
+      manualRoamRef.current?.reset();
+    },
+    onVirtualMove: (right: number, forward: number): void => {
+      manualRoamRef.current?.setVirtualMovement(right, forward);
+    },
+  }), []);
 
-  function handleManualRoamLocomotionMode(mode: ManualRoamLocomotionMode): void {
-    manualRoamRef.current?.setLocomotionMode(mode);
-  }
+  const handleReplayOpening = useCallback((): void => {
+    replayOpeningRef.current();
+  }, []);
 
-  function handleManualRoamConfig(patch: Partial<ManualRoamConfig>): void {
-    manualRoamRef.current?.updateConfig(patch);
-  }
+  const handleSkipOpening = useCallback((): void => {
+    openingPlaybackRef.current?.skip();
+  }, []);
 
-  function handleManualRoamTouchAction(action: ManualRoamTouchAction, pressed: boolean): void {
-    manualRoamRef.current?.setTouchAction(action, pressed);
-  }
+  const handleBeforeOpenTwinHistory = useCallback((): void => {
+    cancelOpeningForCommandRef.current();
+    autoPatrolStartGateRef.current?.cancelPending();
+    autoPatrolPlaybackRef.current?.stop();
+    pauseHistoryReplay();
+  }, [pauseHistoryReplay]);
 
   const backgroundColor = config?.page.backgroundColor ?? '#141414';
   const manualRoamControlsVisible = shouldShowPlayerFloatingControl(
@@ -1482,8 +1507,8 @@ export function PlayerApp() {
     openedDigitalTwinFloatingControl,
     'auto-patrol',
   );
-  const runtimeIssueKey = viewportRuntimeIssue || environmentRuntimeIssue || mqttStatus.lastError || lightingRuntimeStatus
-    ? JSON.stringify([viewportRuntimeIssue, environmentRuntimeIssue, mqttStatus.lastError, lightingRuntimeStatus])
+  const runtimeIssueKey = viewportRuntimeIssue || environmentRuntimeIssue || mqttLastError || lightingRuntimeStatus
+    ? JSON.stringify([viewportRuntimeIssue, environmentRuntimeIssue, mqttLastError, lightingRuntimeStatus])
     : null;
   const showOverlay = shouldShowPlayerStatusOverlay(
     phase,
@@ -1523,68 +1548,6 @@ export function PlayerApp() {
     return () => window.clearInterval(timer);
   }, [initialLoadCompleted, phase]);
 
-  useEffect(() => {
-    if (phase !== 'ready' || !showOverlay) {
-      setPlayerFps(null);
-      return undefined;
-    }
-
-    const sampleFps = (): void => {
-      setPlayerFps(viewportRef.current?.engine.getFps() ?? null);
-    };
-    sampleFps();
-    const timer = window.setInterval(sampleFps, PLAYER_STATUS_FPS_SAMPLE_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [phase, showOverlay]);
-
-  useEffect(() => {
-    const viewport = viewportRef.current;
-    const runtime = runtimeRef.current;
-    if (!performanceEnabled || phase !== 'ready' || !viewport || !runtime) return undefined;
-    let session: PlayerPerformanceSession | null = null;
-    try {
-      runtime.setTelemetryPerformanceTimingEnabled(true);
-      session = runtime.withControlledSceneObservers(() => startPlayerPerformanceSession(true, () => new ScenePerformanceMonitor(viewport.engine, viewport.scene, {
-        withControlledSceneObservers: initialize => runtime.withControlledSceneObservers(initialize),
-        getRuntimeMetrics: () => runtime.getPerformanceMetrics(),
-        getEditThinInstancePlanMetrics: () => ({
-          planCount: 0, lastDurationMs: 0, maxDurationMs: 0,
-          entityCount: 0, groupCount: 0, thinInstanceEntityCount: 0,
-        }),
-        collectDetailedGpuWorkloads: false,
-        captureFrameTimings: true,
-        captureGpuFrameTime: true,
-      }), setPerformanceSnapshot, Date.now, () => runtime.getTelemetryPerformanceMetrics()));
-      performanceSessionRef.current = session;
-    } catch (error) {
-      runtime.setTelemetryPerformanceTimingEnabled(false);
-      console.warn('Viewer 性能诊断初始化失败。', error);
-      setPerformanceMessage('性能采样未能启动，请查看浏览器控制台。');
-    }
-    return () => {
-      session?.dispose();
-      runtime.setTelemetryPerformanceTimingEnabled(false);
-      if (performanceSessionRef.current === session) performanceSessionRef.current = null;
-    };
-  }, [performanceEnabled, phase]);
-
-  async function copyPerformanceReport(): Promise<void> {
-    const session = performanceSessionRef.current;
-    if (!session) return;
-    const report = session.createReport();
-    try {
-      if (!navigator.clipboard?.writeText) throw new Error('Clipboard API unavailable');
-      await navigator.clipboard.writeText(report);
-      if (performanceSessionRef.current !== session) return;
-      setManualPerformanceReport('');
-      setPerformanceMessage('最近一分钟的性能报告已复制。');
-    } catch {
-      if (performanceSessionRef.current !== session) return;
-      setManualPerformanceReport(report);
-      setPerformanceMessage('浏览器未允许自动复制，请选中下方报告手动复制。');
-    }
-  }
-
   // 首次场景加载：启动阶段里程碑 + 模型/环境资源单元进度共同驱动全屏蒙版。
   const loadingMask = computePlayerLoadingProgress({
     phase,
@@ -1607,61 +1570,6 @@ export function PlayerApp() {
     return () => window.removeEventListener('keydown', handleWindowKeyDown, true);
   }, [sceneFullscreen]);
 
-  const openTwinHistoryReplay = useCallback(() => {
-    const runtime = runtimeRef.current;
-    if (!runtime || !twinHistoryConfig || twinHistoryControllerRef.current) return;
-    cancelOpeningForCommandRef.current();
-    autoPatrolStartGateRef.current?.cancelPending();
-    autoPatrolPlaybackRef.current?.stop();
-    pauseHistoryReplay();
-
-    const controller = new HistoryReplayController({
-      api: new TwinHistoryReadApi({ apiBaseUrl: twinHistoryConfig.apiBaseUrl }),
-      host: runtime,
-      projectId: twinHistoryConfig.projectId,
-      preRollSeconds: twinHistoryConfig.settings.recordPolicy.preRollSeconds,
-      initialSpeed: twinHistoryConfig.settings.viewerDefaults.speed,
-      mqttAdapter: twinHistoryConfig.mqttAdapter,
-      onExitLive: () => {
-        if (twinHistoryControllerRef.current === controller) {
-          controller.dispose();
-          twinHistoryControllerRef.current = null;
-          setTwinHistoryController(null);
-        }
-      },
-    });
-    twinHistoryControllerRef.current = controller;
-    setTwinHistoryController(controller);
-    const initialRange = resolveInitialHistoryRange(
-      window.location.search,
-      twinHistoryConfig.settings.viewerDefaults.rangeMinutes,
-    );
-    void controller.openRange(initialRange);
-  }, [pauseHistoryReplay, twinHistoryConfig]);
-
-  const toggleTwinHistoryReplay = useCallback(() => {
-    const active = twinHistoryControllerRef.current;
-    if (active) {
-      void active.returnLive();
-      return;
-    }
-    openTwinHistoryReplay();
-  }, [openTwinHistoryReplay]);
-
-  useEffect(() => {
-    if (
-      !isHistoryUrlMode ||
-      phase !== 'ready' ||
-      !initialLoadCompleted ||
-      !twinHistoryConfig ||
-      twinHistoryAutoOpenedRef.current
-    ) {
-      return;
-    }
-    twinHistoryAutoOpenedRef.current = true;
-    openTwinHistoryReplay();
-  }, [isHistoryUrlMode, phase, initialLoadCompleted, twinHistoryConfig, openTwinHistoryReplay]);
-
   const hasRightFloatingPanel = Boolean(
     phase === 'ready' &&
       ((manualRoamControlsVisible && config?.viewer.allowCameraControl && hasManualRoamSpawn) ||
@@ -1673,34 +1581,26 @@ export function PlayerApp() {
   return (
     <main className={`player-root${isDigitalTwin ? ' is-digital-twin' : ''}${openingActive ? ' opening-presentation-active' : ''}`} ref={playerRootRef} style={{ backgroundColor }}>
       <canvas key={canvasRevision} aria-label="Babylon 3D 场景" className="player-canvas" ref={attachCanvas} />
-      {phase === 'ready' && initialLoadCompleted && twinHistoryConfig ? (
-        <button
-          type="button"
-          className={`player-history-entry-btn${twinHistoryController ? ' is-active' : ''}`}
-          data-has-opening={openingSettings.enabled}
-          aria-pressed={Boolean(twinHistoryController)}
-          onPointerDown={(event) => event.stopPropagation()}
-          onClick={(event) => {
-            event.stopPropagation();
-            toggleTwinHistoryReplay();
-          }}
-        >
-          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-            <path d="M3 11a9 9 0 1 1 3 7M3 5v6h6M12 7v6l4 2" />
-          </svg>
-          <span>{twinHistoryController ? '退出回溯' : '时光回溯'}</span>
-        </button>
-      ) : null}
-      {phase === 'ready' && twinHistoryController && twinHistoryConfig ? (
-        <HistoryReplayPanel
-          controller={twinHistoryController}
-          configuredTimeZone={twinHistoryConfig.settings.viewerDefaults.timeZone}
-          showEvents={twinHistoryConfig.settings.viewerDefaults.showEvents}
-          avoidRightPanel={hasRightFloatingPanel}
+      <PlayerHistoryReplayHost
+        phase={phase}
+        initialLoadCompleted={initialLoadCompleted}
+        isHistoryUrlMode={isHistoryUrlMode}
+        config={twinHistoryConfig}
+        openingEnabled={openingSettings.enabled}
+        avoidRightPanel={hasRightFloatingPanel}
+        runtimeRef={runtimeRef}
+        disposeHandleRef={disposeTwinHistoryRef}
+        onBeforeOpen={handleBeforeOpenTwinHistory}
+        onRuntimeError={setRuntimeMessage}
+      />
+      {phase === 'ready' && initialLoadCompleted && openingSettings.enabled ? <OpeningReplayButton onReplay={handleReplayOpening} /> : null}
+      {openingActive && initialLoadCompleted ? (
+        <PlayerOpeningOverlayHost
+          settings={openingSettings}
+          snapshotStore={openingSnapshotStore}
+          onSkip={handleSkipOpening}
         />
       ) : null}
-      {phase === 'ready' && initialLoadCompleted && openingSettings.enabled ? <OpeningReplayButton onReplay={() => replayOpeningRef.current()} /> : null}
-      {openingActive && initialLoadCompleted ? <OpeningAnimationOverlay settings={openingSettings} snapshot={openingSnapshot} onSkip={() => openingPlaybackRef.current?.skip()} /> : null}
       {phase === 'ready' && viewportRef.current && runtimeRef.current ? (
         <DataPlatformScreenOverlay
           canvas={canvasRef.current}
@@ -1722,15 +1622,8 @@ export function PlayerApp() {
       {phase === 'ready' && manualRoamControlsVisible && config?.viewer.allowCameraControl && hasManualRoamSpawn ? (
         <ManualRoamControls
           snapshot={manualRoamSnapshot}
-          onConfigChange={handleManualRoamConfig}
-          onDebugCollidersChange={(visible) => manualRoamRef.current?.setDebugColliders(visible)}
           onEnabledChange={handleManualRoamEnabled}
-          onLocomotionModeChange={handleManualRoamLocomotionMode}
-          onPointerLock={() => manualRoamRef.current?.requestPointerLock()}
-          onReset={() => manualRoamRef.current?.reset()}
-          onTouchAction={handleManualRoamTouchAction}
-          onViewModeChange={handleManualRoamViewMode}
-          onVirtualMove={(right, forward) => manualRoamRef.current?.setVirtualMovement(right, forward)}
+          {...manualRoamHandlers}
         />
       ) : null}
       {phase === 'ready'
@@ -1754,42 +1647,12 @@ export function PlayerApp() {
         />
       ) : null}
       {initialLoadCompleted && releaseCacheState ? <PublishedCacheStatus state={releaseCacheState} /> : null}
-      {performanceEnabled && phase === 'ready' ? (
-        <section className="player-performance" aria-label="场景性能诊断">
-          <div className="player-performance-heading">
-            <strong>性能诊断 · 每秒采样</strong>
-            <button type="button" onClick={() => setPerformanceEnabled(false)} aria-label="停止性能采样">关闭</button>
-          </div>
-          {performanceSnapshot ? (
-            <>
-              <p>FPS {formatPlayerStatusFps(performanceSnapshot.fps)} · CPU 帧 {performanceSnapshot.frameTimeMs?.toFixed(2) ?? '不可用'} ms</p>
-              <p>绘制 {performanceSnapshot.renderTimeMs?.toFixed(2) ?? '不可用'} ms · GPU {performanceSnapshot.gpuFrameTimeMs === null ? '不可用' : `${performanceSnapshot.gpuFrameTimeMs.toFixed(2)} ms`}</p>
-              <p>活动网格评估 {performanceSnapshot.activeMeshesEvaluationMs?.toFixed(2) ?? '不可用'} ms</p>
-              {performanceSnapshot.renderPasses ? (
-                <>
-                  <p>阴影 Draw Call {performanceSnapshot.renderPasses.shadowDrawCallsPerFrame ?? '不可用'} · 其他 Draw Call {performanceSnapshot.renderPasses.otherDrawCallsPerFrame ?? '不可用'}</p>
-                  <p>CPU（包含式，不相加）：Render Targets {performanceSnapshot.renderPasses.cpuMs.renderTargets?.toFixed(2) ?? '不可用'} ms · Draw {performanceSnapshot.renderPasses.cpuMs.draw?.toFixed(2) ?? '不可用'} ms</p>
-                </>
-              ) : null}
-              <p>Draw Call {performanceSnapshot.drawCalls ?? '不可用'} · Mesh {performanceSnapshot.activeMeshes}/{performanceSnapshot.totalMeshes}</p>
-              <p>长任务 {performanceSnapshot.longTaskCount} 次 / {performanceSnapshot.longTaskDurationMs.toFixed(1)} ms</p>
-              {performanceSnapshot.telemetry ? (
-                <p>遥测帧 {performanceSnapshot.telemetry.lastFrameTimeMs?.toFixed(2) ?? '--'} ms · 本次峰值 {performanceSnapshot.telemetry.maxFrameTimeMs?.toFixed(2) ?? '--'} ms</p>
-              ) : null}
-              <button type="button" onClick={() => void copyPerformanceReport()}>复制最近一分钟报告</button>
-            </>
-          ) : <p>等待采样…</p>}
-          {performanceMessage ? <p role="status">{performanceMessage}</p> : null}
-          {manualPerformanceReport ? (
-            <textarea
-              aria-label="可手动复制的性能报告"
-              readOnly
-              value={manualPerformanceReport}
-              onFocus={(event) => event.currentTarget.select()}
-            />
-          ) : null}
-        </section>
-      ) : null}
+      <PlayerPerformanceDiagnosticsOverlay
+        phase={phase}
+        viewportRef={viewportRef}
+        runtimeRef={runtimeRef}
+        performanceSessionRef={performanceSessionRef}
+      />
       {chartMarkerError ? (
         <section className="player-status" role="alert" style={{ pointerEvents: 'auto' }}>
           <strong>点击事件未完成</strong>
@@ -1801,8 +1664,8 @@ export function PlayerApp() {
         <section className={`player-status player-status-${phase}`} role={phase === 'blocked' ? 'alert' : 'status'}>
           <strong>{phase === 'loading' ? message : phase === 'blocked' ? '场景已阻断' : '场景运行中'}</strong>
           {phase === 'blocked' ? <><p>{message}</p><button type="button" style={{ pointerEvents: 'auto' }} onClick={() => window.location.reload()}>重新加载场景</button></> : null}
-          {phase === 'ready' ? <p aria-hidden="true">FPS：{formatPlayerStatusFps(playerFps)}</p> : null}
-          {phase !== 'blocked' ? <p>MQTT：{mqttStatus.state}{mqttStatus.lastError ? `（${mqttStatus.lastError}）` : ''}</p> : null}
+          <PlayerStatusFpsIndicator phase={phase} showOverlay={showOverlay} viewportRef={viewportRef} />
+          {phase !== 'blocked' ? <PlayerMqttStatusLine /> : null}
           {runtimeMessage ? <p>{runtimeMessage}</p> : null}
           {lightingRuntimeStatus ? <p>{lightingRuntimeStatus}</p> : null}
         </section>

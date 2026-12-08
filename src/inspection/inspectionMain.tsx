@@ -77,6 +77,7 @@ function InspectionApp() {
         });
         if (startup.signal.aborted) {
           await viewer.dispose();
+          runtime?.dispose();
           return;
         }
         viewerRef.current = viewer;
@@ -128,6 +129,7 @@ function InspectionApp() {
               setView({ status: 'ready', assetCode: payload.assetCode, modelVersion: payload.inspection.model.versionId,
                 parts, selectedPartKey: null, percent: 0, isolated: false });
             } catch (error) {
+              if (pendingRef.current?.loadId === payload.loadId) pendingRef.current = null;
               if (!combined.aborted) setView((previous) => ({ ...previous, status: 'error', error: displayError(error) }));
               throw error;
             } finally {

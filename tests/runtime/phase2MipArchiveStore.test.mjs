@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { createWriteStream, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { ZipArchive } from 'archiver';
 import unzipper from 'unzipper';
@@ -18,24 +19,63 @@ const packagerSources = await Promise.all(['digitalTwinDistPackage', 'digitalTwi
 }));
 const fsSource = await fs.readFile(new URL('../../electron/ipc/deploymentExportFileSystem.ts', import.meta.url), 'utf8');
 const fsAst = ts.createSourceFile('deploymentExportFileSystem.ts', fsSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+const sharedUtilsSource = await fs.readFile(new URL('../../electron/ipc/ipcSharedUtils.ts', import.meta.url), 'utf8');
+const sharedUtilsAst = ts.createSourceFile('ipcSharedUtils.ts', sharedUtilsSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
 function functionText(ast, name) {
   const declaration = ast.statements.find(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === name);
   assert.ok(declaration, '真实产品函数不存在：' + name);
   return declaration.getText(ast).replace(/^export\s+/, '');
 }
-function archiveWriter(packager, directoryCalls) {
+function findVariableDeclaration(ast, name) {
+  let found;
+  function visit(node) {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) found = node;
+    ts.forEachChild(node, visit);
+  }
+  visit(ast);
+  assert.ok(found?.initializer, '真实变量声明不存在：' + name);
+  return found;
+}
+function extractArchiveOptionsExpression(packager) {
+  if (packager.name === 'digitalTwinDistPackage') {
+    return findVariableDeclaration(packager.ast, 'archiveOptions').initializer.getText(packager.ast);
+  }
+  let optionsArg;
+  function visit(node) {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'archiveDirectoryWithSha256') {
+      optionsArg = node.arguments[3];
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(packager.ast);
+  assert.ok(optionsArg, '真实归档选项表达式不存在：' + packager.name);
+  return optionsArg.getText(packager.ast);
+}
+function createObservedArchiveWithSha256(directoryCalls) {
   class ObservedArchive extends ZipArchive {
     directory(...args) { directoryCalls.push({ argumentCount: args.length, callback: typeof args[2] === 'function' }); return super.directory(...args); }
   }
+  const code = ts.transpileModule(functionText(sharedUtilsAst, 'archiveDirectoryWithSha256'), {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  // 直接执行真实共享ZIP归档与SHA-256流式writer，仅注入Node/archiver依赖；不替换归档逻辑。
+  return new Function('createHash', 'createWriteStream', 'PassThrough', 'ZipArchive', code + '\nreturn archiveDirectoryWithSha256;')(
+    createHash, createWriteStream, PassThrough, ObservedArchive);
+}
+function archiveWriter(packager, directoryCalls) {
+  const archiveDirectoryWithSha256 = createObservedArchiveWithSha256(directoryCalls);
   const guard = packager.name === 'digitalTwinDistPackage'
     ? functionText(fsAst, 'createDeploymentExportAbortError') + '\n' + functionText(fsAst, 'throwIfDeploymentExportAborted')
     : functionText(packager.ast, 'throwIfAborted');
-  const code = ts.transpileModule(guard + '\n' + functionText(packager.ast, 'archiveDirectoryContents'), {
+  const optionsExpr = extractArchiveOptionsExpression(packager);
+  const code = ts.transpileModule(guard
+    + '\nasync function write(stagingRoot: string, archivePath: string, signal: AbortSignal, storedLightmaps: Set<string>) {'
+    + `\n  return archiveDirectoryWithSha256(stagingRoot, archivePath, signal, (${optionsExpr}));\n}`, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   }).outputText;
-  // 直接执行真实私有writer及取消guard，仅注入Node/archiver依赖；不替换归档逻辑。
-  return new Function('createWriteStream', 'ZipArchive', 'applyLightingMipArchiveStore', code + '\nreturn archiveDirectoryContents;')(
-    createWriteStream, ObservedArchive, applyLightingMipArchiveStore);
+  // 直接执行各packager真实archiveOptions与取消guard及共享writer，仅注入Node/archiver依赖；不替换归档逻辑。
+  return new Function('archiveDirectoryWithSha256', 'applyLightingMipArchiveStore', code + '\nreturn write;')(
+    archiveDirectoryWithSha256, applyLightingMipArchiveStore);
 }
 async function fixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'phase2-mip-archive-'));
@@ -203,7 +243,7 @@ test('两packager从prepared/portable内容collect；DIST两次归档含预算fa
     const calls = [], collections = [];
     function walk(node) {
       if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
-        if (node.expression.text === 'archiveDirectoryContents') calls.push(node);
+        if (node.expression.text === 'archiveDirectoryWithSha256') calls.push(node);
         if (node.expression.text === 'collectLightingMipArchiveStorePaths') collections.push(node);
       }
       ts.forEachChild(node, walk);
@@ -214,7 +254,20 @@ test('两packager从prepared/portable内容collect；DIST两次归档含预算fa
     const collector = collections[0], declaration = collector.parent?.parent;
     assert.ok(ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name));
     const setName = declaration.name.text;
-    for (const call of calls) { assert.equal(call.arguments.length, 4); assert.equal(call.arguments[3].getText(packager.ast), setName); }
+    for (const call of calls) assert.equal(call.arguments.length, 4);
+    if (packager.name === 'digitalTwinDistPackage') {
+      assert.ok(ts.isIdentifier(calls[0].arguments[3]) && ts.isIdentifier(calls[1].arguments[3]));
+      assert.equal(calls[0].arguments[3].text, calls[1].arguments[3].text);
+      const optionsDecl = findVariableDeclaration(packager.ast, calls[0].arguments[3].text);
+      const optionsText = optionsDecl.initializer.getText(packager.ast);
+      assert.ok(optionsDecl.pos > collector.end && optionsDecl.end < calls[0].pos);
+      assert.match(optionsText, new RegExp(`\\b${setName}\\.size\\b`));
+      assert.match(optionsText, new RegExp(`applyLightingMipArchiveStore\\([^,]+,\\s*${setName}\\s*\\)`));
+    } else {
+      const optionsText = calls[0].arguments[3].getText(packager.ast);
+      assert.match(optionsText, new RegExp(`\\b${setName}\\.size\\b`));
+      assert.match(optionsText, new RegExp(`applyLightingMipArchiveStore\\([^,]+,\\s*${setName}\\s*\\)`));
+    }
     const prepared = collector.arguments[1].getText(packager.ast);
     assert.match(prepared, packager.name === 'digitalTwinDistPackage' ? /prepared\.sceneContent/ : /scene\.portableContent/);
     assert.ok(collector.pos < calls[0].pos && calls.every(call => call.pos > collector.end));
@@ -240,24 +293,30 @@ test('DIST真实ZIP预算回退块移除sidecar后仍以同一已验证集合STO
     ts.forEachChild(node, visit);
   }
   visit(packager.ast); assert.ok(fallback);
-  const code = ts.transpileModule('async function run(){let stat=await fs.stat(archivePath);let zipBudgetFallback=false;'
-    + fallback.getText(packager.ast) + ';return {stat,zipBudgetFallback};}', {
+  const optionsDecl = findVariableDeclaration(packager.ast, 'archiveOptions');
+  const code = ts.transpileModule('async function run(){const archiveOptions = '
+    + optionsDecl.initializer.getText(packager.ast)
+    + ';let archived;let stat=await fs.stat(archivePath);let zipBudgetFallback=false;'
+    + fallback.getText(packager.ast) + ';return {archived,archiveOptions,stat,zipBudgetFallback};}', {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   const baselineEntries = (await unzipper.Open.file(baseline)).files;
   const budget = { originalBytes: baselineEntries.reduce((sum, entry) => sum + entry.uncompressedSize, 0),
     originalFiles: baselineEntries.filter(entry => entry.type === 'File').length, originalEntries: baselineEntries.length };
   const prepared = { warnings: [] }, precompression = { files: [{ path: sidecarPath }], budget };
-  const forwardedSets = [];
-  const recordedWriter = async (...args) => { forwardedSets.push(args[3]); return writer(...args); };
-  // 执行实际fallback控制块与真实ZIP writer；这里只提供已准备场景之后的上下文，不冒充完整mip格式入口。
+  const rawArchiveWithSha256 = createObservedArchiveWithSha256(calls);
+  const forwardedOptions = [];
+  const recordedWriter = async (...args) => { forwardedOptions.push(args[3]); return rawArchiveWithSha256(...args); };
+  // 执行实际archiveOptions、fallback控制块与真实共享ZIP writer；这里只提供已准备场景之后的上下文，不冒充完整mip格式入口。
   const run = new Function('fs', 'options', 'prepared', 'precompression', 'maxPackageBytes', 'stagingRoot', 'archivePath',
-    'storedLightmaps', 'archiveDirectoryContents', 'resolveDeploymentDestination', 'throwIfDeploymentExportAborted', code + '\nreturn run;')(
-    fs, { signal }, prepared, precompression, maxPackageBytes, f.staging, archivePath, paths, recordedWriter,
+    'storedLightmaps', 'applyLightingMipArchiveStore', 'archiveDirectoryWithSha256', 'resolveDeploymentDestination', 'throwIfDeploymentExportAborted',
+    code + '\nreturn run;')(
+    fs, { signal }, prepared, precompression, maxPackageBytes, f.staging, archivePath, paths, applyLightingMipArchiveStore, recordedWriter,
     (root, relative) => path.join(root, relative), abort => abort.throwIfAborted());
   const result = await run();
   assert.equal(result.zipBudgetFallback, true); assert.ok(result.stat.size <= maxPackageBytes);
-  assert.ok(forwardedSets.length === 1 && forwardedSets[0] === paths, '预算回退必须复用同一精确集合');
+  assert.equal(result.archived.bytes, result.stat.size);
+  assert.ok(forwardedOptions.length === 1 && forwardedOptions[0] === result.archiveOptions, '预算回退必须复用同一archiveOptions及精确集合');
   await assert.rejects(fs.stat(path.join(f.staging, sidecarPath)), { code: 'ENOENT' });
   const zip = await unzipper.Open.file(archivePath);
   const mip = zip.files.find(file => file.path === f.relative);

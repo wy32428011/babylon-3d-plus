@@ -5,6 +5,9 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { getHeapStatistics } from 'node:v8';
 import { getClickEventModelResourceKey, matchesClickEventModelIdentity } from '../shared/clickEventModelIdentity.js';
+import { runWithConcurrency } from './ipcSharedUtils.ts';
+
+const SNAPSHOT_IO_CONCURRENCY = 8;
 
 function assertSnapshotMemoryAvailable(additionalBytes: number): void {
   // 不限制工程总大小，仅在进程已无法容纳当前场景的解析/序列化副本时报告可恢复错误。
@@ -57,6 +60,15 @@ const canonicalValue = (value: unknown): string => JSON.stringify(value, (_key, 
 /** 新增默认值必须取已对齐的中台模板；不以renderer自报的新config作为权威证据。 */
 export function assertPublishSceneParameterTemplates(previousContent: string, preparedContent: string,
   templatesByUrl: ReadonlyMap<string, ParameterTemplate>): void {
+  assertPublishSceneParameterTemplatesParsed(JSON.parse(previousContent).scene, JSON.parse(preparedContent).scene, templatesByUrl);
+}
+
+/** 对已解析的场景对象执行参数模板权威性校验，避免重复 JSON.parse 大文档。 */
+export function assertPublishSceneParameterTemplatesParsed(
+  previousScene: unknown,
+  preparedScene: unknown,
+  templatesByUrl: ReadonlyMap<string, ParameterTemplate>,
+): void {
   const visit = (previous: unknown, prepared: unknown): void => {
     if (!prepared || typeof prepared !== 'object') return;
     if (Array.isArray(prepared)) {
@@ -79,11 +91,12 @@ export function assertPublishSceneParameterTemplates(previousContent: string, pr
       } else if ('lengthUnit' in next || authoritative?.parameters || oldConfig?.parameters || nextConfig?.parameters) {
         const definitions = authoritative?.parameters ?? [];
         const keys = definitions.map(definition => definition.key?.trim()).filter((key): key is string => !!key);
+        const keySet = new Set(keys);
         const declared = (nextConfig?.parameters ?? []).map(definition => definition.key?.trim()).filter((key): key is string => !!key);
         if (canonicalValue([...keys].sort()) !== canonicalValue([...declared].sort())) throw new Error('发布场景参数定义未完整使用数据中台新版模板。');
         const oldValues = old.parameterValues as Record<string, unknown> | undefined;
         const values = next.parameterValues as Record<string, unknown> | undefined;
-        if (Object.keys(values ?? {}).some(key => !keys.includes(key))) throw new Error('发布场景仍包含中台新版模板已删除的参数值。');
+        if (Object.keys(values ?? {}).some(key => !keySet.has(key))) throw new Error('发布场景仍包含中台新版模板已删除的参数值。');
         for (const definition of definitions) {
           const key = definition.key!.trim();
           if (oldValues && Object.hasOwn(oldValues, key)) continue;
@@ -99,13 +112,31 @@ export function assertPublishSceneParameterTemplates(previousContent: string, pr
     }
     for (const [key, value] of Object.entries(next)) visit(old[key], value);
   };
-  visit(JSON.parse(previousContent).scene, JSON.parse(preparedContent).scene);
+  visit(previousScene, preparedScene);
 }
+
+type PublishParsedScene = {
+  name?: string;
+  entities?: Record<string, PublishReferenceEntity>;
+  entityIds?: unknown;
+  sceneSettings?: {
+    skybox?: unknown;
+    environment?: Record<string, unknown>;
+  };
+};
 
 /** 资源字段可更新，但实例身份、已有参数值和资源引用之外的业务配置不可被准备过程清除。 */
 export function assertPublishSceneInstanceStatePreserved(previousContent: string, nextContent: string): void {
-  const previous = JSON.parse(previousContent).scene;
-  const next = JSON.parse(nextContent).scene;
+  assertPublishSceneInstanceStatePreservedParsed(
+    JSON.parse(previousContent).scene as PublishParsedScene,
+    JSON.parse(nextContent).scene as PublishParsedScene,
+  );
+}
+
+function assertPublishSceneInstanceStatePreservedParsed(
+  previous: PublishParsedScene,
+  next: PublishParsedScene,
+): void {
   const beforeEntities = previous.entities ?? {};
   const afterEntities = next.entities ?? {};
   if (Object.keys(beforeEntities).some(id => !Object.hasOwn(afterEntities, id))) throw new Error('发布准备删除了原场景实体。');
@@ -135,12 +166,16 @@ export function assertPublishSceneInstanceStatePreserved(previousContent: string
     return { targets, devices };
   };
   const originalReferences = clickReferences(beforeEntities);
+  const targetResourceKeys = new Set<string>();
+  for (const target of originalReferences.targets) {
+    const targetKey = getClickEventModelResourceKey(target.sourceUrl);
+    if (targetKey) targetResourceKeys.add(targetKey);
+  }
   const missingResourceIds = new Set(originalReferences.devices.flatMap(device => {
     const key = getClickEventModelResourceKey(device.sourceUrl);
     if (!key) return [];
-    const hasTarget = originalReferences.targets.some(
-      target => getClickEventModelResourceKey(target.sourceUrl) === key || matchesClickEventModelIdentity(target, device),
-    );
+    const hasTarget = targetResourceKeys.has(key)
+      || originalReferences.targets.some(target => matchesClickEventModelIdentity(target, device));
     return hasTarget ? [] : [key.split(':').slice(0, 2).join(':')];
   }));
   const nextDeviceKeys = new Set(clickReferences(afterEntities).devices.map(device => getClickEventModelResourceKey(device.sourceUrl)));
@@ -378,7 +413,7 @@ export function assertPublishSceneInstanceStatePreserved(previousContent: string
     if (environment[key] !== undefined) compare(environment[key], next.sceneSettings?.environment?.[key], `sceneSettings.environment.${key}`);
   }
 }
-function parseScene(content: string): { scene: { name?: string } } {
+function parseScene(content: string): { scene: PublishParsedScene } {
   if (typeof content !== 'string' || !content) throw new Error('发布准备场景内容不能为空。');
   const parsed = JSON.parse(content);
   if (!isSupportedSceneFileVersion(parsed?.version) || !parsed.scene || typeof parsed.scene !== 'object' || Array.isArray(parsed.scene)) throw new Error('发布准备场景格式无效。');
@@ -406,30 +441,64 @@ async function listScenes(projectRoot: string, signal: AbortSignal): Promise<str
   await visit(path.join(projectRoot, 'Scenes'));
   return result.sort();
 }
-async function readScene(file: string): Promise<string> {
+async function readScene(file: string): Promise<{ content: string; parsed: { scene: PublishParsedScene } }> {
   const stat = await fs.lstat(file);
   if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('SOURCE 场景文件不安全。');
   const content = new TextDecoder('utf-8', { fatal: true }).decode(await fs.readFile(file));
-  parseScene(content);
-  return content;
+  const parsed = parseScene(content);
+  return { content, parsed };
 }
 
 /** 只返回已确认项目中的场景；renderer 使用随机 ID，不能指定写入路径。 */
 export async function capturePublishSceneSnapshots(projectRoot: string, entryFile: string | null, currentContent: string,
   signal: AbortSignal): Promise<PublishSceneSnapshot[]> {
-  parseScene(currentContent);
-  const snapshots: PublishSceneSnapshot[] = [];
-  for (const sourcePath of await listScenes(projectRoot, signal)) {
-    const diskContent = await readScene(sourcePath);
-    const isEntry = entryFile !== null && path.resolve(sourcePath) === path.resolve(entryFile);
+  const parsedCurrent = parseScene(currentContent);
+  const resolvedEntry = entryFile !== null ? path.resolve(entryFile) : null;
+  const sourcePaths = await listScenes(projectRoot, signal);
+  const snapshots: PublishSceneSnapshot[] = new Array(sourcePaths.length);
+  await runWithConcurrency(sourcePaths.map((sourcePath, index) => ({ sourcePath, index })), SNAPSHOT_IO_CONCURRENCY, async ({ sourcePath, index }) => {
+    signal.throwIfAborted();
+    const { content: diskContent, parsed: parsedDisk } = await readScene(sourcePath);
+    const isEntry = resolvedEntry !== null && path.resolve(sourcePath) === resolvedEntry;
     const sceneContent = isEntry ? currentContent : diskContent;
+    const parsedScene = isEntry ? parsedCurrent : parsedDisk;
     assertSnapshotMemoryAvailable(Buffer.byteLength(sceneContent));
-    snapshots.push({ sceneId: randomUUID(), name: parseScene(sceneContent).scene.name || path.basename(sourcePath),
-      sceneContent, isEntry, sourcePath, diskHash: hash(diskContent) });
+    snapshots[index] = {
+      sceneId: randomUUID(),
+      name: parsedScene.scene.name || path.basename(sourcePath),
+      sceneContent,
+      isEntry,
+      sourcePath,
+      diskHash: hash(diskContent),
+    };
+  });
+  if (!snapshots.some(s => s.isEntry)) {
+    snapshots.unshift({
+      sceneId: randomUUID(),
+      name: parsedCurrent.scene.name || '当前场景',
+      sceneContent: currentContent,
+      isEntry: true,
+      sourcePath: null,
+      diskHash: null,
+    });
   }
-  if (!snapshots.some(s => s.isEntry)) snapshots.unshift({ sceneId: randomUUID(), name: parseScene(currentContent).scene.name || '当前场景',
-    sceneContent: currentContent, isEntry: true, sourcePath: null, diskHash: null });
   return snapshots;
+}
+
+/** 仅复核磁盘 SOURCE 场景列表与内容哈希未被并发修改，用于二次验证时避免重跑全树内存 diff。 */
+export async function assertPublishScenesDiskUnchanged(
+  snapshots: readonly PublishSceneSnapshot[],
+  projectRoot: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const files = await listScenes(projectRoot, signal);
+  const originalFiles = snapshots.flatMap(s => s.sourcePath ? [s.sourcePath] : []).sort();
+  if (JSON.stringify(files) !== JSON.stringify(originalFiles)) throw new Error('准备期间 SOURCE 场景文件集合发生变化，请重试。');
+  await runWithConcurrency(snapshots.filter((snapshot) => Boolean(snapshot.sourcePath)), SNAPSHOT_IO_CONCURRENCY, async (snapshot) => {
+    signal.throwIfAborted();
+    const { content: diskContent } = await readScene(snapshot.sourcePath!);
+    if (hash(diskContent) !== snapshot.diskHash) throw new Error(`准备期间场景「${snapshot.name}」发生变化，请重试。`);
+  });
 }
 
 /** 验证全部准备结果和并发磁盘编辑，输出仅供 SOURCE 暂存层使用的覆盖表。 */
@@ -448,10 +517,18 @@ export async function validatePreparedPublishScenes(snapshots: readonly PublishS
     const content = byId.get(snapshot.sceneId);
     if (content === undefined) throw new Error('SOURCE 场景准备结果不完整。');
     assertSnapshotMemoryAvailable(Buffer.byteLength(content));
-    parseScene(content);
-    assertPublishSceneInstanceStatePreserved(snapshot.sceneContent, content);
-    if (snapshot.sourcePath && hash(await readScene(snapshot.sourcePath)) !== snapshot.diskHash) throw new Error(`准备期间场景「${snapshot.name}」发生变化，请重试。`);
+    const parsedPrepared = parseScene(content);
+    const parsedPrevious = parseScene(snapshot.sceneContent);
+    assertPublishSceneInstanceStatePreservedParsed(
+      parsedPrevious.scene,
+      parsedPrepared.scene,
+    );
     result.set(snapshot.isEntry ? entryFile : snapshot.sourcePath!, content);
   }
+  await runWithConcurrency(snapshots.filter((snapshot) => Boolean(snapshot.sourcePath)), SNAPSHOT_IO_CONCURRENCY, async (snapshot) => {
+    signal.throwIfAborted();
+    const { content: diskContent } = await readScene(snapshot.sourcePath!);
+    if (hash(diskContent) !== snapshot.diskHash) throw new Error(`准备期间场景「${snapshot.name}」发生变化，请重试。`);
+  });
   return result;
 }
