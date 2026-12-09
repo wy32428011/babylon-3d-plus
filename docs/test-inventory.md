@@ -4,8 +4,8 @@
 
 ## 统计与证据边界
 
-- 候选文件总数：1022；测试/runner/smoke 候选：897；fixture/helper/治理工具：125。
-- npm 测试/smoke 入口：159；有静态入口的候选：731；无静态 npm 入口：166（已登记定向命令与条件）；未分类：0。
+- 候选文件总数：1026；测试/runner/smoke 候选：901；fixture/helper/治理工具：125。
+- npm 测试/smoke 入口：160；有静态入口的候选：735；无静态 npm 入口：166（已登记定向命令与条件）；未分类：0。
 - P4 逐文件复核原始 301 项，分类注册表保留源码摘要、用途、执行命令、前置与证据行；完整性/摘要/证据漂移即失败。登记表示已识别如何运行，不等于运行成功。新增无静态入口的候选必须补分类。
 - CI 静态可达候选：173。这些数字不是测试执行数、断言数或通过数，不能宣称全仓单测已覆盖。
 - 范围为 tests/ 的全部文件及 scripts/ 中 含 test/smoke 分隔词或 run-*integration 命名的文件（排除清单生成器）；其他目录/自定义命名测试不在自动发现范围。
@@ -458,6 +458,7 @@
 | tests/editor/dataPlatformScreenScene.test.ts | Node 测试候选；node-contract/effects | test:contracts、test:contracts:effects | 未证明跨平台 | P4 SSR helper一次预构建本文件全部真实入口模块图，共享Store/依赖单例；Babylon维持本项目外置原生Node单例，无watcher/transport/HMR，保留t.after/after/finally清理与原断言/阈值；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/editor/dataPlatformViewportScreen.test.ts | Node 测试候选；node-contract/effects | test:contracts、test:contracts:effects | 未证明跨平台 | P4 SSR helper一次预构建本文件全部真实入口模块图，共享Store/依赖单例；Babylon维持本项目外置原生Node单例，无watcher/transport/HMR，保留t.after/after/finally清理与原断言/阈值；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/editor/deferredEnvironmentReadiness.test.ts | 包含文件/源码断言候选；node-contract/resources | test:contracts、test:contracts:resources | 未证明跨平台 | 前置 npm run build:electron；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
+| tests/editor/deviceFloatingBoard.test.mjs | Node 测试候选 | test:device-floating-board | 未证明跨平台 | 含全局状态/环境变量；保留独立进程；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/editor/digitalTwinEffect.integration.test.mjs | Node 测试候选；node-contract/effects | test:contracts、test:contracts:effects | 未证明跨平台 | Vite 构建或 SSR；保留源码模块图、临时目录与 teardown；包含模块 hook、全局状态或环境变量；禁止合并为共享测试进程；含全局状态/环境变量；保留独立进程；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/editor/digitalTwinEffect.test.mjs | 包含文件/源码断言候选；node-contract/effects | test:contracts、test:contracts:effects | 未证明跨平台 | 包含模块 hook、全局状态或环境变量；禁止合并为共享测试进程；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过；模块加载 hook；保留进程隔离 | 否 / 未确认 |
 | tests/editor/editorPerformanceRunEntry.test.mjs | Node 测试候选；node-contract/observability | test:contracts、test:contracts:observability | 未证明跨平台 | P4 SSR helper一次预构建本文件全部真实入口模块图，共享Store/依赖单例；Babylon维持本项目外置原生Node单例，无watcher/transport/HMR，保留t.after/after/finally清理与原断言/阈值；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
@@ -649,6 +650,9 @@
 | tests/runtime/conveyorSurfaceArrowSystem.test.mjs | Node 测试候选；node-contract/motion | test:contracts、test:contracts:motion | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/runtime/dataPlatformScreenOverlayPerformance.test.mjs | NullEngine；包含文件/源码断言候选 | test:optimization-p2 | 未证明跨平台 | Node 原生 transform-types；含全局状态/环境变量；保留独立进程；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/detachedModelMaterialClone.test.ts | NullEngine | test:babylon-optimization | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
+| tests/runtime/deviceBoardDataRuntime.test.mjs | Node 测试候选 | test:device-floating-board | 未证明跨平台 | 该 node 命令 --test-concurrency=1 | 否 / 未确认 |
+| tests/runtime/deviceBoardScreenBridge.test.mjs | Node 测试候选 | test:device-floating-board | 未证明跨平台 | 该 node 命令 --test-concurrency=1 | 否 / 未确认 |
+| tests/runtime/deviceFloatingBoardRuntime.test.mjs | NullEngine | test:device-floating-board | 未证明跨平台 | 该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/digitalTwinEffectsRuntime.test.mjs | NullEngine；包含文件/源码断言候选；node-contract/effects | test:contracts、test:contracts:effects | 未证明跨平台 | NullEngine 仅验证 CPU/几何/状态契约，不证明 GPU 像素或 FPS；包含模块 hook、全局状态或环境变量；禁止合并为共享测试进程；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过；模块加载 hook；保留进程隔离 | 否 / 未确认 |
 | tests/runtime/editorAutoPatrolScreenScale.test.mjs | NullEngine；node-contract/effects | test:contracts、test:contracts:effects | 未证明跨平台 | NullEngine 仅验证 CPU/几何/状态契约，不证明 GPU 像素或 FPS；P4 SSR helper一次预构建本文件全部真实入口模块图，共享Store/依赖单例；Babylon维持本项目外置原生Node单例，无watcher/transport/HMR，保留t.after/after/finally清理与原断言/阈值；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/runtime/effectBindingRuntime.integration.test.mjs | NullEngine；包含文件/源码断言候选；node-contract/effects | test:contracts、test:contracts:effects | 未证明跨平台 | NullEngine 仅验证 CPU/几何/状态契约，不证明 GPU 像素或 FPS；包含模块 hook、全局状态或环境变量；禁止合并为共享测试进程；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过；模块加载 hook；保留进程隔离 | 否 / 未确认 |

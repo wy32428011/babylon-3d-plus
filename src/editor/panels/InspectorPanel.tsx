@@ -1,9 +1,14 @@
 import { transformPreviewStore } from '../store/transformPreviewStore';
-import { useEffect, useMemo, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { CompositionInspector } from '../composition/CompositionControls';
 import { AlarmManagerInspector } from './AlarmManagerInspector';
 import { ChartMarkerInspector } from './ChartMarkerInspector';
+
+const DeviceFloatingBoardInspector = lazy(async () => {
+  const mod = await import('./DeviceFloatingBoardInspector');
+  return { default: mod.DeviceFloatingBoardInspector };
+});
 import { getBuiltInMeshMeterDescription } from '../model/builtInMeshGeometry';
 import type { DataPlatformScreenRenderMode, LightKind, MeshKind } from '../model/components';
 import type { Vector3Data } from '../model/math';
@@ -393,6 +398,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
   const deviceSpawner = selectedEntity.components.deviceSpawner;
   const agvMap = selectedEntity.components.agvMap;
   const clickEventBinding = selectedEntity.components.clickEventBinding;
+  const deviceFloatingBoard = selectedEntity.components.deviceFloatingBoard;
   const poiEffect = selectedEntity.components.poiEffect;
   const autoPatrol = selectedEntity.components.autoPatrol;
   const manualRoamSpawn = selectedEntity.components.manualRoamSpawn;
@@ -403,7 +409,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
     fixedNodes: devicePartDeclaration.fixedNodes,
   } : null;
   const isCompactModelInspector = Boolean(
-    modelAsset || devicePart || meshRenderer || skybox || modelGenerator || deviceSpawner || agvMap || clickEventBinding || poiEffect || autoPatrol || manualRoamSpawn || locator,
+    modelAsset || devicePart || meshRenderer || skybox || modelGenerator || deviceSpawner || agvMap || clickEventBinding || deviceFloatingBoard || poiEffect || autoPatrol || manualRoamSpawn || locator,
   );
   const isGeneratorEntity = Boolean(modelGenerator || deviceSpawner);
   const isBuiltInBound = Boolean(locator?.builtInBinding);
@@ -416,9 +422,9 @@ export function InspectorPanel(props: InspectorPanelProps) {
 
   return (
     <section className={isCompactModelInspector ? 'panel inspector-panel inspector-panel-compact-model' : 'panel inspector-panel'}>
-      <h2>{modelGenerator ? '模型生成器' : agvMap ? 'AGV产生器' : deviceSpawner ? '设备产生器' : clickEventBinding ? '点击事件绑定' : poiEffect ? 'EFF 特效' : autoPatrol ? '自动巡检' : manualRoamSpawn ? '手动漫游' : 'Inspector'}</h2>
+      <h2>{modelGenerator ? '模型生成器' : agvMap ? 'AGV产生器' : deviceSpawner ? '设备产生器' : clickEventBinding ? '点击事件绑定' : deviceFloatingBoard ? '设备跟随立标' : poiEffect ? 'EFF 特效' : autoPatrol ? '自动巡检' : manualRoamSpawn ? '手动漫游' : 'Inspector'}</h2>
       <label className="inspector-row">
-        <span>{selectedEntity.components.alarmManager ? 'POI名称' : poiEffect ? '特效名称' : modelGenerator || clickEventBinding || autoPatrol || selectedEntity.components.chartMarker ? 'POI名称' : '名称'}</span>
+        <span>{selectedEntity.components.alarmManager || deviceFloatingBoard ? 'POI名称' : poiEffect ? '特效名称' : modelGenerator || clickEventBinding || autoPatrol || selectedEntity.components.chartMarker ? 'POI名称' : '名称'}</span>
         <input
           type="text"
           disabled={isLocked}
@@ -455,6 +461,11 @@ export function InspectorPanel(props: InspectorPanelProps) {
         </fieldset>
       ) : null}
       {selectedEntity.components.alarmManager ? <AlarmManagerInspector key={selectedEntity.id} entity={selectedEntity} disabled={isLocked} /> : null}
+      {deviceFloatingBoard ? (
+        <Suspense fallback={null}>
+          <DeviceFloatingBoardInspector key={selectedEntity.id} entity={selectedEntity} disabled={isLocked} />
+        </Suspense>
+      ) : null}
       {modelGenerator ? (
         <fieldset className="transform-fieldset" aria-label="模型生成器标记提示">
           <legend>重要提示</legend>
@@ -508,7 +519,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
         />
       ) : null}
       {selectedEntity.components.chartMarker ? <ChartMarkerInspector key={selectedEntity.id} entity={selectedEntity} disabled={isLocked} /> : null}
-      {meshRenderer && !selectedEntity.components.chartMarker && !selectedEntity.components.alarmManager ? (
+      {meshRenderer && !selectedEntity.components.chartMarker && !selectedEntity.components.alarmManager && !deviceFloatingBoard ? (
         <fieldset className="transform-fieldset">
           <legend>Mesh Renderer</legend>
           <label className="inspector-row">

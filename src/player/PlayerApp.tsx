@@ -14,6 +14,8 @@ import { executeChartMarkerClick } from '../runtime/babylon/chartMarkerClick';
 import { openChartMarkerSceneInNewWindow } from '../runtime/babylon/chartMarkerNavigation';
 import { CHART_MARKER_REFRESH_EVENT } from '../shared/chartMarkerEmbed';
 import {
+  Suspense,
+  lazy,
   memo,
   useCallback,
   useEffect,
@@ -39,6 +41,11 @@ import { SceneRuntime, type SceneRuntimeModelLoadProgress } from '../runtime/bab
 import { ScenePerformanceMonitor } from '../runtime/babylon/ScenePerformanceMonitor';
 import { DataPlatformScreenOverlay } from '../runtime/babylon/DataPlatformScreenOverlay';
 import { DataPlatformViewportScreenOverlay } from '../runtime/babylon/DataPlatformViewportScreenOverlay';
+
+const DeviceBoardScreenOverlay = lazy(async () => {
+  const mod = await import('../runtime/babylon/DeviceBoardScreenOverlay');
+  return { default: mod.DeviceBoardScreenOverlay };
+});
 import type { DataPlatformScreenOverlayItem } from '../runtime/babylon/SceneRuntime';
 import { findDigitalTwinAsset, buildDigitalTwinAssetIndex, type DigitalTwinAssetIndex } from '../shared/digitalTwinAssetCodes';
 import { buildDigitalTwinSlotIndex, type DigitalTwinSlotCoordinate } from '../shared/digitalTwinSlotCodes';
@@ -1609,6 +1616,17 @@ export function PlayerApp() {
           selectedEntityIds={viewerSelectedEntityIds}
           scene={viewportRef.current.scene}
         />
+      ) : null}
+      {phase === 'ready' && viewportRef.current && runtimeRef.current ? (
+        <Suspense fallback={null}>
+          <DeviceBoardScreenOverlay
+            active
+            canvas={canvasRef.current}
+            interactive
+            runtime={runtimeRef.current}
+            scene={viewportRef.current.scene}
+          />
+        </Suspense>
       ) : null}
       {phase === 'ready' ? (
         <DataPlatformViewportScreenOverlay

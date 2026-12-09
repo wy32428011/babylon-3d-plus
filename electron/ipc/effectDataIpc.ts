@@ -28,7 +28,7 @@ export function registerEffectDataIpc(): void {
       if (controller.signal.aborted) throw new Error('特效取数已取消。', { cause: error });
       const message = error instanceof Error ? error.message : '';
       // 不把网络库的 URL、查询参数或远端正文透传到 renderer。
-      const businessCode = /\b(?:DATA_FLOW_MQTT_DATA_[A-Z_]+|DATA_SOURCE_[A-Z_]+)\b/.exec(message)?.[0];
+      const businessCode = /\b(?:DATA_FLOW_MQTT_(?:DATA|QUERY)_[A-Z_]+|DATA_SOURCE_[A-Z_]+)\b/.exec(message)?.[0];
       if (businessCode) return { success: false, code: businessCode };
       throw new Error(message.includes('超时') ? '特效取数超时，请稍后重试。' : '特效取数失败，请检查中台地址、数据源和设备身份。', { cause: error });
     } finally { active.delete(key); if (!event.sender.isDestroyed()) event.sender.removeListener('destroyed', cancel); }

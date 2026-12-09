@@ -6,6 +6,7 @@ import { normalizeSceneOpeningConfig } from '../../model/sceneOpeningAnimation';
 import { updateSceneOpeningAnimationCommand } from '../../commands/sceneOpeningAnimationCommands';
 import { compositionDescendants } from '../../composition/composition';
 import { createAlarmManagerEntity, normalizeAlarmManager, type AlarmManagerComponent } from '../../model/alarmManager';
+import { createDeviceFloatingBoardEntity, normalizeDeviceFloatingBoard, type DeviceFloatingBoardComponent } from '../../model/deviceFloatingBoard';
 import { createCommandHistory, executeCommand, redoCommand, undoCommand } from '../../commands/CommandHistory';
 import { commitFolderGroupRotation as commitFolderGroupRotationState, commitFolderGroupTranslation as commitFolderGroupTranslationState, commitHierarchyGroupRotation as commitHierarchyGroupRotationState, commitHierarchyGroupTranslation as commitHierarchyGroupTranslationState, updateAutoPatrolCommand, createEntityCommand, createFolderCommand, moveEntitiesToFolderCommand, renameEntityCommand, updateCadReferenceCommand, updateSceneDocumentCommand, updateSceneDefaultCargoGeneratorCommand, updateEntityLockCommand, updateEntityVisibilityCommand, updateLightCommand, updateLocatorCommand, updateMeshRendererCommand, updateModelAssetCodeCommand, updateInspectionBindingCommand, updateModelGeneratorCommand, updateDeviceSpawnerCommand, updateAgvMapCommand, updateClickEventBindingCommand, updatePoiEffectCommand, updateModelParameterValuesCommand, updateTelemetryBindingCommand, updateTransformCommand } from '../../commands/entityCommands';
 import { createId } from '../../../shared/ids';
@@ -108,6 +109,8 @@ export const createSceneDocumentSlice: EditorSlice<
   "createAgvSpawner" |
   "createAlarmManager" |
   "updateAlarmManager" |
+  "createDeviceFloatingBoard" |
+  "updateDeviceFloatingBoard" |
   "createChartMarker" |
   "updateChartMarker" |
   "bindChartMarkerScreen" |
@@ -476,6 +479,45 @@ export const createSceneDocumentSlice: EditorSlice<
         entities: {
           ...scene.entities,
           [entityId]: { ...scene.entities[entityId], components: { ...scene.entities[entityId].components, alarmManager } },
+        },
+      }));
+      const result = executeCommand(state.scene, state.history, command);
+      return { ...result, logs: prependLog(state.logs, command.label + ': ' + entity.name) };
+    });
+  },
+  createDeviceFloatingBoard: (placementPosition) => {
+    set((state) => {
+      if (isRuntimePreviewState(state)) return guardRuntimePreviewMutation(state, '创建设备跟随立标');
+      const baseEntity = createDeviceFloatingBoardEntity(sanitizeVector3(placementPosition));
+      const entity = { ...baseEntity, name: createNextEntityName(state.scene, '设备跟随立标') };
+      const command = createEntityCommand(entity);
+      const result = executeCommand(state.scene, state.history, command);
+      const hierarchySelectionIds = [entity.id];
+      return {
+        ...result,
+        hierarchySelectionIds,
+        ...resolveSelectionTransformMode(state, result.scene, hierarchySelectionIds),
+        logs: prependLog(state.logs, command.label),
+      };
+    });
+  },
+  updateDeviceFloatingBoard: (entityId, patch) => {
+    set((state) => {
+      if (isRuntimePreviewState(state)) return guardRuntimePreviewMutation(state, '修改设备跟随立标');
+      const entity = state.scene.entities[entityId];
+      if (!isRuntimeEntityEditable(state.scene, entity) || !entity.components.deviceFloatingBoard) return state;
+      let deviceFloatingBoard: DeviceFloatingBoardComponent;
+      try {
+        deviceFloatingBoard = normalizeDeviceFloatingBoard({ ...entity.components.deviceFloatingBoard, ...patch });
+      } catch (error) {
+        return { logs: prependLog(state.logs, '修改设备跟随立标失败: ' + (error instanceof Error ? error.message : String(error))) };
+      }
+      if (areJsonValuesEqual(deviceFloatingBoard, entity.components.deviceFloatingBoard)) return state;
+      const command = updateSceneDocumentCommand('修改设备跟随立标', (scene) => ({
+        ...scene,
+        entities: {
+          ...scene.entities,
+          [entityId]: { ...scene.entities[entityId], components: { ...scene.entities[entityId].components, deviceFloatingBoard } },
         },
       }));
       const result = executeCommand(state.scene, state.history, command);

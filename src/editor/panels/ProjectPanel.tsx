@@ -1910,6 +1910,7 @@ export function ProjectPanel(props: ProjectPanelProps) {
       }
 
       if (item.builtIn.kind === 'alarm-manager') { useEditorStore.getState().createAlarmManager(); return; }
+      if (item.builtIn.kind === 'device-floating-board') { useEditorStore.getState().createDeviceFloatingBoard(); return; }
       if (item.builtIn.kind === 'chart-marker') {
         createChartMarker();
         return;

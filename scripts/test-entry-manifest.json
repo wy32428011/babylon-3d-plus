@@ -846,6 +846,12 @@
       "command": "node --experimental-strip-types --test tests/shared/appUpdate.test.ts",
       "category": "legacy",
       "reason": "应用自动更新状态机、发布说明清洗与错误消息格式化单元测试；真实安装包与 GitHub Releases 下载需打包后实机验收。"
+    },
+    {
+      "name": "test:device-floating-board",
+      "command": "node --test --test-concurrency=1 tests/editor/deviceFloatingBoard.test.mjs tests/runtime/deviceBoardDataRuntime.test.mjs tests/runtime/deviceFloatingBoardRuntime.test.mjs tests/runtime/deviceBoardScreenBridge.test.mjs",
+      "category": "legacy",
+      "reason": "按设备类型绑定的移动设备跟随数据面板（规则校验、批量中台同步、Atlas+ThinInstance 零延迟跟随与 100 台压测、大屏对象池桥接）Node/NullEngine 定向回归；真实 WebGL 与中台实机联调单独验收。"
     }
   ]
 }

@@ -16,6 +16,7 @@ import { LIGHT_KINDS, normalizeLightSettings } from '../model/lightSettings';
 import { isDigitalTwinEffectKind, validateDigitalTwinEffectConfig, type DigitalTwinEffectConfig } from '../model/digitalTwinEffect';
 import { normalizeDataPlatformModelIdentity } from '../../../electron/shared/sceneModelUpdatePlan';
 import { normalizeAlarmManager } from '../model/alarmManager';
+import { normalizeDeviceFloatingBoard } from '../model/deviceFloatingBoard';
 import { normalizeModelSourceSnapshot } from '../model/modelSourceSnapshot';
 import { cloneInspectionWithoutDevice, normalizeInspectionBinding } from '../model/inspectionBinding';
 import { normalizeEntityLightingSettings } from '../../../electron/shared/sceneLightingBakeContract';
@@ -182,13 +183,20 @@ function createSerializableSceneSnapshot(scene: SceneDocument, includePrepared: 
 
 /** 可编辑资源组件使用加载入口同一套严格规范化，避免保存无法重新打开的配置。 */
 function createSerializableEntitySnapshot(entity: Entity, includePrepared: boolean): Entity {
-  if (!entity.components.skybox && !entity.components.chartMarker) return entity;
+  if (
+    !entity.components.skybox
+    && !entity.components.chartMarker
+    && !entity.components.deviceFloatingBoard
+  ) {
+    return entity;
+  }
   return {
     ...entity,
     components: {
       ...entity.components,
       ...(entity.components.skybox ? { skybox: preparedSkyboxSnapshot(normalizeSkyboxComponent(entity.components.skybox), includePrepared) } : {}),
       ...(entity.components.chartMarker ? { chartMarker: normalizeChartMarker(entity.components.chartMarker) } : {}),
+      ...(entity.components.deviceFloatingBoard ? { deviceFloatingBoard: normalizeDeviceFloatingBoard(entity.components.deviceFloatingBoard) } : {}),
     },
   };
 }
@@ -732,6 +740,9 @@ function normalizeComponents(value: unknown, entityId: string): EntityComponents
   }
 
   if (components.alarmManager !== undefined) normalized.alarmManager = normalizeAlarmManager(components.alarmManager);
+  if (components.deviceFloatingBoard !== undefined) {
+    normalized.deviceFloatingBoard = normalizeDeviceFloatingBoard(components.deviceFloatingBoard);
+  }
 
   if ('clickEventBinding' in components && components.clickEventBinding !== undefined) {
     normalized.clickEventBinding = normalizeClickEventBinding(components.clickEventBinding);
@@ -1526,6 +1537,7 @@ function hasRuntimeComponent(components: EntityComponents): boolean {
     components.autoPatrol ||
     components.manualRoamSpawn ||
     components.alarmManager ||
+    components.deviceFloatingBoard ||
     components.clickEventBinding ||
     components.camera ||
     components.light,

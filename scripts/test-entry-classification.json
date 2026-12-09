@@ -4359,7 +4359,7 @@
     },
     {
       "file": "scripts/test-entry-manifest.json",
-      "sha256": "4eebdeb63eefa9e12a905651630bea307152ffdc803d0e235757598766d27572",
+      "sha256": "d2ea488baa0797da44c4dc543117aa4dec458e61f70b87c13946c00baf1767e9",
       "disposition": "metadata",
       "domain": null,
       "command": "npm run test:entries",
