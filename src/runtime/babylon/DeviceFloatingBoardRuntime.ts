@@ -11,13 +11,11 @@ import { CreatePlane } from '@babylonjs/core/Meshes/Builders/planeBuilder.js';
 import type { Mesh } from '@babylonjs/core/Meshes/mesh.js';
 import type { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import type { Scene } from '@babylonjs/core/scene.js';
-import type { ChartMarkerThemeScreen } from '../../editor/model/components';
+import type { ChartMarkerThemeScreen, ModelAssetTemplate } from '../../editor/model/components';
 import type { Entity } from '../../editor/model/Entity';
 import type { SceneDocument } from '../../editor/model/SceneDocument';
-import {
-  matchesDeviceFloatingBoardDeviceType,
-  type DeviceFloatingBoardComponent,
-} from '../../editor/model/deviceFloatingBoard';
+import type { DeviceFloatingBoardComponent } from '../../editor/model/deviceFloatingBoard';
+import { matchesDeviceFloatingBoardTarget } from '../../editor/model/deviceFloatingBoardMatching';
 import {
   DeviceBoardDataRuntime,
   type DeviceBoardDataRuntimeOptions,
@@ -39,6 +37,7 @@ export type FloatingBoardRuntimeDevice = {
   deviceType: string;
   sourceId: string;
   spawnerCode: string;
+  modelAsset?: Pick<ModelAssetTemplate, 'sourcePath' | 'sourceUrl' | 'dataPlatformModel'> | null;
   root: TransformNode;
   meshCount: number;
   visible: boolean;
@@ -369,7 +368,7 @@ export class DeviceFloatingBoardRuntime {
 
     for (const { entity, config } of this.rules) {
       const ruleVisible = config.enabled && this.host.isRuleVisible(entity.id);
-      if (!ruleVisible || !config.deviceType.trim()) {
+      if (!ruleVisible || (!config.targetModel && !config.deviceType.trim())) {
         this.dataRuntime.syncRule(entity.id, config, []);
         continue;
       }
@@ -396,7 +395,7 @@ export class DeviceFloatingBoardRuntime {
         if (config.instanceSource === 'scene' && device.origin !== 'scene') continue;
         if (config.instanceSource === 'generated' && device.origin !== 'generated') continue;
         if (config.spawnerCode && device.origin === 'generated' && device.spawnerCode !== config.spawnerCode) continue;
-        if (!matchesDeviceFloatingBoardDeviceType(config.deviceType, device.deviceType)) continue;
+        if (!matchesDeviceFloatingBoardTarget(config, { deviceType: device.deviceType, modelAsset: device.modelAsset })) continue;
 
         const topOffset = this.resolveCachedTopOffset(device);
         device.root.computeWorldMatrix(false);
@@ -494,6 +493,7 @@ export class DeviceFloatingBoardRuntime {
               data: resolved,
               lod,
               backgroundColor: config.backgroundColor,
+              appearance: config.appearance,
               appearanceColor: config.appearanceColor,
             });
 

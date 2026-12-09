@@ -44,9 +44,13 @@ test('DeviceFloatingBoardRuntime 自动发现静/动设备、O(1) 零延迟同�
       origin: i < 10 ? 'scene' : 'generated',
       assetCode: `AGV-${String(i).padStart(2, '0')}`,
       deviceNo: `AGV-${String(i).padStart(2, '0')}`,
-      deviceType: 'agv',
+      deviceType: i === 0 ? '' : 'agv',
       sourceId: 'default',
       spawnerCode: i < 10 ? '' : 'sp1',
+      modelAsset: {
+        sourcePath: 'C:/models/agv/agv.glb',
+        sourceUrl: 'editor-asset://local/agv/agv.glb',
+      },
       root,
       meshCount: 3,
       visible: true,
@@ -83,7 +87,19 @@ test('DeviceFloatingBoardRuntime 自动发现静/动设备、O(1) 零延迟同�
   const doc = createEmptySceneDocument('AGV 跟随测试');
   const ruleEntity = createDeviceFloatingBoardEntity({ x: 0, y: 0, z: 0 });
   ruleEntity.components.deviceFloatingBoard = normalizeDeviceFloatingBoard({
-    deviceType: 'agv',
+    targetModel: {
+      kind: 'model',
+      assetId: 'asset-agv',
+      displayName: '潜伏式AGV',
+      modelAsset: {
+        sourcePath: 'C:/models/agv/agv.glb',
+        sourceUrl: 'editor-asset://local/agv/agv.glb',
+        lengthUnit: 'meter',
+        unitScaleToMeters: 1,
+        deviceType: 'agv',
+      },
+    },
+    backgroundColor: 'transparent',
     displayMode: 'hybrid',
     dataMode: 'mqtt',
     floatHeight: 0.8,

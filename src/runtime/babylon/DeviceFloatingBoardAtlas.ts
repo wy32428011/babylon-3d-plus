@@ -9,6 +9,7 @@ export type DeviceBoardAtlasDrawPayload = {
   data: DeviceBoardResolvedData;
   lod: DeviceBoardAtlasLod;
   backgroundColor: string;
+  appearance: 'line' | 'none';
   appearanceColor: string;
 };
 
@@ -190,7 +191,7 @@ export class DeviceFloatingBoardAtlas {
     if (this.disposed) return;
     const record = this.slots.get(key);
     if (!record) return;
-    const signature = `${payload.lod}|${payload.backgroundColor}|${payload.appearanceColor}|${payload.data.fingerprint}`;
+    const signature = `${payload.lod}|${payload.backgroundColor}|${payload.appearance}|${payload.appearanceColor}|${payload.data.fingerprint}`;
     if (record.lastSignature === signature && !record.queued) return;
     if (record.pendingSignature === signature && record.queued) return;
     record.pendingPayload = payload;
@@ -262,7 +263,8 @@ export class DeviceFloatingBoardAtlas {
     const originX = col * SLOT_WIDTH;
     const originY = row * SLOT_HEIGHT;
     const accent = payload.appearanceColor === 'transparent' ? '#00cbe6' : payload.appearanceColor;
-    const bg = payload.backgroundColor === 'transparent' ? 'rgba(7, 27, 46, 0.78)' : payload.backgroundColor;
+    const isTransparent = payload.backgroundColor === 'transparent';
+    const hasBorder = payload.appearance !== 'none' && payload.appearanceColor !== 'transparent';
     const statusColor = STATUS_COLORS[payload.data.status] ?? STATUS_COLORS.waiting;
 
     ctx.save();
@@ -272,7 +274,16 @@ export class DeviceFloatingBoardAtlas {
     ctx.clip();
 
     if (payload.lod === 'compact') {
-      this.paintCompactPill(ctx, originX, originY, payload.data.title, bg, accent, statusColor);
+      this.paintCompactPill(
+        ctx,
+        originX,
+        originY,
+        payload.data.title,
+        isTransparent ? 'transparent' : payload.backgroundColor,
+        accent,
+        statusColor,
+        hasBorder,
+      );
       ctx.restore();
       return;
     }
@@ -283,19 +294,27 @@ export class DeviceFloatingBoardAtlas {
     const cardW = SLOT_WIDTH - pad * 2;
     const cardH = SLOT_HEIGHT - pad * 2;
 
-    // 卡片底色与外发光边框
+    // 透明无色时不填充卡片底色，完全透出后方 3D 场景；实色时绘制半透明科技底
     drawRoundedRect(ctx, cardX, cardY, cardW, cardH, 10);
-    ctx.globalAlpha = payload.backgroundColor === 'transparent' ? 0.8 : 0.92;
-    ctx.fillStyle = bg;
-    ctx.fill();
-    ctx.globalAlpha = 1;
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = accent;
-    ctx.stroke();
+    if (!isTransparent) {
+      ctx.globalAlpha = 0.92;
+      ctx.fillStyle = payload.backgroundColor;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+    if (hasBorder) {
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = accent;
+      ctx.stroke();
+      ctx.fillStyle = accent;
+      ctx.fillRect(cardX + 10, cardY, cardW - 20, 3);
+    }
 
-    // 顶部高亮装饰条
-    ctx.fillStyle = accent;
-    ctx.fillRect(cardX + 10, cardY, cardW - 20, 3);
+    if (isTransparent) {
+      ctx.shadowColor = 'rgba(0, 14, 28, 0.95)';
+      ctx.shadowBlur = 6;
+      ctx.shadowOffsetY = 1;
+    }
 
     // 标题栏 + 状态呼吸点
     const headerH = 30;
@@ -399,19 +418,30 @@ export class DeviceFloatingBoardAtlas {
     bg: string,
     accent: string,
     statusColor: string,
+    hasBorder: boolean,
   ): void {
     const pillW = SLOT_WIDTH - 28;
     const pillH = 54;
     const x = originX + 14;
     const y = originY + (SLOT_HEIGHT - pillH) * 0.5;
+    const isTransparent = bg === 'transparent';
     drawRoundedRect(ctx, x, y, pillW, pillH, 27);
-    ctx.globalAlpha = 0.9;
-    ctx.fillStyle = bg;
-    ctx.fill();
-    ctx.globalAlpha = 1;
-    ctx.lineWidth = 3;
-    ctx.strokeStyle = accent;
-    ctx.stroke();
+    if (!isTransparent) {
+      ctx.globalAlpha = 0.9;
+      ctx.fillStyle = bg;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+    if (hasBorder) {
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = accent;
+      ctx.stroke();
+    }
+    if (isTransparent) {
+      ctx.shadowColor = 'rgba(0, 14, 28, 0.95)';
+      ctx.shadowBlur = 6;
+      ctx.shadowOffsetY = 1;
+    }
 
     ctx.fillStyle = statusColor;
     ctx.beginPath();

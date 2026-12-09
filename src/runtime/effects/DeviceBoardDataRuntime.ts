@@ -1,8 +1,8 @@
-import {
-  readDeviceFloatingBoardField,
-  type DeviceFloatingBoardComponent,
-  type DeviceFloatingBoardRowFormat,
+import type {
+  DeviceFloatingBoardComponent,
+  DeviceFloatingBoardRowFormat,
 } from '../../editor/model/deviceFloatingBoard';
+import { readDeviceFloatingBoardField } from '../../editor/model/deviceFloatingBoardMatching';
 import {
   deviceTelemetryStore,
   parseDeviceTelemetryMessage,
@@ -583,13 +583,18 @@ export class DeviceBoardDataRuntime {
 
     const assetCodes = [...new Set(batchTargets.map((item) => item.assetCode.trim()).filter(Boolean))];
     const deviceNos = [...new Set(batchTargets.map((item) => resolveEffectiveDeviceNo(item)).filter(Boolean))];
+    const effectiveDeviceType = (
+      state.config.deviceType
+      || batchTargets.find((item) => item.deviceType.trim())?.deviceType
+      || ''
+    ).trim();
     const requestId = `board_batch_${Date.now()}_${++boardRequestSeq}`;
     const request: EffectDataRequest = httpMode === 'mqtt-latest'
       ? {
           requestId,
           mode: 'mqtt-latest-batch',
           namespace: state.config.namespace,
-          deviceType: state.config.deviceType,
+          deviceType: effectiveDeviceType,
           deviceNos,
           timeoutMs: state.config.timeoutMs,
         }
@@ -597,7 +602,7 @@ export class DeviceBoardDataRuntime {
           requestId,
           mode: 'data-source-batch',
           dataSourceId: state.config.dataSourceId,
-          deviceType: state.config.deviceType,
+          ...(effectiveDeviceType ? { deviceType: effectiveDeviceType } : {}),
           idParamKind: state.config.idParamKind,
           batchParamName: state.config.batchParamName,
           ...(assetCodes.length ? { assetCodes } : {}),

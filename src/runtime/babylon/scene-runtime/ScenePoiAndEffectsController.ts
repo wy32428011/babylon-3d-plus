@@ -465,73 +465,44 @@ export class ScenePoiAndEffectsController {
       listDevices: () => {
         if (this.updatesStopped) return [];
         const devices: FloatingBoardRuntimeDevice[] = [];
-        for (const [entityId, model] of this.dependencies.assets.models.entries()) {
-          if (!model.assetHandle || model.externalScriptStarting || !model.stackerTelemetryReady || model.root.isDisposed()) continue;
-          const entity = this.dependencies.document.syncedEntities.get(entityId) ?? model.entitySnapshot;
+        const collect = (
+          targetId: string,
+          origin: 'scene' | 'generated',
+          spawnerCode: string,
+          model: typeof this.dependencies.assets.models extends Map<string, infer T> ? T : never,
+          entity: ReturnType<typeof this.dependencies.document.syncedEntities.get> | null | undefined,
+          visible: boolean,
+        ) => {
+          if (!model.assetHandle || model.externalScriptStarting || !model.stackerTelemetryReady || model.root.isDisposed()) return;
           const binding = entity?.components.telemetryBinding;
           const asset = entity?.components.modelAsset;
-          const deviceType = (
-            binding?.deviceType
-            || asset?.dataDrivenConfig?.device.devType
-            || asset?.deviceType
-            || ''
-          ).trim().toLowerCase();
-          if (!deviceType) continue;
-          const assetCode = (binding?.assetCode || asset?.assetCode || model.assetCode || '').trim();
+          const deviceType = (binding?.deviceType || asset?.dataDrivenConfig?.device.devType || asset?.deviceType || '').trim().toLowerCase();
+          if (!deviceType && !asset) return;
+          const assetCode = (binding?.assetCode || asset?.assetCode || model.assetCode || (origin === 'scene' ? entity?.name || targetId : '')).trim();
           const deviceNo = (asset?.inspection?.device?.deviceNo || assetCode).trim();
-          if (!assetCode && !deviceNo) continue;
+          if (!assetCode && !deviceNo) return;
           devices.push({
-            targetId: entityId,
-            origin: 'scene',
-            assetCode: assetCode || deviceNo,
-            deviceNo: deviceNo || assetCode,
-            deviceType,
-            sourceId: (binding?.sourceId || '').trim(),
-            spawnerCode: '',
-            root: model.root,
-            meshCount: model.meshes.length,
-            visible: this.dependencies.document.isEntityVisible(entityId) && model.root.isEnabled(),
-            measureWorldBounds: () => this.dependencies.bounds.getModelWorldBounds(model),
-          });
-        }
-        for (const [spawnKey, model] of this.dependencies.outputs.spawnedDeviceModels.entries()) {
-          if (
-            this.dependencies.outputs.spawnedDeviceRevealPending.has(spawnKey)
-            || !model.assetHandle
-            || model.externalScriptStarting
-            || !model.stackerTelemetryReady
-            || model.root.isDisposed()
-          ) {
-            continue;
-          }
-          const entity = model.entitySnapshot;
-          const binding = entity?.components.telemetryBinding;
-          const asset = entity?.components.modelAsset;
-          const deviceType = (
-            binding?.deviceType
-            || asset?.dataDrivenConfig?.device.devType
-            || asset?.deviceType
-            || ''
-          ).trim().toLowerCase();
-          if (!deviceType) continue;
-          const sepIndex = spawnKey.indexOf('\u0000');
-          const spawnerCode = sepIndex >= 0 ? spawnKey.slice(0, sepIndex) : '';
-          const assetCode = (binding?.assetCode || asset?.assetCode || model.assetCode || '').trim();
-          const deviceNo = (asset?.inspection?.device?.deviceNo || assetCode).trim();
-          if (!assetCode && !deviceNo) continue;
-          devices.push({
-            targetId: entity?.id ?? `spawned:${spawnKey}`,
-            origin: 'generated',
+            targetId,
+            origin,
             assetCode: assetCode || deviceNo,
             deviceNo: deviceNo || assetCode,
             deviceType,
             sourceId: (binding?.sourceId || '').trim(),
             spawnerCode,
+            modelAsset: asset ?? null,
             root: model.root,
             meshCount: model.meshes.length,
-            visible: model.root.isEnabled(),
+            visible,
             measureWorldBounds: () => this.dependencies.bounds.getModelWorldBounds(model),
           });
+        };
+        for (const [entityId, model] of this.dependencies.assets.models.entries()) {
+          collect(entityId, 'scene', '', model, this.dependencies.document.syncedEntities.get(entityId) ?? model.entitySnapshot, this.dependencies.document.isEntityVisible(entityId) && model.root.isEnabled());
+        }
+        for (const [spawnKey, model] of this.dependencies.outputs.spawnedDeviceModels.entries()) {
+          if (this.dependencies.outputs.spawnedDeviceRevealPending.has(spawnKey)) continue;
+          const sep = spawnKey.indexOf('\u0000');
+          collect(model.entitySnapshot?.id ?? `spawned:${spawnKey}`, 'generated', sep >= 0 ? spawnKey.slice(0, sep) : '', model, model.entitySnapshot, model.root.isEnabled());
         }
         return devices;
       },

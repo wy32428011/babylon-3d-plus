@@ -1,29 +1,35 @@
-import { useEffect, useId, useMemo, useState, type DragEvent } from 'react';
+import { useEffect, useMemo, useState, type DragEvent } from 'react';
 import type { Entity } from '../model/Entity';
 import type { ChartMarkerThemeScreen } from '../model/components';
 import {
   DEVICE_FLOATING_BOARD_MAX_ACTIVE_IFRAMES,
   DEVICE_FLOATING_BOARD_MAX_ROWS,
   createDeviceFloatingBoardRow,
-  matchesDeviceFloatingBoardDeviceType,
   normalizeDeviceFloatingBoard,
+  resolveTargetModelDeviceType,
   type DeviceFloatingBoardCardRow,
   type DeviceFloatingBoardComponent,
 } from '../model/deviceFloatingBoard';
-import { SPECIALIZED_TELEMETRY_DEVICE_TYPES } from '../model/telemetryBinding';
+import { matchesDeviceFloatingBoardTarget } from '../model/deviceFloatingBoardMatching';
+import { createModelGeneratorTargetFromAsset } from '../model/modelGenerator';
+import {
+  MODEL_ASSET_DRAG_MIME_TYPE,
+  decodeModelAssetDragPayload,
+} from '../assets/AssetDatabase';
 import {
   DATA_PLATFORM_SCREEN_ASSET_DRAG_MIME_TYPE,
   decodeDataPlatformScreenDragPayload,
 } from '../assets/dataPlatformScreenDrag';
 import type { DataPlatformChartAssetEntry } from '../assets/dataPlatformChartLibrary';
 import { useEditorStore } from '../store/editorStore';
+import '../../styles/chart-marker.css';
 
 type BoardChartApi = {
   listDataPlatformCharts?: () => Promise<{ charts: DataPlatformChartAssetEntry[] }>;
   onDataPlatformChartSyncProgress?: (listener: (progress: { phase: string }) => void) => () => void;
 };
 
-/** 设备跟随立标属性面板：按设备类型一次配置，运行态自动派生到全部静态与动态设备。 */
+/** 设备跟随立标属性面板：从模型库拖入代表设备即可绑定整类静态与动态设备。 */
 export function DeviceFloatingBoardInspector({
   entity,
   disabled,
@@ -36,8 +42,8 @@ export function DeviceFloatingBoardInspector({
   const entities = useEditorStore((state) => state.scene.entities);
   const entityIds = useEditorStore((state) => state.scene.entityIds);
   const sessionId = useEditorStore((state) => state.sceneSessionId);
-  const deviceTypeListId = useId();
   const [charts, setCharts] = useState<DataPlatformChartAssetEntry[]>([]);
+  const [modelDropActive, setModelDropActive] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -68,35 +74,36 @@ export function DeviceFloatingBoardInspector({
     };
   }, [sessionId]);
 
-  const { suggestedDeviceTypes, matchedStaticCount, matchedSpawnerCount } = useMemo(() => {
-    const types = new Set<string>(SPECIALIZED_TELEMETRY_DEVICE_TYPES);
+  const { matchedStaticCount, matchedSpawnerCount } = useMemo(() => {
     let staticCount = 0;
     let spawnerCount = 0;
     for (const id of entityIds) {
       const item = entities[id];
       if (!item) continue;
-      const modelType = (
-        item.components.telemetryBinding?.deviceType
-        || item.components.modelAsset?.dataDrivenConfig?.device.devType
-        || item.components.modelAsset?.deviceType
-        || ''
-      ).trim().toLowerCase();
-      if (modelType) types.add(modelType);
-      if (item.components.modelAsset && matchesDeviceFloatingBoardDeviceType(board.deviceType, modelType)) {
-        staticCount += 1;
+      const modelAsset = item.components.modelAsset;
+      if (modelAsset) {
+        const modelType = (
+          item.components.telemetryBinding?.deviceType
+          || modelAsset.dataDrivenConfig?.device.devType
+          || modelAsset.deviceType
+          || ''
+        ).trim().toLowerCase();
+        if (matchesDeviceFloatingBoardTarget(board, { deviceType: modelType, modelAsset })) {
+          staticCount += 1;
+        }
       }
       const spawner = item.components.deviceSpawner;
       if (spawner) {
         const template = spawner.templateEntityId ? entities[spawner.templateEntityId] : undefined;
+        const templateAsset = template?.components.modelAsset;
         const templateType = (
           template?.components.telemetryBinding?.deviceType
-          || template?.components.modelAsset?.dataDrivenConfig?.device.devType
-          || template?.components.modelAsset?.deviceType
+          || templateAsset?.dataDrivenConfig?.device.devType
+          || templateAsset?.deviceType
           || ''
         ).trim().toLowerCase();
-        if (templateType) types.add(templateType);
         if (
-          matchesDeviceFloatingBoardDeviceType(board.deviceType, templateType)
+          matchesDeviceFloatingBoardTarget(board, { deviceType: templateType, modelAsset: templateAsset })
           && (!board.spawnerCode || spawner.spawnerCode === board.spawnerCode)
         ) {
           spawnerCount += 1;
@@ -104,11 +111,10 @@ export function DeviceFloatingBoardInspector({
       }
     }
     return {
-      suggestedDeviceTypes: [...types].sort(),
       matchedStaticCount: staticCount,
       matchedSpawnerCount: spawnerCount,
     };
-  }, [board.deviceType, board.spawnerCode, entities, entityIds]);
+  }, [board, entities, entityIds]);
 
   function commit(patch: Partial<DeviceFloatingBoardComponent>): void {
     if (disabled) return;
@@ -119,6 +125,27 @@ export function DeviceFloatingBoardInspector({
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '设备跟随立标配置无效');
     }
+  }
+
+  function handleModelDrop(event: DragEvent<HTMLDivElement>): void {
+    event.preventDefault();
+    event.stopPropagation();
+    setModelDropActive(false);
+    if (disabled) return;
+    const asset = decodeModelAssetDragPayload(event.dataTransfer.getData(MODEL_ASSET_DRAG_MIME_TYPE));
+    const target = asset ? createModelGeneratorTargetFromAsset(asset) : null;
+    if (!target) {
+      setError('请从模型库拖入普通设备模型。');
+      return;
+    }
+    const derivedDeviceType = (
+      asset?.deviceType
+      || resolveTargetModelDeviceType(target)
+    ).trim().toLowerCase();
+    commit({
+      targetModel: target,
+      deviceType: derivedDeviceType,
+    });
   }
 
   function updateRow(index: number, patch: Partial<DeviceFloatingBoardCardRow>): void {
@@ -173,13 +200,15 @@ export function DeviceFloatingBoardInspector({
   const showCardConfig = board.displayMode === 'card' || board.displayMode === 'hybrid';
   const showScreenConfig = board.displayMode === 'screen' || board.displayMode === 'hybrid';
   const usesHttpData = board.dataMode !== 'mqtt';
+  const effectiveDeviceType = board.deviceType || resolveTargetModelDeviceType(board.targetModel);
+  const hasBoundDevice = Boolean(board.targetModel || board.deviceType);
 
   return (
     <>
       <fieldset className="transform-fieldset model-generator-fieldset" disabled={disabled}>
         <legend>设备类型绑定</legend>
         <p className="muted model-generator-global-note">
-          此标记仅用于保存规则配置；运行态会自动为所有匹配该设备类型的静态与动态设备挂载悬浮面板。
+          此标记仅用于保存规则配置；从模型库拖入对应设备后，运行态会自动为全场同类型静态与动态设备挂载悬浮面板。
         </p>
         <label className="inspector-row">
           <span>启用跟随立标</span>
@@ -189,22 +218,53 @@ export function DeviceFloatingBoardInspector({
             onChange={(event) => commit({ enabled: event.target.checked })}
           />
         </label>
-        <label className="inspector-row">
+        <div className="inspector-row" style={{ alignItems: 'center' }}>
           <span>设备类型</span>
-          <input
-            aria-label="跟随立标设备类型"
-            list={deviceTypeListId}
-            maxLength={64}
-            placeholder="例如 agv / shuttle / rgv"
-            value={board.deviceType}
-            onChange={(event) => commit({ deviceType: event.target.value })}
-          />
-          <datalist id={deviceTypeListId}>
-            {suggestedDeviceTypes.map((type) => (
-              <option key={type} value={type} />
-            ))}
-          </datalist>
-        </label>
+          <div
+            className={
+              'model-generator-target-slot'
+              + (modelDropActive ? ' model-generator-target-slot-active' : '')
+            }
+            role="group"
+            aria-label="设备类型模型槽位"
+            style={{ flex: 1, minWidth: 0 }}
+            onDragOver={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              const accepted = !disabled && event.dataTransfer.types.includes(MODEL_ASSET_DRAG_MIME_TYPE);
+              event.dataTransfer.dropEffect = accepted ? 'copy' : 'none';
+              setModelDropActive(accepted);
+            }}
+            onDragLeave={(event) => {
+              if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
+                setModelDropActive(false);
+              }
+            }}
+            onDrop={handleModelDrop}
+          >
+            <span className="model-generator-target-text">
+              <strong>
+                {board.targetModel
+                  ? board.targetModel.displayName
+                  : board.deviceType
+                    ? `设备类型：${board.deviceType}`
+                    : '从模型库拖入对应设备'}
+              </strong>
+              {board.targetModel && effectiveDeviceType ? (
+                <small className="muted" style={{ marginLeft: 6 }}>({effectiveDeviceType})</small>
+              ) : null}
+            </span>
+            <button
+              className="model-generator-clear-button"
+              type="button"
+              disabled={disabled || !hasBoundDevice}
+              aria-label="清空设备类型"
+              onClick={() => commit({ targetModel: null, deviceType: '' })}
+            >
+              ×
+            </button>
+          </div>
+        </div>
         <label className="inspector-row">
           <span>设备来源</span>
           <select
@@ -484,15 +544,32 @@ export function DeviceFloatingBoardInspector({
               onChange={(event) => commit({ titleField: event.target.value })}
             />
           </label>
-          <label className="inspector-row">
-            <span>背景色</span>
-            <input
-              aria-label="卡片背景色"
-              type="color"
-              value={board.backgroundColor === 'transparent' ? '#071b2e' : board.backgroundColor}
-              onChange={(event) => commit({ backgroundColor: event.target.value })}
-            />
-          </label>
+          <div className="inspector-row">
+            <span>背景颜色</span>
+            <div className="chart-marker-color-picker" role="group" aria-label="背景颜色选择器">
+              <label
+                className="chart-marker-color-swatch"
+                style={{
+                  backgroundColor: board.backgroundColor,
+                  backgroundImage: board.backgroundColor === 'transparent' ? undefined : 'none',
+                }}
+              >
+                <input
+                  aria-label="卡片背景色"
+                  type="color"
+                  value={board.backgroundColor === 'transparent' ? '#071b2e' : board.backgroundColor}
+                  onChange={(event) => commit({ backgroundColor: event.target.value })}
+                />
+              </label>
+              <button
+                type="button"
+                aria-pressed={board.backgroundColor === 'transparent'}
+                onClick={() => commit({ backgroundColor: 'transparent' })}
+              >
+                无色
+              </button>
+            </div>
+          </div>
           {board.rows.map((row, index) => (
             <div key={row.id} style={{ borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: 6, marginTop: 6 }}>
               <label className="inspector-row">

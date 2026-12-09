@@ -1,8 +1,10 @@
-import type { ChartMarkerThemeScreen } from './components';
+import type { ChartMarkerThemeScreen, ModelGeneratorTarget } from './components';
 import type { Entity } from './Entity';
 import type { Vector3Data } from './math';
 import { createId } from '../../shared/ids';
 import { CHART_MARKER_MAX_IMAGE_LENGTH, normalizeChartMarkerThemeScreen } from './chartMarker';
+import { sanitizeModelGeneratorTarget } from './modelGenerator';
+import { containsAsciiControlCharactersOr } from '../../../electron/shared/asciiControlCharacters';
 
 export type DeviceFloatingBoardInstanceSource = 'all' | 'scene' | 'generated';
 export type DeviceFloatingBoardDisplayMode = 'card' | 'screen' | 'hybrid';
@@ -25,6 +27,8 @@ export type DeviceFloatingBoardCardRow = {
 /** 按设备类型自动派生、跟随移动设备悬浮的数据面板规则（仅规则落盘，实例只活在运行时）。 */
 export type DeviceFloatingBoardComponent = {
   enabled: boolean;
+  /** 从模型库拖入的代表设备模型（表示目标设备类型）；运行时按该模型资产与协议类型共同匹配。 */
+  targetModel: ModelGeneratorTarget | null;
   deviceType: string;
   instanceSource: DeviceFloatingBoardInstanceSource;
   spawnerCode: string;
@@ -75,7 +79,8 @@ export function createDefaultDeviceFloatingBoardRows(): DeviceFloatingBoardCardR
 export function createDefaultDeviceFloatingBoard(): DeviceFloatingBoardComponent {
   return {
     enabled: true,
-    deviceType: 'agv',
+    targetModel: null,
+    deviceType: '',
     instanceSource: 'all',
     spawnerCode: '',
     displayMode: 'hybrid',
@@ -99,7 +104,7 @@ export function createDefaultDeviceFloatingBoard(): DeviceFloatingBoardComponent
     batchMode: 'batch',
     batchParamName: 'assetCodes',
     titleField: 'assetCode',
-    backgroundColor: '#071b2e',
+    backgroundColor: 'transparent',
     backgroundImage: '',
     rows: createDefaultDeviceFloatingBoardRows(),
     screen: null,
@@ -108,67 +113,49 @@ export function createDefaultDeviceFloatingBoard(): DeviceFloatingBoardComponent
   };
 }
 
+/** 从拖入的模型库目标中提取归一化后的协议设备类型。 */
+export function resolveTargetModelDeviceType(target: ModelGeneratorTarget | null | undefined): string {
+  if (!target || target.kind !== 'model') return '';
+  return (
+    target.modelAsset.dataDrivenConfig?.device.devType
+    || target.modelAsset.deviceType
+    || ''
+  ).trim().toLowerCase();
+}
+
 function readPlainRecord(value: unknown, label: string): Record<string, unknown> {
-  if (
-    !value
-    || typeof value !== 'object'
-    || Array.isArray(value)
-    || ![Object.prototype, null].includes(Object.getPrototypeOf(value))
-  ) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) {
     throw new Error(`${label}必须为普通对象`);
   }
   const fields: Record<string, unknown> = Object.create(null);
   for (const key of Reflect.ownKeys(value)) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (!descriptor || !('value' in descriptor)) {
-      throw new Error(`${label}不允许访问器`);
-    }
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (!desc || !('value' in desc)) throw new Error(`${label}不允许访问器`);
     if (typeof key === 'string') {
-      if (DANGEROUS_KEYS.has(key)) throw new Error(`${label}包含非法字段: ${key}`);
-      fields[key] = descriptor.value;
+      if (DANGEROUS_KEYS.has(key)) throw new Error(`${label}包含非法字段`);
+      fields[key] = desc.value;
     }
   }
   return fields;
 }
 
 function readText(value: unknown, max: number, label: string): string {
-  if (typeof value !== 'string' || value.length > max) {
-    throw new Error(`${label}必须是不超过 ${max} 个字符的字符串`);
-  }
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code < 32 || code === 127) {
-      throw new Error(`${label}不能包含控制字符`);
-    }
+  if (typeof value !== 'string' || value.length > max || containsAsciiControlCharactersOr(value, '\u007f')) {
+    throw new Error(`${label}格式或长度无效`);
   }
   return value;
 }
 
-function readNumber(
-  value: unknown,
-  min: number,
-  max: number,
-  label: string,
-  integer = false,
-): number {
-  if (
-    typeof value !== 'number'
-    || !Number.isFinite(value)
-    || value < min
-    || value > max
-    || (integer && !Number.isInteger(value))
-  ) {
-    throw new Error(`${label}必须在 ${min}～${max} 之间${integer ? '且为整数' : ''}`);
+function readNumber(value: unknown, min: number, max: number, label: string, integer = false): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max || (integer && !Number.isInteger(value))) {
+    throw new Error(`${label}超出有效范围`);
   }
   return value;
 }
 
 function readColor(value: unknown, label: string, allowTransparent = false): string {
-  if (
-    typeof value !== 'string'
-    || (!/^#[0-9a-f]{6}$/i.test(value) && !(allowTransparent && value === 'transparent'))
-  ) {
-    throw new Error(`${label}颜色格式无效`);
+  if (typeof value !== 'string' || (!/^#[0-9a-f]{6}$/i.test(value) && !(allowTransparent && value === 'transparent'))) {
+    throw new Error(`${label}颜色无效`);
   }
   return value;
 }
@@ -179,27 +166,19 @@ function validateFieldPath(value: string, label: string, allowEmpty = false): st
     if (allowEmpty) return '';
     throw new Error(`${label}不能为空`);
   }
-  if (trimmed.length > 256 || !FIELD_PATH_PATTERN.test(trimmed)) {
-    throw new Error(`${label}字段路径格式无效`);
-  }
-  if (trimmed.split(/[.[\]]/).some((segment) => DANGEROUS_KEYS.has(segment))) {
+  if (trimmed.length > 256 || !FIELD_PATH_PATTERN.test(trimmed) || trimmed.split(/[.[\]]/).some((s) => DANGEROUS_KEYS.has(s))) {
     throw new Error(`${label}包含非法路径段`);
   }
   return trimmed;
 }
 
 function validateBackgroundImage(value: unknown): string {
-  if (typeof value !== 'string') throw new Error('设备跟随立标背景图必须为字符串');
+  if (typeof value !== 'string') throw new Error('背景图必须为字符串');
   if (value === '') return '';
-  if (
-    value.length > CHART_MARKER_MAX_IMAGE_LENGTH
-    || !/^data:image\/(png|jpeg|webp);base64,/.test(value)
-  ) {
-    throw new Error('设备跟随立标背景图仅支持受限大小的 PNG/JPEG/WebP Base64 图片');
-  }
-  const base64 = value.slice(value.indexOf(',') + 1);
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(base64) || base64.length % 4 !== 0) {
-    throw new Error('设备跟随立标背景图 Base64 内容无效');
+  const comma = value.indexOf(',');
+  const base64 = comma >= 0 ? value.slice(comma + 1) : '';
+  if (value.length > CHART_MARKER_MAX_IMAGE_LENGTH || !/^data:image\/(png|jpeg|webp);base64,/.test(value) || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64) || base64.length % 4 !== 0) {
+    throw new Error('背景图格式无效');
   }
   return value;
 }
@@ -260,7 +239,17 @@ export function normalizeDeviceFloatingBoard(value: unknown): DeviceFloatingBoar
     }
   }
 
-  const deviceType = readText(merged.deviceType, 64, '设备类型').trim().toLowerCase();
+  let targetModel: ModelGeneratorTarget | null = null;
+  if (merged.targetModel !== null && merged.targetModel !== undefined) {
+    const sanitized = sanitizeModelGeneratorTarget(merged.targetModel);
+    if (!sanitized || sanitized.kind !== 'model') {
+      throw new Error('设备跟随立标目标模型无效，请从模型库拖入普通模型');
+    }
+    targetModel = sanitized;
+  }
+
+  const rawDeviceType = readText(merged.deviceType, 64, '设备类型').trim().toLowerCase();
+  const deviceType = rawDeviceType || resolveTargetModelDeviceType(targetModel);
   const spawnerCode = readText(merged.spawnerCode, 128, '产生器编码').trim();
   const floatHeight = readNumber(merged.floatHeight, 0, 50, '悬浮高度');
   const worldWidthMeters = readNumber(merged.worldWidthMeters, 0.2, 20, '世界宽度');
@@ -306,6 +295,7 @@ export function normalizeDeviceFloatingBoard(value: unknown): DeviceFloatingBoar
 
   return {
     enabled: merged.enabled,
+    targetModel,
     deviceType,
     instanceSource: merged.instanceSource as DeviceFloatingBoardInstanceSource,
     spawnerCode,
@@ -362,38 +352,4 @@ export function createDeviceFloatingBoardEntity(position: Vector3Data): Entity {
       deviceFloatingBoard: createDefaultDeviceFloatingBoard(),
     },
   };
-}
-
-/** 规范化并比对设备类型；空配置不匹配任何设备，防止误把全场景挂满立标。 */
-export function matchesDeviceFloatingBoardDeviceType(
-  configuredType: string,
-  candidateType: string | undefined | null,
-): boolean {
-  const expected = configuredType.trim().toLowerCase();
-  const actual = (candidateType ?? '').trim().toLowerCase();
-  if (!expected || !actual) return false;
-  return expected === actual;
-}
-
-/** 安全按点路径读取设备指标值；优先精确键，拒绝原型链属性。 */
-export function readDeviceFloatingBoardField(
-  fields: Record<string, unknown>,
-  fieldPath: string,
-): unknown {
-  const path = fieldPath.trim();
-  if (!path) return undefined;
-  if (Object.hasOwn(fields, path)) return fields[path];
-  let current: unknown = fields;
-  for (const segment of path.split('.')) {
-    if (
-      DANGEROUS_KEYS.has(segment)
-      || !current
-      || typeof current !== 'object'
-      || !Object.hasOwn(current, segment)
-    ) {
-      return undefined;
-    }
-    current = (current as Record<string, unknown>)[segment];
-  }
-  return current;
 }

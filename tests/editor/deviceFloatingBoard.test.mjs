@@ -5,6 +5,7 @@ import { createP4SsrTestModules } from '../helpers/p4SsrTestModules.mjs';
 test('设备跟随立标创建、编辑校验、撤销重做与持久化', async (t) => {
   const server = await createP4SsrTestModules([
     '/src/editor/model/deviceFloatingBoard.ts',
+    '/src/editor/model/deviceFloatingBoardMatching.ts',
     '/src/editor/model/SceneDocument.ts',
     '/src/editor/project/SceneSerializer.ts',
     '/src/editor/store/editorStore.ts',
@@ -18,25 +19,76 @@ test('设备跟随立标创建、编辑校验、撤销重做与持久化', async
     DEVICE_FLOATING_BOARD_MAX_ROWS,
     createDefaultDeviceFloatingBoard,
     createDeviceFloatingBoardRow,
-    matchesDeviceFloatingBoardDeviceType,
     normalizeDeviceFloatingBoard,
-    readDeviceFloatingBoardField,
   } = await server.ssrLoadModule('/src/editor/model/deviceFloatingBoard.ts');
+  const {
+    matchesDeviceFloatingBoardDeviceType,
+    matchesDeviceFloatingBoardTarget,
+    readDeviceFloatingBoardField,
+  } = await server.ssrLoadModule('/src/editor/model/deviceFloatingBoardMatching.ts');
   const { createEmptySceneDocument } = await server.ssrLoadModule('/src/editor/model/SceneDocument.ts');
   const { serializeScene, deserializeScene } = await server.ssrLoadModule('/src/editor/project/SceneSerializer.ts');
   const { useEditorStore: store } = await server.ssrLoadModule('/src/editor/store/editorStore.ts');
 
-  await t.test('默认配置、严格规范化与字段辅助函数行为正确', () => {
+  const agvModelTarget = {
+    kind: 'model',
+    assetId: 'asset-agv-1',
+    displayName: '潜伏式AGV',
+    modelAsset: {
+      sourcePath: 'C:/models/agv/agv.glb',
+      sourceUrl: 'editor-asset://local/agv/agv.glb',
+      lengthUnit: 'meter',
+      unitScaleToMeters: 1,
+      deviceType: 'agv',
+    },
+  };
+
+  await t.test('默认配置（透明背景 + 空模型槽）、严格规范化与模型/字段辅助函数行为正确', () => {
     const defaults = createDefaultDeviceFloatingBoard();
-    assert.equal(defaults.deviceType, 'agv');
+    assert.equal(defaults.targetModel, null);
+    assert.equal(defaults.deviceType, '');
+    assert.equal(defaults.backgroundColor, 'transparent');
     assert.equal(defaults.displayMode, 'hybrid');
     assert.equal(defaults.idParamKind, 'both');
     assert.equal(defaults.batchMode, 'batch');
     assert.equal(defaults.pollIntervalMs, 3000);
     assert.equal(defaults.rows.length, 3);
 
+    // 拖入模型库普通设备时自动派生 deviceType，且支持实色与透明背景切换
+    const normalizedFromModel = normalizeDeviceFloatingBoard({
+      targetModel: agvModelTarget,
+      backgroundColor: 'transparent',
+    });
+    assert.equal(normalizedFromModel.targetModel?.displayName, '潜伏式AGV');
+    assert.equal(normalizedFromModel.deviceType, 'agv');
+    assert.equal(normalizedFromModel.backgroundColor, 'transparent');
+
+    // 模型匹配既支持同模型资产（哪怕场景模型未标 deviceType），也支持协议类型匹配
+    assert.equal(
+      matchesDeviceFloatingBoardTarget(normalizedFromModel, {
+        deviceType: '',
+        modelAsset: agvModelTarget.modelAsset,
+      }),
+      true,
+    );
+    assert.equal(
+      matchesDeviceFloatingBoardTarget(normalizedFromModel, {
+        deviceType: 'AGV',
+        modelAsset: null,
+      }),
+      true,
+    );
+    assert.equal(
+      matchesDeviceFloatingBoardTarget(normalizedFromModel, {
+        deviceType: 'shuttle',
+        modelAsset: { sourcePath: 'C:/models/shuttle.glb', sourceUrl: 'editor-asset://local/shuttle.glb' },
+      }),
+      false,
+    );
+
     const normalized = normalizeDeviceFloatingBoard({
       deviceType: '  AGV_Forklift ',
+      backgroundColor: '#071b2e',
       floatHeight: 1.25,
       dataSourceId: '1234567890123456789',
       namespace: ' warehouse_a ',
@@ -49,6 +101,7 @@ test('设备跟随立标创建、编辑校验、撤销重做与持久化', async
       extraIgnoredField: 'should-not-persist',
     });
     assert.equal(normalized.deviceType, 'agv_forklift');
+    assert.equal(normalized.backgroundColor, '#071b2e');
     assert.equal(normalized.floatHeight, 1.25);
     assert.equal(normalized.dataSourceId, '1234567890123456789');
     assert.equal(normalized.namespace, 'warehouse_a');
@@ -70,8 +123,9 @@ test('设备跟随立标创建、编辑校验、撤销重做与持久化', async
     assert.equal(readDeviceFloatingBoardField(fields, '__proto__.polluted'), undefined);
   });
 
-  await t.test('拒绝非法对象、越界 LOD、非法数据源 ID、重复或超限指标行', () => {
+  await t.test('拒绝非法对象、非模型库目标、越界 LOD、非法数据源 ID、重复或超限指标行', () => {
     assert.throws(() => normalizeDeviceFloatingBoard(null), /普通对象/);
+    assert.throws(() => normalizeDeviceFloatingBoard({ targetModel: { kind: 'mesh', meshKind: 'cube', displayName: '立方体', materialColor: '#ffffff' } }), /模型库/);
     assert.throws(() => normalizeDeviceFloatingBoard({ lodNearMeters: 50, lodFarMeters: 20 }), /远景简化距离/);
     assert.throws(() => normalizeDeviceFloatingBoard({ dataSourceId: 'abc' }), /正整数字符串/);
     assert.throws(() => normalizeDeviceFloatingBoard({ pollIntervalMs: 100 }), /轮询间隔/);
@@ -108,21 +162,24 @@ test('设备跟随立标创建、编辑校验、撤销重做与持久化', async
     assert.deepEqual(created.components.deviceFloatingBoard, createDefaultDeviceFloatingBoard());
 
     store.getState().updateDeviceFloatingBoard(id, {
-      deviceType: 'shuttle',
+      targetModel: agvModelTarget,
+      backgroundColor: '#071b2e',
       dataMode: 'data-source',
       dataSourceId: '90071992547409931',
       pollIntervalMs: 4000,
       screen: {
         projectId: '101',
         screenId: '202',
-        name: '穿梭车看板',
+        name: 'AGV看板',
         screenUrl: 'https://example.com/#/bigscreen-designer/published/202',
       },
     });
-    assert.equal(store.getState().scene.entities[id].components.deviceFloatingBoard.deviceType, 'shuttle');
+    assert.equal(store.getState().scene.entities[id].components.deviceFloatingBoard.targetModel?.displayName, '潜伏式AGV');
+    assert.equal(store.getState().scene.entities[id].components.deviceFloatingBoard.deviceType, 'agv');
+    assert.equal(store.getState().scene.entities[id].components.deviceFloatingBoard.backgroundColor, '#071b2e');
     assert.equal(store.getState().scene.entities[id].components.deviceFloatingBoard.dataSourceId, '90071992547409931');
 
-    // 序列化往返保持所有字段与长数字字符串 ID 无损
+    // 序列化往返保持所有字段与拖入模型引用、透明/实色背景及长数字字符串 ID 无损
     const roundTripped = deserializeScene(serializeScene(store.getState().scene));
     assert.deepEqual(
       roundTripped.entities[id].components.deviceFloatingBoard,
@@ -131,9 +188,10 @@ test('设备跟随立标创建、编辑校验、撤销重做与持久化', async
 
     // 撤销与重做正常工作
     store.getState().undo();
-    assert.equal(store.getState().scene.entities[id].components.deviceFloatingBoard.deviceType, 'agv');
+    assert.equal(store.getState().scene.entities[id].components.deviceFloatingBoard.targetModel, null);
+    assert.equal(store.getState().scene.entities[id].components.deviceFloatingBoard.backgroundColor, 'transparent');
     store.getState().redo();
-    assert.equal(store.getState().scene.entities[id].components.deviceFloatingBoard.deviceType, 'shuttle');
+    assert.equal(store.getState().scene.entities[id].components.deviceFloatingBoard.targetModel?.displayName, '潜伏式AGV');
     assert.equal(store.getState().scene.entities[id].components.deviceFloatingBoard.screen?.screenId, '202');
 
     // 复制粘贴完整克隆组件
