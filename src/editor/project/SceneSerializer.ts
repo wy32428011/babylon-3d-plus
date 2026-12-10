@@ -980,6 +980,12 @@ function normalizePaintingLineGenerator(value: unknown): PaintingLineGeneratorCo
   const drive = assertPlainObject(config.drive);
   if (config.targetEntityId !== null && config.targetEntityId !== undefined
     && typeof config.targetEntityId !== 'string') throwUnsupportedSceneFileError();
+  if (route.mapEntityId !== null && route.mapEntityId !== undefined && typeof route.mapEntityId !== 'string') {
+    throwUnsupportedSceneFileError();
+  }
+  if (route.trackId !== null && route.trackId !== undefined && typeof route.trackId !== 'string') {
+    throwUnsupportedSceneFileError();
+  }
   if (typeof route.kind !== 'string' || typeof route.showPath !== 'boolean'
     || typeof drive.mode !== 'string' || typeof drive.playback !== 'string') throwUnsupportedSceneFileError();
   const direction = assertFiniteNumber(drive.direction);
@@ -998,6 +1004,8 @@ function normalizePaintingLineGenerator(value: unknown): PaintingLineGeneratorCo
     targetEntityId: config.targetEntityId ?? null,
     route: {
       kind: route.kind,
+      mapEntityId: route.mapEntityId ?? null,
+      trackId: route.trackId ?? null,
       heightMeters: assertFiniteNumber(route.heightMeters),
       straightLengthMeters: assertFiniteNumber(route.straightLengthMeters),
       radiusMeters: assertFiniteNumber(route.radiusMeters),

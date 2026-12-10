@@ -1,0 +1,593 @@
+import { createHash } from 'node:crypto';
+import {
+  decodePaintingLinePath,
+  encodePaintingLinePath,
+  type PaintingLineMapDeclaration,
+  type PaintingLineMapPoint,
+  type PaintingLineMapRouteSelection,
+  type PaintingLineMapSegment,
+} from './paintingLineMapContract.ts';
+
+type Vec3 = [number, number, number];
+type Mat4 = number[];
+type GltfAccessor = {
+  bufferView?: number;
+  byteOffset?: number;
+  componentType: number;
+  count: number;
+  type: string;
+  normalized?: boolean;
+  sparse?: unknown;
+};
+type GltfPrimitive = { attributes?: { POSITION?: number }; indices?: number; mode?: number };
+type GltfNode = {
+  name?: string;
+  mesh?: number;
+  children?: number[];
+  matrix?: number[];
+  translation?: number[];
+  rotation?: number[];
+  scale?: number[];
+};
+type GltfDocument = {
+  asset?: { version?: string };
+  scene?: number;
+  scenes?: Array<{ nodes?: number[] }>;
+  nodes?: GltfNode[];
+  meshes?: Array<{ primitives?: GltfPrimitive[] }>;
+  accessors?: GltfAccessor[];
+  bufferViews?: Array<{ buffer?: number; byteOffset?: number; byteLength: number; byteStride?: number }>;
+  buffers?: Array<{ uri?: string; byteLength: number }>;
+};
+type ParsedGlb = { gltf: GltfDocument; binary: Uint8Array };
+type BoundaryLoop = { points: Vec3[]; perimeter: number };
+
+const GLB_JSON = 0x4e4f534a;
+const GLB_BIN = 0x004e4942;
+const COMPONENT_SIZES: Record<number, number> = { 5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4 };
+const TYPE_SIZES: Record<string, number> = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 };
+
+function assertCondition(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message);
+}
+
+export function parsePaintingLineGlb(bytes: Uint8Array): ParsedGlb {
+  assertCondition(bytes.byteLength >= 28, 'GLB 文件头不完整。');
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  assertCondition(view.getUint32(0, true) === 0x46546c67 && view.getUint32(4, true) === 2, '线体必须使用 glTF 2.0 Binary。');
+  assertCondition(view.getUint32(8, true) === bytes.byteLength, 'GLB 声明长度与实际文件不一致。');
+  let offset = 12;
+  let gltf: GltfDocument | null = null;
+  let binary: Uint8Array | null = null;
+  while (offset < bytes.byteLength) {
+    assertCondition(offset + 8 <= bytes.byteLength, 'GLB chunk 头不完整。');
+    const length = view.getUint32(offset, true);
+    const type = view.getUint32(offset + 4, true);
+    const start = offset + 8;
+    const end = start + length;
+    assertCondition(length > 0 && end <= bytes.byteLength, 'GLB chunk 边界无效。');
+    if (type === GLB_JSON) {
+      assertCondition(!gltf && offset === 12, 'GLB 首个且唯一的 chunk 必须是 JSON。');
+      gltf = JSON.parse(new TextDecoder().decode(bytes.subarray(start, end)).replace(/[\0 ]+$/g, '')) as GltfDocument;
+    } else if (type === GLB_BIN) {
+      assertCondition(!binary, 'GLB 只能包含一个 BIN chunk。');
+      binary = bytes.subarray(start, end);
+    }
+    offset = end;
+  }
+  assertCondition(gltf && binary && gltf.asset?.version === '2.0', 'GLB 缺少有效 JSON 或 BIN 数据。');
+  return { gltf, binary };
+}
+
+function readComponent(view: DataView, offset: number, componentType: number, normalized: boolean): number {
+  let value: number;
+  if (componentType === 5120) value = view.getInt8(offset);
+  else if (componentType === 5121) value = view.getUint8(offset);
+  else if (componentType === 5122) value = view.getInt16(offset, true);
+  else if (componentType === 5123) value = view.getUint16(offset, true);
+  else if (componentType === 5125) value = view.getUint32(offset, true);
+  else if (componentType === 5126) value = view.getFloat32(offset, true);
+  else throw new Error(`不支持的 GLB accessor componentType：${componentType}`);
+  if (!normalized || componentType === 5126) return value;
+  if (componentType === 5120) return Math.max(value / 127, -1);
+  if (componentType === 5121) return value / 255;
+  if (componentType === 5122) return Math.max(value / 32767, -1);
+  if (componentType === 5123) return value / 65535;
+  return value / 4294967295;
+}
+
+function readAccessor(gltf: GltfDocument, binary: Uint8Array, index: number): number[][] {
+  const accessor = gltf.accessors?.[index];
+  assertCondition(accessor && accessor.sparse === undefined && accessor.bufferView !== undefined, `GLB accessor ${index} 不支持稀疏或无 bufferView 数据。`);
+  const bufferView = gltf.bufferViews?.[accessor.bufferView];
+  assertCondition(bufferView && (bufferView.buffer ?? 0) === 0, `GLB accessor ${index} 引用了无效 bufferView。`);
+  const componentSize = COMPONENT_SIZES[accessor.componentType];
+  const componentCount = TYPE_SIZES[accessor.type];
+  assertCondition(componentSize && componentCount, `GLB accessor ${index} 类型无效。`);
+  assertCondition(Number.isSafeInteger(accessor.count) && accessor.count >= 0 && accessor.count <= 10000000, `GLB accessor ${index} 数量无效。`);
+  const stride = bufferView.byteStride ?? componentSize * componentCount;
+  const relativeStart = accessor.byteOffset ?? 0;
+  const start = (bufferView.byteOffset ?? 0) + relativeStart;
+  const required = relativeStart + (accessor.count ? (accessor.count - 1) * stride + componentSize * componentCount : 0);
+  assertCondition(stride >= componentSize * componentCount && required <= bufferView.byteLength
+    && start + bufferView.byteLength <= binary.byteLength, `GLB accessor ${index} 数据越界。`);
+  const view = new DataView(binary.buffer, binary.byteOffset, binary.byteLength);
+  return Array.from({ length: accessor.count }, (_, item) => Array.from({ length: componentCount }, (_, component) => (
+    readComponent(view, start + item * stride + component * componentSize, accessor.componentType, accessor.normalized === true)
+  )));
+}
+
+function multiply(left: Mat4, right: Mat4): Mat4 {
+  return Array.from({ length: 16 }, (_, index) => {
+    const column = index >> 2;
+    const row = index & 3;
+    return left[row] * right[column * 4] + left[row + 4] * right[column * 4 + 1]
+      + left[row + 8] * right[column * 4 + 2] + left[row + 12] * right[column * 4 + 3];
+  });
+}
+
+function compose(node: GltfNode): Mat4 {
+  if (node.matrix) {
+    assertCondition(node.matrix.length === 16 && node.matrix.every(Number.isFinite), 'GLB 节点 matrix 无效。');
+    return [...node.matrix];
+  }
+  const [tx = 0, ty = 0, tz = 0] = node.translation ?? [];
+  const [qx = 0, qy = 0, qz = 0, qw = 1] = node.rotation ?? [];
+  const [sx = 1, sy = 1, sz = 1] = node.scale ?? [];
+  const length = Math.hypot(qx, qy, qz, qw) || 1;
+  const x = qx / length, y = qy / length, z = qz / length, w = qw / length;
+  return [
+    (1 - 2 * (y * y + z * z)) * sx, 2 * (x * y + z * w) * sx, 2 * (x * z - y * w) * sx, 0,
+    2 * (x * y - z * w) * sy, (1 - 2 * (x * x + z * z)) * sy, 2 * (y * z + x * w) * sy, 0,
+    2 * (x * z + y * w) * sz, 2 * (y * z - x * w) * sz, (1 - 2 * (x * x + y * y)) * sz, 0,
+    tx, ty, tz, 1,
+  ];
+}
+
+function transform(point: Vec3, matrix: Mat4, unitScale: number): Vec3 {
+  const [x, y, z] = point;
+  const w = matrix[3] * x + matrix[7] * y + matrix[11] * z + matrix[15];
+  assertCondition(Math.abs(w) > 1e-12, 'GLB 节点变换包含无效投影。');
+  return [
+    -(matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12]) / w * unitScale,
+    (matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13]) / w * unitScale,
+    (matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14]) / w * unitScale,
+  ];
+}
+
+function distance(left: Vec3, right: Vec3): number {
+  return Math.hypot(left[0] - right[0], left[1] - right[1], left[2] - right[2]);
+}
+
+function boundaryLoops(primitives: GltfPrimitive[], positions: Map<number, number[][]>, indices: Map<number, number[][]>, layerTolerance: number): BoundaryLoop[] {
+  const allPositions = primitives.flatMap(primitive => {
+    const positionIndex = primitive.attributes?.POSITION;
+    assertCondition(positionIndex !== undefined, '轨道 primitive 缺少 POSITION。');
+    const values = positions.get(positionIndex);
+    assertCondition(values && values.every(point => point.length === 3 && point.every(Number.isFinite)), '轨道 POSITION accessor 无效。');
+    return values as Vec3[];
+  });
+  assertCondition(allPositions.length >= 4, '轨道网格没有足够顶点。');
+  const minimumZ = Math.min(...allPositions.map(point => point[2]));
+  const maximumZ = Math.max(...allPositions.map(point => point[2]));
+  const tolerance = Math.max(layerTolerance, (maximumZ - minimumZ) * 1e-5);
+  const vertices: Vec3[] = [];
+  const vertexByKey = new Map<string, number>();
+  const boundary = new Map<string, { a: number; b: number; count: number }>();
+  for (const primitive of primitives) {
+    assertCondition(primitive.mode === undefined || primitive.mode === 4, '轨道解析只支持三角网格。');
+    const positionIndex = primitive.attributes!.POSITION!;
+    const positionValues = positions.get(positionIndex)!;
+    const remap = new Map<number, number>();
+    positionValues.forEach((point, index) => {
+      if (Math.abs(point[2] - minimumZ) > tolerance) return;
+      const key = point.map(value => value.toFixed(8)).join(',');
+      let target = vertexByKey.get(key);
+      if (target === undefined) {
+        target = vertices.length;
+        vertices.push(point as Vec3);
+        vertexByKey.set(key, target);
+      }
+      remap.set(index, target);
+    });
+    assertCondition(primitive.indices !== undefined, '轨道解析要求显式三角索引。');
+    const triangleIndices = indices.get(primitive.indices);
+    assertCondition(triangleIndices && triangleIndices.every(index => index.length === 1), '轨道索引 accessor 无效。');
+    for (let index = 0; index + 2 < triangleIndices.length; index += 3) {
+      const sourceTriangle = [triangleIndices[index][0], triangleIndices[index + 1][0], triangleIndices[index + 2][0]];
+      const triangle = sourceTriangle.map(value => remap.get(value));
+      if (triangle.some(value => value === undefined) || new Set(triangle).size !== 3) continue;
+      for (let edge = 0; edge < 3; edge += 1) {
+        const a = triangle[edge]!;
+        const b = triangle[(edge + 1) % 3]!;
+        const key = a < b ? `${a},${b}` : `${b},${a}`;
+        const entry = boundary.get(key) ?? { a: Math.min(a, b), b: Math.max(a, b), count: 0 };
+        entry.count += 1;
+        boundary.set(key, entry);
+      }
+    }
+  }
+  const adjacency = new Map<number, Array<{ to: number; edge: string }>>();
+  for (const [key, edge] of boundary) {
+    if (edge.count !== 1) continue;
+    for (const [from, to] of [[edge.a, edge.b], [edge.b, edge.a]]) {
+      const entries = adjacency.get(from) ?? [];
+      entries.push({ to, edge: key });
+      adjacency.set(from, entries);
+    }
+  }
+  const visitedEdges = new Set<string>();
+  const loops: BoundaryLoop[] = [];
+  for (const [start] of adjacency) {
+    const first = adjacency.get(start)?.find(entry => !visitedEdges.has(entry.edge));
+    if (!first) continue;
+    const points: Vec3[] = [];
+    let previous = -1;
+    let current = start;
+    for (let step = 0; step < 100000; step += 1) {
+      points.push(vertices[current]);
+      const candidates = (adjacency.get(current) ?? []).filter(entry => !visitedEdges.has(entry.edge) && entry.to !== previous);
+      if (candidates.length === 0) break;
+      const incoming = previous < 0 ? null : [vertices[current][0] - vertices[previous][0], vertices[current][1] - vertices[previous][1]];
+      let best: { candidate: { to: number; edge: string }; score: number } | null = null;
+      for (const candidate of candidates) {
+        if (!incoming) continue;
+        const target = vertices[candidate.to];
+        const outgoing = [target[0] - vertices[current][0], target[1] - vertices[current][1]];
+        const score = (incoming[0] * outgoing[0] + incoming[1] * outgoing[1])
+          / ((Math.hypot(...incoming) * Math.hypot(...outgoing)) || 1);
+        if (!best || score > best.score) best = { candidate, score };
+      }
+      const next = best?.candidate ?? candidates[0];
+      visitedEdges.add(next.edge);
+      previous = current;
+      current = next.to;
+      if (current === start) break;
+    }
+    if (points.length >= 3) {
+      loops.push({
+        points,
+        perimeter: points.reduce((sum, point, index) => sum + distance(point, points[(index + 1) % points.length]), 0),
+      });
+    }
+  }
+  return loops.sort((left, right) => right.perimeter - left.perimeter);
+}
+
+function closestOnSegment(point: Vec3, start: Vec3, end: Vec3): Vec3 {
+  const dx = end[0] - start[0], dy = end[1] - start[1];
+  const lengthSquared = dx * dx + dy * dy;
+  const ratio = lengthSquared > 0 ? Math.max(0, Math.min(1, ((point[0] - start[0]) * dx + (point[1] - start[1]) * dy) / lengthSquared)) : 0;
+  return [start[0] + dx * ratio, start[1] + dy * ratio, start[2] + (end[2] - start[2]) * ratio];
+}
+
+function orderCenterCandidates(candidates: Vec3[]): Vec3[] {
+  const unique = new Map<string, Vec3>();
+  for (const point of candidates) {
+    const key = point.map(value => value.toFixed(7)).join(',');
+    unique.set(key, unique.get(key) ?? point);
+  }
+  const remaining = new Set(unique.values());
+  assertCondition(remaining.size >= 2, '轨道下层轮廓无法形成中心线。');
+  const centroid = [...remaining].reduce((sum, point) => [sum[0] + point[0] / remaining.size, sum[1] + point[1] / remaining.size, sum[2] + point[2] / remaining.size] as Vec3, [0, 0, 0]);
+  const seed = [...remaining].reduce((best, point) => distance(point, centroid) > distance(best, centroid) ? point : best);
+  let current = [...remaining].reduce((best, point) => distance(point, seed) > distance(best, seed) ? point : best);
+  const target = [...remaining].reduce((best, point) => distance(point, current) > distance(best, current) ? point : best);
+  const result: Vec3[] = [];
+  while (remaining.size) {
+    result.push(current);
+    remaining.delete(current);
+    if (!remaining.size) break;
+    const candidates = remaining.size > 1 && remaining.has(target) ? [...remaining].filter(point => point !== target) : [...remaining];
+    current = candidates.reduce((best, point) => distance(point, current) < distance(best, current) ? point : best);
+  }
+  return result;
+}
+
+function orderAlongDominantAxis(candidates: Vec3[], proximityOrdered: Vec3[]): Vec3[] {
+  const rangeX = Math.max(...candidates.map(point => point[0])) - Math.min(...candidates.map(point => point[0]));
+  const rangeZ = Math.max(...candidates.map(point => point[2])) - Math.min(...candidates.map(point => point[2]));
+  const axis = rangeX >= rangeZ ? 0 : 2;
+  let forward = 0;
+  let backward = 0;
+  for (let index = 1; index < proximityOrdered.length; index += 1) {
+    const delta = proximityOrdered[index][axis] - proximityOrdered[index - 1][axis];
+    if (delta > 0) forward += delta;
+    else backward -= delta;
+  }
+  if (Math.min(forward, backward) > 0.2) return proximityOrdered;
+  const sorted = [...candidates].sort((left, right) => left[axis] - right[axis]);
+  const groups: Vec3[][] = [];
+  for (const point of sorted) {
+    const group = groups[groups.length - 1];
+    if (!group || Math.abs(point[axis] - group[group.length - 1][axis]) > 0.002) groups.push([point]);
+    else group.push(point);
+  }
+  return groups.map(group => [0, 1, 2].map(component => (
+    group.reduce((sum, point) => sum + point[component], 0) / group.length
+  )) as Vec3);
+}
+
+function perpendicularDistance(point: Vec3, start: Vec3, end: Vec3): number {
+  return distance(point, closestOnSegment(point, start, end));
+}
+
+function smoothCenterline(points: Vec3[]): Vec3[] {
+  if (points.length < 5) return points;
+  let result = points;
+  for (let pass = 0; pass < 6; pass += 1) {
+    result = result.map((point, index) => {
+      if (index < 2 || index >= result.length - 2) return point;
+      const window = result.slice(index - 2, index + 3);
+      return [0, 1, 2].map(component => (
+        window.reduce((sum, candidate) => sum + candidate[component], 0) / window.length
+      )) as Vec3;
+    });
+  }
+  return result;
+}
+
+function fitStraightLine(points: Vec3[]): Vec3[] | null {
+  if (points.length < 2) return null;
+  const center = points.reduce((sum, point) => [sum[0] + point[0] / points.length, sum[1] + point[1] / points.length, sum[2] + point[2] / points.length] as Vec3, [0, 0, 0]);
+  const xx = points.reduce((sum, point) => sum + (point[0] - center[0]) ** 2, 0) / points.length;
+  const zz = points.reduce((sum, point) => sum + (point[2] - center[2]) ** 2, 0) / points.length;
+  const xz = points.reduce((sum, point) => sum + (point[0] - center[0]) * (point[2] - center[2]), 0) / points.length;
+  const angle = Math.atan2(2 * xz, xx - zz) / 2;
+  const direction = [Math.cos(angle), 0, Math.sin(angle)] as Vec3;
+  let maximumDeviation = 0;
+  let minimumProjection = Infinity;
+  let maximumProjection = -Infinity;
+  for (const point of points) {
+    const projection = (point[0] - center[0]) * direction[0] + (point[2] - center[2]) * direction[2];
+    minimumProjection = Math.min(minimumProjection, projection);
+    maximumProjection = Math.max(maximumProjection, projection);
+    maximumDeviation = Math.max(maximumDeviation, Math.hypot(
+      point[0] - center[0] - projection * direction[0],
+      point[2] - center[2] - projection * direction[2],
+    ));
+  }
+  if (maximumDeviation > 0.06) return null;
+  return [minimumProjection, maximumProjection].map(projection => [
+    center[0] + projection * direction[0], center[1], center[2] + projection * direction[2],
+  ] as Vec3);
+}
+
+function simplify(points: Vec3[], tolerance: number): Vec3[] {
+  if (points.length <= 2) return points;
+  let farthestIndex = 0;
+  let farthestDistance = tolerance;
+  for (let index = 1; index < points.length - 1; index += 1) {
+    const value = perpendicularDistance(points[index], points[0], points[points.length - 1]);
+    if (value > farthestDistance) {
+      farthestDistance = value;
+      farthestIndex = index;
+    }
+  }
+  if (!farthestIndex) return [points[0], points[points.length - 1]];
+  const left = simplify(points.slice(0, farthestIndex + 1), tolerance);
+  const right = simplify(points.slice(farthestIndex), tolerance);
+  return [...left.slice(0, -1), ...right];
+}
+
+function extractCenterline(
+  primitives: GltfPrimitive[],
+  positions: Map<number, number[][]>,
+  indices: Map<number, number[][]>,
+  matrix: Mat4,
+  normalization: Vec3,
+  unitScale: number,
+): PaintingLineMapPoint[] {
+  const exactLoops = boundaryLoops(primitives, positions, indices, 1e-7);
+  const detectedLoops = exactLoops.length >= 2 ? exactLoops : boundaryLoops(primitives, positions, indices, 0.00002);
+  const loops = detectedLoops.slice(0, 2);
+  assertCondition(loops.length === 2, `轨道下层应包含两条可配对的钢轨轮廓，实际识别到 ${detectedLoops.length} 条。`);
+  const worldLoops = loops.map(loop => loop.points.map(point => {
+    const transformed = transform(point, matrix, unitScale);
+    return [transformed[0] - normalization[0], transformed[1] - normalization[1], transformed[2] - normalization[2]] as Vec3;
+  }));
+  const candidates: Vec3[] = [];
+  for (const [loopIndex, loop] of worldLoops.entries()) {
+    const other = worldLoops[1 - loopIndex];
+    for (const point of loop) {
+      let nearest: Vec3 | null = null;
+      let nearestDistance = Infinity;
+      for (let index = 0; index < other.length; index += 1) {
+        const projected = closestOnSegment(point, other[index], other[(index + 1) % other.length]);
+        const value = distance(point, projected);
+        if (value < nearestDistance) {
+          nearest = projected;
+          nearestDistance = value;
+        }
+      }
+      assertCondition(nearest, '轨道下层轮廓配对失败。');
+      candidates.push([(point[0] + nearest[0]) / 2, (point[1] + nearest[1]) / 2, (point[2] + nearest[2]) / 2]);
+    }
+  }
+  const proximityOrdered = orderCenterCandidates(candidates);
+  const candidatesInOrder = orderAlongDominantAxis(candidates, proximityOrdered);
+  const ordered = fitStraightLine(candidatesInOrder) ?? simplify(smoothCenterline(candidatesInOrder), 0.005);
+  return ordered.map(point => ({ x: point[0], y: point[1], z: point[2] }));
+}
+
+export function parsePaintingLineNodeName(sourceNode: string): Pick<PaintingLineMapSegment, 'from' | 'to' | 'kind' | 'branch'> {
+  const name = sourceNode.trim();
+  const separator = name.indexOf('_');
+  if (separator < 0) return { from: name, to: name, kind: 'junction' };
+  const rawFrom = name.slice(0, separator);
+  const to = name.slice(separator + 1).replace(/ \d+$/, '').trim();
+  const branch = /^(DC\d+)(FB|FS)$/.exec(rawFrom);
+  const from = branch ? branch[1] : rawFrom;
+  assertCondition(from && to, `轨道节点名称缺少业务端点：${sourceNode}`);
+  return { from, to, kind: 'segment', ...(branch ? { branch: branch[2] as 'FB' | 'FS' } : {}) };
+}
+
+export function resolvePaintingLineSegmentRoute(
+  segments: readonly PaintingLineMapSegment[],
+  selection: PaintingLineMapRouteSelection,
+): PaintingLineMapSegment[] {
+  const byId = new Map(segments.map(segment => [segment.id, segment]));
+  assertCondition(byId.size === segments.length, '轨道节点名称必须唯一。');
+  const queue: Array<{ node: string; ids: string[] }> = [{ node: selection.start, ids: [] }];
+  let result: string[] | null = null;
+  while (queue.length) {
+    const current = queue.shift()!;
+    if (current.node === selection.end && current.ids.length > 0) {
+      result = current.ids;
+      break;
+    }
+    const junction = segments.find(segment => segment.kind === 'junction' && segment.from === current.node && !current.ids.includes(segment.id));
+    const candidates = junction ? [junction] : segments;
+    for (const segment of candidates) {
+      if (segment.from !== current.node || current.ids.includes(segment.id)) continue;
+      const selectedBranch = selection.branches[current.node];
+      if (segment.branch && selectedBranch && segment.branch !== selectedBranch) continue;
+      queue.push({ node: segment.to, ids: [...current.ids, segment.id] });
+    }
+  }
+  assertCondition(result, `无法按业务端点从 ${selection.start} 连接到 ${selection.end}；请检查 FB/FS 选择。`);
+  return result.map(id => byId.get(id)!);
+}
+
+function orientRoute(segments: readonly PaintingLineMapSegment[]): PaintingLineMapSegment[] {
+  if (segments.length === 0) return [];
+  const states = segments.map(() => [
+    { cost: Infinity, previous: -1 },
+    { cost: Infinity, previous: -1 },
+  ]);
+  states[0][0].cost = 0;
+  states[0][1].cost = 0;
+  const decoded = segments.map(segment => {
+    const points = decodePaintingLinePath(segment.geometry.path);
+    assertCondition(points, `轨道段 ${segment.id} 的紧凑路径无效。`);
+    return points;
+  });
+  const points = (index: number, reversed: boolean) => reversed ? [...decoded[index]].reverse() : decoded[index];
+  const asVec = (point: PaintingLineMapPoint): Vec3 => [point.x, point.y, point.z];
+  for (let index = 1; index < segments.length; index += 1) {
+    for (let reversed = 0; reversed <= 1; reversed += 1) {
+      const start = asVec(points(index, reversed === 1)[0]);
+      for (let previousReversed = 0; previousReversed <= 1; previousReversed += 1) {
+        const previousPoints = points(index - 1, previousReversed === 1);
+        const cost = states[index - 1][previousReversed].cost + distance(asVec(previousPoints[previousPoints.length - 1]), start);
+        if (cost < states[index][reversed].cost) states[index][reversed] = { cost, previous: previousReversed };
+      }
+    }
+  }
+  let reversed = states[states.length - 1][1].cost < states[states.length - 1][0].cost ? 1 : 0;
+  const oriented: PaintingLineMapSegment[] = [];
+  for (let index = segments.length - 1; index >= 0; index -= 1) {
+    const segment = segments[index];
+    oriented.push({
+      ...segment,
+      geometry: { kind: segment.geometry.kind, path: encodePaintingLinePath(points(index, reversed === 1)) },
+    });
+    reversed = states[index][reversed].previous;
+  }
+  return oriented.reverse();
+}
+
+export function parsePaintingLineMap(
+  bytes: Uint8Array,
+  sourceGlbFile: string,
+  route: PaintingLineMapRouteSelection,
+  unitScaleToMeters = 1,
+): { declaration: PaintingLineMapDeclaration; warnings: string[] } {
+  assertCondition(Number.isFinite(unitScaleToMeters) && unitScaleToMeters > 0, '模型单位换算必须为正数。');
+  const { gltf, binary } = parsePaintingLineGlb(bytes);
+  const nodes = gltf.nodes ?? [];
+  const sceneRoots = gltf.scenes?.[gltf.scene ?? 0]?.nodes ?? [];
+  const matrices = new Map<number, Mat4>();
+  const visit = (index: number, parent: Mat4) => {
+    const node = nodes[index];
+    assertCondition(node && !matrices.has(index), 'GLB 默认场景包含无效或重复节点。');
+    const matrix = multiply(parent, compose(node));
+    matrices.set(index, matrix);
+    for (const child of node.children ?? []) visit(child, matrix);
+  };
+  const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  for (const root of sceneRoots) visit(root, identity);
+  const positions = new Map<number, number[][]>();
+  const indices = new Map<number, number[][]>();
+  const getPositions = (index: number) => {
+    if (!positions.has(index)) positions.set(index, readAccessor(gltf, binary, index));
+    return positions.get(index)!;
+  };
+  const getIndices = (index: number) => {
+    if (!indices.has(index)) indices.set(index, readAccessor(gltf, binary, index));
+    return indices.get(index)!;
+  };
+  const minimum: Vec3 = [Infinity, Infinity, Infinity];
+  const maximum: Vec3 = [-Infinity, -Infinity, -Infinity];
+  for (const [nodeIndex, matrix] of matrices) {
+    const node = nodes[nodeIndex];
+    for (const primitive of gltf.meshes?.[node.mesh ?? -1]?.primitives ?? []) {
+      const positionIndex = primitive.attributes?.POSITION;
+      if (positionIndex === undefined) continue;
+      for (const point of getPositions(positionIndex)) {
+        const world = transform(point as Vec3, matrix, unitScaleToMeters);
+        for (let axis = 0; axis < 3; axis += 1) {
+          minimum[axis] = Math.min(minimum[axis], world[axis]);
+          maximum[axis] = Math.max(maximum[axis], world[axis]);
+        }
+      }
+    }
+  }
+  assertCondition(minimum.every(Number.isFinite) && maximum.every(Number.isFinite), '线体模型没有可测量的顶点。');
+  const normalization: Vec3 = [(minimum[0] + maximum[0]) / 2, minimum[1], (minimum[2] + maximum[2]) / 2];
+  const sourceIndex = nodes.findIndex(node => node.name === 'EQ_04_CarryTrack');
+  assertCondition(sourceIndex >= 0 && matrices.has(sourceIndex), 'GLB 默认场景中缺少 EQ_04_CarryTrack。');
+  const segments: PaintingLineMapSegment[] = [];
+  for (const nodeIndex of nodes[sourceIndex].children ?? []) {
+    const sourceNode = nodes[nodeIndex]?.name?.trim();
+    const matrix = matrices.get(nodeIndex);
+    assertCondition(sourceNode && matrix, 'EQ_04_CarryTrack 的直接子节点必须具有名称和场景变换。');
+    const primitives = gltf.meshes?.[nodes[nodeIndex].mesh ?? -1]?.primitives;
+    assertCondition(primitives && primitives.length > 0, `轨道节点 ${sourceNode} 缺少网格。`);
+    for (const primitive of primitives) {
+      if (primitive.attributes?.POSITION !== undefined) getPositions(primitive.attributes.POSITION);
+      if (primitive.indices !== undefined) getIndices(primitive.indices);
+    }
+    let points: PaintingLineMapPoint[];
+    try {
+      points = extractCenterline(primitives, positions, indices, matrix, normalization, unitScaleToMeters);
+    } catch (error) {
+      throw new Error(`轨道节点 ${sourceNode}：${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
+    segments.push({
+      id: sourceNode,
+      sourceNode,
+      ...parsePaintingLineNodeName(sourceNode),
+      geometry: { kind: points.length === 2 ? 'line' : 'composite', path: encodePaintingLinePath(points) },
+    });
+  }
+  const routeSegments = resolvePaintingLineSegmentRoute(segments, route);
+  const orientedById = new Map(orientRoute(routeSegments).map(segment => [segment.id, segment]));
+  const finalSegments = segments.map(segment => orientedById.get(segment.id) ?? segment);
+  const warnings: string[] = [];
+  for (let index = 1; index < routeSegments.length; index += 1) {
+    const previous = orientedById.get(routeSegments[index - 1].id)!;
+    const current = orientedById.get(routeSegments[index].id)!;
+    const previousPoints = decodePaintingLinePath(previous.geometry.path)!;
+    const currentPoints = decodePaintingLinePath(current.geometry.path)!;
+    const previousEnd = previousPoints[previousPoints.length - 1];
+    const currentStart = currentPoints[0];
+    const gap = distance([previousEnd.x, previousEnd.y, previousEnd.z], [currentStart.x, currentStart.y, currentStart.z]);
+    if (gap > 0.1) warnings.push(`${previous.sourceNode} → ${current.sourceNode} 业务端点相同，但几何端点相距 ${gap.toFixed(3)} m；未强行焊接。`);
+  }
+  return {
+    declaration: {
+      version: 2,
+      kind: 'carry-track-business-graph',
+      parserVersion: 1,
+      sourceNode: 'EQ_04_CarryTrack',
+      sourceGlbFile,
+      sourceGlbSha256: createHash('sha256').update(bytes).digest('hex'),
+      referenceLayer: 'lower',
+      coordinateSpace: 'normalized-model-meters',
+      segments: finalSegments,
+      tracks: [{ id: 'main', name: '下层主路线（DC3 → ST22）', closed: false, segmentIds: routeSegments.map(segment => segment.id) }],
+    },
+    warnings,
+  };
+}

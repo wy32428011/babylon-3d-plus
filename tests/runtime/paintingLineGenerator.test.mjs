@@ -14,6 +14,10 @@ const carrierRig = JSON.parse(readFileSync(
   'SharedResources/Assets/Models/Model-2126240832634290178-涂装线小车/meta.json',
   'utf8',
 )).paintingLineRig;
+const mapMetadata = JSON.parse(readFileSync(
+  'SharedResources/Assets/Models/Model-2129821371589033986-涂装线线体/meta.json',
+  'utf8',
+));
 const TEST_MEASUREMENTS = { pairLengthsMeters: [1.12, 1.12], baseLengthMeters: 2 };
 
 const SOURCE_ROOT = new URL('../../src/', import.meta.url);
@@ -47,13 +51,20 @@ const hooks = registerHooks({
 let PoiEffectRuntime;
 let createDefaultPaintingLineGeneratorConfig;
 let createPaintingLineTrack;
+let createPaintingLinePolylineTrack;
 let kinematics;
 let paintingLineSimulationSession;
+let resolvePaintingLineTrackPoints;
+let paintingLineMapParser;
+let normalizeModelMetaExtensions;
 try {
   ({ PoiEffectRuntime } = await import(new URL('runtime/babylon/effects/PoiEffectRuntime.ts', SOURCE_ROOT).href));
   ({ paintingLineSimulationSession } = await import(new URL('runtime/paintingLineSimulationSession.ts', SOURCE_ROOT).href));
   ({ createDefaultPaintingLineGeneratorConfig } = await import(new URL('editor/model/paintingLineGenerator.ts', SOURCE_ROOT).href));
-  ({ createPaintingLineTrack } = await import(new URL('runtime/babylon/effects/painting-line/paintingLineTrack.ts', SOURCE_ROOT).href));
+  ({ resolvePaintingLineTrackPoints } = await import(new URL('editor/model/paintingLineMap.ts', SOURCE_ROOT).href));
+  paintingLineMapParser = await import(new URL('electron/shared/paintingLineMapParser.ts', PROJECT_ROOT).href);
+  ({ normalizeModelMetaExtensions } = await import(new URL('electron/shared/modelMetaExtensions.ts', PROJECT_ROOT).href));
+  ({ createPaintingLineTrack, createPaintingLinePolylineTrack } = await import(new URL('runtime/babylon/effects/painting-line/paintingLineTrack.ts', SOURCE_ROOT).href));
   kinematics = await import(new URL('runtime/babylon/effects/painting-line/paintingLineKinematics.ts', SOURCE_ROOT).href);
 } finally {
   hooks.deregister();
@@ -97,6 +108,7 @@ async function createHarness(t, kind = 'straight', drivePatch = {}) {
   const engine = new NullEngine();
   const scene = new Scene(engine);
   const modelRoot = new TransformNode('car_modelRoot', scene);
+  const mapRoot = new TransformNode('map_modelRoot', scene);
   const contentRoot = new TransformNode('car_modelContentRoot', scene);
   contentRoot.parent = modelRoot;
   const modelData = readFileSync('SharedResources/Assets/Models/Model-2126240832634290178-涂装线小车/ZYF_EQ_TZXC.glb').toString('base64');
@@ -109,6 +121,7 @@ async function createHarness(t, kind = 'straight', drivePatch = {}) {
   let rigDeclaration = carrierRig;
   const runtime = new PoiEffectRuntime(scene, id => id === 'car' ? modelRoot : null, () => running, false, {
     resolvePaintingLineRig: () => rigDeclaration,
+    resolvePaintingLineMap: id => id === 'map' ? { root: mapRoot, declaration: mapMetadata.paintingLineMap } : null,
   });
   runtime.now = () => milliseconds;
   const generator = entity('generator', config(kind, drivePatch), { x: 1, y: 0, z: 2 });
@@ -123,7 +136,7 @@ async function createHarness(t, kind = 'straight', drivePatch = {}) {
     engine.dispose();
   });
   return {
-    scene, runtime, generator, modelRoot, tick,
+    scene, runtime, generator, modelRoot, mapRoot, tick,
     setRunning(value) { running = value; },
     setRig(value) { rigDeclaration = value; },
   };
@@ -157,6 +170,63 @@ test('三种内置路线正反向均保持轮组刚性约束和切线连续性',
         previous = result.solution.distances;
         assert.ok(result.solution.maxResidualMeters <= 0.000001);
       }
+    }
+  }
+});
+
+test('GLB 解析按节点名称恢复业务图，保留长点、岔路和几何断口', () => {
+  const bytes = readFileSync('SharedResources/Assets/Models/Model-2129821371589033986-涂装线线体/涂装线拆分段01.glb');
+  const { declaration, warnings } = paintingLineMapParser.parsePaintingLineMap(bytes, '涂装线拆分段01.glb', {
+    start: 'DC3', end: 'ST22', branches: { DC3: 'FB', DC4: 'FB', DC5: 'FS' },
+  });
+  assert.equal(declaration.segments.length, 161);
+  assert.equal(declaration.sourceGlbSha256, mapMetadata.paintingLineMap.sourceGlbSha256);
+  assert.ok(normalizeModelMetaExtensions({ paintingLineMap: declaration }));
+  assert.deepEqual(declaration, mapMetadata.paintingLineMap);
+  assert.equal(declaration.segments.filter(segment => segment.kind === 'junction').length > 0, true);
+  assert.equal(declaration.segments.find(segment => segment.id === 'DC3').from, 'DC3');
+  assert.equal(declaration.segments.find(segment => segment.id === 'DC3').to, 'DC3');
+  assert.equal(declaration.segments.find(segment => segment.id === 'DC3FB_ST12').branch, 'FB');
+  assert.ok(declaration.segments.some(segment => segment.geometry.kind === 'line'));
+  const calibratedLine = declaration.segments.find(segment => segment.id === 'ST21_ST22').geometry.path
+    .split(';').map(record => record.split(',').map(Number));
+  assert.ok(Math.abs(calibratedLine[0][0] - 9.974909423843155) < 0.000001);
+  assert.ok(Math.abs(calibratedLine[0][2] - 136.95143615555264) < 0.000001);
+  assert.ok(Math.abs(calibratedLine[1][2] - 131.20143642377354) < 0.000001);
+  const byId = new Map(declaration.segments.map(segment => [segment.id, segment]));
+  for (let index = 1; index < declaration.tracks[0].segmentIds.length; index += 1) {
+    assert.equal(byId.get(declaration.tracks[0].segmentIds[index - 1]).to, byId.get(declaration.tracks[0].segmentIds[index]).from);
+  }
+  assert.equal(warnings.length, 3);
+  assert.match(warnings.join('\n'), /未强行焊接/);
+  const alternate = paintingLineMapParser.parsePaintingLineMap(bytes, '涂装线拆分段01.glb', {
+    start: 'DC3', end: 'ST22', branches: { DC3: 'FS', DC4: 'FB', DC5: 'FS' },
+  }).declaration;
+  assert.ok(alternate.tracks[0].segmentIds.includes('DC3FS_ST9'));
+  assert.ok(alternate.tracks[0].segmentIds.includes('ST11_DC4'));
+  assert.throws(() => paintingLineMapParser.parsePaintingLineMap(bytes, '涂装线拆分段01.glb', {
+    start: 'DC3', end: 'ST22', branches: { DC3: 'FB', DC4: 'FB', DC5: 'FB' },
+  }), /无法按业务端点/);
+});
+
+test('线体包下层主路线全行程保持四轮组刚性约束', () => {
+  const declaration = resolvePaintingLineTrackPoints(mapMetadata.paintingLineMap, 'main');
+  assert.ok(declaration);
+  assert.equal(declaration.track.id, 'main');
+  assert.equal(declaration.connections.filter(connection => connection.gapMeters > 0.1).length, 3);
+  const track = createPaintingLinePolylineTrack(declaration.points, declaration.track.closed);
+  assert.ok(track.lengthMeters > 120);
+  assert.equal(track.closed, false);
+  const range = kinematics.getPaintingLineLeadRange(track, TEST_MEASUREMENTS);
+  for (const reverse of [false, true]) {
+    let previous;
+    for (let index = 0; index <= 1000; index += 1) {
+      const step = reverse ? 1000 - index : index;
+      const lead = range.max * step / 1000;
+      const result = kinematics.solvePaintingLineCarrier(track, lead, TEST_MEASUREMENTS, previous);
+      assert.equal(result.ok, true, `主路线 ${lead}: ${result.ok ? '' : result.reason}`);
+      previous = result.solution.distances;
+      assert.ok(result.solution.maxResidualMeters <= 0.000001);
     }
   }
 });
@@ -237,6 +307,45 @@ test('S 弯和闭合环线的真实节点保持轮轨位置和统一缩放', asy
       assert.ok(Math.abs(scaling.y - 1) < 1e-5);
       assert.ok(Math.abs(scaling.z - 1) < 1e-5);
     }
+  }
+});
+
+test('场景线体主路线随线体统一缩放、旋转和移动驱动真实小车', async t => {
+  const harness = await createHarness(t, 'straight', { mode: 'external' });
+  const { scene, runtime, generator, mapRoot, tick } = harness;
+  mapRoot.position.set(10, 1, -4);
+  mapRoot.rotation.y = 0.3;
+  mapRoot.scaling.setAll(1.2);
+  generator.components.paintingLineGenerator.route = {
+    ...generator.components.paintingLineGenerator.route,
+    kind: 'model', mapEntityId: 'map', trackId: 'main',
+  };
+  runtime.syncPaintingLine(generator, false, true, true);
+  runtime.setPaintingLineTravelDistance('generator', 50);
+  harness.setRunning(true);
+  tick();
+  assert.equal(runtime.getPaintingLineStatus('generator').state, 'external');
+  const declaration = resolvePaintingLineTrackPoints(mapMetadata.paintingLineMap, 'main');
+  const track = createPaintingLinePolylineTrack(declaration.points, declaration.track.closed);
+  const distances = runtime.getPaintingLineDistances('generator');
+  const centers = worldWheelCenters(scene);
+  mapRoot.computeWorldMatrix(true);
+  for (let index = 0; index < 4; index += 1) {
+    const sample = track.sampleAtDistance(distances[index] / 1.2);
+    const expected = Vector3.TransformCoordinates(
+      new Vector3(sample.position.x, track.heightMeters, sample.position.z),
+      mapRoot.getWorldMatrix(),
+    );
+    assert.ok(Math.abs(centers[index].x - expected.x) < 0.001, JSON.stringify({ index, actual: centers[index].asArray(), expected: expected.asArray() }));
+    assert.ok(Math.abs(centers[index].y - expected.y) < 0.001);
+    assert.ok(Math.abs(centers[index].z - expected.z) < 0.001);
+  }
+  const before = centers.map(center => center.asArray());
+  mapRoot.position.x += 2;
+  tick();
+  const moved = worldWheelCenters(scene);
+  for (let index = 0; index < 4; index += 1) {
+    assert.ok(Math.abs(moved[index].x - before[index][0] - 2) < 0.001);
   }
 });
 

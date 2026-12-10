@@ -8,22 +8,35 @@ import { useEditorStore } from '../../src/editor/store/editorStore';
 import { createEmptySceneDocument } from '../../src/editor/model/SceneDocument';
 import { serializeScene } from '../../src/editor/project/SceneSerializer';
 import { installDeploymentAssetManifest } from '../../src/runtime/assets/editorAssetUrl';
-import { createPaintingLineTrack } from '../../src/runtime/babylon/effects/painting-line/paintingLineTrack';
+import { createPaintingLinePolylineTrack, createPaintingLineTrack } from '../../src/runtime/babylon/effects/painting-line/paintingLineTrack';
+import { resolvePaintingLineTrackPoints } from '../../src/editor/model/paintingLineMap';
 import carrierMetadata from '../../SharedResources/Assets/Models/Model-2126240832634290178-涂装线小车/meta.json';
+import mapMetadata from '../../SharedResources/Assets/Models/Model-2129821371589033986-涂装线线体/meta.json';
 import '../../src/styles/global.css';
 
 const modelPath = (window as unknown as { paintingLineModelPath: string }).paintingLineModelPath;
 const sourceUrl = 'editor-asset://local/' + encodeURIComponent(modelPath);
-installDeploymentAssetManifest({ [sourceUrl]: location.origin + '/__painting_line_asset__' });
+const mapPath = (window as unknown as { paintingLineMapPath: string }).paintingLineMapPath;
+const mapSourceUrl = 'editor-asset://local/' + encodeURIComponent(mapPath);
+installDeploymentAssetManifest({
+  [sourceUrl]: location.origin + '/__painting_line_asset__',
+  [mapSourceUrl]: location.origin + '/__painting_line_map_asset__',
+});
 const carrierAsset = {
   id: 'painting-line-carrier', name: 'ZYF_EQ_TZXC.glb', displayName: '涂装线小车',
   path: modelPath, sourceUrl, kind: 'model' as const, libraryKind: 'model' as const,
   lengthUnit: 'meter' as const, unitScaleToMeters: 1,
   metaExtensions: { paintingLineRig: carrierMetadata.paintingLineRig },
 };
+const mapAsset = {
+  id: 'painting-line-map', name: '涂装线拆分段01.glb', displayName: '涂装线线体',
+  path: mapPath, sourceUrl: mapSourceUrl, kind: 'model' as const, libraryKind: 'model' as const,
+  lengthUnit: 'meter' as const, unitScaleToMeters: 1,
+  metaExtensions: { paintingLineMap: mapMetadata.paintingLineMap },
+};
 Object.assign(window, {
   editorApi: {
-    listProjectAssets: async () => ({ projectRoot: 'C:/fixture', assets: [carrierAsset], skyboxes: [], orphanedSkyboxes: [] }),
+    listProjectAssets: async () => ({ projectRoot: 'C:/fixture', assets: [carrierAsset, mapAsset], skyboxes: [], orphanedSkyboxes: [] }),
     listSyncedImages: async () => [],
   },
 });
@@ -47,6 +60,7 @@ function currentConfig() {
   return useEditorStore.getState().scene.entities[currentGeneratorId()].components.paintingLineGenerator!;
 }
 function carrierId() { return currentConfig().targetEntityId!; }
+function mapId() { return currentConfig().route.mapEntityId!; }
 function scene() {
   return EngineStore.Instances.flatMap(engine => engine.scenes)
     .find(scene => scene.transformNodes.some(node => node.name === `${currentGeneratorId()}_poiEffectRoot`));
@@ -64,6 +78,16 @@ function camera() {
   if (!targetScene) return;
   const camera = targetScene.activeCamera as ArcRotateCamera;
   const kind = currentConfig().route.kind;
+  if (kind === 'model') {
+    const points = resolvePaintingLineTrackPoints(mapMetadata.paintingLineMap, 'main')!.points;
+    const track = createPaintingLinePolylineTrack(points, false);
+    const point = track.sampleAtDistance(currentConfig().drive.initialDistanceMeters).position;
+    camera.setTarget(new Vector3(point.x, 1.5, point.z));
+    camera.alpha = -1.15;
+    camera.beta = 1.0;
+    camera.radius = 14;
+    return;
+  }
   camera.setTarget(new Vector3(kind === 'oval' ? 0 : 1, 1, kind === 'straight' ? 0 : 2));
   camera.alpha = -1.15;
   camera.beta = 1.05;
@@ -73,10 +97,23 @@ function camera() {
 Object.assign(window, { paintingLineHarness: {
   store: useEditorStore,
   carrierAsset,
+  mapAsset,
   scene,
   currentConfig,
   generatorId: currentGeneratorId,
   carrierId,
+  mapId,
+  importMap: () => {
+    useEditorStore.getState().importModelAsset(mapAsset, { x: 0, y: 0, z: 0 });
+    const id = useEditorStore.getState().scene.selectedEntityId;
+    useEditorStore.getState().selectEntity(currentGeneratorId());
+    return id;
+  },
+  mapReady: () => {
+    const id = mapId();
+    return !!id && !!scene()?.getTransformNodeByName(`${id}_modelRoot`)?.getChildMeshes()
+      .some(mesh => mesh.getTotalVertices() > 0);
+  },
   ready: () => {
     const id = carrierId();
     return !!id && !!scene()?.getTransformNodeByName(`${id}_modelRoot`)?.getChildMeshes()
@@ -84,8 +121,13 @@ Object.assign(window, { paintingLineHarness: {
   },
   wheelCenters,
   routeError: () => {
-    const track = createPaintingLineTrack(currentConfig().route);
-    const samples = Array.from({ length: 50001 }, (_, index) => track.sampleAtDistance(track.lengthMeters * index / 50000).position);
+    const config = currentConfig();
+    const declaration = resolvePaintingLineTrackPoints(mapMetadata.paintingLineMap, 'main')!;
+    const track = config.route.kind === 'model'
+      ? createPaintingLinePolylineTrack(declaration.points, declaration.track.closed)
+      : createPaintingLineTrack(config.route);
+    const count = config.route.kind === 'model' ? 5000 : 50000;
+    const samples = Array.from({ length: count + 1 }, (_, index) => track.sampleAtDistance(track.lengthMeters * index / count).position);
     return wheelCenters().map(center => Math.min(...samples.map(point => Math.hypot(center[0] - point.x, center[2] - point.z))));
   },
   parents: () => ['Rail_01_M', 'Rail_01_R', 'Base'].map(name => scene()?.getTransformNodeByName(name)?.parent?.name),

@@ -17,6 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { editorIpc, isTrustedEditorUrl, trustEditorWindow } from './ipc/trustedEditorIpc.js';
 import { guardEditorWindowClose, registerWindowCloseIpc } from './windowCloseGuard.js';
 import { registerAssetIpc } from './ipc/assetIpc.js';
+import { registerPaintingLineMapIpc } from './ipc/paintingLineMapIpc.js';
 import { decodeAssetUrl, openAuthorizedAssetFile } from './ipc/assetRegistry.js';
 import { registerEffectDataIpc } from './ipc/effectDataIpc.js';
 import { registerHistoryIpc } from './ipc/historyIpc.js';
@@ -364,6 +365,7 @@ if (instanceMode !== 'quit-for-deep-link') app.whenReady().then(() => {
   registerDataPlatformIpc();
   registerInspectionModelIpc();
   registerAssetIpc();
+  registerPaintingLineMapIpc();
   registerMqttIpc();
   registerDeploymentExportIpc();
   registerDigitalTwinPublishIpc();

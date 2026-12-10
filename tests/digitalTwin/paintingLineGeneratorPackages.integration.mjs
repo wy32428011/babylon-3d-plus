@@ -38,7 +38,9 @@ app.whenReady().then(async () => {
     const generator = paintingEntities(source)[0];
     const targetId = generator.components.paintingLineGenerator.targetEntityId;
     assert.ok(source.scene.entities[targetId]?.components.modelAsset);
-    assert.equal(generator.components.paintingLineGenerator.route.kind, 'oval');
+    assert.equal(generator.components.paintingLineGenerator.route.kind, 'model');
+    const mapId = generator.components.paintingLineGenerator.route.mapEntityId;
+    assert.ok(source.scene.entities[mapId]?.components.modelAsset);
     const projectRoot = path.join(root, 'project');
     const entrySceneFilePath = path.join(projectRoot, 'Scenes', 'main.scene.json');
     await mkdir(path.dirname(entrySceneFilePath), { recursive: true });
@@ -46,16 +48,59 @@ app.whenReady().then(async () => {
     await mkdir(path.join(projectRoot, 'Assets', 'Models'), { recursive: true });
     const copiedPackageRoot = path.join(projectRoot, 'Assets', 'Models', packageName);
     await cp(path.resolve('SharedResources', 'Assets', 'Models', packageName), copiedPackageRoot, { recursive: true });
+    const mapPackageName = 'Model-2129821371589033986-涂装线线体';
+    const copiedMapPackageRoot = path.join(projectRoot, 'Assets', 'Models', mapPackageName);
+    await cp(path.resolve('SharedResources', 'Assets', 'Models', mapPackageName), copiedMapPackageRoot, { recursive: true });
     const { scanModelPackage } = await import('../../dist-electron/ipc/modelPackageScanner.js');
     const scanned = await scanModelPackage(copiedPackageRoot);
     assert.equal(scanned.asset.metaExtensions.paintingLineRig.baseNode, 'Base');
     assert.equal(scanned.asset.metaExtensions.paintingLineRig.rockers.length, 2);
     assert.equal(typeof scanned.asset.metaExtensions.paintingLineRig.defaultAxleHeightMeters, 'string');
+    const scannedMap = await scanModelPackage(copiedMapPackageRoot);
+    assert.equal(scannedMap.asset.metaExtensions.paintingLineMap.sourceNode, 'EQ_04_CarryTrack');
+    assert.equal(scannedMap.asset.metaExtensions.paintingLineMap.segments.length, 161);
+    assert.equal(scannedMap.asset.metaExtensions.paintingLineMap.tracks[0].segmentIds.length, 13);
     authorizeAssetRoot(projectRoot);
+    const { readProjectAssetIndex, writeProjectAssetIndex } = await import('../../dist-electron/ipc/projectAssetStore.js');
+    await writeProjectAssetIndex(projectRoot, {
+      version: 2,
+      assets: [scanned.asset, scannedMap.asset].map(asset => ({ ...asset, kind: 'model', libraryKind: 'model' })),
+    });
+    await writeFile(path.join(copiedMapPackageRoot, 'meta.json'), '{"lengthUnit":"meter"}\n');
+    const { parsePaintingLineMapPackage, exportPaintingLineMapMetadataToFile } = await import('../../dist-electron/ipc/paintingLineMapIpc.js');
+    const parseRequest = {
+      packagePath: copiedMapPackageRoot,
+      route: { start: 'DC3', end: 'ST22', branches: { DC3: 'FB', DC4: 'FB', DC5: 'FS' } },
+    };
+    const parsedMap = await parsePaintingLineMapPackage(parseRequest);
+    assert.equal(parsedMap.refreshed, true);
+    assert.equal(parsedMap.declaration.segments.length, 161);
+    assert.equal(parsedMap.declaration.tracks[0].segmentIds.length, 13);
+    assert.equal(parsedMap.warnings.length, 3);
+    const indexed = await readProjectAssetIndex(projectRoot);
+    assert.equal(indexed.assets.find(asset => asset.id === parsedMap.asset.id).metaExtensions.paintingLineMap.segments.length, 161);
+    const unchanged = await parsePaintingLineMapPackage(parseRequest);
+    assert.equal(unchanged.refreshed, false);
+    const exportedMetaPath = path.join(root, 'exported-painting-line-meta.json');
+    await exportPaintingLineMapMetadataToFile({
+      packagePath: copiedMapPackageRoot,
+      expectedSourceGlbSha256: unchanged.declaration.sourceGlbSha256,
+    }, exportedMetaPath);
+    const exportedMeta = JSON.parse(await readFile(exportedMetaPath, 'utf8'));
+    assert.equal(exportedMeta.paintingLineMap.sourceGlbSha256, unchanged.declaration.sourceGlbSha256);
+    assert.equal(exportedMeta.paintingLineMap.segments.length, 161);
+    await assert.rejects(exportPaintingLineMapMetadataToFile({
+      packagePath: copiedMapPackageRoot,
+      expectedSourceGlbSha256: unchanged.declaration.sourceGlbSha256,
+    }, path.join(copiedMapPackageRoot, 'meta.json')), /不能覆盖/);
     const absoluteModelPath = path.join(copiedPackageRoot, 'ZYF_EQ_TZXC.glb');
     const model = source.scene.entities[targetId].components.modelAsset;
     model.sourcePath = absoluteModelPath;
     model.sourceUrl = 'editor-asset://local/' + encodeURIComponent(absoluteModelPath);
+    const absoluteMapPath = path.join(copiedMapPackageRoot, '涂装线拆分段01.glb');
+    const mapModel = source.scene.entities[mapId].components.modelAsset;
+    mapModel.sourcePath = absoluteMapPath;
+    mapModel.sourceUrl = 'editor-asset://local/' + encodeURIComponent(absoluteMapPath);
     const template = generator.components.paintingLineGenerator.defaultTarget;
     assert.equal(template?.kind, 'model');
     template.modelAsset.sourcePath = absoluteModelPath;
@@ -95,7 +140,9 @@ app.whenReady().then(async () => {
       const packaged = await readEntry(archive, entryPath);
       const packagedGenerator = paintingEntities(packaged)[0];
       assert.equal(packagedGenerator.components.paintingLineGenerator.targetEntityId, targetId);
-      assert.equal(packagedGenerator.components.paintingLineGenerator.drive.playback, 'loop');
+      assert.equal(packagedGenerator.components.paintingLineGenerator.drive.playback, 'ping-pong');
+      assert.equal(packagedGenerator.components.paintingLineGenerator.route.mapEntityId, mapId);
+      assert.ok(packaged.scene.entities[mapId]?.components.modelAsset.metaExtensions.paintingLineMap);
       assert.equal(packagedGenerator.components.paintingLineGenerator.defaultTarget.kind, 'model');
       assert.equal(
         packagedGenerator.components.paintingLineGenerator.defaultTarget.modelAsset.metaExtensions.paintingLineRig.kind,
@@ -125,11 +172,11 @@ app.whenReady().then(async () => {
       ok: true,
       sourceFiles: sourcePackage.resourceFiles.length,
       distFiles: distPackage.fileCount,
-      route: 'oval',
+      route: 'model',
       targetId,
       viewerRoot,
     }, null, 2));
-    console.log('PASS: 涂装线 SOURCE/DIST ZIP 保留 POI 绑定、闭环配置和真实 GLB。');
+    console.log('PASS: 涂装线 SOURCE/DIST ZIP 保留 POI、线体主路线、小车绑定和两份真实 GLB。');
     code = 0;
   } catch (error) {
     console.error(error);

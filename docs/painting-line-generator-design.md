@@ -1,16 +1,17 @@
 # 涂装线产生器 POI 组件设计方案
 
-> 状态：已实施并完成本地验收<br>
+> 状态：业务图与后台解析已实施；真实线体加载及主路线运动学验收仍阻塞<br>
 > 设计日期：2026-12-04<br>
 > 实施日期：2026-12-07<br>
-> 最近更新：2026-12-08（共享模板与编辑态模拟）<br>
-> 目标模型：`SharedResources/Assets/Models/Model-2126240832634290178-涂装线小车/ZYF_EQ_TZXC.glb`
+> 最近更新：2026-12-09（场景线体地图与下层主路线）<br>
+> 目标小车：`SharedResources/Assets/Models/Model-2126240832634290178-涂装线小车/ZYF_EQ_TZXC.glb`<br>
+> 目标线体：`SharedResources/Assets/Models/Model-2129821371589033986-涂装线线体/涂装线拆分段01.glb`
 
 ## 1. 设计结论
 
 新增一个名为 **“涂装线产生器”** 的 POI 组件，由该组件统一负责：
 
-- 创建和展示内置行走路线；
+- 创建和展示内置行走路线，或引用场景中涂装线线体提供的下层主路线；
 - 接收并绑定用户拖入的“涂装线小车”模型；
 - 保存路线、播放方式和初始行程等配置；
 - 在运行预览和 Viewer 中推进小车行程；
@@ -95,6 +96,43 @@ ZYF_EQ_TZXC
 
 第一期只支持水平 XZ 平面内的路线。上下坡、垂直弯和空间扭转不在第一期范围内，因为现有模型是否已经具备相应俯仰机械自由度尚未确认。
 
+### 2.3 线体模型包、业务图与下层主路线
+
+线体 GLB 的 `EQ_04_CarryTrack` 下有 161 个轨道分段，另有 `EQ_04_EmptyChain` 等非轨道内容。根节点带 100 倍源缩放和坐标轴旋转；加载后轨道位于水平 XZ 平面，不能把 GLB 原始节点平移直接当作场景坐标。节点局部 XY 是轨道平面，局部 Z 的最小层是下层；主路线使用下层中心线，不混合上下层。GLB 二进制解析还必须复现当前 Babylon glTF 加载链的 X 手性转换（最终场景 X 取反），否则归一化中心和曲线横向宽度都会错误；ST21_ST22 的 Babylon 世界矩阵归一化坐标已作为固定回归基准。
+
+模型包 `meta.json.paintingLineMap` 是编辑器识别的权威声明。v2 不再把整张图压扁成一组无来源点列：
+
+| 字段 | 含义 |
+| --- | --- |
+| `version=2`、`kind=carry-track-business-graph`、`parserVersion=1` | 业务图声明与解析器协议 |
+| `sourceNode=EQ_04_CarryTrack` | 只解析该节点的直接子网格 |
+| `sourceGlbFile/sourceGlbSha256` | 声明对应的 GLB 文件及 SHA-256，用于变化检测和提交前复核 |
+| `referenceLayer=lower`、`coordinateSpace=normalized-model-meters` | 下层轮轴中心线及底部中心归一化后的模型米制坐标 |
+| `segments[].id/sourceNode` | 稳定段 ID 和 GLB 原始节点名 |
+| `segments[].from/to/kind` | 名称恢复的业务起终点；无下划线节点是 `junction` 长点且 from=to，不是零长度点 |
+| `segments[].branch` | `DCxxFB_*` / `DCxxFS_*` 统一归属 `DCxx`，分别保存 FB/FS 出口属性 |
+| `segments[].geometry.kind/path` | `line` 或 `composite`；path 是九位小数的紧凑 XYZ 字符串，读取时恢复数值，避免元数据节点数超限 |
+| `tracks[].id/name/closed/segmentIds` | 显式有序业务路线，不按最长几何路径或端点距离猜测拓扑 |
+
+当前主路线经用户确认为 `DC3 → ST22`，DC3/DC4 选择 FB、DC5 选择 FS，共 13 段，依次包含 DC3、DC4、ST17 三个长点。路线查找按 from/to 和分支属性执行；几何只负责每段形状及前后方向。业务连接与空间坐标分离，同名端点相距较远时不焊接、不修改 GLB，也不删除业务关系。
+
+`resolvePaintingLineTrackPoints` 从显式段序列派生运行时采样。不超过 1 cm 的重复端点只作数值去重；超过 0.1 m 的端点差保留为显式业务汇合诊断，运行时生成不写回模型包的 Hermite 平滑过渡。该过渡不代表真实轨道已验收，仍须通过四轮正反向运动学校验。
+
+### 2.4 GLB 变化检测与编辑器后台解析
+
+- 涂装线产生器选择场景线体后，地图区域显示段数、主路线段数、GLB 哈希及几何断口，并提供“重新解析轨道”按钮。
+- 点击后通过受控 preload IPC 调用 Electron 主进程；实际 GLB 二进制和约 260 万顶点分析在 Worker 中执行，不在 renderer/WebGL 中解析。
+- Worker 读取前后校验文件身份、mtime 和大小；提交前主进程再次计算 SHA-256，防止旧分析覆盖新 GLB。
+- 声明未变化时不写盘；变化时原子更新包内 `meta.json`，重新扫描资产并原子更新所属 `.babylon-editor/asset-index.json`，然后刷新场景模型引用。
+- 不监听文件保存并静默覆盖，不在打开旧场景时自动写盘。只接受已授权资产根目录内的普通模型包路径，拒绝链接/联接重定向。
+- 同时提供 `npm run parse:painting-line -- --write`，用于首次生成或离线复核；默认只分析，不传 `--write` 不修改文件。
+- “导出 meta.json”通过系统保存对话框导出包含地图声明的完整模型包元数据，供用户人工上传中台。导出前同时核对场景声明哈希与当前 GLB 哈希；文件失效或 GLB 已变化时拒绝导出，且不允许覆盖包内原始 meta.json。
+- v1 `carry-track-centerline` 仅作读取兼容，不再作为新解析输出。
+
+### 2.5 当前几何验收阻塞
+
+当前解析器能稳定生成 161 段业务图，并识别其中的直线和复合段，但岔路共享轮廓、端部缺口和短弯仍可能产生中心线毛刺。实测主路线存在需要复核的几何端点差，且完整四轮正反向测试在部分位置返回“装配求解未收敛”。因此不能表述为“真实线体主路线已可正常模拟”。后续应优先提供可编辑的段方向/端点校核界面或更可靠的轨道中心线源数据，不得通过放宽刚性约束、无限平滑或强行焊接来隐藏问题。
+
 ## 3. 用户操作流程
 
 ### 3.1 创建产生器
@@ -133,7 +171,7 @@ Inspector 的“小车生成”区域复用模型生成器的“共享生成模�
 在 `EntityComponents` 下增加独立的 `paintingLineGenerator` 可选配置，缺省值由独立模块创建和清洗：
 
 ```ts
-type PaintingLineRouteKind = 'straight' | 's-curve' | 'oval';
+type PaintingLineRouteKind = 'straight' | 's-curve' | 'oval' | 'model';
 type PaintingLineDriveMode = 'demo' | 'external';
 type PaintingLinePlaybackMode = 'once' | 'loop' | 'ping-pong';
 
@@ -142,6 +180,8 @@ type PaintingLineGeneratorConfig = {
   targetEntityId: string | null;
   route: {
     kind: PaintingLineRouteKind;
+    mapEntityId: string | null;
+    trackId: string | null;
     heightMeters: number;
     straightLengthMeters: number;
     radiusMeters: number;
@@ -162,7 +202,9 @@ type PaintingLineGeneratorConfig = {
 
 - `defaultTarget`：与模型生成器共用 `ModelGeneratorModelTarget` 结构和清洗规则，但只接受带有效 `paintingLineRig` 的模型；旧配置缺少该字段时回退 `null`，保留 `targetEntityId` 供重新绑定，目标实际运行仍必须具有有效装配声明。
 - `targetEntityId`：当前单车模拟使用的明确场景模型实体 ID，目标丢失时保留原值并提示，不改绑其他模型。
-- `heightMeters`：路线相对产生器原点的轮轴中心高度。未绑定模板时为 0；首次拖入或直接绑定时读取模型包 `defaultAxleHeightMeters`，此后作为用户场景参数独立保存。
+- `mapEntityId`：`kind=model` 时引用场景中的独立线体实体；地图可共享，成组复制时重映射，跨场景未带地图时清除悬空引用。
+- `trackId`：引用地图声明内的路线 ID；当前线体为 `main`。旧场景缺少两个字段时按 `null` 迁移，内置路线行为不变。
+- `heightMeters`：仅内置路线使用，表示路线相对产生器原点的轮轴中心高度。模型地图高度直接来自线体点列及其实体 Transform。未绑定模板时为 0；首次拖入或直接绑定时读取模型包 `defaultAxleHeightMeters`，此后作为用户场景参数独立保存。
 - `straightLengthMeters`：直线及环线的直线段长度，必须为正数。
 - `radiusMeters`：S 弯和环线的转弯半径，只接受有限正数，并满足运动学可解条件。
 - `showPath`：控制运行时路线辅助线；编辑态始终保留可选择的路线和方向标识。
@@ -182,6 +224,14 @@ type PaintingLineGeneratorConfig = {
 | 直线 `straight` | 长 12 m | `ping-pong` | 四轮共线、无关节漂移、加减速和反向 |
 | S 弯 `s-curve` | 两段 90° 圆弧，半径 3 m，入口/出口各 2 m 直线 | `ping-pong` | 左右曲率切换、两轮组和 Base 的被动转向 |
 | 闭合环线 `oval` | 两段 8 m 直线 + 两个半圆，半径 3 m | `loop` | 连续闭环、跨接缝求解和切线连续性 |
+
+### 5.1 场景线体路线
+
+地图下拉框将三条内置示例与场景中符合 `paintingLineMap` 的线体分组展示。用户先按普通模型流程将线体拖入场景，再在涂装线产生器中选择它；无需把线体拖入小车模板。模型阵列或薄实例副本不能作为地图，地图被删除或声明失效时保留原引用并显示错误，不改绑其它模型。
+
+运行时把选中的点列通过“线体根节点世界矩阵 × 产生器根节点逆矩阵”转换到产生器局部坐标，建立弧长查找表。线体平移、旋转和统一缩放会更新实际路线；线体或产生器非统一缩放明确拒绝。模型路线的辅助线高度和轮轴高度都来自点列，不显示内置路线长度、半径和高度编辑项。
+
+### 5.2 采样与端点
 
 路线由解析线段和圆弧生成离散采样，再建立弧长查找表。接口必须按米采样：
 
@@ -205,7 +255,7 @@ interface PaintingLineTrack {
 - 闭合路线跨首尾接缝时连续采样，不能把整辆小车突然从终点移动到起点。
 - 开放路线的有效行程范围由全部 4 个轮组共同决定，而不是只限制前导轮组。
 - 路线采样和弧长表按产生器缓存，配置或 Transform 变化时只重建必要数据。
-- 内置路线是演示和测试能力，不等同于真实钢轨模型；后续外部轨迹仍复用同一接口。
+- 内置路线是演示和测试能力；场景线体路线使用相同弧长接口，并按模型地图矩阵增量重建必要缓存。
 
 ## 6. 运行时职责划分
 
@@ -368,7 +418,7 @@ appendTravelDistance(deltaDistanceMeters: number): void;
 
 “涂装线产生器”专用面板按 AGV 产生器的两项主职责组织：
 
-1. **涂装线地图**：内置示例路线选择、长度、半径、轮轴高度和辅助线开关；真实轨道以后仍实现同一轨迹采样接口。
+1. **涂装线地图**：内置示例与场景线体分组选择、模型内路线选择、辅助线开关；仅内置示例显示长度、半径和轮轴高度。
 2. **小车生成**：共享生成模板拖放槽、资产缩略图、清空操作，以及当前单车“模拟实例”绑定和结构错误。
 3. **运行与模拟**：编辑态“模拟运行 / 停止模拟”、会话诊断、正式演示／外部驱动模式、初始行程、速度、方向和播放方式。
 
@@ -437,8 +487,7 @@ appendTravelDistance(deltaDistanceMeters: number): void;
 
 以下能力不阻塞第一期，但接口应允许后续增加：
 
-- 从其他模型提取真实轨道的轮轴中心线；
-- 自定义路线编辑和路线段连接；
+- 完整岔路网络、岔点调度规则及场景内主路线编辑；
 - 一个产生器按数据记录管理多辆独立行程的小车，记录主键映射运行时产物 ID，`defaultTarget` 提供默认外观；
 - 按属性名/属性值选择变体的生成规则，以及数据上线、更新、离线和防重复生命周期；
 - 复用生成器作用域的 `clickEventBinding`，为涂装线产物补充独立拾取身份、资产编号和业务上下文；
@@ -453,6 +502,7 @@ appendTravelDistance(deltaDistanceMeters: number): void;
 
 ### 16.1 已交付
 
+- 线体模型包通过 `paintingLineMap` v2 保存 `EQ_04_CarryTrack` 的 161 段业务图及显式主路线；场景地图选择、路线保存、复制重映射、统一位姿跟随和模型缺失诊断均使用同一声明。GLB 哈希检测、Worker 解析、原子写入和资产索引刷新已接入编辑器。
 - 模型身份、节点角色、R/M 拓扑、V1 轴向和默认轮轴高度均由模型包 `meta.json.paintingLineRig` 声明；文件名不参与识别。
 - 两组轮距、Base 长度和局部偏移从实际静止几何测量，求解器不保留特定模型尺寸；运行时声明缺失会停止接管并恢复。
 - POI 类型、默认值、严格序列化、专用 Inspector 和模型库拖放绑定。
@@ -478,9 +528,11 @@ npm run test:painting-line
 npm run smoke:painting-line
 ```
 
-`test:painting-line` 的编辑器和真实 GLB/NullEngine 两组独立进程共 13 项测试通过。覆盖共享模板配置、任意文件名与缺声明拒绝、轮轴高度字符串/旧数字兼容、拖放事务、保存、复制、三路线正反向约束、真实节点装配、实测几何尺寸、轮轴位置、外部行程、目标独占、编辑态模拟复位、停止恢复及运行时声明失效恢复。资源遍历回归 `tests/digitalTwin/sceneResourceTraversal.test.ts` 10/10、资产刷新回归 `tests/editor/sceneLatestModelUpdate.test.ts` 8/8 通过。
+v2 业务图改造后，编辑器配置、保存和复制回归继续通过；真实 GLB 解析、契约安全限制、长点及岔路语义已加入运行时定向测试。完整线体主路线正反向约束仍未通过，不能把其它内置路线或局部运行测试代替该验收。最终命令与结果以本轮验收记录和实际终端输出为准。
 
 `smoke:painting-line` 完成 Editor/Viewer 构建、真实 Chrome WebGL 模板拖放、编辑态按钮模拟与停止恢复、三路线验收、真实模型包扫描、SOURCE/DIST 实际 ZIP 及正式 Viewer 验收。扫描结果和双包均保留 `paintingLineRig`，Viewer 从绑定模型读取声明并使用实测尺寸。实测渲染器为 NVIDIA GeForce RTX 5070 Ti 的 ANGLE/D3D11 WebGL；三路线轮轨测量误差均小于 0.3 mm，编辑模拟和 Viewer 中连续画布截图像素均不同。未连接生产 MQTT，正式运行预览仅使用本地握手夹具；编辑模拟不执行 MQTT 预检且不改写 MQTT 配置。
+
+2026-12-09 的 v2 改造已将主路线从旧点列迁移为 13 个显式业务段，并接入解析 Worker 和编辑器刷新按钮。完整主路线运动学仍受中心线几何质量阻塞；真实 Chrome 此前还在拖入原始线体 GLB 后、几何就绪前发生页面进程关闭，headless 与有界面模式均复现。因此本轮不宣称真实线体 WebGL、主路线编辑模拟或正式 Viewer 验收通过，原 GLB 未被修改。测试运行期间还观察到正在运行的 Electron 资产同步会把 SharedResources 中的线体 meta 恢复为仅含 lengthUnit 的内容；解析功能不会自动写盘，最终生成后仍需避免外部同步覆盖。
 
 验收输出位于：
 

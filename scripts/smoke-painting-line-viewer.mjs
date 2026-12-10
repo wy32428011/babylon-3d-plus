@@ -63,7 +63,7 @@ try {
     modelRequest: 'actual GLB HTTP 200',
     platformConfig: 'local fixture; source DIST ZIP; no production MQTT',
   }, null, 2));
-  console.log('PASS: 实际 DIST Viewer 加载涂装线 POI 与真实 GLB，闭环关节动画和 WebGL 像素持续更新。');
+  console.log('PASS: 实际 DIST Viewer 加载涂装线 POI、线体主路线与真实 GLB，关节动画和 WebGL 像素持续更新。');
 } catch (error) {
   if (page) await page.screenshot({ path: path.join(output, 'viewer-failure.png') });
   throw error;

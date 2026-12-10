@@ -17,6 +17,7 @@
     "demo:conveyor:mqtt": "node scripts/publish-virtual-conveyor-demo.mjs",
     "demo:spawn:mqtt": "node scripts/simulate-device-spawn-mqtt.mjs",
     "refresh:model-assets": "node scripts/refresh-model-asset-index.mjs",
+    "parse:painting-line": "node --experimental-strip-types scripts/parse-painting-line-map.mjs",
     "optimize:environment-glb": "node scripts/optimize-environment-glb.mjs",
     "wait:renderer": "node scripts/wait-for-vite-renderer.mjs",
     "build": "node scripts/build-typescript.mjs && vite build && npm run build:viewer",

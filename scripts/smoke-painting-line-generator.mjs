@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createReadStream } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createServer } from 'vite';
@@ -10,7 +11,13 @@ const output = path.resolve('output/playwright/painting-line-generator');
 await mkdir(output, { recursive: true });
 const modelPath = 'Assets/Models/Model-2126240832634290178-涂装线小车/ZYF_EQ_TZXC.glb';
 const modelBytes = await readFile(path.resolve('SharedResources', modelPath));
+const mapPath = 'Assets/Models/Model-2129821371589033986-涂装线线体/涂装线拆分段01.glb';
+const mapAbsolutePath = path.resolve('SharedResources', mapPath);
 const server = await createServer({ server: { host: '127.0.0.1', port: 0, strictPort: false, hmr: false } });
+server.middlewares.use('/__painting_line_map_asset__', (_request, response) => {
+  response.setHeader('Content-Type', 'model/gltf-binary');
+  createReadStream(mapAbsolutePath).pipe(response);
+});
 const broker = new WebSocketServer({ noServer: true });
 server.httpServer.on('upgrade', (request, socket, head) => {
   if (request.url === '/__painting_line_mqtt__') broker.handleUpgrade(request, socket, head, ws => broker.emit('connection', ws, request));
@@ -41,10 +48,12 @@ try {
   page = await browser.newPage({ viewport: { width: 1500, height: 1050 } });
   page.setDefaultTimeout(30000);
   page.on('pageerror', error => { errors.push(error.message); console.error(error.stack); });
+  page.on('close', () => console.log('PAGE CLOSED'));
+  browser.on('disconnected', () => console.log('BROWSER DISCONNECTED'));
   await page.route('**/__painting_line_asset__', route => route.fulfill({
     contentType: 'model/gltf-binary', body: modelBytes,
   }));
-  const html = await server.transformIndexHtml('/__painting_line__', '<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div><script>window.paintingLineModelPath=' + JSON.stringify(modelPath) + '</script><script type="module" src="/tests/fixtures/paintingLineGenerator.harness.tsx"></script></body></html>');
+  const html = await server.transformIndexHtml('/__painting_line__', '<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div><script>window.paintingLineModelPath=' + JSON.stringify(modelPath) + ';window.paintingLineMapPath=' + JSON.stringify(mapPath) + '</script><script type="module" src="/tests/fixtures/paintingLineGenerator.harness.tsx"></script></body></html>');
   await page.route('**/__painting_line__', route => route.fulfill({ contentType: 'text/html', body: html }));
   await page.goto(server.resolvedUrls.local[0] + '__painting_line__', { waitUntil: 'commit' });
   await page.getByRole('button', { name: 'POI库', exact: true }).waitFor({ timeout: 180000 });
@@ -104,6 +113,7 @@ try {
     await page.screenshot({ path: path.join(output, `${kind}.png`) });
     measurements[kind] = { routeError, parents };
     await stopPreview();
+    await page.waitForFunction(() => window.paintingLineHarness.parents()[0] === 'ZYF_EQ_TZXC');
     assert.deepEqual(await page.evaluate(() => window.paintingLineHarness.parents()), ['ZYF_EQ_TZXC', 'ZYF_EQ_TZXC', 'ZYF_EQ_TZXC']);
   }
 
@@ -121,6 +131,25 @@ try {
   assert.equal(await page.getByLabel('模拟速度 (m/s)').inputValue(), '0');
   await verifyRoute('s-curve', 3.8);
   await verifyRoute('oval', 6);
+
+  console.log('STAGE import map');
+  const mapEntityId = await page.evaluate(() => window.paintingLineHarness.importMap());
+  await page.waitForFunction(() => window.paintingLineHarness.mapReady(), null, { timeout: 180000 });
+  console.log('STAGE map ready');
+  await page.getByLabel('涂装线内置路线').selectOption(`model:${mapEntityId}`);
+  console.log('STAGE map selected');
+  assert.equal(await page.getByLabel('涂装线模型主路线').inputValue(), 'main');
+  assert.equal(await page.getByText(/来源节点：EQ_04_CarryTrack/).count(), 1);
+  await page.getByLabel('初始行程 (m)').fill('50');
+  await startPreview();
+  console.log('STAGE map preview');
+  await page.evaluate(() => window.paintingLineHarness.camera());
+  await page.waitForTimeout(200);
+  const modelRouteError = await page.evaluate(() => window.paintingLineHarness.routeError());
+  assert.ok(modelRouteError.every(error => error < 0.001), `线体主路线轮轨误差：${JSON.stringify(modelRouteError)}`);
+  await page.screenshot({ path: path.join(output, 'model-line.png') });
+  measurements.model = { routeError: modelRouteError, mapEntityId, trackId: 'main' };
+  await stopPreview();
 
   await page.getByLabel('模拟速度 (m/s)').fill('0.6');
   const mqttBeforeSimulation = await page.evaluate(() => window.paintingLineHarness.store.getState().scene.mqttConfig);

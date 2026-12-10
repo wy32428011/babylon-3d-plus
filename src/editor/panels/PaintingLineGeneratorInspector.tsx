@@ -1,37 +1,50 @@
 import { useEffect, useState, useSyncExternalStore, type DragEvent } from 'react';
-import { decodeModelAssetDragPayload, MODEL_ASSET_DRAG_MIME_TYPE } from '../assets/AssetDatabase';
+import { decodeModelAssetDragPayload, MODEL_ASSET_DRAG_MIME_TYPE, type AssetEntry } from '../assets/AssetDatabase';
 import {
   createDefaultPaintingLineGeneratorConfig,
   isPaintingLineCarrierEntity,
   isPaintingLineCarrierSource,
   sanitizePaintingLineGeneratorConfig,
   validatePaintingLineTargetBinding,
+  validatePaintingLineMapBinding,
   type PaintingLineGeneratorConfig,
   type PaintingLineRouteKind,
 } from '../model/paintingLineGenerator';
 import { useEditorStore } from '../store/editorStore';
 import { getPaintingLineRigDeclaration } from '../model/paintingLineRig';
+import { getPaintingLineMapDeclaration, isPaintingLineMapEntity, resolvePaintingLineTrackPoints } from '../model/paintingLineMap';
 import { paintingLineSimulationSession } from '../../runtime/paintingLineSimulationSession';
+import type { PaintingLineMapParseRequest } from '../../../electron/shared/paintingLineMapContract';
 
 type Props = {
   component: PaintingLineGeneratorConfig;
   disabled: boolean;
 };
 
-const ROUTE_LABELS: Record<PaintingLineRouteKind, string> = {
+const ROUTE_LABELS: Record<Exclude<PaintingLineRouteKind, 'model'>, string> = {
   straight: '直线示例',
   's-curve': 'S 弯示例',
   oval: '闭合环线示例',
 };
 
+const MODEL_ROUTE: PaintingLineMapParseRequest['route'] = {
+  start: 'DC3',
+  end: 'ST22',
+  branches: { DC3: 'FB', DC4: 'FB', DC5: 'FS' },
+};
+
 export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
   const [dropActive, setDropActive] = useState(false);
+  const [parsingMap, setParsingMap] = useState(false);
+  const [exportingMap, setExportingMap] = useState(false);
+  const [parseReport, setParseReport] = useState<string[]>([]);
   const selectedEntityId = useEditorStore(state => state.scene.selectedEntityId);
   const entities = useEditorStore(state => state.scene.entities);
   const scene = useEditorStore(state => state.scene);
   const sceneSessionId = useEditorStore(state => state.sceneSessionId);
   const runtimeMode = useEditorStore(state => state.runtimeMode);
   const importCarrier = useEditorStore(state => state.importPaintingLineCarrier);
+  const refreshModelInstancesFromAssets = useEditorStore(state => state.refreshModelInstancesFromAssets);
   const updateComponent = useEditorStore(state => state.updateSelectedPaintingLineGenerator);
   const pushLog = useEditorStore(state => state.pushLog);
   const config = sanitizePaintingLineGeneratorConfig(component);
@@ -55,9 +68,24 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
     ? validatePaintingLineTargetBinding(scene, generatorId, config.targetEntityId)
     : null;
   const missingTarget = !!config.targetEntityId && !entities[config.targetEntityId];
+  const mapOptions = scene.entityIds.filter(id => isPaintingLineMapEntity(entities[id]));
+  const mapError = validatePaintingLineMapBinding(scene, generatorId, config.route);
+  const mapAsset = config.route.mapEntityId
+    ? entities[config.route.mapEntityId]?.components.modelAsset
+    : undefined;
+  const mapDeclaration = getPaintingLineMapDeclaration(mapAsset);
+  const mapTrack = mapDeclaration?.tracks.find(track => track.id === config.route.trackId)
+    ?? mapDeclaration?.tracks[0] ?? null;
+  const resolvedMapTrack = mapDeclaration
+    ? resolvePaintingLineTrackPoints(mapDeclaration, config.route.trackId)
+    : null;
+  const mapSelectValue = config.route.kind === 'model'
+    ? `model:${config.route.mapEntityId ?? ''}`
+    : config.route.kind;
 
   useEffect(() => {
     setDropActive(false);
+    setParseReport([]);
     if (runtimeMode !== 'edit' || disabled) paintingLineSimulationSession.stop(generatorId);
     return () => { paintingLineSimulationSession.stop(generatorId); };
   }, [generatorId, sceneSessionId, runtimeMode, disabled]);
@@ -74,7 +102,25 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
     commit({ ...config, drive: { ...config.drive, ...patch } }, label);
   }
 
-  function changeRoute(kind: PaintingLineRouteKind): void {
+  function changeMap(selection: string): void {
+    paintingLineSimulationSession.stop(generatorId);
+    if (selection.startsWith('model:')) {
+      const mapEntityId = selection.slice('model:'.length) || null;
+      const declaration = getPaintingLineMapDeclaration(entities[mapEntityId ?? '']?.components.modelAsset);
+      const track = declaration?.tracks[0];
+      commit({
+        ...config,
+        route: {
+          ...config.route,
+          kind: 'model',
+          mapEntityId,
+          trackId: track?.id ?? null,
+        },
+        drive: { ...config.drive, playback: track?.closed ? 'loop' : 'ping-pong' },
+      }, '选择涂装线线体地图');
+      return;
+    }
+    const kind = selection as PaintingLineRouteKind;
     const defaults = createDefaultPaintingLineGeneratorConfig(kind);
     commit({
       ...config,
@@ -84,7 +130,7 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
         showPath: config.route.showPath,
       },
       drive: { ...config.drive, playback: defaults.drive.playback },
-    }, '切换涂装线地图');
+    }, '切换涂装线内置地图');
   }
 
   function handleDrop(event: DragEvent<HTMLDivElement>): void {
@@ -102,29 +148,130 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
     }
   }
 
+  async function parseMap(): Promise<void> {
+    if (disabled || parsingMap || !mapAsset?.sourcePath) return;
+    const packagePath = mapAsset.sourcePath.replace(/[\\/][^\\/]*$/, '');
+    paintingLineSimulationSession.stop(generatorId);
+    setParsingMap(true);
+    setParseReport([]);
+    try {
+      const result = await window.editorApi.parsePaintingLineMap({ packagePath, route: MODEL_ROUTE });
+      refreshModelInstancesFromAssets([result.asset as AssetEntry]);
+      setParseReport([
+        result.refreshed
+          ? `已更新 ${result.declaration.segments.length} 个业务线段及主路线。`
+          : 'GLB 哈希与当前声明一致，无需写入。',
+        ...result.warnings,
+      ]);
+      pushLog(result.refreshed ? '涂装线轨道解析完成，模型包与场景地图已刷新。' : '涂装线轨道声明已是最新。');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setParseReport([`解析失败：${message}`]);
+      pushLog(`涂装线轨道解析失败：${message}`);
+    } finally {
+      setParsingMap(false);
+    }
+  }
+
+  async function exportMap(): Promise<void> {
+    if (disabled || exportingMap || !mapAsset?.sourcePath || mapDeclaration?.version !== 2) return;
+    const packagePath = mapAsset.sourcePath.replace(/[\\/][^\\/]*$/, '');
+    setExportingMap(true);
+    try {
+      const result = await window.editorApi.exportPaintingLineMap({
+        packagePath,
+        expectedSourceGlbSha256: mapDeclaration.sourceGlbSha256,
+      });
+      if (!result.canceled && result.filePath) {
+        setParseReport([`已导出完整模型包元数据：${result.filePath}`]);
+        pushLog(`涂装线 meta.json 已导出：${result.filePath}`);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setParseReport([`导出失败：${message}`]);
+      pushLog(`涂装线 meta.json 导出失败：${message}`);
+    } finally {
+      setExportingMap(false);
+    }
+  }
+
   function startSimulation(): void {
-    if (disabled || runtimeMode !== 'edit' || !config.targetEntityId || bindingError) return;
+    if (disabled || runtimeMode !== 'edit' || !config.targetEntityId || bindingError || mapError) return;
     paintingLineSimulationSession.start(sceneSessionId, generatorId);
   }
 
   return <>
     <fieldset className="transform-fieldset">
       <legend>涂装线地图</legend>
-      <p className="muted">当前地图由内置示例路线提供；产生器位置就是路线局部原点，后续可接入其他模型提供的真实轨道。</p>
+      <p className="muted">可使用内置示例，或选择场景中带有下层主路线声明的涂装线线体；线体位姿变化会同步到小车路线。</p>
       <label className="inspector-row"><span>地图选择</span>
-        <select aria-label="涂装线内置路线" disabled={disabled} value={config.route.kind}
-          onChange={event => changeRoute(event.target.value as PaintingLineRouteKind)}>
-          {(Object.keys(ROUTE_LABELS) as PaintingLineRouteKind[]).map(kind => <option key={kind} value={kind}>{ROUTE_LABELS[kind]}</option>)}
+        <select aria-label="涂装线内置路线" disabled={disabled} value={mapSelectValue}
+          onChange={event => changeMap(event.target.value)}>
+          <optgroup label="内置示例">
+            {(Object.keys(ROUTE_LABELS) as Exclude<PaintingLineRouteKind, 'model'>[]).map(kind => <option key={kind} value={kind}>{ROUTE_LABELS[kind]}</option>)}
+          </optgroup>
+          <optgroup label="场景线体">
+            {mapOptions.map(id => <option key={id} value={`model:${id}`}>{entities[id].name || id}</option>)}
+            {config.route.kind === 'model' && config.route.mapEntityId && !mapOptions.includes(config.route.mapEntityId)
+              && <option value={`model:${config.route.mapEntityId}`}>{entities[config.route.mapEntityId]?.name ?? '线体已缺失'}（当前绑定）</option>}
+          </optgroup>
         </select>
       </label>
-      <NumberField label={config.route.kind === 'straight' ? '路线长度 (m)' : config.route.kind === 's-curve' ? '首尾直线长度 (m)' : '环线直线段长度 (m)'}
-        value={config.route.straightLengthMeters} min={0.1} max={10000} disabled={disabled}
-        onChange={value => updateRoute({ straightLengthMeters: value }, '更新涂装线直线长度')} />
-      {config.route.kind !== 'straight' && <NumberField label="转弯半径 (m)" value={config.route.radiusMeters}
-        min={0.6} max={1000} disabled={disabled}
-        onChange={value => updateRoute({ radiusMeters: value }, '更新涂装线转弯半径')} />}
-      <NumberField label="轮轴中心高度 (m)" value={config.route.heightMeters} min={-10000} max={10000} disabled={disabled}
-        onChange={value => updateRoute({ heightMeters: value }, '更新涂装线轮轴高度')} />
+      {config.route.kind === 'model' ? <>
+        {mapDeclaration && mapTrack && <>
+          <label className="inspector-row"><span>行走路线</span>
+            <select aria-label="涂装线模型主路线" disabled={disabled} value={mapTrack.id}
+              onChange={event => {
+                const trackId = event.target.value;
+                const track = mapDeclaration.tracks.find(candidate => candidate.id === trackId);
+                paintingLineSimulationSession.stop(generatorId);
+                commit({
+                  ...config,
+                  route: { ...config.route, trackId },
+                  drive: { ...config.drive, playback: track?.closed ? 'loop' : 'ping-pong' },
+                }, '切换涂装线下层主路线');
+              }}>
+              {mapDeclaration.tracks.map(track => <option key={track.id} value={track.id}>{track.name}</option>)}
+            </select>
+          </label>
+          <p className="muted">来源节点：{mapDeclaration.sourceNode}；参考层：下层轮轴中心线；{mapTrack.closed ? '闭合路线' : '开放路线'}。</p>
+          {mapDeclaration.version === 2 && 'segmentIds' in mapTrack && <>
+            <p className="muted">
+              业务图：{mapDeclaration.segments.length} 段；当前路线：{mapTrack.segmentIds.length} 段；GLB 哈希：{mapDeclaration.sourceGlbSha256.slice(0, 12)}…
+            </p>
+            {resolvedMapTrack && resolvedMapTrack.connections.length > 0 && <div role="status">
+              <p className="muted">以下业务连接的几何端点不重合，运行时仅作显式汇合过渡，不焊接线段：</p>
+              {resolvedMapTrack.connections.map(connection => <p className="digital-twin-effect-error" key={`${connection.before}-${connection.after}`}>
+                {connection.before} → {connection.after}：{connection.gapMeters.toFixed(3)} m
+              </p>)}
+            </div>}
+          </>}
+          <div className="model-generator-inline-actions">
+            <button type="button" disabled={disabled || parsingMap || exportingMap || !mapAsset?.sourcePath} onClick={() => void parseMap()}>
+              {parsingMap ? '正在后台解析…' : '重新解析轨道'}
+            </button>
+            <button type="button" disabled={disabled || parsingMap || exportingMap || mapDeclaration.version !== 2}
+              title="导出包含 paintingLineMap 的完整 meta.json，供人工上传中台"
+              onClick={() => void exportMap()}>
+              {exportingMap ? '正在导出…' : '导出 meta.json'}
+            </button>
+          </div>
+          <p className="muted">GLB 修改后由用户确认解析；主路线为 DC3 → ST22，DC3/DC4 选择 FB，DC5 选择 FS。不会在打开旧场景时自动写盘。</p>
+          {parseReport.length > 0 && <div role="status" aria-live="polite">
+            {parseReport.map((message, index) => <p className={index === 0 ? 'muted' : 'digital-twin-effect-error'} key={message}>{message}</p>)}
+          </div>}
+        </>}
+        {mapError && <p className="digital-twin-effect-error" role="status">{mapError}</p>}
+      </> : <>
+        <NumberField label={config.route.kind === 'straight' ? '路线长度 (m)' : config.route.kind === 's-curve' ? '首尾直线长度 (m)' : '环线直线段长度 (m)'}
+          value={config.route.straightLengthMeters} min={0.1} max={10000} disabled={disabled}
+          onChange={value => updateRoute({ straightLengthMeters: value }, '更新涂装线直线长度')} />
+        {config.route.kind !== 'straight' && <NumberField label="转弯半径 (m)" value={config.route.radiusMeters}
+          min={0.6} max={1000} disabled={disabled}
+          onChange={value => updateRoute({ radiusMeters: value }, '更新涂装线转弯半径')} />}
+        <NumberField label="轮轴中心高度 (m)" value={config.route.heightMeters} min={-10000} max={10000} disabled={disabled}
+          onChange={value => updateRoute({ heightMeters: value }, '更新涂装线轮轴高度')} />
+      </>}
       <label className="mqtt-config-dialog-checkbox">
         <input type="checkbox" disabled={disabled} checked={config.route.showPath}
           onChange={event => updateRoute({ showPath: event.target.checked }, '切换涂装线地图显示')} />
@@ -210,13 +357,13 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
       <div className="model-generator-inline-actions" role="group" aria-label="涂装线模拟运行">
         <button
           type="button"
-          disabled={disabled || runtimeMode !== 'edit' || !config.targetEntityId || !!bindingError}
+          disabled={disabled || runtimeMode !== 'edit' || !config.targetEntityId || !!bindingError || !!mapError}
           aria-pressed={simulating}
           onClick={() => simulating ? paintingLineSimulationSession.stop(generatorId) : startSimulation()}
         >{simulating ? '停止模拟' : '模拟运行'}</button>
       </div>
       <p className="muted" role="status" aria-live="polite">
-        {runtimeMode === 'preview' ? '当前处于运行预览。' : diagnostic || (config.targetEntityId ? '点击“模拟运行”测试当前内置路线。' : '请先拖入共享模板并绑定模拟实例。')}
+        {runtimeMode === 'preview' ? '当前处于运行预览。' : diagnostic || (config.targetEntityId ? '点击“模拟运行”测试当前地图。' : '请先拖入共享模板并绑定模拟实例。')}
       </p>
       <p className="muted">模拟在编辑态本地运行，从初始行程重新开始；停止、切换选择或重开场景后恢复模型，不保存逐帧位置，也不进行 MQTT 预检。</p>
       <label className="inspector-row"><span>正式驱动方式</span>
@@ -238,9 +385,9 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
         </select>
       </label>
       <label className="inspector-row"><span>播放方式</span>
-        <select aria-label="涂装线播放方式" disabled={disabled || config.route.kind === 'oval'} value={config.drive.playback}
+        <select aria-label="涂装线播放方式" disabled={disabled || config.route.kind === 'oval' || mapTrack?.closed === true} value={config.drive.playback}
           onChange={event => updateDrive({ playback: event.target.value as PaintingLineGeneratorConfig['drive']['playback'] }, '更新涂装线播放方式')}>
-          {config.route.kind === 'oval'
+          {config.route.kind === 'oval' || mapTrack?.closed === true
             ? <option value="loop">连续循环</option>
             : <><option value="ping-pong">往返</option><option value="once">单次到端点停止</option></>}
         </select>

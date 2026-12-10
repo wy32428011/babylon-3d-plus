@@ -10,6 +10,7 @@ import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import { EditorClickEventBindingRuntime } from '../EditorClickEventBindingRuntime';
 import { PoiEffectRuntime } from '../effects/PoiEffectRuntime';
 import { getPaintingLineRigDeclaration } from '../../../editor/model/paintingLineRig';
+import { getPaintingLineMapDeclaration } from '../../../editor/model/paintingLineMap';
 import type { EffectRuntimeTarget } from '../../../editor/model/effectConfiguration';
 import { describeGeneratedEffectTarget } from '../GeneratedEffectTargets';
 import type { SceneRuntimeContext } from './SceneRuntimeContext';
@@ -345,6 +346,13 @@ export class ScenePoiAndEffectsController {
       resolvePaintingLineRig: id => getPaintingLineRigDeclaration(
         this.dependencies.document.syncedEntities.get(id)?.components.modelAsset,
       ),
+      resolvePaintingLineMap: id => {
+        const root = this.dependencies.assets.models.get(id)?.root;
+        const declaration = getPaintingLineMapDeclaration(
+          this.dependencies.document.syncedEntities.get(id)?.components.modelAsset,
+        );
+        return root && declaration ? { root, declaration } : null;
+      },
     });
   }
 

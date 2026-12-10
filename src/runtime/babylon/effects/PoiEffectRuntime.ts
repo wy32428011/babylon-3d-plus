@@ -27,7 +27,7 @@ import { sanitizePoiEffectComponent } from '../../../editor/model/poiEffect';
 import { LightWallFence } from './LightWallFence';
 import { ConveyorArrowEffect } from './ConveyorArrowEffect';
 import { isConveyorArrowEffectKind } from '../../../editor/model/conveyorArrowEffect';
-import { PaintingLineGeneratorRuntime, type PaintingLineRuntimeStatus } from './painting-line/PaintingLineGeneratorRuntime';
+import { PaintingLineGeneratorRuntime, type PaintingLineResolvedMap, type PaintingLineRuntimeStatus } from './painting-line/PaintingLineGeneratorRuntime';
 import { sanitizePaintingLineGeneratorConfig } from '../../../editor/model/paintingLineGenerator';
 import type { PaintingLineRigDeclaration } from '../../../editor/model/paintingLineRig';
 
@@ -93,13 +93,15 @@ export class PoiEffectRuntime {
   private readonly bindings: EffectBindingRuntime;
   private readonly resolveTarget: (id: string) => TransformNode | AbstractMesh | null;
   private readonly resolvePaintingLineRig?: (id: string) => PaintingLineRigDeclaration | null;
+  private readonly resolvePaintingLineMap?: (id: string) => PaintingLineResolvedMap | null;
   private previousFrameTime: number | null = null;
   private modelEntranceHidden = false;
 
   /** 创建运行时并注册唯一 before-render 观察者。 */
-  constructor(private readonly scene: Scene, resolveNode: (id: string) => TransformNode | AbstractMesh | null = () => null, private readonly canFollow: () => boolean = () => false, private readonly alarmAppearance = false, options: { getRuntimeTargets?: () => readonly EffectRuntimeTarget[]; getRenderMeshOverrides?: ResolveRenderMeshOverrides; resolvePaintingLineRig?: (id: string) => PaintingLineRigDeclaration | null } = {}) {
+  constructor(private readonly scene: Scene, resolveNode: (id: string) => TransformNode | AbstractMesh | null = () => null, private readonly canFollow: () => boolean = () => false, private readonly alarmAppearance = false, options: { getRuntimeTargets?: () => readonly EffectRuntimeTarget[]; getRenderMeshOverrides?: ResolveRenderMeshOverrides; resolvePaintingLineRig?: (id: string) => PaintingLineRigDeclaration | null; resolvePaintingLineMap?: (id: string) => PaintingLineResolvedMap | null } = {}) {
     this.resolveTarget = id => this.bindings?.resolveAnchor(id) ?? resolveNode(id);
     this.resolvePaintingLineRig = options.resolvePaintingLineRig;
+    this.resolvePaintingLineMap = options.resolvePaintingLineMap;
     this.targetEffects = new TargetModelEffects(scene, this.resolveTarget, alarmAppearance, options.getRenderMeshOverrides);
     this.environmentEffects = new SceneEnvironmentEffects(scene, this.resolveTarget, canFollow);
     this.bindings = new EffectBindingRuntime(scene, { resolveNode, isRunning: canFollow,
@@ -194,6 +196,7 @@ export class PoiEffectRuntime {
       entry.resources.paintingLine = new PaintingLineGeneratorRuntime(
         entity.id, this.scene, entry.root, targetId => this.resolveTarget(targetId),
         targetId => this.resolvePaintingLineRig?.(targetId) ?? null,
+        targetId => this.resolvePaintingLineMap?.(targetId) ?? null,
         this.canFollow,
         this.paintingLineTargetOwners, component,
       );

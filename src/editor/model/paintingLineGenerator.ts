@@ -2,9 +2,10 @@ import type { Entity } from './Entity';
 import type { ModelGeneratorModelTarget } from './components';
 import { sanitizeModelGeneratorTarget } from './modelGenerator';
 import { getPaintingLineRigDeclaration } from './paintingLineRig';
+import { isPaintingLineMapEntity } from './paintingLineMap';
 import type { SceneDocument } from './SceneDocument';
 
-export type PaintingLineRouteKind = 'straight' | 's-curve' | 'oval';
+export type PaintingLineRouteKind = 'straight' | 's-curve' | 'oval' | 'model';
 export type PaintingLineDriveMode = 'demo' | 'external';
 export type PaintingLinePlaybackMode = 'once' | 'loop' | 'ping-pong';
 
@@ -14,6 +15,8 @@ export type PaintingLineGeneratorConfig = {
   targetEntityId: string | null;
   route: {
     kind: PaintingLineRouteKind;
+    mapEntityId: string | null;
+    trackId: string | null;
     heightMeters: number;
     straightLengthMeters: number;
     radiusMeters: number;
@@ -29,7 +32,7 @@ export type PaintingLineGeneratorConfig = {
   rigVersion: 1;
 };
 
-const ROUTE_KINDS = new Set<PaintingLineRouteKind>(['straight', 's-curve', 'oval']);
+const ROUTE_KINDS = new Set<PaintingLineRouteKind>(['straight', 's-curve', 'oval', 'model']);
 const PLAYBACK_MODES = new Set<PaintingLinePlaybackMode>(['once', 'loop', 'ping-pong']);
 
 export function createDefaultPaintingLineGeneratorConfig(
@@ -40,6 +43,8 @@ export function createDefaultPaintingLineGeneratorConfig(
     targetEntityId: null,
     route: {
       kind: routeKind,
+      mapEntityId: null,
+      trackId: null,
       heightMeters: 0,
       straightLengthMeters: routeKind === 'straight' ? 12 : routeKind === 's-curve' ? 2 : 8,
       radiusMeters: 3,
@@ -66,7 +71,7 @@ export function sanitizePaintingLineGeneratorConfig(
     : fallback.drive.playback;
   const playback = kind === 'oval'
     ? 'loop'
-    : requestedPlayback === 'loop' ? 'ping-pong' : requestedPlayback;
+    : kind !== 'model' && requestedPlayback === 'loop' ? 'ping-pong' : requestedPlayback;
   const target = sanitizeModelGeneratorTarget(value?.defaultTarget);
   const defaultTarget = target?.kind === 'model' && isPaintingLineCarrierSource(target.modelAsset)
     ? target
@@ -78,6 +83,10 @@ export function sanitizePaintingLineGeneratorConfig(
       : null,
     route: {
       kind,
+      mapEntityId: kind === 'model' && typeof value?.route?.mapEntityId === 'string'
+        && value.route.mapEntityId.trim() ? value.route.mapEntityId : null,
+      trackId: kind === 'model' && typeof value?.route?.trackId === 'string'
+        && value.route.trackId.trim() ? value.route.trackId : null,
       heightMeters: clampFinite(value?.route?.heightMeters, -10000, 10000, fallback.route.heightMeters),
       straightLengthMeters: clampFinite(
         value?.route?.straightLengthMeters,
@@ -136,6 +145,23 @@ export function validatePaintingLineTargetBinding(
   }
   const owner = findPaintingLineGeneratorOwner(scene, targetEntityId, generatorId);
   return owner ? `该小车已由“${scene.entities[owner]?.name ?? owner}”驱动。` : null;
+}
+
+export function validatePaintingLineMapBinding(
+  scene: SceneDocument,
+  generatorId: string,
+  route: PaintingLineGeneratorConfig['route'],
+): string | null {
+  if (route.kind !== 'model') return null;
+  if (!route.mapEntityId) return '请选择已拖入场景的涂装线线体。';
+  const map = scene.entities[route.mapEntityId];
+  if (!map) return '涂装线线体已删除，请重新选择地图。';
+  if (map.id === generatorId) return '涂装线产生器不能将自身作为地图。';
+  if (!isPaintingLineMapEntity(map)) return '线体模型包 meta.json 缺少有效的 paintingLineMap 主路线声明。';
+  if (map.components.modelArray || map.components.modelArrayInstance) {
+    return '涂装线地图必须保持独立线体模型，不能使用模型阵列或薄实例副本。';
+  }
+  return null;
 }
 
 function clampFinite(value: number | undefined, min: number, max: number, fallback: number): number {

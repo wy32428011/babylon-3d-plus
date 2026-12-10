@@ -30,7 +30,7 @@ import { cloneClickEventBindingComponent, sanitizeClickEventBindingComponent } f
 import { createDefaultTelemetryBinding, normalizeTelemetryBindingComponent, resolveModelTelemetryDataDrivenConfig } from '../../model/telemetryBinding';
 import { getDevicePartDeclaration } from '../../model/devicePartBinding';
 import { sanitizePoiEffectComponent } from '../../model/poiEffect';
-import { validatePaintingLineTargetBinding, sanitizePaintingLineGeneratorConfig } from '../../model/paintingLineGenerator';
+import { validatePaintingLineTargetBinding, validatePaintingLineMapBinding, sanitizePaintingLineGeneratorConfig } from '../../model/paintingLineGenerator';
 import { deserializeScene, hasSceneDocumentChanges, serializeScene } from '../../project/SceneSerializer';
 import { sanitizeCadReferenceDisplayPatch } from '../../cad/cadReferenceCore';
 import { sanitizeSceneName, sanitizeVector3, cloneTransform, normalizeTransformForEntity, areTransformsEqual, sanitizeNonNegativeNumber, sanitizeEntityName, isColorLike, cloneMeshRenderer, cloneLocator, sanitizeLocatorAssetId, sanitizeLocatorDimension, sanitizeLocatorInt, sanitizeLocatorGap, sanitizeLocatorFetchDrivePatch, sanitizeLocatorBuiltInBindingPatch, areLocatorsEqual, cloneCadReference, areCadReferencesEqual, sanitizeModelAssetCode, RADIANS_TO_DEGREES, sanitizeSelectedModelParameterValue, getSelectedModelParameterValues, patchModelParameterValue, isFiniteTransform, normalizeGroupRotationTransforms } from './entityValueOperations';
@@ -1466,6 +1466,8 @@ export const createSceneDocumentSlice: EditorSlice<
       const after = sanitizePaintingLineGeneratorConfig(component);
       const bindingError = validatePaintingLineTargetBinding(state.scene, entity.id, after.targetEntityId);
       if (bindingError) return { logs: prependLog(state.logs, `绑定涂装线小车失败：${bindingError}`) };
+      const mapError = validatePaintingLineMapBinding(state.scene, entity.id, after.route);
+      if (mapError) return { logs: prependLog(state.logs, `绑定涂装线地图失败：${mapError}`) };
       if (areJsonValuesEqual(current, after)) return state;
       const command = updateSceneDocumentCommand(label, scene => ({
         ...scene,

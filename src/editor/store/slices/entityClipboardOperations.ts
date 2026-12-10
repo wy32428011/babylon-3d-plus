@@ -668,6 +668,18 @@ export function prepareEntityClipboardPaste(
       }
     }
 
+    if (paintingLine?.route.mapEntityId) {
+      const sourceMapId = paintingLine.route.mapEntityId;
+      const remapped = crossScene
+        ? remapIfPasted(sourceMapId)
+        : duplicatedIdBySourceId.get(sourceMapId) ?? sourceMapId;
+      if (remapped) paintingLine.route.mapEntityId = remapped;
+      else {
+        paintingLine.route.mapEntityId = null;
+        cleanedRefCount += 1;
+      }
+    }
+
     if (arrayOptions || crossScene) {
       const remap = (id: string) => duplicatedIdBySourceId.get(id) ?? id;
       const marker = entity.components.chartMarker;

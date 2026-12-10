@@ -5,6 +5,7 @@ import type { Mesh } from '@babylonjs/core/Meshes/mesh.js';
 import { MeshBuilder } from '@babylonjs/core/Meshes/meshBuilder.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import type { Scene } from '@babylonjs/core/scene.js';
+import { resolvePaintingLineTrackPoints, type PaintingLineMapDeclaration } from '../../../../editor/model/paintingLineMap';
 import { sanitizePaintingLineGeneratorConfig, type PaintingLineGeneratorConfig } from '../../../../editor/model/paintingLineGenerator';
 import { paintingLineSimulationSession } from '../../../paintingLineSimulationSession';
 import type {
@@ -18,7 +19,12 @@ import {
   type CarrierDistances,
 } from './paintingLineKinematics';
 import { PaintingLineRig } from './PaintingLineRig';
-import { createPaintingLineTrack, type PaintingLineTrack } from './paintingLineTrack';
+import { createPaintingLinePolylineTrack, createPaintingLineTrack, type PaintingLineTrack } from './paintingLineTrack';
+
+export type PaintingLineResolvedMap = {
+  root: TransformNode;
+  declaration: PaintingLineMapDeclaration;
+};
 
 export type PaintingLineRuntimeStatus = {
   state: 'unbound' | 'waiting' | 'ready' | 'error' | 'external';
@@ -31,6 +37,10 @@ export class PaintingLineGeneratorRuntime {
   private config: PaintingLineGeneratorConfig;
   private track: PaintingLineTrack;
   private routeSignature = '';
+  private mapTransformSignature = '';
+  private mapDeclaration: PaintingLineMapDeclaration | null = null;
+  private mapConnectionCount = 0;
+  private mapError: { state: 'waiting' | 'error'; message: string } | null = null;
   private targetEntityId: string | null = null;
   private pathMeshes: Mesh[] = [];
   private pathMaterial: StandardMaterial | null = null;
@@ -56,6 +66,7 @@ export class PaintingLineGeneratorRuntime {
     private readonly ownerRoot: TransformNode,
     private readonly resolveTarget: (id: string) => TransformNode | null,
     private readonly resolveRig: (id: string) => PaintingLineRigDeclaration | null,
+    private readonly resolveMap: (id: string) => PaintingLineResolvedMap | null,
     private readonly canRun: () => boolean,
     private readonly targetOwners: Map<TransformNode, string>,
     component: PaintingLineGeneratorConfig,
@@ -77,9 +88,14 @@ export class PaintingLineGeneratorRuntime {
     const next = sanitizePaintingLineGeneratorConfig(component);
     const routeSignature = JSON.stringify(next.route);
     if (routeSignature !== this.routeSignature) {
-      this.track = createPaintingLineTrack(next.route);
+      this.mapTransformSignature = '';
+      this.mapError = null;
+      if (next.route.kind !== 'model') {
+        this.mapConnectionCount = 0;
+        this.track = createPaintingLineTrack(next.route);
+        this.rebuildPath();
+      }
       this.routeSignature = routeSignature;
-      this.rebuildPath();
       this.previous = undefined;
       this.distanceMeters = next.drive.initialDistanceMeters;
       this.finished = false;
@@ -105,6 +121,7 @@ export class PaintingLineGeneratorRuntime {
     }
     this.direction = next.drive.direction;
     this.config = next;
+    if (next.route.kind === 'model') this.refreshModelTrack();
     this.applyPathVisibility();
   }
 
@@ -149,6 +166,16 @@ export class PaintingLineGeneratorRuntime {
       this.rig.detach();
       this.releaseTarget();
       return;
+    }
+    if (this.config.route.kind === 'model') {
+      this.refreshModelTrack();
+      if (this.mapError) {
+        this.rig.detach();
+        this.releaseTarget();
+        this.status = { ...this.mapError, distanceMeters: this.distanceMeters };
+        this.publishSimulationDiagnostic();
+        return;
+      }
     }
     if (!this.targetEntityId || !this.config) {
       this.rig.detach();
@@ -228,12 +255,14 @@ export class PaintingLineGeneratorRuntime {
       return;
     }
     this.previous = result.solution.distances;
-    this.rig.apply(this.track, result.solution.distances, this.config.route.heightMeters);
+    this.rig.apply(this.track, result.solution.distances, this.track.heightMeters ?? this.config.route.heightMeters);
     this.status = {
       state: !simulating && this.config.drive.mode === 'external' ? 'external' : 'ready',
       message: simulating
-        ? this.finished ? '模拟已到达路线终点。' : '编辑模拟运行中，不读取 MQTT。'
-        : this.config.drive.mode === 'external' ? '由外部累计行程驱动。' : '内置演示运行中。',
+        ? this.finished ? '模拟已到达路线终点。'
+          : `编辑模拟运行中${this.mapConnectionCount ? `，含 ${this.mapConnectionCount} 处业务汇合过渡` : ''}，不读取 MQTT。`
+        : this.config.drive.mode === 'external' ? '由外部累计行程驱动。'
+          : this.config.route.kind === 'model' ? '按场景线体路线运行。' : '内置演示运行中。',
       distanceMeters: this.distanceMeters,
     };
     this.publishSimulationDiagnostic();
@@ -303,10 +332,63 @@ export class PaintingLineGeneratorRuntime {
     return true;
   }
 
+  private refreshModelTrack(): void {
+    const mapEntityId = this.config.route.mapEntityId;
+    if (!mapEntityId) {
+      this.mapError = { state: 'error', message: '请选择已拖入场景的涂装线线体。' };
+      return;
+    }
+    const resolved = this.resolveMap(mapEntityId);
+    if (!resolved) {
+      this.mapError = { state: 'waiting', message: '等待涂装线线体及主路线声明加载。' };
+      return;
+    }
+    const resolvedTrack = resolvePaintingLineTrackPoints(resolved.declaration, this.config.route.trackId);
+    if (!resolvedTrack) {
+      this.mapError = { state: 'error', message: '涂装线线体主路线缺少有效的业务线段或几何。' };
+      return;
+    }
+    const declarationTrack = resolvedTrack.track;
+    resolved.root.computeWorldMatrix(true);
+    this.ownerRoot.computeWorldMatrix(true);
+    const mapWorld = resolved.root.getWorldMatrix();
+    const ownerInverse = this.ownerRoot.getWorldMatrix().clone().invert();
+    const transformSignature = JSON.stringify([declarationTrack.id, mapWorld.asArray(), this.ownerRoot.getWorldMatrix().asArray()]);
+    if (transformSignature === this.mapTransformSignature && this.mapDeclaration === resolved.declaration) return;
+
+    const scaling = new Vector3();
+    const rotation = Quaternion.Identity();
+    const position = new Vector3();
+    mapWorld.decompose(scaling, rotation, position);
+    if (Math.abs(scaling.x - scaling.y) > 1e-6 || Math.abs(scaling.x - scaling.z) > 1e-6) {
+      this.mapError = { state: 'error', message: '涂装线线体只支持统一缩放，避免真实轨道尺寸失真。' };
+      return;
+    }
+    const matrix = mapWorld.multiply(ownerInverse);
+    const points = resolvedTrack.points.map(point => {
+      const transformed = Vector3.TransformCoordinates(new Vector3(point.x, point.y, point.z), matrix);
+      return { x: transformed.x, y: transformed.y, z: transformed.z };
+    });
+    const track = createPaintingLinePolylineTrack(points, declarationTrack.closed);
+    if (!Number.isFinite(track.lengthMeters) || track.lengthMeters <= 0.01) {
+      this.mapError = { state: 'error', message: '涂装线线体主路线长度无效。' };
+      return;
+    }
+    this.track = track;
+    this.mapConnectionCount = resolvedTrack.connections.length;
+    this.mapDeclaration = resolved.declaration;
+    this.mapTransformSignature = transformSignature;
+    this.mapError = null;
+    this.previous = undefined;
+    this.distanceMeters = this.normalizeDriveDistance(this.distanceMeters);
+    this.finished = false;
+    this.rebuildPath();
+  }
+
   private rebuildPath(): void {
     this.disposePath();
     if (!this.config) return;
-    const height = this.config.route.heightMeters;
+    const height = this.track.heightMeters ?? this.config.route.heightMeters;
     const points = this.track.getPathPoints().map(point => new Vector3(point.x, height, point.z));
     const path = MeshBuilder.CreateLines(`${this.id}_paintingLinePath`, { points }, this.scene);
     const start = this.track.sampleAtDistance(0);

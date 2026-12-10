@@ -165,6 +165,10 @@ if (isTrustedPreloadPage()) contextBridge.exposeInMainWorld('editorApi', {
   confirmSceneOpen: (request: { sceneOpenToken: number }): Promise<boolean> => ipcRenderer.invoke('scene:confirmOpen', request),
   readTextFile: (request: ReadTextFileRequest): Promise<ReadTextFileResult> => ipcRenderer.invoke('file:readText', request),
   scanAssets: (): Promise<AssetEntry[]> => ipcRenderer.invoke('assets:scan'),
+  parsePaintingLineMap: (request: import('./shared/paintingLineMapContract.js').PaintingLineMapParseRequest): Promise<import('./shared/paintingLineMapContract.js').PaintingLineMapParseResult> =>
+    ipcRenderer.invoke('painting-line:parseMap', request),
+  exportPaintingLineMap: (request: import('./shared/paintingLineMapContract.js').PaintingLineMapExportRequest): Promise<import('./shared/paintingLineMapContract.js').PaintingLineMapExportResult> =>
+    ipcRenderer.invoke('painting-line:exportMeta', request),
   getRecentWorkspaces: (): Promise<RecentWorkspacesResult> => ipcRenderer.invoke('project:getRecentWorkspaces'),
   fetchEffectData: (request: import('./shared/effectDataContract.js').EffectDataRequest): Promise<unknown> => ipcRenderer.invoke('effect-data:fetch', request),
   cancelEffectData: (requestId: string): Promise<boolean> => ipcRenderer.invoke('effect-data:cancel', requestId),

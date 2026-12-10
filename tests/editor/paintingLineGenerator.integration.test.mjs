@@ -27,6 +27,7 @@ await writeFile(entry, [
   "export { serializeScene, deserializeScene } from '../../src/editor/project/SceneSerializer.ts';",
   "export { createDefaultPaintingLineGeneratorConfig } from '../../src/editor/model/paintingLineGenerator.ts';",
   "export { sanitizePaintingLineRigDeclaration } from '../../src/editor/model/paintingLineRig.ts';",
+  "export { getPaintingLineMapDeclaration } from '../../src/editor/model/paintingLineMap.ts';",
   "export { PROJECT_LIBRARIES, createPoiEffectLibraryItems } from '../../src/editor/assets/projectLibrary.ts';",
 ].join('\n'));
 await build({
@@ -38,7 +39,7 @@ await build({
 const {
   useEditorStore, createEmptySceneDocument, createCommandHistory, serializeScene, deserializeScene,
   createDefaultPaintingLineGeneratorConfig, PROJECT_LIBRARIES, createPoiEffectLibraryItems,
-  sanitizePaintingLineRigDeclaration,
+  sanitizePaintingLineRigDeclaration, getPaintingLineMapDeclaration,
 } = await import(pathToFileURL(path.join(temporaryRoot, 'ssr/modules.mjs')).href);
 store = useEditorStore;
 originalState = store.getState();
@@ -57,6 +58,17 @@ const carrierAsset = {
   displayName: '涂装线小车', path: 'fixtures/renamed-carrier.glb',
   sourceUrl: 'editor-asset://local/renamed-carrier.glb', lengthUnit: 'meter',
   metaExtensions: { paintingLineRig: carrierMetadata.paintingLineRig },
+};
+
+const mapMetadata = JSON.parse(await readFile(
+  'SharedResources/Assets/Models/Model-2129821371589033986-涂装线线体/meta.json',
+  'utf8',
+));
+const mapAsset = {
+  kind: 'model', libraryKind: 'model', id: 'painting-line-map', name: 'renamed-line.glb',
+  displayName: '涂装线线体', path: 'fixtures/renamed-line.glb',
+  sourceUrl: 'editor-asset://local/renamed-line.glb', lengthUnit: 'meter',
+  metaExtensions: { paintingLineMap: mapMetadata.paintingLineMap },
 };
 
 function addGenerator() {
@@ -107,6 +119,54 @@ test('POI 库登记、默认路线和完整配置支持保存重开', () => {
   assert.deepEqual(reopened.entities[id], expected);
   assert.equal(reopened.entities[id].components.paintingLineGenerator.drive.speedMetersPerSecond, 0);
   assert.equal(reopened.entities[id].components.paintingLineGenerator.drive.direction, -1);
+});
+
+test('场景线体主路线可选择、保存并在成组复制时重映射', () => {
+  const declaration = getPaintingLineMapDeclaration(mapAsset);
+  assert.equal(declaration.sourceNode, 'EQ_04_CarryTrack');
+  assert.equal(declaration.referenceLayer, 'lower');
+  assert.equal(declaration.version, 2);
+  assert.equal(declaration.segments.length, 161);
+  assert.equal(declaration.tracks[0].segmentIds.length, 13);
+  assert.ok(declaration.segments.some(segment => segment.kind === 'junction'));
+  assert.equal(declaration.segments.find(segment => segment.id === 'DC5FS_ST20').branch, 'FS');
+  assert.equal(getPaintingLineMapDeclaration({ metaExtensions: { paintingLineMap: {
+    ...mapMetadata.paintingLineMap, referenceLayer: 'upper',
+  } } }), null);
+  store.getState().importModelAsset(mapAsset, { x: 5, y: 0, z: 8 });
+  const mapId = store.getState().scene.selectedEntityId;
+  const generatorId = addGenerator();
+  const next = structuredClone(selectedComponent());
+  next.route = {
+    ...next.route,
+    kind: 'model',
+    mapEntityId: mapId,
+    trackId: 'main',
+  };
+  next.drive.playback = 'ping-pong';
+  store.getState().updateSelectedPaintingLineGenerator(next, '选择线体地图');
+  assert.equal(selectedComponent().route.mapEntityId, mapId);
+  assert.equal(selectedComponent().route.trackId, 'main');
+  const reopened = deserializeScene(serializeScene(store.getState().scene));
+  assert.equal(reopened.entities[generatorId].components.paintingLineGenerator.route.mapEntityId, mapId);
+
+  store.setState({ hierarchySelectionIds: [generatorId, mapId] });
+  store.getState().copySelectedEntities();
+  store.getState().pasteEntityClipboard();
+  const state = store.getState();
+  const copiedGenerator = state.hierarchySelectionIds.map(id => state.scene.entities[id])
+    .find(entity => entity?.components.paintingLineGenerator && entity.id !== generatorId);
+  assert.ok(copiedGenerator);
+  assert.notEqual(copiedGenerator.components.paintingLineGenerator.route.mapEntityId, mapId);
+  assert.ok(state.scene.entities[copiedGenerator.components.paintingLineGenerator.route.mapEntityId]);
+
+  store.getState().selectEntity(copiedGenerator.id);
+  const invalid = structuredClone(copiedGenerator.components.paintingLineGenerator);
+  invalid.route.mapEntityId = copiedGenerator.id;
+  const history = store.getState().history;
+  store.getState().updateSelectedPaintingLineGenerator(invalid, '非法地图');
+  assert.equal(store.getState().history, history);
+  assert.match(store.getState().logs[0].message, /不能将自身作为地图/);
 });
 
 test('拖入小车在一次事务中导入并绑定，撤销和重做保持一致', () => {
