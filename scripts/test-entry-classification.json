@@ -4359,7 +4359,7 @@
     },
     {
       "file": "scripts/test-entry-manifest.json",
-      "sha256": "d2ea488baa0797da44c4dc543117aa4dec458e61f70b87c13946c00baf1767e9",
+      "sha256": "5779ffde85c7f6e462e864b493962e162f31922594c17dfd4eece44d92840f35",
       "disposition": "metadata",
       "domain": null,
       "command": "npm run test:entries",
@@ -4378,11 +4378,11 @@
           "line": 2
         }
       ],
-      "reviewNote": "保留既有登记；2026-10-26仅追加六个原生天空入口，逐一核对命令与GPU/Electron/Blender前置，不把登记视为运行通过。同日Babylon专项追加两个定向入口，Electron入口须构建并显式提供已有开发服务，非GI夹具不证明工厂或GI性能。2026-11-11追加详情绑定、表单浏览器、硬件WebGL和跨仓桥接独立入口；图形检查须串行，跨仓检查需显式指定中台源码，夹具不代表真实业务资源。2026-11-11在原test:inspection入口增加平台固定版本协议及自包含资源校验；保持独立进程和GPU分离。2026-11-19追加AGV地图定向入口，使用Node原生strip-types、Vite SSR和NullEngine，不替代真实GPU/Electron验收。2026-12-04在test:digital-twin:unit追加tests/runtime/compositionCargoCache.test.ts（并由tests/digitalTwin/*.test.ts涵盖modelGeneratorCompositionPublish.test.ts），使用Node原生transform-types运行纯单元回归，不替代真实Electron/Web Viewer验收。"
+      "reviewNote": "保留既有登记；2026-10-26仅追加六个原生天空入口，逐一核对命令与GPU/Electron/Blender前置，不把登记视为运行通过。同日Babylon专项追加两个定向入口，Electron入口须构建并显式提供已有开发服务，非GI夹具不证明工厂或GI性能。2026-11-11追加详情绑定、表单浏览器、硬件WebGL和跨仓桥接独立入口；图形检查须串行，跨仓检查需显式指定中台源码，夹具不代表真实业务资源。2026-11-11在原test:inspection入口增加平台固定版本协议及自包含资源校验；保持独立进程和GPU分离。2026-11-19追加AGV地图定向入口，使用Node原生strip-types、Vite SSR和NullEngine，不替代真实GPU/Electron验收。2026-12-04在test:digital-twin:unit追加tests/runtime/compositionCargoCache.test.ts（并由tests/digitalTwin/*.test.ts涵盖modelGeneratorCompositionPublish.test.ts），使用Node原生transform-types运行纯单元回归，不替代真实Electron/Web Viewer验收。2026-12-11追加test:model-optimization-tiering（纳入core，纯Node/NullEngine+内置Draco WASM隔离单测）、test:local-decoders:electron（纳入integration，隔离临时目录启动真实Electron 42验证file:// Draco解码与懒加载）与test:viewport-antialiasing（纳入core，覆盖高分屏DPR交互/辅助视觉补偿、SSAO textureSamples/MSAA、SSAO2->FXAA后处理顺序与环境材质高光抗锯齿/16x各向异性的隔离Node/NullEngine回归）。"
     },
     {
       "file": "scripts/test-groups.mjs",
-      "sha256": "642d045a535bfceb86ee9c3210431d4e02f4f6f668213cb8609ae3b372d96c4e",
+      "sha256": "49d91e3309ff53f8d5f91fff8dc31625ab2b6ba2dbc9748c75aa76fa3a8463cd",
       "disposition": "tooling",
       "domain": null,
       "command": "node scripts/test-groups.mjs --check",

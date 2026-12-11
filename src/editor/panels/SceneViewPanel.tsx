@@ -46,6 +46,8 @@ import {
 import {
   createBabylonViewportAsync,
   isSoftwareWebGLFallbackAllowed,
+  subscribeDevicePixelRatioChange,
+  syncEditorViewportRenderSize,
   type BabylonViewport,
   type BabylonViewportRuntimeStatus,
 } from '../../runtime/babylon/createEngine';
@@ -916,6 +918,7 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
     let unsubscribeManualRoamSnapshot: (() => void) | null = null;
     let mqttTelemetryClient: MqttStackerTelemetryClient | null = null;
     let performanceMonitor: ScenePerformanceMonitor | null = null;
+    let syncViewportRenderSize: (() => void) | null = null;
     const skyboxStatus = skyboxRuntimeStatus.connect(() => {
       runtime?.retrySkyboxLoading();
       void environmentPreparationStore.retry();
@@ -952,6 +955,10 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
           pushLog(status.message);
           break;
         case 'context-restored':
+          setViewportError(null);
+          pushLog(status.message);
+          syncViewportRenderSize?.();
+          break;
         case 'render-recovered':
           setViewportError(null);
           pushLog(status.message);
@@ -983,6 +990,7 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
         adaptiveResolution: adaptiveResolutionEnabledRef.current,
       });
       if (disposed || abortController.signal.aborted) { viewport.dispose(); return; }
+      syncEditorViewportRenderSize(viewport, window.devicePixelRatio);
       const initialState = useEditorStore.getState();
       initialSceneSessionId = initialState.sceneSessionId;
       const savedCamera = initialState.scene.sceneSettings.camera;
@@ -1459,11 +1467,14 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
     const initializedPerformanceMonitor = performanceMonitor;
     const canvas = canvasRef.current;
     // Project 内容会改变中列 auto 行高；元素自身尺寸变化不会触发 window.resize。
-    const resize = () => initializedViewport.resize();
+    // 同步编辑器主视口基础 DPR（钳制至 [1, 2]），并监听跨屏拖动引起的 devicePixelRatio 变化。
+    const resize = () => syncEditorViewportRenderSize(initializedViewport, window.devicePixelRatio);
+    syncViewportRenderSize = resize;
     const resizeObserver = typeof ResizeObserver === 'undefined'
       ? null
       : new ResizeObserver(resize);
     if (canvas) resizeObserver?.observe(canvas);
+    const unsubscribeDevicePixelRatio = subscribeDevicePixelRatioChange(resize);
     const cancelActiveGizmoDrag = () => initializedGizmo.cancelActiveDrag();
     const cancelGizmoOnEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') initializedGizmo.cancelActiveDrag();
@@ -1479,6 +1490,8 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
         console.warn('释放 Scene View 时相机视图不可保存。', error);
       }
       skyboxStatus.dispose();
+      syncViewportRenderSize = null;
+      unsubscribeDevicePixelRatio();
       resizeObserver?.disconnect();
       window.removeEventListener('resize', resize);
       window.removeEventListener('blur', cancelActiveGizmoDrag);

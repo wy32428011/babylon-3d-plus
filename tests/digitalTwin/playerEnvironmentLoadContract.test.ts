@@ -114,10 +114,12 @@ test('环境 GLB 走独立调度器和会话级源容器缓存，不再挤占设
   );
 });
 
-test('视口创建后预热 Draco WASM，避免打开带环境场景时才编译解码器', () => {
+test('视口创建仅配置本地解码器并保持 Draco 懒加载，按需预热指向真实消费的 DracoDecoder.Default', () => {
   assert.match(decoderSource, /export function warmupLocalBabylonDecoders/);
-  assert.match(decoderSource, /DracoCompression\.Default\.whenReadyAsync\(\)/);
-  assert.match(engineSource, /warmupLocalBabylonDecoders\(\)/);
+  assert.match(decoderSource, /DracoDecoder\.Default\.whenReadyAsync\(\)/);
+  assert.doesNotMatch(decoderSource, /DracoCompression\.Default\.whenReadyAsync\(\)/);
+  assert.match(engineSource, /configureLocalBabylonDecoders\(\)/);
+  assert.doesNotMatch(engineSource, /warmupLocalBabylonDecoders\(\)/);
 });
 
 test('editor-asset 协议对 GLB 等静态资源启用 ETag 协商缓存', () => {

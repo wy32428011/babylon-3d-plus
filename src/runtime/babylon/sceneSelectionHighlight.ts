@@ -207,6 +207,17 @@ export class SceneSelectionHighlightLayer extends SelectionOutlineLayer {
     this.thinSelectionLayer._numInternalDraws = () => this.getInternalDrawCount();
     this.thinSelectionLayer._internalCompose = (effect, renderIndex) => {
       if (this.fallbackToBuiltInOutline) {
+        const baseOutlineThickness = this.outlineThickness;
+        const scaledOutlineThickness = baseOutlineThickness * this.getRenderPixelScale();
+        if (scaledOutlineThickness !== baseOutlineThickness) {
+          this.outlineThickness = scaledOutlineThickness;
+          try {
+            this.composeBuiltInMergeEffect(effect, renderIndex);
+          } finally {
+            this.outlineThickness = baseOutlineThickness;
+          }
+          return;
+        }
         this.composeBuiltInMergeEffect(effect, renderIndex);
         return;
       }
@@ -241,6 +252,14 @@ export class SceneSelectionHighlightLayer extends SelectionOutlineLayer {
     this.thinSelectionLayer._disposeMergeEffects();
   }
 
+  private getRenderPixelScale(): number {
+    const rawLevel = typeof this._engine.getHardwareScalingLevel === 'function'
+      ? this._engine.getHardwareScalingLevel()
+      : 1;
+    if (!Number.isFinite(rawLevel) || rawLevel <= 0) return 1;
+    return 1 / rawLevel;
+  }
+
   private composeSelectionGlow(effect: Effect): void {
     this.thinSelectionLayer.bindTexturesForCompose(effect);
     effect.setFloat2(
@@ -249,7 +268,7 @@ export class SceneSelectionHighlightLayer extends SelectionOutlineLayer {
       this.thinSelectionLayer.textureHeight,
     );
     effect.setColor3('glowColor', this.color);
-    effect.setFloat('glowRadius', this.blurPixels);
+    effect.setFloat('glowRadius', this.blurPixels * this.getRenderPixelScale());
     effect.setFloat('glowIntensity', SCENE_SELECTION_GLOW_INTENSITY);
     effect.setFloat('occlusionStrength', this.occlusionStrength);
     effect.setFloat('occlusionThreshold', this.occlusionThreshold);

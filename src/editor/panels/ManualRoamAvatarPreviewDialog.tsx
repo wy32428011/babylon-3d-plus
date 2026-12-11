@@ -45,7 +45,14 @@ export function ManualRoamAvatarPreviewDialog({ name, sourceUrl, onClose, onAppl
     setSnapshot(createInitialManualRoamSnapshot());
     try {
       engine = new Engine(canvas, true, { stencil: true });
-      engine.setHardwareScalingLevel(Math.max(1, window.devicePixelRatio / 1.5));
+      const syncHardwareScaling = () => {
+        if (!engine) return;
+        const level = 1 / Math.min(1.5, Math.max(1, window.devicePixelRatio || 1));
+        if (Math.abs(engine.getHardwareScalingLevel() - level) > 0.001) {
+          engine.setHardwareScalingLevel(level);
+        }
+      };
+      syncHardwareScaling();
       scene = new Scene(engine);
       scene.clearColor.set(.10, .12, .15, 1);
       const camera = new ArcRotateCamera('avatar-preview-camera', -Math.PI / 2, 1.2, 3.5, new Vector3(0, .85, 0), scene);
@@ -83,7 +90,10 @@ export function ManualRoamAvatarPreviewDialog({ name, sourceUrl, onClose, onAppl
       unsubscribe = runtime.subscribe(() => { if (!disposed) setSnapshot(current.getSnapshot()); });
       runtime.setEnabled(true);
       setSnapshot(runtime.getSnapshot());
-      resize = new ResizeObserver(() => engine?.resize());
+      resize = new ResizeObserver(() => {
+        syncHardwareScaling();
+        engine?.resize();
+      });
       resize.observe(canvas);
       engine.runRenderLoop(() => {
         if (disposed) return;

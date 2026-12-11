@@ -16,6 +16,20 @@ export type SceneSsaoState = {
 
 const SSAO_PIPELINE_NAME = 'sceneAppearanceSsao2';
 
+/** 只在硬件能力范围内选择 SSAO2 离屏 MSAA 档位（4/2/1）；未显式指定时默认启用硬件最高 4x。 */
+export function resolveSsaoTextureSamples(
+  requested: number | null,
+  supportMSAA: boolean,
+  maxSamples: number,
+): 1 | 2 | 4 {
+  if (!supportMSAA || !Number.isFinite(maxSamples)) return 1;
+  const hardwareMax: 1 | 2 | 4 = maxSamples >= 4 ? 4 : maxSamples >= 2 ? 2 : 1;
+  if (requested === null) return hardwareMax;
+  if (!Number.isFinite(requested) || requested <= 1) return 1;
+  const desired: 1 | 2 | 4 = requested >= 4 ? 4 : requested >= 2 ? 2 : 1;
+  return Math.min(hardwareMax, desired) as 1 | 2 | 4;
+}
+
 type SsaoProfile = {
   ssaoRatio: number;
   blurRatio: number;
@@ -91,21 +105,23 @@ function isSsaoHardwareSupported(scene: Scene): boolean {
  */
 export class SceneSsaoRuntime {
   private readonly scene: Scene;
+  private readonly onPipelineRecreated?: () => void;
   private pipeline: SSAO2RenderingPipeline | null = null;
   private pipelineMode: Exclude<SceneSsaoMode, 'off'> | null = null;
   private attachedCamera: Camera | null = null;
   private cameraObserver: Observer<Scene> | null = null;
   private contextObserver: Observer<AbstractEngine> | null = null;
   private requestedMode: SceneSsaoMode = 'off';
-  private requestedSamples = 1;
+  private overrideTextureSamples: number | null = null;
   private reason: SceneSsaoState['reason'] = 'disabled';
   private disposed = false;
 
-  constructor(scene: Scene) {
+  constructor(scene: Scene, onPipelineRecreated?: () => void) {
     this.scene = scene;
+    this.onPipelineRecreated = onPipelineRecreated;
   }
 
-  /** 返回 true 表示本次新建或重建了 SSAO2 管线，便于调用方重排后续 Bloom 管线顺序。 */
+  /** 返回 true 表示本次新建或重建了 SSAO2 管线，便于调用方重排后续 Bloom/FXAA 管线顺序。 */
   sync(mode: SceneSsaoMode): boolean {
     if (this.disposed) return false;
     this.requestedMode = mode;
@@ -121,6 +137,7 @@ export class SceneSsaoRuntime {
     }
     if (this.pipeline && this.pipelineMode === mode) {
       this.syncCamera();
+      this.syncPipelineTextureSamples();
       this.reason = 'active';
       return false;
     }
@@ -129,13 +146,26 @@ export class SceneSsaoRuntime {
     return true;
   }
 
-  /** 与 Bloom MSAA 管线协调采样数，避免前后处理管线采样数不一致导致异常。 */
-  setSamples(samples: number): void {
-    const normalized = Number.isFinite(samples) && samples > 1 ? Math.round(samples) : 1;
-    this.requestedSamples = normalized;
-    if (this.pipeline && this.pipeline.samples !== normalized) {
-      this.pipeline.samples = normalized;
+  /**
+   * 协调 SSAO2 离屏目标的抗锯齿 MSAA 采样数（textureSamples），绝不修改 AO 核采样点数（samples）。
+   * 传 null 清除外部覆盖，恢复 SSAO2 默认按硬件能力启用的最高 4x MSAA。
+   */
+  setTextureSamples(samples: number | null): void {
+    if (samples === null) {
+      this.overrideTextureSamples = null;
+    } else {
+      this.overrideTextureSamples = Number.isFinite(samples) && samples > 1 ? Math.round(samples) : 1;
     }
+    this.syncPipelineTextureSamples();
+  }
+
+  /** 兼容旧调用入口，委托到 textureSamples 而不再误改 AO 核采样点数 samples。 */
+  setSamples(samples: number | null): void {
+    this.setTextureSamples(samples);
+  }
+
+  getConfiguredTextureSamples(): number {
+    return this.pipeline?.textureSamples ?? 1;
   }
 
   getState(): SceneSsaoState {
@@ -151,8 +181,31 @@ export class SceneSsaoRuntime {
     if (this.disposed) return;
     this.disposed = true;
     this.requestedMode = 'off';
+    this.overrideTextureSamples = null;
     this.reason = 'disabled';
     this.disposePipeline();
+  }
+
+  private resolveTargetTextureSamples(): 1 | 2 | 4 {
+    const engine = this.scene.getEngine() as AbstractEngine & {
+      _features?: { supportMSAA?: boolean };
+    };
+    const supportMSAA = engine._features?.supportMSAA === true;
+    const maxSamples = engine.getCaps?.().maxMSAASamples ?? 1;
+    return resolveSsaoTextureSamples(this.overrideTextureSamples, supportMSAA, maxSamples);
+  }
+
+  private syncPipelineTextureSamples(): void {
+    if (!this.pipeline) return;
+    const target = this.resolveTargetTextureSamples();
+    if (this.pipeline.textureSamples !== target) {
+      this.pipeline.textureSamples = target;
+    }
+    // PrePassRenderer 可能在相机首次挂载后才懒创建，此时显式同步其 MSAA 采样数防止停留在 1。
+    const prePass = this.scene.prePassRenderer;
+    if (prePass && prePass.samples !== target) {
+      prePass.samples = target;
+    }
   }
 
   private createPipeline(mode: Exclude<SceneSsaoMode, 'off'>): void {
@@ -176,12 +229,12 @@ export class SceneSsaoRuntime {
     pipeline.bilateralSamples = profile.bilateralSamples;
     pipeline.bilateralSoften = profile.bilateralSoften;
     pipeline.bilateralTolerance = profile.bilateralTolerance;
-    if (this.requestedSamples > 1) pipeline.samples = this.requestedSamples;
 
     this.pipeline = pipeline;
     this.pipelineMode = mode;
     this.attachedCamera = activeCamera;
     this.reason = 'active';
+    this.syncPipelineTextureSamples();
 
     this.cameraObserver = this.scene.onBeforeRenderObservable.add(() => this.syncCamera());
     const engine = this.scene.getEngine();
@@ -194,13 +247,17 @@ export class SceneSsaoRuntime {
       } else {
         this.reason = 'unsupported-hardware';
       }
+      this.onPipelineRecreated?.();
     });
   }
 
   private syncCamera(): void {
     if (!this.pipeline) return;
     const nextCamera = this.scene.activeCamera;
-    if (this.attachedCamera === nextCamera) return;
+    if (this.attachedCamera === nextCamera) {
+      this.syncPipelineTextureSamples();
+      return;
+    }
     const manager = this.scene.postProcessRenderPipelineManager;
     if (this.attachedCamera) {
       manager.detachCamerasFromRenderPipeline(SSAO_PIPELINE_NAME, this.attachedCamera);
@@ -209,6 +266,7 @@ export class SceneSsaoRuntime {
     if (nextCamera) {
       manager.attachCamerasToRenderPipeline(SSAO_PIPELINE_NAME, nextCamera);
     }
+    this.syncPipelineTextureSamples();
   }
 
   private disposePipeline(): void {
