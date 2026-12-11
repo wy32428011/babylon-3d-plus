@@ -7,6 +7,7 @@ import { NullEngine } from '@babylonjs/core/Engines/nullEngine.js';
 import { Scene } from '@babylonjs/core/scene.js';
 import { SceneLoader } from '@babylonjs/core/Loading/sceneLoader.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
+import { MeshBuilder } from '@babylonjs/core/Meshes/meshBuilder.js';
 import { Vector3 } from '@babylonjs/core/Maths/math.vector.js';
 import '@babylonjs/loaders/glTF/2.0/index.js';
 
@@ -56,14 +57,22 @@ let kinematics;
 let paintingLineSimulationSession;
 let resolvePaintingLineTrackPoints;
 let paintingLineMapParser;
+let paintingLineBusinessGeometry;
 let normalizeModelMetaExtensions;
+let analyzePaintingLineBusiness;
+let PaintingLineDeviceMarkerRuntime;
+let EditorPaintingLineDeviceRuntime;
 try {
   ({ PoiEffectRuntime } = await import(new URL('runtime/babylon/effects/PoiEffectRuntime.ts', SOURCE_ROOT).href));
   ({ paintingLineSimulationSession } = await import(new URL('runtime/paintingLineSimulationSession.ts', SOURCE_ROOT).href));
   ({ createDefaultPaintingLineGeneratorConfig } = await import(new URL('editor/model/paintingLineGenerator.ts', SOURCE_ROOT).href));
   ({ resolvePaintingLineTrackPoints } = await import(new URL('editor/model/paintingLineMap.ts', SOURCE_ROOT).href));
   paintingLineMapParser = await import(new URL('electron/shared/paintingLineMapParser.ts', PROJECT_ROOT).href);
+  paintingLineBusinessGeometry = await import(new URL('electron/shared/paintingLineBusinessGeometry.ts', PROJECT_ROOT).href);
   ({ normalizeModelMetaExtensions } = await import(new URL('electron/shared/modelMetaExtensions.ts', PROJECT_ROOT).href));
+  ({ analyzePaintingLineBusiness } = await import(new URL('editor/model/paintingLineBusiness.ts', SOURCE_ROOT).href));
+  ({ PaintingLineDeviceMarkerRuntime } = await import(new URL('runtime/babylon/effects/painting-line/PaintingLineDeviceMarkerRuntime.ts', SOURCE_ROOT).href));
+  ({ EditorPaintingLineDeviceRuntime } = await import(new URL('editor/panels/scene-view/EditorPaintingLineDeviceRuntime.ts', SOURCE_ROOT).href));
   ({ createPaintingLineTrack, createPaintingLinePolylineTrack } = await import(new URL('runtime/babylon/effects/painting-line/paintingLineTrack.ts', SOURCE_ROOT).href));
   kinematics = await import(new URL('runtime/babylon/effects/painting-line/paintingLineKinematics.ts', SOURCE_ROOT).href);
 } finally {
@@ -174,12 +183,32 @@ test('三种内置路线正反向均保持轮组刚性约束和切线连续性',
   }
 });
 
+test('关联线段端点投票统一业务方向而不采用单段几何朝向', () => {
+  const segment = (id, from, to, path) => ({
+    id, sourceNode: id, from, to, kind: 'segment',
+    geometry: { kind: 'line', path },
+  });
+  const result = paintingLineBusinessGeometry.resolvePaintingLineBusinessGeometry([
+    segment('ST1_ST2', 'ST1', 'ST2', '1,0,0;0,0,0'),
+    segment('ST2_ST3', 'ST2', 'ST3', '2,0,0;1,0,0'),
+    segment('ST3_ST4', 'ST3', 'ST4', '3,0,0;2,0,0'),
+  ]);
+  assert.deepEqual(result.segments.map(entry => entry.geometry.path), [
+    '0.000000000,0.000000000,0.000000000;1.000000000,0.000000000,0.000000000',
+    '1.000000000,0.000000000,0.000000000;2.000000000,0.000000000,0.000000000',
+    '2.000000000,0.000000000,0.000000000;3.000000000,0.000000000,0.000000000',
+  ]);
+  assert.deepEqual(result.controls.get('ST2').position, { x: 1, y: 0, z: 0 });
+  assert.equal(result.controls.get('ST2').matchStatus, 'matched');
+  assert.deepEqual(result.controls.get('ST3').position, { x: 2, y: 0, z: 0 });
+});
+
 test('GLB 解析按节点名称恢复业务图，保留长点、岔路和几何断口', () => {
   const bytes = readFileSync('SharedResources/Assets/Models/Model-2129821371589033986-涂装线线体/涂装线拆分段01.glb');
   const { declaration, warnings } = paintingLineMapParser.parsePaintingLineMap(bytes, '涂装线拆分段01.glb', {
     start: 'DC3', end: 'ST22', branches: { DC3: 'FB', DC4: 'FB', DC5: 'FS' },
   });
-  assert.equal(declaration.segments.length, 161);
+  assert.equal(declaration.segments.length, 158);
   assert.equal(declaration.sourceGlbSha256, mapMetadata.paintingLineMap.sourceGlbSha256);
   assert.ok(normalizeModelMetaExtensions({ paintingLineMap: declaration }));
   assert.deepEqual(declaration, mapMetadata.paintingLineMap);
@@ -190,10 +219,26 @@ test('GLB 解析按节点名称恢复业务图，保留长点、岔路和几何�
   assert.ok(declaration.segments.some(segment => segment.geometry.kind === 'line'));
   const calibratedLine = declaration.segments.find(segment => segment.id === 'ST21_ST22').geometry.path
     .split(';').map(record => record.split(',').map(Number));
-  assert.ok(Math.abs(calibratedLine[0][0] - 9.974909423843155) < 0.000001);
-  assert.ok(Math.abs(calibratedLine[0][2] - 136.95143615555264) < 0.000001);
-  assert.ok(Math.abs(calibratedLine[1][2] - 131.20143642377354) < 0.000001);
+  assert.ok(Math.abs(calibratedLine[0][0] - 9.974912537) < 0.000001);
+  assert.ok(Math.abs(calibratedLine[0][2] - 136.951424156) < 0.000001);
+  assert.ok(Math.abs(calibratedLine[1][2] - 131.201424424) < 0.000001);
   const byId = new Map(declaration.segments.map(segment => [segment.id, segment]));
+  const st93St94 = byId.get('ST93_ST94').geometry.path.split(';').map(record => record.split(',').map(Number));
+  assert.ok(Math.abs(st93St94[0][2] + 44.425460288) < 0.000001);
+  assert.ok(Math.abs(st93St94.at(-1)[2] + 52.041487733) < 0.000001);
+  const st94St95 = byId.get('ST94_ST95').geometry.path.split(';').map(record => record.split(',').map(Number));
+  assert.ok(Math.abs(st94St95[0][2] + 52.041486801) < 0.000001);
+  assert.ok(Math.abs(st94St95.at(-1)[2] + 121.291480340) < 0.000001);
+  const st125St126 = byId.get('ST125_ST126').geometry.path.split(';').map(record => record.split(',').map(Number));
+  const st126St172 = byId.get('ST126_ST172').geometry.path.split(';').map(record => record.split(',').map(Number));
+  const st122St172 = byId.get('ST122_ST172').geometry.path.split(';').map(record => record.split(',').map(Number));
+  const st172Dc1 = byId.get('ST172_DC1').geometry.path.split(';').map(record => record.split(',').map(Number));
+  const distance = (left, right) => Math.hypot(...left.map((value, axis) => value - right[axis]));
+  assert.ok(distance(st125St126.at(-1), st126St172[0]) < 0.02);
+  const st172 = st122St172.at(-1).map((value, axis) => (value + st172Dc1[0][axis]) / 2);
+  assert.ok(distance(st126St172.at(-1), st172) < 0.25);
+  const st17 = byId.get('ST17').geometry.path.split(';').map(record => record.split(',').map(Number));
+  assert.ok(st17[0][2] < st17.at(-1)[2]);
   for (let index = 1; index < declaration.tracks[0].segmentIds.length; index += 1) {
     assert.equal(byId.get(declaration.tracks[0].segmentIds[index - 1]).to, byId.get(declaration.tracks[0].segmentIds[index]).from);
   }
@@ -207,6 +252,126 @@ test('GLB 解析按节点名称恢复业务图，保留长点、岔路和几何�
   assert.throws(() => paintingLineMapParser.parsePaintingLineMap(bytes, '涂装线拆分段01.glb', {
     start: 'DC3', end: 'ST22', branches: { DC3: 'FB', DC4: 'FB', DC5: 'FB' },
   }), /无法按业务端点/);
+});
+
+test('线体业务图派生停止器、道岔、长点控制位置和待改模诊断', () => {
+  const analysis = analyzePaintingLineBusiness(mapMetadata.paintingLineMap);
+  assert.equal(analysis.devices.length, 137);
+  assert.equal(analysis.devices.filter(device => device.kind === 'stopper').length, 124);
+  assert.equal(analysis.devices.filter(device => device.kind === 'switch').length, 13);
+  const st17 = analysis.devices.find(device => device.id === 'ST17');
+  assert.equal(st17.controlPlacement, 'junction-exit');
+  assert.equal(st17.junctionSegmentId, 'ST17');
+  assert.deepEqual(st17.outgoingSegmentIds, ['ST17_ST18']);
+  const st118 = analysis.devices.find(device => device.id === 'ST118');
+  assert.deepEqual(st118.outgoingSegmentIds, ['ST118_ST120']);
+  assert.equal(st118.issueCodes.length, 0);
+  assert.equal(analysis.issues.some(issue => issue.code === 'duplicate-segment-name'), false);
+  const st94 = analysis.devices.find(device => device.id === 'ST94');
+  assert.equal(st94.directionStatus, 'business-endpoint-match');
+  assert.equal(st94.geometryMatchStatus, 'matched');
+  assert.ok(st94.geometryGapMeters < 0.02);
+  assert.equal(st94.issueCodes.length, 0);
+  const dc11 = analysis.devices.find(device => device.id === 'DC11');
+  assert.equal(dc11.branches.FB, 'DC11FB_ST109');
+  assert.equal(dc11.branches.FS, null);
+  assert.ok(dc11.issueCodes.includes('switch-missing-branch'));
+});
+
+test('线体 ST/DC 标记可拾取、选择、隐藏并完整释放', () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const mapRoot = new TransformNode('map_root', scene);
+  const runtime = new PaintingLineDeviceMarkerRuntime(scene, false);
+  runtime.setDocument({
+    entityIds: ['map'],
+    entities: {
+      map: { id: 'map', visible: true, components: { modelAsset: { metaExtensions: { paintingLineMap: mapMetadata.paintingLineMap } } } },
+    },
+  });
+  runtime.tick(id => id === 'map' ? { root: mapRoot, declaration: mapMetadata.paintingLineMap } : null);
+  assert.equal(runtime.getDeviceCount('map'), 137);
+  const pin = scene.getMeshByName('map_ST17_paintingLineDevice');
+  assert.ok(pin);
+  assert.deepEqual(runtime.readPick(pin), { entityId: 'map', deviceId: 'ST17' });
+  assert.equal(pin.parent.parent, mapRoot);
+  runtime.setSelected({ entityId: 'map', deviceId: 'ST17' });
+  assert.ok(pin.scaling.x > 1);
+  runtime.setHidden(true);
+  assert.equal(pin.isEnabled(), false);
+  runtime.dispose();
+  assert.equal(scene.meshes.length, 0);
+  scene.dispose();
+  engine.dispose();
+});
+
+test('线体控制点可跨选区持久显示，全部路径可独立加粗高亮', () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const mapRoot = new TransformNode('map_modelRoot', scene);
+  const carryTrack = new TransformNode('EQ_04_CarryTrack', scene);
+  carryTrack.parent = mapRoot;
+  const source = MeshBuilder.CreateBox('ST126_ST172', {}, scene);
+  source.parent = carryTrack;
+  const document = {
+    entityIds: ['map'],
+    entities: {
+      map: { id: 'map', visible: true, components: { modelAsset: { metaExtensions: { paintingLineMap: mapMetadata.paintingLineMap } } } },
+    },
+  };
+  const runtime = new EditorPaintingLineDeviceRuntime(scene, false);
+  runtime.setDocument(document);
+  const display = (selectedEntityId, persistentDeviceEntityIds = [], pathEntityIds = [], hiddenDeviceEntityIds = []) => {
+    runtime.setDisplay({ selectedEntityId, persistentDeviceEntityIds, pathEntityIds, hiddenDeviceEntityIds });
+    scene.onBeforeRenderObservable.notifyObservers(scene);
+  };
+  const paths = () => scene.meshes.filter(mesh => typeof mesh.metadata?.paintingLineSegmentId === 'string');
+  display('map');
+  assert.ok(scene.getMeshByName('map_ST17_paintingLineDevice'));
+  assert.equal(paths().length, 0);
+  display('map', [], [], ['map']);
+  assert.equal(scene.getMeshByName('map_ST17_paintingLineDevice'), null);
+  display('map');
+  assert.ok(scene.getMeshByName('map_ST17_paintingLineDevice'));
+  display(null, ['map'], ['map']);
+  assert.ok(scene.getMeshByName('map_ST17_paintingLineDevice'));
+  assert.equal(paths().length, mapMetadata.paintingLineMap.segments.length);
+  const path = scene.getMeshByName('map_ST126_ST172_paintingLinePath');
+  assert.ok(path);
+  assert.equal(path.isPickable, false);
+  assert.equal(path.metadata.editorEntityId, 'map');
+  assert.equal(path.renderingGroupId, 1);
+  assert.equal(scene.getMeshByName('map_ST17_paintingLineDevice').renderingGroupId, 2);
+  assert.equal(path.material.emissiveColor.r, 0);
+  assert.ok(path.material.emissiveColor.g > 0.89);
+  assert.equal(path.material.emissiveColor.b, 1);
+  runtime.setSelected({ entityId: 'map', segmentId: 'ST126_ST172' });
+  assert.equal(path.material.emissiveColor.r, 1);
+  assert.ok(path.material.emissiveColor.g > 0.94);
+  assert.equal(path.material.emissiveColor.b, 0);
+  const sourceHighlight = scene.effectLayers.find(layer => layer.name === 'map_paintingLineSourceSelection');
+  assert.equal(sourceHighlight.shouldRender(), true);
+  runtime.setSelected({ entityId: 'map', deviceId: 'ST17' });
+  assert.equal(sourceHighlight.shouldRender(), false);
+  assert.equal(path.material.emissiveColor.r, 0);
+  assert.ok(scene.getMeshByName('map_ST17_paintingLineDevice').scaling.x > 1);
+  display(null, [], ['map']);
+  assert.equal(scene.getMeshByName('map_ST17_paintingLineDevice'), null);
+  assert.equal(paths().length, mapMetadata.paintingLineMap.segments.length);
+  display(null, ['map'], ['map']);
+  const overlayRoot = scene.getTransformNodeByName('map_paintingLineDevices');
+  runtime.setHidden(true);
+  assert.equal(overlayRoot.isEnabled(), false);
+  runtime.setHidden(false);
+  assert.equal(overlayRoot.isEnabled(), true);
+  display(null);
+  assert.equal(scene.getMeshByName('map_ST17_paintingLineDevice'), null);
+  assert.equal(paths().length, 0);
+  runtime.dispose();
+  assert.deepEqual(scene.meshes.map(mesh => mesh.name), ['ST126_ST172']);
+  assert.equal(scene.effectLayers.some(layer => layer.shouldRender()), false);
+  scene.dispose();
+  engine.dispose();
 });
 
 test('线体包下层主路线全行程保持四轮组刚性约束', () => {

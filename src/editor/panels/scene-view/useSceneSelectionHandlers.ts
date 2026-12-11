@@ -1,4 +1,5 @@
 import { Vector3 } from '@babylonjs/core/Maths/math.vector.js';
+import { paintingLinePick } from '../../model/paintingLineSelection';
 import { appendEffectPathDrawingPoint, getEffectPathDrawing, setEffectPathDrawingError } from '../../model/effectPathDrawing';
 import { findCompositionRoot } from '../../composition/composition';
 import { type PointerEvent, type WheelEvent } from 'react';
@@ -16,6 +17,7 @@ import { toggleHierarchyEntitySelection } from '../../model/entityHierarchy';
 import { type ManualRoamRuntime } from '../../../runtime/roam/ManualRoamRuntime';
 import type { RefObject } from 'react';
 type EditorState = ReturnType<typeof useEditorStore.getState>;
+
 type Options = {
   runtimeModeRef: RefObject<EditorRuntimeMode>;
   clickSnapshotRef: RefObject<SceneModelSelectionPointerSnapshot | null>;
@@ -126,6 +128,21 @@ export function useSceneSelectionHandlers({
     runtimeRef.current?.setClickHighlightTrackExclusion([]);
 
     if (!isRuntimePreview) {
+      const paintingLineSelection = paintingLinePick?.(
+        viewportRef.current?.scene,
+        selectionClick.clientX,
+        selectionClick.clientY,
+        event.currentTarget,
+      );
+      if (paintingLineSelection) {
+        const state = useEditorStore.getState();
+        state.setEnvironmentAdjustmentActive(false);
+        state.selectEntity(paintingLineSelection.entityId);
+        state.selectPaintingLineDevice('deviceId' in paintingLineSelection
+          ? paintingLineSelection.deviceId
+          : `segment:${paintingLineSelection.segmentId}`);
+        return;
+      }
       const patrolPick = runtimeRef.current?.pickAutoPatrolAtCanvasPoint(
         selectionClick.clientX,
         selectionClick.clientY,

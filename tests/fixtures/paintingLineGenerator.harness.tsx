@@ -1,6 +1,6 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
-import { ArcRotateCamera, EngineStore, Vector3 } from '@babylonjs/core';
+import { ArcRotateCamera, EngineStore, MeshBuilder, TransformNode, Vector3 } from '@babylonjs/core';
 import { SceneViewPanel } from '../../src/editor/panels/SceneViewPanel';
 import { InspectorPanel } from '../../src/editor/panels/InspectorPanel';
 import { ProjectPanel } from '../../src/editor/panels/ProjectPanel';
@@ -10,6 +10,7 @@ import { serializeScene } from '../../src/editor/project/SceneSerializer';
 import { installDeploymentAssetManifest } from '../../src/runtime/assets/editorAssetUrl';
 import { createPaintingLinePolylineTrack, createPaintingLineTrack } from '../../src/runtime/babylon/effects/painting-line/paintingLineTrack';
 import { resolvePaintingLineTrackPoints } from '../../src/editor/model/paintingLineMap';
+import { decodePaintingLinePath } from '../../electron/shared/paintingLineMapContract';
 import carrierMetadata from '../../SharedResources/Assets/Models/Model-2126240832634290178-涂装线小车/meta.json';
 import mapMetadata from '../../SharedResources/Assets/Models/Model-2129821371589033986-涂装线线体/meta.json';
 import '../../src/styles/global.css';
@@ -51,6 +52,10 @@ root.render(<div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) 4
   </div>
   <aside style={{ overflow: 'auto', padding: 12 }}><InspectorPanel /></aside>
 </div>);
+window.addEventListener('keydown', event => {
+  if (event.key.toLowerCase() !== 'f' || event.target instanceof Element && event.target.closest('input,textarea,select,[contenteditable]')) return;
+  useEditorStore.getState().requestSceneFocusForSelection();
+});
 
 function currentGeneratorId() {
   const scene = useEditorStore.getState().scene;
@@ -72,6 +77,36 @@ function wheelCenters() {
     mesh.computeWorldMatrix(true);
     return Vector3.TransformCoordinates(mesh.getBoundingInfo().boundingBox.center, mesh.getWorldMatrix()).asArray();
   });
+}
+function createSourceTrackFixture(entityId: string, segmentId: string) {
+  const targetScene = scene()!;
+  const root = targetScene.getTransformNodeByName(`${entityId}_modelRoot`)!;
+  const carryTrack = new TransformNode('EQ_04_CarryTrack', targetScene);
+  carryTrack.parent = root;
+  const segment = mapMetadata.paintingLineMap.segments.find(candidate => candidate.id === segmentId)!;
+  const points = decodePaintingLinePath(segment.geometry.path)!;
+  const point = points[Math.floor(points.length / 2)];
+  const source = MeshBuilder.CreateBox(segmentId, { width: 1.2, height: 0.12, depth: 1.2 }, targetScene);
+  source.parent = carryTrack;
+  source.position.set(point.x, point.y, point.z);
+  source.metadata = { editorEntityId: entityId };
+  source.isPickable = true;
+}
+function segmentScreenPoint(entityId: string, segmentId: string) {
+  const targetScene = scene()!;
+  const segment = mapMetadata.paintingLineMap.segments.find(candidate => candidate.id === segmentId)!;
+  const points = decodePaintingLinePath(segment.geometry.path)!;
+  const point = points[Math.floor(points.length / 2)];
+  const root = targetScene.getTransformNodeByName(`${entityId}_modelRoot`)!;
+  const engine = targetScene.getEngine();
+  const projected = Vector3.Project(
+    new Vector3(point.x, point.y + 0.14, point.z),
+    root.getWorldMatrix(),
+    targetScene.getTransformMatrix(),
+    targetScene.activeCamera!.viewport.toGlobal(engine.getRenderWidth(), engine.getRenderHeight()),
+  );
+  const rect = engine.getRenderingCanvas()!.getBoundingClientRect();
+  return { x: rect.left + projected.x, y: rect.top + projected.y };
 }
 function camera() {
   const targetScene = scene();
@@ -120,6 +155,8 @@ Object.assign(window, { paintingLineHarness: {
       .some(mesh => mesh.getTotalVertices() > 0);
   },
   wheelCenters,
+  segmentScreenPoint,
+  createSourceTrackFixture,
   routeError: () => {
     const config = currentConfig();
     const declaration = resolvePaintingLineTrackPoints(mapMetadata.paintingLineMap, 'main')!;

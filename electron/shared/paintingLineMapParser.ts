@@ -7,6 +7,7 @@ import {
   type PaintingLineMapRouteSelection,
   type PaintingLineMapSegment,
 } from './paintingLineMapContract.ts';
+import { resolvePaintingLineBusinessGeometry } from './paintingLineBusinessGeometry.ts';
 
 type Vec3 = [number, number, number];
 type Mat4 = number[];
@@ -312,13 +313,16 @@ function perpendicularDistance(point: Vec3, start: Vec3, end: Vec3): number {
   return distance(point, closestOnSegment(point, start, end));
 }
 
-function smoothCenterline(points: Vec3[]): Vec3[] {
-  if (points.length < 5) return points;
+function smoothCenterline(points: Vec3[], fixedRadius?: 1 | 2): Vec3[] {
+  const spacings = points.slice(1).map((point, index) => distance(point, points[index])).sort((a, b) => a - b);
+  const medianSpacing = spacings[Math.floor(spacings.length / 2)] ?? 0;
+  const radius = fixedRadius ?? ((spacings[spacings.length - 1] ?? 0) > medianSpacing * 4 ? 1 : 2);
+  if (points.length < radius * 2 + 1) return points;
   let result = points;
   for (let pass = 0; pass < 6; pass += 1) {
     result = result.map((point, index) => {
-      if (index < 2 || index >= result.length - 2) return point;
-      const window = result.slice(index - 2, index + 3);
+      if (index < radius || index >= result.length - radius) return point;
+      const window = result.slice(index - radius, index + radius + 1);
       return [0, 1, 2].map(component => (
         window.reduce((sum, candidate) => sum + candidate[component], 0) / window.length
       )) as Vec3;
@@ -379,34 +383,65 @@ function extractCenterline(
   unitScale: number,
 ): PaintingLineMapPoint[] {
   const exactLoops = boundaryLoops(primitives, positions, indices, 1e-7);
-  const detectedLoops = exactLoops.length >= 2 ? exactLoops : boundaryLoops(primitives, positions, indices, 0.00002);
-  const loops = detectedLoops.slice(0, 2);
-  assertCondition(loops.length === 2, `轨道下层应包含两条可配对的钢轨轮廓，实际识别到 ${detectedLoops.length} 条。`);
-  const worldLoops = loops.map(loop => loop.points.map(point => {
-    const transformed = transform(point, matrix, unitScale);
-    return [transformed[0] - normalization[0], transformed[1] - normalization[1], transformed[2] - normalization[2]] as Vec3;
+  const detectedLoops = exactLoops.length === 2 ? exactLoops : boundaryLoops(primitives, positions, indices, 0.00002);
+  assertCondition(detectedLoops.length >= 2, `轨道下层应包含两条可配对的钢轨轮廓，实际识别到 ${detectedLoops.length} 条。`);
+  const worldLoops = detectedLoops.map(loop => ({
+    perimeter: loop.perimeter,
+    points: loop.points.map(point => {
+      const transformed = transform(point, matrix, unitScale);
+      return [transformed[0] - normalization[0], transformed[1] - normalization[1], transformed[2] - normalization[2]] as Vec3;
+    }),
   }));
+  const groups: BoundaryLoop[][] = [];
+  for (const loop of worldLoops) {
+    const touching = groups.filter(group => group.some(candidate => (
+      loop.points.some(point => candidate.points.some(other => distance(point, other) < 0.001))
+    )));
+    if (!touching.length) {
+      groups.push([loop]);
+      continue;
+    }
+    touching[0].push(loop);
+    for (const extra of touching.slice(1)) {
+      touching[0].push(...extra);
+      groups.splice(groups.indexOf(extra), 1);
+    }
+  }
+  const perimeter = (group: BoundaryLoop[]) => group.reduce((sum, loop) => (
+    sum + loop.points.reduce((length, point, index) => (
+      length + distance(point, loop.points[(index + 1) % loop.points.length])
+    ), 0)
+  ), 0);
+  groups.sort((left, right) => perimeter(right) - perimeter(left));
+  assertCondition(groups.length >= 2, '轨道下层轮廓无法分为两条钢轨。');
   const candidates: Vec3[] = [];
-  for (const [loopIndex, loop] of worldLoops.entries()) {
-    const other = worldLoops[1 - loopIndex];
-    for (const point of loop) {
-      let nearest: Vec3 | null = null;
-      let nearestDistance = Infinity;
-      for (let index = 0; index < other.length; index += 1) {
-        const projected = closestOnSegment(point, other[index], other[(index + 1) % other.length]);
-        const value = distance(point, projected);
-        if (value < nearestDistance) {
-          nearest = projected;
-          nearestDistance = value;
+  for (const [groupIndex, group] of groups.slice(0, 2).entries()) {
+    const other = groups[1 - groupIndex];
+    for (const loop of group) {
+      for (const point of loop.points) {
+        let nearest: Vec3 | null = null;
+        let nearestDistance = Infinity;
+        for (const otherLoop of other) {
+          for (let index = 0; index < otherLoop.points.length; index += 1) {
+            const projected = closestOnSegment(point, otherLoop.points[index], otherLoop.points[(index + 1) % otherLoop.points.length]);
+            const value = distance(point, projected);
+            if (value < nearestDistance) {
+              nearest = projected;
+              nearestDistance = value;
+            }
+          }
         }
+        assertCondition(nearest, '轨道下层轮廓配对失败。');
+        candidates.push([(point[0] + nearest[0]) / 2, (point[1] + nearest[1]) / 2, (point[2] + nearest[2]) / 2]);
       }
-      assertCondition(nearest, '轨道下层轮廓配对失败。');
-      candidates.push([(point[0] + nearest[0]) / 2, (point[1] + nearest[1]) / 2, (point[2] + nearest[2]) / 2]);
     }
   }
   const proximityOrdered = orderCenterCandidates(candidates);
   const candidatesInOrder = orderAlongDominantAxis(candidates, proximityOrdered);
-  const ordered = fitStraightLine(candidatesInOrder) ?? simplify(smoothCenterline(candidatesInOrder), 0.005);
+  const ordered = fitStraightLine(candidatesInOrder) ?? simplify(
+    smoothCenterline(candidatesInOrder, exactLoops.length === 2 ? 2 : undefined),
+    0.005,
+  );
   return ordered.map(point => ({ x: point[0], y: point[1], z: point[2] }));
 }
 
@@ -447,44 +482,6 @@ export function resolvePaintingLineSegmentRoute(
   }
   assertCondition(result, `无法按业务端点从 ${selection.start} 连接到 ${selection.end}；请检查 FB/FS 选择。`);
   return result.map(id => byId.get(id)!);
-}
-
-function orientRoute(segments: readonly PaintingLineMapSegment[]): PaintingLineMapSegment[] {
-  if (segments.length === 0) return [];
-  const states = segments.map(() => [
-    { cost: Infinity, previous: -1 },
-    { cost: Infinity, previous: -1 },
-  ]);
-  states[0][0].cost = 0;
-  states[0][1].cost = 0;
-  const decoded = segments.map(segment => {
-    const points = decodePaintingLinePath(segment.geometry.path);
-    assertCondition(points, `轨道段 ${segment.id} 的紧凑路径无效。`);
-    return points;
-  });
-  const points = (index: number, reversed: boolean) => reversed ? [...decoded[index]].reverse() : decoded[index];
-  const asVec = (point: PaintingLineMapPoint): Vec3 => [point.x, point.y, point.z];
-  for (let index = 1; index < segments.length; index += 1) {
-    for (let reversed = 0; reversed <= 1; reversed += 1) {
-      const start = asVec(points(index, reversed === 1)[0]);
-      for (let previousReversed = 0; previousReversed <= 1; previousReversed += 1) {
-        const previousPoints = points(index - 1, previousReversed === 1);
-        const cost = states[index - 1][previousReversed].cost + distance(asVec(previousPoints[previousPoints.length - 1]), start);
-        if (cost < states[index][reversed].cost) states[index][reversed] = { cost, previous: previousReversed };
-      }
-    }
-  }
-  let reversed = states[states.length - 1][1].cost < states[states.length - 1][0].cost ? 1 : 0;
-  const oriented: PaintingLineMapSegment[] = [];
-  for (let index = segments.length - 1; index >= 0; index -= 1) {
-    const segment = segments[index];
-    oriented.push({
-      ...segment,
-      geometry: { kind: segment.geometry.kind, path: encodePaintingLinePath(points(index, reversed === 1)) },
-    });
-    reversed = states[index][reversed].previous;
-  }
-  return oriented.reverse();
 }
 
 export function parsePaintingLineMap(
@@ -562,8 +559,8 @@ export function parsePaintingLineMap(
     });
   }
   const routeSegments = resolvePaintingLineSegmentRoute(segments, route);
-  const orientedById = new Map(orientRoute(routeSegments).map(segment => [segment.id, segment]));
-  const finalSegments = segments.map(segment => orientedById.get(segment.id) ?? segment);
+  const finalSegments = resolvePaintingLineBusinessGeometry(segments).segments;
+  const orientedById = new Map(finalSegments.map(segment => [segment.id, segment]));
   const warnings: string[] = [];
   for (let index = 1; index < routeSegments.length; index += 1) {
     const previous = orientedById.get(routeSegments[index - 1].id)!;

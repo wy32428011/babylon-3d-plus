@@ -258,6 +258,7 @@ export type EditorState = {
   regionViewMessage: string | null;
   cameraResetRequest: CameraResetRequest | null;
   selectedAutoPatrolWaypointId: string | null;
+  selectedPaintingLineDeviceId: string | null;
   autoPatrolCameraRequest: AutoPatrolCameraRequest | null;
   autoPatrolPlaybackRequest: AutoPatrolPlaybackRequest | null;
   autoPatrolPlaybackSnapshot: AutoPatrolPlaybackSnapshot;
@@ -437,6 +438,7 @@ export type EditorState = {
   reportCadReferenceRuntimeLoad: (status: CadReferenceLoadStatus) => void;
   loadSceneAsset: (asset: AssetEntry) => Promise<void>;
   selectEntity: (entityId: string | null) => void;
+  selectPaintingLineDevice: (deviceId: string | null) => void;
   selectSpawnedDevice: (entityId: string | null) => void;
   selectHierarchyEntities: (entityIds: string[], primaryEntityId: string | null) => void;
   moveEntitiesToFolder: (entityIds: string[], folderId: string | null) => void;

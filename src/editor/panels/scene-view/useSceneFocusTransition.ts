@@ -1,4 +1,4 @@
-import { type useEditorStore } from '../../store/editorStore';
+import { useEditorStore } from '../../store/editorStore';
 import { useEffect } from 'react';
 import { type BabylonViewport } from '../../../runtime/babylon/createEngine';
 import { type SceneRuntime } from '../../../runtime/babylon/SceneRuntime';
@@ -6,6 +6,7 @@ import { type SceneFocusPerformanceMetrics } from '../../../runtime/babylon/Scen
 import { SCENE_VIEW_DISTANCE_MAX, type SceneDocument } from '../../model/SceneDocument';
 import { type ManualRoamRuntime } from '../../../runtime/roam/ManualRoamRuntime';
 import type { RefObject } from 'react';
+import { paintingLineFocus } from '../../model/paintingLineSelection';
 type EditorState = ReturnType<typeof useEditorStore.getState>;
 type Options = {
   sceneFocusRequest: EditorState['sceneFocusRequest'];
@@ -31,7 +32,9 @@ export function useSceneFocusTransition({
     const viewport = viewportRef.current;
     if (!runtime || !viewport) return;
 
-    const bounds = runtime.getEntitiesFocusBounds(sceneFocusRequest.entityIds);
+    const bounds = paintingLineFocus?.(
+      viewport.scene, sceneDocument.selectedEntityId, useEditorStore.getState().selectedPaintingLineDeviceId,
+    ) ?? runtime.getEntitiesFocusBounds(sceneFocusRequest.entityIds);
     if (bounds) {
       manualRoamRef.current?.setEnabled(false);
       const currentScene = sceneDocumentRef.current;
@@ -54,7 +57,7 @@ export function useSceneFocusTransition({
       };
     }
     consumeSceneFocusRequest(sceneFocusRequest.id);
-  }, [sceneFocusRequest, consumeSceneFocusRequest, runtimeRef, viewportRef, manualRoamRef, sceneDocumentRef, sceneFocusPerformanceRef]);
+  }, [sceneFocusRequest, consumeSceneFocusRequest, runtimeRef, viewportRef, manualRoamRef, sceneDocumentRef, sceneFocusPerformanceRef, sceneDocument.selectedEntityId]);
 
   /** 聚焦全局环境，并在超大厂区场景中临时提高可视距离但不超过 20 km。 */
   useEffect(() => {

@@ -581,7 +581,7 @@ export class ScenePickingAndSelectionController {
 
   /** 记录模型选中状态；普通模型、共享实例和矩阵阵列统一由场景选择高亮层描边。 */
   public applyModelSelection(model: ModelRuntimeEntry, selected: boolean): void {
-    model.highlighted = selected;
+    model.highlighted = selected && !model.entitySnapshot?.components.modelAsset?.metaExtensions?.paintingLineMap;
   }
 
   /**

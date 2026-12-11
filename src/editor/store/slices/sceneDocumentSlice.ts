@@ -427,6 +427,7 @@ export const createSceneDocumentSlice: EditorSlice<
       return {
         ...result,
         hierarchySelectionIds,
+        selectedPaintingLineDeviceId: null,
         ...resolveSelectionTransformMode(state, result.scene, hierarchySelectionIds),
         logs: prependLog(state.logs, command.label),
       };

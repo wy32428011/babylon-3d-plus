@@ -3,7 +3,7 @@ import { useSyncExternalStore } from 'react';
 import { CompositionInspector } from '../composition/CompositionControls';
 import { AlarmManagerInspector } from './AlarmManagerInspector';
 import { ChartMarkerInspector } from './ChartMarkerInspector';
-import { useEffect, useState, type KeyboardEvent } from 'react';
+import { useEffect, useState, lazy, Suspense, type KeyboardEvent } from 'react';
 import { getBuiltInMeshMeterDescription } from '../model/builtInMeshGeometry';
 import type { DataPlatformScreenRenderMode, LightKind, MeshKind } from '../model/components';
 import type { Vector3Data } from '../model/math';
@@ -40,6 +40,9 @@ import { AutoPatrolInspector } from './AutoPatrolInspector';
 import { ManualRoamAvatarInspector } from './ManualRoamAvatarInspector';
 import { SpawnedDeviceInspector } from './SpawnedDeviceInspector';
 import { spawnedDeviceInspectorStore } from '../../runtime/mqtt/spawnedDeviceInspectorStore';
+
+const PaintingLineMapInspector = lazy(() => import('./PaintingLineMapInspector')
+  .then(module => ({ default: module.PaintingLineMapInspector })));
 
 type TransformField = 'position' | 'rotation' | 'scale';
 const axes: Array<keyof Vector3Data> = ['x', 'y', 'z'];
@@ -157,6 +160,8 @@ export function InspectorPanel(props: InspectorPanelProps) {
     () => null,
   );
   const selectedModelMeasurement = useEditorStore((state) => state.selectedModelMeasurement);
+  const selectedPaintingLineDeviceId = useEditorStore((state) => state.selectedPaintingLineDeviceId);
+  const selectPaintingLineDevice = useEditorStore((state) => state.selectPaintingLineDevice);
   const selectedGroupSpatialInfo = useEditorStore((state) => state.selectedGroupSpatialInfo);
   const requestSelectedGroupTransform = useEditorStore((state) => state.requestSelectedGroupTransform);
   const renameSelectedEntity = useEditorStore((state) => state.renameSelectedEntity);
@@ -746,6 +751,14 @@ export function InspectorPanel(props: InspectorPanelProps) {
       ) : null}
       {modelAsset ? (
         <>
+          <Suspense fallback={null}>
+            <PaintingLineMapInspector
+              entityId={selectedEntity.id}
+              modelAsset={modelAsset}
+              selectedDeviceId={selectedPaintingLineDeviceId}
+              onSelectDevice={selectPaintingLineDevice}
+            />
+          </Suspense>
           <fieldset className="transform-fieldset">
             <legend>Model Asset</legend>
             <label className="inspector-row">

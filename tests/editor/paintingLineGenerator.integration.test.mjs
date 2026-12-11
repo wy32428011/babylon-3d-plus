@@ -28,6 +28,9 @@ await writeFile(entry, [
   "export { createDefaultPaintingLineGeneratorConfig } from '../../src/editor/model/paintingLineGenerator.ts';",
   "export { sanitizePaintingLineRigDeclaration } from '../../src/editor/model/paintingLineRig.ts';",
   "export { getPaintingLineMapDeclaration } from '../../src/editor/model/paintingLineMap.ts';",
+  "export { paintingLineOverlayStore } from '../../src/editor/model/paintingLineOverlay.ts';",
+  "export { ScenePickingAndSelectionController } from '../../src/runtime/babylon/scene-runtime/ScenePickingAndSelectionController.ts';",
+  "export { resolvePaintingLineSourceSegmentId } from '../../src/editor/model/paintingLineSourceSelection.ts';",
   "export { PROJECT_LIBRARIES, createPoiEffectLibraryItems } from '../../src/editor/assets/projectLibrary.ts';",
 ].join('\n'));
 await build({
@@ -39,11 +42,13 @@ await build({
 const {
   useEditorStore, createEmptySceneDocument, createCommandHistory, serializeScene, deserializeScene,
   createDefaultPaintingLineGeneratorConfig, PROJECT_LIBRARIES, createPoiEffectLibraryItems,
-  sanitizePaintingLineRigDeclaration, getPaintingLineMapDeclaration,
+  sanitizePaintingLineRigDeclaration, getPaintingLineMapDeclaration, paintingLineOverlayStore,
+  ScenePickingAndSelectionController, resolvePaintingLineSourceSegmentId,
 } = await import(pathToFileURL(path.join(temporaryRoot, 'ssr/modules.mjs')).href);
 store = useEditorStore;
 originalState = store.getState();
 beforeEach(() => {
+  paintingLineOverlayStore.reset();
   store.setState(originalState, true);
   store.setState({ scene: createEmptySceneDocument('涂装线产生器测试'), history: createCommandHistory(),
     runtimeMode: 'edit', hierarchySelectionIds: [], entityClipboard: null, logs: [] });
@@ -126,7 +131,7 @@ test('场景线体主路线可选择、保存并在成组复制时重映射', ()
   assert.equal(declaration.sourceNode, 'EQ_04_CarryTrack');
   assert.equal(declaration.referenceLayer, 'lower');
   assert.equal(declaration.version, 2);
-  assert.equal(declaration.segments.length, 161);
+  assert.equal(declaration.segments.length, 158);
   assert.equal(declaration.tracks[0].segmentIds.length, 13);
   assert.ok(declaration.segments.some(segment => segment.kind === 'junction'));
   assert.equal(declaration.segments.find(segment => segment.id === 'DC5FS_ST20').branch, 'FS');
@@ -167,6 +172,77 @@ test('场景线体主路线可选择、保存并在成组复制时重映射', ()
   store.getState().updateSelectedPaintingLineGenerator(invalid, '非法地图');
   assert.equal(store.getState().history, history);
   assert.match(store.getState().logs[0].message, /不能将自身作为地图/);
+});
+
+test('线体 ST/DC 子设备选择不写入场景文档并随实体切换清除', () => {
+  store.getState().importModelAsset(mapAsset, { x: 0, y: 0, z: 0 });
+  const mapId = store.getState().scene.selectedEntityId;
+  const serialized = serializeScene(store.getState().scene);
+  store.getState().selectPaintingLineDevice('ST17');
+  assert.equal(store.getState().selectedPaintingLineDeviceId, 'ST17');
+  assert.equal(store.getState().scene.selectedEntityId, mapId);
+  assert.equal(serializeScene(store.getState().scene), serialized);
+  const generatorId = addGenerator();
+  assert.equal(store.getState().selectedPaintingLineDeviceId, null);
+  store.getState().selectEntity(mapId);
+  store.getState().selectPaintingLineDevice('segment:ST126_ST172');
+  assert.equal(store.getState().selectedPaintingLineDeviceId, 'segment:ST126_ST172');
+  store.getState().selectPaintingLineDevice('ST17');
+  assert.equal(store.getState().selectedPaintingLineDeviceId, 'ST17');
+  store.getState().selectPaintingLineDevice('not-a-device');
+  assert.equal(store.getState().selectedPaintingLineDeviceId, null);
+  assert.ok(store.getState().scene.entities[generatorId]);
+});
+
+test('线体选中不进入整体模型描边，普通模型保持原行为', () => {
+  const controller = Object.create(ScenePickingAndSelectionController.prototype);
+  controller.hierarchySelectionIds = null;
+  const mapEntity = { id: 'map', components: { modelAsset: { metaExtensions: { paintingLineMap: mapMetadata.paintingLineMap } } } };
+  const ordinaryEntity = { id: 'ordinary', components: { modelAsset: {} } };
+  const mapModel = { entitySnapshot: mapEntity, highlighted: false };
+  const ordinaryModel = { entitySnapshot: ordinaryEntity, highlighted: false };
+  controller.applyModelSelection(mapModel, true);
+  controller.applyModelSelection(ordinaryModel, true);
+  assert.equal(mapModel.highlighted, false);
+  assert.equal(ordinaryModel.highlighted, true);
+  controller.applyModelSelection(mapModel, false);
+  assert.equal(mapModel.highlighted, false);
+});
+
+test('原始 EQ_04_CarryTrack 子节点及 primitive 父链映射到业务线段', () => {
+  const declaration = getPaintingLineMapDeclaration(mapAsset);
+  const carryTrack = { name: 'EQ_04_CarryTrack', parent: null };
+  const source = { name: 'ST126_ST172', parent: carryTrack };
+  const primitive = { name: 'ST126_ST172_primitive0', parent: source };
+  assert.equal(resolvePaintingLineSourceSegmentId(primitive, declaration), 'ST126_ST172');
+  assert.equal(resolvePaintingLineSourceSegmentId(source, declaration), 'ST126_ST172');
+  const other = { name: 'ST94_ST95', parent: { name: 'EQ_04_Other', parent: null } };
+  assert.equal(resolvePaintingLineSourceSegmentId(other, declaration), null);
+  const missing = { name: 'ST999_ST1000', parent: carryTrack };
+  assert.equal(resolvePaintingLineSourceSegmentId(missing, declaration), null);
+});
+
+test('线体覆盖层开关跨选择保留但不写入场景文档', () => {
+  store.getState().importModelAsset(mapAsset, { x: 0, y: 0, z: 0 });
+  const mapId = store.getState().scene.selectedEntityId;
+  const serialized = serializeScene(store.getState().scene);
+  paintingLineOverlayStore.set(mapId, { persistentDevices: true, showPaths: true });
+  assert.deepEqual(paintingLineOverlayStore.get(mapId), {
+    persistentDevices: true,
+    showPaths: true,
+  });
+  assert.equal(serializeScene(store.getState().scene), serialized);
+  const generatorId = addGenerator();
+  assert.ok(generatorId);
+  assert.equal(paintingLineOverlayStore.get(mapId).persistentDevices, true);
+  paintingLineOverlayStore.set(mapId, { showPaths: false });
+  assert.deepEqual(paintingLineOverlayStore.get(mapId), {
+    persistentDevices: true,
+    showPaths: false,
+  });
+  paintingLineOverlayStore.reset();
+  assert.equal(paintingLineOverlayStore.get(mapId), undefined);
+  assert.deepEqual(paintingLineOverlayStore.ids(), []);
 });
 
 test('拖入小车在一次事务中导入并绑定，撤销和重做保持一致', () => {
