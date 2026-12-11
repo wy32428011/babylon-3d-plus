@@ -16,6 +16,7 @@ ZENDING 3D EDITOR 是一个基于 Electron、Vite、React、TypeScript 与 Babyl
 
 为保持 README 简洁，较长的内容已迁入 `docs/`，原文未删减：
 
+- [整体架构](docs/architecture.md)：进程边界、场景模型、共享运行时、数据流、发布与构建部署。
 - [当前功能清单](docs/features.md)
 - [编辑器基础操作](docs/editor-operations.md)
 - [可视化参数化工作台](docs/parametric-authoring-workbench.md)：部件规则、贴图定位、局部改色、工程保存和兼容脚本导出；首页新增独立入口。
