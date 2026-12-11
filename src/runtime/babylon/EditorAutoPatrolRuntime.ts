@@ -766,6 +766,13 @@ export class EditorAutoPatrolRuntime {
     const engine = this.scene.getEngine();
     const renderHeight = Math.max(MIN_RENDER_HEIGHT_PIXELS, engine.getRenderHeight(true));
     const renderWidth = Math.max(1, engine.getRenderWidth(true));
+    const rawHardwareScalingLevel = typeof engine.getHardwareScalingLevel === 'function'
+      ? engine.getHardwareScalingLevel()
+      : 1;
+    const hardwareScalingLevel = Number.isFinite(rawHardwareScalingLevel) && rawHardwareScalingLevel > 0
+      ? rawHardwareScalingLevel
+      : 1;
+    const cssRenderHeight = Math.max(MIN_RENDER_HEIGHT_PIXELS, renderHeight * hardwareScalingLevel);
     let visibleWorldHeight: number | null = null;
     if (
       camera.mode === Camera.ORTHOGRAPHIC_CAMERA
@@ -782,7 +789,7 @@ export class EditorAutoPatrolRuntime {
         ? projectedSpan / Math.max(1e-6, renderWidth / renderHeight)
         : projectedSpan;
     }
-    const worldScale = visibleWorldHeight * targetPixels / renderHeight;
+    const worldScale = visibleWorldHeight * targetPixels / cssRenderHeight;
     return Math.min(MAX_WORLD_SCALE, Math.max(MIN_WORLD_SCALE, Number.isFinite(worldScale) ? worldScale : 1));
   }
 

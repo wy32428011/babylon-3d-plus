@@ -136,6 +136,34 @@ try {
     '显式低预算必须拒绝不完整导入，不能静默截断图元',
   );
 
+  const outlierLines = [];
+  for (let index = 0; index < 30; index += 1) {
+    outlierLines.push(
+      '0', 'LINE', '8', 'MAIN',
+      '10', String(100_000 + index), '20', '50000',
+      '11', String(100_000 + index), '21', '50010',
+    );
+  }
+  const outlierFixture = [
+    '0', 'SECTION', '2', 'HEADER', '9', '$INSUNITS', '70', '6', '0', 'ENDSEC',
+    '0', 'SECTION', '2', 'ENTITIES',
+    ...outlierLines,
+    '0', 'LINE', '8', 'OUTLIER', '10', '0', '20', '0', '11', '0', '21', '1',
+    '0', 'ENDSEC', '0', 'EOF', '',
+  ].join('\n');
+  const outlierExact = exactModule.parseCadReferenceDxf(outlierFixture);
+  const outlierLarge = largeModule.parseLargeCadReferenceDxf(outlierFixture);
+  const outlierStream = await largeModule.parseCadReferenceDxfStream(
+    () => Promise.resolve(new Response(new TextEncoder().encode(outlierFixture))),
+  );
+  assert.equal(outlierExact.polylineCount, 31);
+  assert.ok(outlierExact.contentBounds, '含极端离群飞线的 DXF 必须生成主体聚焦包围盒');
+  assert.deepEqual(outlierLarge.contentBounds, outlierExact.contentBounds);
+  assert.deepEqual(outlierStream.contentBounds, outlierExact.contentBounds);
+  assert.deepEqual(outlierExact.contentBounds.center, { x: 0, y: 0.01, z: 0 });
+  assert.ok(Math.abs(outlierExact.contentBounds.size.x - 29) < 1e-6);
+  assert.ok(Math.abs(outlierExact.contentBounds.size.z - 10) < 1e-6);
+
   console.log(JSON.stringify({
     ok: true,
     exactPolylines: exact.polylineCount,

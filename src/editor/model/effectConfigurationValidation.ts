@@ -37,7 +37,7 @@ export function sanitizeEffectParameter(value: unknown, definition: EffectParame
     case 'select': return definition.options?.some(o => o.value === value) ? String(value) : definition.default;
     case 'string': return text(value, 4096);
     case 'vector': return vector(value);
-    case 'rows': return Array.isArray(value) && safeEffectJson(value) && value.every(object) ? structuredClone(value) : [];
+    case 'rows': return Array.isArray(value) && safeEffectJson(value) && value.every(object) && !definition.validate?.(value) ? structuredClone(value) : [];
   }
 }
 

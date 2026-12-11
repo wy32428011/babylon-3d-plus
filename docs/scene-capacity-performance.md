@@ -355,20 +355,32 @@ node scripts/smoke-scene-open-performance.mjs "完整场景路径.scene.json" "o
 ### 环境模型优化副本
 
 ```powershell
+# 零外部依赖只读诊断与优化路线规划（不修改原文件，不写 GLB）
+npm run optimize:environment-glb -- "输入.glb" --plan-only --ktx2-codec auto --texture-tier high
+
 # 默认无损，仅去除内容相同的纹理；输入、输出必须显式指定，输出必须不存在。
 npm run optimize:environment-glb -- "输入.glb" "输出.dedup.glb"
 
-# 可选编码方案，处理所有材质纹理槽；需先安装 KTX-Software >=4.3.0。
+# P1：可选 KTX2 编码与分辨率分级；默认 uastc 不重采样，auto 模式自动区分颜色槽（ETC1S）与数据/混合槽（UASTC）。
+# 需先安装 KTX-Software >=4.3.0 与 @gltf-transform/cli@4.4.2。
 npm run optimize:environment-glb -- "输入.glb" "输出.ktx2.glb" --mode ktx2
+npm run optimize:environment-glb -- "输入.glb" "输出.ktx2.glb" --mode ktx2 --ktx2-codec auto --texture-tier medium
+
+# P2：无损存储优化与无量化 EXT_meshopt_compression（需显式 ZENDING_MESHOPT_TOOLCHAIN）
+npm run optimize:environment-glb -- "输入.glb" "输出.lossless.glb" --mode model-lossless
+npm run optimize:environment-glb -- "输入.glb" "输出.meshopt.glb" --mode model-meshopt-lossless
+
+# P2 档位 B（显式 opt-in，零外部依赖）：内置 Draco WASM 编码 + 产品解码器精度回验
+npm run optimize:environment-glb -- "输入.glb" "输出.draco.glb" --mode model-draco
 ```
 
-工具复用已安装或 npm 缓存中的 `@gltf-transform/cli@4.4.2`，也可用 `ZENDING_GLTF_TRANSFORM_CLI` 指定其包目录或 `bin/cli.js`；不会自动联网安装。缺少工具时按错误提示准备固定版本后重试。
+- `dedup` / `ktx2` 复用已安装或 npm 缓存中的 `@gltf-transform/cli@4.4.2`，也可用 `ZENDING_GLTF_TRANSFORM_CLI` 指定其包目录或 `bin/cli.js`；不会自动联网安装。缺少工具时按错误提示准备固定版本后重试。
+- `--plan-only` 为纯 Node 零依赖分析，解析 GLB 统计文件字节分布（图片/几何占比）、贴图槽位（数据槽与混合槽安全升格 UASTC，纯颜色槽建议 ETC1S）、4 倍数对齐的目标分级尺寸（`--texture-tier high|medium|low` 对应 `2048|1024|512`，或 `--max-texture-size <px>`）并给出 P1/P2 推荐路线。
+- `--mode ktx2` 默认保持 `uastc`、`level=2`、`zstd=5`、`jobs=2` 且关闭重采样（非 4 倍数图片保留原格式）。仅在显式提供 `--max-texture-size` 或 `--texture-tier` 时启用保持纵横比的 4 倍数对齐重采样；`--ktx2-codec auto` 会将法线/金属粗糙度/AO 及颜色+数据混合复用贴图锁定为 UASTC，纯颜色贴图走 ETC1S。
+- `--mode model-draco` 直接使用内置 `@babylonjs/core/assets/Draco/draco_encoder.wasm` 编码并用 `public/babylon-decoders/draco/draco_decoder_gltf.wasm` 做强解码回验（核对顶点数/三角面数与双向 `maxPositionError`/`rmsePositionError` 精度门禁）。默认开启 `--min-geometry-ratio 0.30` 门槛（贴图主导模型自动跳过并建议走 P1 KTX2，可 `--force-draco` 显式覆写），且自动豁免 Morph Targets、非三角图元、稀疏 accessor 与已压缩图元。
+- 输出前会核对模型结构、材质和纹理参数或独立解码回验。转换报告写入 `<output>.report.json`，原资产保持不变。KTX2 与 Draco（档位 B）均为可选有损编码，未在目标设备验证画面前应继续使用无损副本。
 
-输出前会核对模型结构、材质和纹理参数，以及实际几何/骨骼/动画 accessor 引用的数据哈希；无损模式还要求图片原始字节保持不变。转换报告写入 `<output>.report.json`，原资产保持不变。未知扩展或外部资源会明确拒绝处理，避免未经校验的数据丢失。KTX2/UASTC 是可选有损编码，不能直接视为无损提速；未在目标设备验证画面前应继续使用无损副本。
-
-验收通过后可在场景环境配置中使用输出副本。若要让发布 Viewer 使用优化资产，需要从更新后的场景重新导出/发布；旧部署包不会自动改变。
-
-KTX2 模式编码并发限制为 2，质量等级为 2，关闭 RDO，Zstd 等级为 5。为避免编码器自动重采样，尺寸不满足 4 像素块要求的图片保留原格式，报告列出跳过原因。文件大小与加载速度分别验收，不能把减少图片数量或文件体积直接当成提速证据。
+验收通过后可在场景环境配置中使用输出副本。若要让发布 Viewer 使用优化资产，需要从更新后的场景重新导出/发布；旧部署包不会自动改变。文件大小与加载速度分别验收，不能把减少图片数量或文件体积直接当成提速证据。
 
 ### 动画运行的节点过滤与光照摘要复用（2026-10-23）
 

@@ -11,10 +11,18 @@ import {
   DIGITAL_TWIN_START_AUTO_PATROL_CAPABILITY,
   DIGITAL_TWIN_START_MANUAL_ROAM_CAPABILITY,
   DIGITAL_TWIN_VIEWER_ERROR_CODES,
+  MODEL_INSPECTION_LENGTH_UNIT_SCALES,
+  checkBoundedJson,
+  isControlledInspectionModelFileUrl,
+  isValidInspectionParts,
+  isValidNodePath,
+  normalizeInspectionLengthUnitScale,
   parseDigitalTwinBridgeMessage,
   parseDigitalTwinInspectionMessage,
   getInspectionDataIssue,
+  type JsonBudgetLimits,
 } from '../../src/player/digitalTwinInteractionProtocol.ts';
+import { resolveInspectionModelVersionUrl } from '../../src/inspection/inspectionModelVersionAsset.ts';
 
 type ContractFixture = {
   fixtureVersion: number;
@@ -170,7 +178,7 @@ test('巡检扩展独立于 v1 能力握手，并校验固定版本和设备身�
     model: { dataPlatformModel: { sourceKey: 'server', kind: 'model', resourceId: '2051942646011785218', modelPath: 'pump.glb' },
       versionId: '2051942646011785219', contentSha256: 'a'.repeat(64), sourcePath: 'pump.glb',
       sourceUrl: 'editor-asset://pump.glb', metaPath: 'meta.json', metaUrl: 'editor-asset://meta.json', unitScaleToMeters: 1 },
-    configuration: { id: 'fixed', parameters: {} }, parts: [],
+    configuration: { id: 'fixed', parameters: {} }, parts: [{ partKey: 'body', name: '主体', nodePath: '.', axis: { x: 0, y: 1, z: 0 }, distanceMeters: 0, fixed: true }],
   };
   const load = { ...envelope, type: 'command.inspectionLoad', requestId: 'load', payload: { loadId: 'generation-1', assetCode: 'ASSET-01', entityId: 'entity', inspection } };
   assert.deepEqual(parseDigitalTwinInspectionMessage(load), load);
@@ -204,4 +212,157 @@ test('巡检协议支持一万零件并对超出容量及因果字段严格限�
   const cancel = { ...envelope, type: 'command.inspectionCancelSelect', payload: identity };
   assert.deepEqual(parseDigitalTwinInspectionMessage(cancel), cancel);
   assert.equal(parseDigitalTwinInspectionMessage({ ...cancel, requestId: 'extra' }), null);
+});
+
+test('固定部件省略 axis/distanceMeters 边界与非法 nodePath/零向量严格校验', () => {
+  const envelope = { channel: DIGITAL_TWIN_BRIDGE_CHANNEL, version: 1, sessionId: 's' };
+  const makeLoad = (parts: unknown[]) => ({
+    ...envelope, type: 'command.inspectionLoad', requestId: 'r',
+    payload: {
+      loadId: 'l1', assetCode: 'A1', entityId: 'e1',
+      inspection: {
+        schemaVersion: 1, device: { namespace: 'ns', deviceType: 'pump', deviceNo: '01' },
+        model: {
+          dataPlatformModel: { sourceKey: 's', kind: 'model', resourceId: '1', modelPath: 'a.glb' },
+          versionId: '2', contentSha256: 'a'.repeat(64), sourcePath: 'a.glb', sourceUrl: 'editor-asset://a.glb',
+          metaPath: 'm.json', metaUrl: 'editor-asset://m.json', unitScaleToMeters: 1,
+        },
+        configuration: { id: 'c1', parameters: {} }, parts,
+      },
+    },
+  });
+  const fixedOmitted = makeLoad([{ partKey: 'base', name: '底座', nodePath: '.', fixed: true }]);
+  assert.deepEqual(parseDigitalTwinInspectionMessage(fixedOmitted), fixedOmitted);
+  for (const badPart of [
+    { partKey: 'm1', name: '动件', nodePath: 'A/B', fixed: false },
+    { partKey: 'm2', name: '零轴', nodePath: 'A/B', axis: { x: 0, y: 0, z: 0 }, distanceMeters: 1, fixed: false },
+    { partKey: 'm3', name: '负距', nodePath: 'A/B', axis: { x: 0, y: 1, z: 0 }, distanceMeters: -0.1, fixed: false },
+    { partKey: 'm4', name: '越界路径', nodePath: 'A/../B', fixed: true },
+    { partKey: 'm5', name: '含分号路径', nodePath: 'A;B', fixed: true },
+    { partKey: 'm6', name: '空段路径', nodePath: 'A//B', fixed: true },
+  ]) {
+    assert.equal(parseDigitalTwinInspectionMessage(makeLoad([badPart])), null, badPart.name);
+  }
+});
+
+type BridgeContractVectors = {
+  schemaVersion: number;
+  protocolConstants: {
+    channel: string;
+    version: number;
+    lengthUnitScales: Record<string, number>;
+  };
+  nodePaths: { valid: string[]; invalid: string[] };
+  inspectionParts: {
+    valid: Array<{ name: string; parts: unknown[] }>;
+    invalid: Array<{ name: string; parts: unknown[] }>;
+  };
+  controlledFileUrls: {
+    sameOriginBaseUrl: string;
+    cases: Array<{
+      name: string;
+      fileUrl: string;
+      protocolValid: boolean;
+      backendLocalValid: boolean | null;
+      sameOriginValid: boolean;
+      resolvedViewerUrl?: string;
+      normalizedHostRelativeUrl: string | null;
+    }>;
+  };
+  lengthUnits: {
+    cases: Array<{ input: string; valid: boolean; scaleToMeters: number | null }>;
+  };
+  boundedJson: {
+    limits: JsonBudgetLimits;
+    cases: Array<{ name: string; rawJson: string; expectedIssue: 'budget' | 'invalid' | null }>;
+  };
+};
+
+const contractVectors = JSON.parse(
+  readFileSync(new URL('../fixtures/digitalTwinBridgeContractVectors.json', import.meta.url), 'utf8'),
+) as BridgeContractVectors;
+
+test('三端共享权威契约向量（nodePath/parts/fileUrl/lengthUnit/boundedJson）全量通过', () => {
+  assert.equal(contractVectors.schemaVersion, 1);
+  assert.equal(contractVectors.protocolConstants.channel, DIGITAL_TWIN_BRIDGE_CHANNEL);
+  assert.equal(contractVectors.protocolConstants.version, DIGITAL_TWIN_BRIDGE_VERSION);
+  assert.deepEqual(
+    contractVectors.protocolConstants.lengthUnitScales,
+    MODEL_INSPECTION_LENGTH_UNIT_SCALES,
+  );
+
+  for (const nodePath of contractVectors.nodePaths.valid) {
+    assert.equal(isValidNodePath(nodePath), true, `valid nodePath: ${nodePath}`);
+  }
+  for (const nodePath of contractVectors.nodePaths.invalid) {
+    assert.equal(isValidNodePath(nodePath), false, `invalid nodePath: ${nodePath}`);
+  }
+
+  const makeV2Message = (parts: unknown[], fileUrl = '/api/v1/files/models/pump-v1.glb') => ({
+    channel: DIGITAL_TWIN_BRIDGE_CHANNEL,
+    version: DIGITAL_TWIN_BRIDGE_VERSION,
+    sessionId: 'contract-session',
+    type: 'command.inspectionLoadModelVersion',
+    requestId: 'contract-req',
+    payload: {
+      loadId: 'load-1',
+      assetCode: 'PUMP-01',
+      entityId: 'entity-1',
+      inspection: {
+        schemaVersion: 2,
+        source: 'model-version',
+        device: { deviceType: 'PUMP' },
+        model: {
+          modelId: '2052962163445780481',
+          versionId: '2052962163445780482',
+          fileUrl,
+          fileExtension: '.glb',
+          unitScaleToMeters: 1,
+        },
+        parts,
+      },
+    },
+  });
+
+  for (const entry of contractVectors.inspectionParts.valid) {
+    assert.equal(isValidInspectionParts(entry.parts, true), true, entry.name);
+    assert.deepEqual(
+      parseDigitalTwinInspectionMessage(makeV2Message(entry.parts)),
+      makeV2Message(entry.parts),
+      entry.name,
+    );
+  }
+  for (const entry of contractVectors.inspectionParts.invalid) {
+    assert.equal(isValidInspectionParts(entry.parts, true), false, entry.name);
+    assert.equal(parseDigitalTwinInspectionMessage(makeV2Message(entry.parts)), null, entry.name);
+  }
+
+  const baseUrl = contractVectors.controlledFileUrls.sameOriginBaseUrl;
+  for (const entry of contractVectors.controlledFileUrls.cases) {
+    assert.equal(isControlledInspectionModelFileUrl(entry.fileUrl), entry.protocolValid, entry.name);
+    if (entry.sameOriginValid) {
+      assert.equal(
+        resolveInspectionModelVersionUrl(entry.fileUrl, baseUrl),
+        entry.resolvedViewerUrl,
+        entry.name,
+      );
+    } else {
+      assert.throws(() => resolveInspectionModelVersionUrl(entry.fileUrl, baseUrl), entry.name);
+    }
+  }
+
+  for (const entry of contractVectors.lengthUnits.cases) {
+    const scale = normalizeInspectionLengthUnitScale(entry.input);
+    assert.equal(scale !== null, entry.valid, `lengthUnit: ${JSON.stringify(entry.input)}`);
+    assert.equal(scale, entry.scaleToMeters, `lengthUnit scale: ${JSON.stringify(entry.input)}`);
+  }
+
+  for (const entry of contractVectors.boundedJson.cases) {
+    const parsed = JSON.parse(entry.rawJson) as unknown;
+    assert.equal(
+      checkBoundedJson(parsed, contractVectors.boundedJson.limits),
+      entry.expectedIssue,
+      entry.name,
+    );
+  }
 });

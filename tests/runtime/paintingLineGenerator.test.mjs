@@ -50,6 +50,7 @@ const hooks = registerHooks({
 });
 
 let PoiEffectRuntime;
+let loadPaintingLineRuntime;
 let createDefaultPaintingLineGeneratorConfig;
 let createPaintingLineTrack;
 let createPaintingLinePolylineTrack;
@@ -63,7 +64,7 @@ let analyzePaintingLineBusiness;
 let PaintingLineDeviceMarkerRuntime;
 let EditorPaintingLineDeviceRuntime;
 try {
-  ({ PoiEffectRuntime } = await import(new URL('runtime/babylon/effects/PoiEffectRuntime.ts', SOURCE_ROOT).href));
+  ({ PoiEffectRuntime, loadPaintingLineRuntime } = await import(new URL('runtime/babylon/effects/PoiEffectRuntime.ts', SOURCE_ROOT).href));
   ({ paintingLineSimulationSession } = await import(new URL('runtime/paintingLineSimulationSession.ts', SOURCE_ROOT).href));
   ({ createDefaultPaintingLineGeneratorConfig } = await import(new URL('editor/model/paintingLineGenerator.ts', SOURCE_ROOT).href));
   ({ resolvePaintingLineTrackPoints } = await import(new URL('editor/model/paintingLineMap.ts', SOURCE_ROOT).href));
@@ -75,6 +76,7 @@ try {
   ({ EditorPaintingLineDeviceRuntime } = await import(new URL('editor/panels/scene-view/EditorPaintingLineDeviceRuntime.ts', SOURCE_ROOT).href));
   ({ createPaintingLineTrack, createPaintingLinePolylineTrack } = await import(new URL('runtime/babylon/effects/painting-line/paintingLineTrack.ts', SOURCE_ROOT).href));
   kinematics = await import(new URL('runtime/babylon/effects/painting-line/paintingLineKinematics.ts', SOURCE_ROOT).href);
+  await loadPaintingLineRuntime();
 } finally {
   hooks.deregister();
 }

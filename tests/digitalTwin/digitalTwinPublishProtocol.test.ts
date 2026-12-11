@@ -163,3 +163,95 @@ test('固定高模快照需要中台能力、精确版本集合及原始文件�
   changed.resources[1].files[0].sha256 = '';
   assert.throws(() => assertSnapshotModelVersions(requested, changed), /摘要/);
 });
+
+test('模型生成器组合目标在已同步中台时并入 compositionVersions，并兼容无 resourceId 的本地旧组合', () => {
+  const shaA = 'a'.repeat(64);
+  const shaB = 'b'.repeat(64);
+  const sceneWithGeneratorCompositions = JSON.stringify({
+    version: 6,
+    scene: {
+      entities: {
+        gen: {
+          components: {
+            modelGenerator: {
+              defaultTarget: {
+                kind: 'composition',
+                libraryId: 'comp-local',
+                revision: 'rev-local',
+                displayName: '纯本地组合',
+              },
+              rules: [
+                {
+                  id: 'rule-1',
+                  target: {
+                    kind: 'composition',
+                    libraryId: 'comp-synced',
+                    revision: 'rev-synced',
+                    displayName: '已同步组合',
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    },
+  });
+
+  // 不传解析器或本地组合无 resourceId 时兼容放行，不阻断发布。
+  const localOnly = collectDigitalTwinResourceIds([sceneWithGeneratorCompositions]);
+  assert.equal(localOnly.compositionVersions, undefined);
+
+  // 已同步中台组合通过解析器补齐后进入 compositionVersions。
+  const synced = collectDigitalTwinResourceIds([sceneWithGeneratorCompositions], {
+    resolveGeneratorComposition: (libraryId, revision) => (
+      libraryId === 'comp-synced' && revision === 'rev-synced'
+        ? { resourceId: '888', contentSha256: shaA }
+        : null
+    ),
+  });
+  assert.deepEqual(synced.compositionVersions, [
+    { id: '888', revision: 'rev-synced', contentSha256: shaA },
+  ]);
+
+  // 与普通组合实例引用同一 resourceId+revision 但摘要不一致时抛错。
+  const conflictingScene = JSON.stringify({
+    version: 6,
+    scene: {
+      entities: {
+        folder: {
+          isFolder: true,
+          composition: {
+            schemaVersion: 1,
+            instanceId: 'inst-1',
+            libraryId: 'comp-synced',
+            revision: 'rev-synced',
+            resourceId: '888',
+            resourceType: 'ENV_MODEL',
+            contentSha256: shaB,
+          },
+          components: {},
+        },
+        gen: {
+          components: {
+            modelGenerator: {
+              defaultTarget: {
+                kind: 'composition',
+                libraryId: 'comp-synced',
+                revision: 'rev-synced',
+                displayName: '已同步组合',
+              },
+              rules: [],
+            },
+          },
+        },
+      },
+    },
+  });
+  assert.throws(
+    () => collectDigitalTwinResourceIds([conflictingScene], {
+      resolveGeneratorComposition: () => ({ resourceId: '888', contentSha256: shaA }),
+    }),
+    /内容摘要不一致/,
+  );
+});

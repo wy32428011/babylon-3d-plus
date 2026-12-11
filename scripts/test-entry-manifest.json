@@ -393,7 +393,7 @@
     },
     {
       "name": "test:digital-twin:unit",
-      "command": "node --experimental-transform-types --test tests/digitalTwin/*.test.ts tests/runtime/environmentAssetContainerCache.test.ts",
+      "command": "node --experimental-transform-types --test tests/digitalTwin/*.test.ts tests/runtime/environmentAssetContainerCache.test.ts tests/runtime/compositionCargoCache.test.ts",
       "category": "legacy",
       "reason": "兼容细分入口；未计入默认 core 实际执行结果。"
     },
@@ -846,6 +846,30 @@
       "command": "node --experimental-strip-types --test tests/shared/appUpdate.test.ts",
       "category": "legacy",
       "reason": "应用自动更新状态机、发布说明清洗与错误消息格式化单元测试；真实安装包与 GitHub Releases 下载需打包后实机验收。"
+    },
+    {
+      "name": "test:device-floating-board",
+      "command": "node --test --test-concurrency=1 tests/editor/deviceFloatingBoard.test.mjs tests/runtime/deviceBoardDataRuntime.test.mjs tests/runtime/deviceFloatingBoardRuntime.test.mjs tests/runtime/deviceBoardScreenBridge.test.mjs",
+      "category": "legacy",
+      "reason": "按设备类型绑定的移动设备跟随数据面板（规则校验、批量中台同步、Atlas+ThinInstance 零延迟跟随与 100 台压测、大屏对象池桥接）Node/NullEngine 定向回归；真实 WebGL 与中台实机联调单独验收。"
+    },
+    {
+      "name": "test:model-optimization-tiering",
+      "command": "node --test --test-concurrency=1 tests/runtime/phase2TextureTiering.test.mjs tests/runtime/phase2DracoTierB.test.mjs",
+      "category": "legacy",
+      "reason": "P1 KTX2 槽位策略/贴图分辨率分级/plan-only 规划与 P2 档位 B 内置 Draco WASM 编码/解码精度 Oracle 的隔离 Node/NullEngine 回归；纳入 core 组，外部 ktx/gltf-transform 实跑单独验收。"
+    },
+    {
+      "name": "test:local-decoders:electron",
+      "command": "node tests/runtime/localDracoFileProtocol.integration.mjs",
+      "category": "build-required",
+      "reason": "隔离临时目录启动真实 Electron 42（file:// + webSecurity: true + 断网拦截）验证 Draco 懒加载、本地 Worker 解码与主线程回退；纳入 integration 组，不加入默认 core。"
+    },
+    {
+      "name": "test:viewport-antialiasing",
+      "command": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/editorHighDpiViewport.test.mjs tests/runtime/antiAliasingPipeline.test.ts",
+      "category": "legacy",
+      "reason": "编辑器高分屏 DPR 适配与交互/辅助视觉补偿、SSAO textureSamples/MSAA、后处理 SSAO2->FXAA 顺序及环境材质高光抗锯齿与 16x 各向异性过滤的隔离 Node/NullEngine 回归；纳入 core 组，真实高分屏 WebGL 渲染单独验收。"
     }
   ]
 }

@@ -152,6 +152,7 @@ export function DigitalTwinEffectInspector({ component, disabled, onChange, hide
 
   return <div className="digital-twin-effect-inspector">
     <p className="muted">{definition.category} · {definition.description}</p>
+    {definition.kind === 'explode' && <p className="muted">轻量散开仅用于场景视觉演示；高精度设备多级拆解、零件树与指标联动请在数据中台登记“爆炸图高模”并由大屏按钮触发。</p>}
     {!hideTargetBinding && !component.configuration && fields.includes('targetEntityId') && <>
       <label className="inspector-row"><span>绑定目标</span>
         <select aria-label="特效绑定目标" disabled={disabled} value={config.targetEntityId ?? ''}
@@ -177,7 +178,9 @@ export function DigitalTwinEffectInspector({ component, disabled, onChange, hide
           }} />
       </label>;
     })}
-    {(Object.keys(DIGITAL_TWIN_EFFECT_NUMBER_LIMITS) as NumberKey[]).filter(key => fields.includes(key)).map(key => {
+    {(Object.keys(DIGITAL_TWIN_EFFECT_NUMBER_LIMITS) as NumberKey[])
+      .filter(key => fields.includes(key) && !(component.configuration && (definition.kind === 'explode' || definition.kind === 'floor-expand') && (key === 'progress' || key === 'amount')))
+      .map(key => {
       const multiplier = key === 'opacity' || key === 'progress' ? 100 : 1;
       const limits = DIGITAL_TWIN_EFFECT_NUMBER_LIMITS[key];
       return <label className="number-row" key={key}><span>{numberLabel(definition.kind, key)}</span>

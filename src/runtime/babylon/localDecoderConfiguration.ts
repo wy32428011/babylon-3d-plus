@@ -1,5 +1,6 @@
 import { BasisToolsOptions } from '@babylonjs/core/Misc/basis.js';
 import { DracoCompression } from '@babylonjs/core/Meshes/Compression/dracoCompression.js';
+import { DracoDecoder } from '@babylonjs/core/Meshes/Compression/dracoDecoder.js';
 import { MeshoptCompression } from '@babylonjs/core/Meshes/Compression/meshoptCompression.js';
 import { KhronosTextureContainer2 } from '@babylonjs/core/Misc/khronosTextureContainer2.js';
 import * as KTX2DecoderModule from '@babylonjs/ktx2decoder';
@@ -22,6 +23,8 @@ export function configureLocalBabylonDecoders(): void {
   if (configured || typeof window === 'undefined') return;
   configured = true;
 
+  // DracoCompression.Configuration.decoder 与 DracoDecoder.DefaultConfiguration 共用同一配置对象；
+  // 实测 Electron 42 file://（webSecurity: true）与 Web HTTP(S) 均支持本地 WASM + Worker 解码，保持按需懒加载。
   DracoCompression.Configuration = {
     decoder: {
       wasmUrl: resolveDecoderUrl('draco/draco_wasm_wrapper_gltf.js'),
@@ -56,13 +59,13 @@ export function configureLocalBabylonDecoders(): void {
 let decoderWarmup: Promise<void> | null = null;
 
 /**
- * 预编译 Draco WASM，避免打开带环境 GLB 的场景时才第一次拉起 worker。
- * 预热失败只记日志，后续加载仍会按需初始化解码器。
+ * 按需预编译 glTF 加载器实际消费的 DracoDecoder.Default WASM，避免非 Draco 场景白拉解码器。
+ * 仅在明确确认待加载资产包含 Draco 压缩时调用；预热失败只记日志，不阻断后续按需解码。
  */
 export function warmupLocalBabylonDecoders(): Promise<void> {
   configureLocalBabylonDecoders();
   if (typeof window === 'undefined') return Promise.resolve();
-  decoderWarmup ??= DracoCompression.Default.whenReadyAsync().catch((error) => {
+  decoderWarmup ??= DracoDecoder.Default.whenReadyAsync().catch((error) => {
     decoderWarmup = null;
     console.warn('[Babylon] Draco 解码器预热失败。', error);
   });

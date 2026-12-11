@@ -10,7 +10,7 @@ import path from 'node:path';
 import { promises as fs } from 'node:fs';
 import { readDataPlatformConfig, isDataPlatformProjectClosing } from './dataPlatformIpc.js';
 import { authorizeAssetRoot } from './assetRegistry.js';
-import { listCompositionSummaries, loadCompositionPackage, readCompositionIndex, saveCompositionPackage, restoreCompositionPackage } from './compositionPackage.js';
+import { listCompositionSummaries, loadCompositionPackage, loadCompositionRevisionPackage, readCompositionIndex, saveCompositionPackage, restoreCompositionPackage } from './compositionPackage.js';
 import { syncCompositionLibrary, cancelCompositionSync } from './compositionRemote.js';
 import type { CompositionSaveRequest } from '../shared/compositionTypes.js';
 import { isDigitalTwinPublishActive } from './digitalTwinPublishIpc.js';
@@ -42,6 +42,9 @@ export function registerCompositionIpc() {
   ipcMain.handle('composition:load', async (_event, id: string, revision?: string) => {
     const { root } = await context();
     const assetIndexRoots = [getCurrentProjectRoot(), getSharedProjectAssetRoot(), root].filter((value): value is string => Boolean(value));
+    if (revision) {
+      return loadCompositionRevisionPackage([root, getSharedProjectAssetRoot(), getCurrentProjectRoot()], id, revision, assetIndexRoots);
+    }
     return loadCompositionPackage(root, id, revision, assetIndexRoots);
   });
   ipcMain.handle('composition:save', async (_event, request: CompositionSaveRequest) => {

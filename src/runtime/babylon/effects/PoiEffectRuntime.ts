@@ -27,12 +27,26 @@ import { sanitizePoiEffectComponent } from '../../../editor/model/poiEffect';
 import { LightWallFence } from './LightWallFence';
 import { ConveyorArrowEffect } from './ConveyorArrowEffect';
 import { isConveyorArrowEffectKind } from '../../../editor/model/conveyorArrowEffect';
-import { PaintingLineGeneratorRuntime, type PaintingLineResolvedMap, type PaintingLineRuntimeStatus } from './painting-line/PaintingLineGeneratorRuntime';
+import type { PaintingLineGeneratorRuntime, PaintingLineResolvedMap, PaintingLineRuntimeStatus } from './painting-line/PaintingLineGeneratorRuntime';
 import { sanitizePaintingLineGeneratorConfig } from '../../../editor/model/paintingLineGenerator';
 import type { PaintingLineRigDeclaration } from '../../../editor/model/paintingLineRig';
 
 /** 与 SceneRuntime 拾取逻辑保持一致的实体 metadata 字段。 */
 const EDITOR_ENTITY_ID_METADATA_KEY = 'editorEntityId';
+
+type PaintingLineRuntimeConstructor = new (
+  ...args: ConstructorParameters<typeof PaintingLineGeneratorRuntime>
+) => PaintingLineGeneratorRuntime;
+let paintingLineRuntimeConstructor: PaintingLineRuntimeConstructor | null = null;
+let paintingLineRuntimePromise: Promise<PaintingLineRuntimeConstructor> | null = null;
+
+export function loadPaintingLineRuntime(): Promise<PaintingLineRuntimeConstructor> {
+  return paintingLineRuntimePromise ??= import('./painting-line/PaintingLineGeneratorRuntime.ts').then(module => {
+    paintingLineRuntimeConstructor = module.PaintingLineGeneratorRuntime;
+    return paintingLineRuntimeConstructor;
+  });
+}
+
 /** 透明拾取壳尺寸。 */
 const PICK_SHELL_SIZE = 1.8;
 /** 普通透明拾取壳透明度。 */
@@ -96,6 +110,7 @@ export class PoiEffectRuntime {
   private readonly resolvePaintingLineMap?: (id: string) => PaintingLineResolvedMap | null;
   private previousFrameTime: number | null = null;
   private modelEntranceHidden = false;
+  private disposed = false;
 
   /** 创建运行时并注册唯一 before-render 观察者。 */
   constructor(private readonly scene: Scene, resolveNode: (id: string) => TransformNode | AbstractMesh | null = () => null, private readonly canFollow: () => boolean = () => false, private readonly alarmAppearance = false, options: { getRuntimeTargets?: () => readonly EffectRuntimeTarget[]; getRenderMeshOverrides?: ResolveRenderMeshOverrides; resolvePaintingLineRig?: (id: string) => PaintingLineRigDeclaration | null; resolvePaintingLineMap?: (id: string) => PaintingLineResolvedMap | null } = {}) {
@@ -179,6 +194,13 @@ export class PoiEffectRuntime {
   syncPaintingLine(entity: Entity, selected: boolean, visible: boolean, pickable: boolean): void {
     const raw = entity.components.paintingLineGenerator;
     if (!raw) { this.disposeEntity(entity.id); return; }
+    if (this.disposed) return;
+    if (!paintingLineRuntimeConstructor) {
+      void loadPaintingLineRuntime().then(() => {
+        if (!this.disposed) this.syncPaintingLine(entity, selected, visible, pickable);
+      });
+      return;
+    }
     const component = sanitizePaintingLineGeneratorConfig(raw);
     const signature = JSON.stringify(component.route);
     const entry = this.ensureEntry(entity.id);
@@ -193,7 +215,7 @@ export class PoiEffectRuntime {
     if (entry.signature !== signature) {
       this.disposeResources(entry.resources);
       entry.resources = this.emptyResources();
-      entry.resources.paintingLine = new PaintingLineGeneratorRuntime(
+      entry.resources.paintingLine = new paintingLineRuntimeConstructor(
         entity.id, this.scene, entry.root, targetId => this.resolveTarget(targetId),
         targetId => this.resolvePaintingLineRig?.(targetId) ?? null,
         targetId => this.resolvePaintingLineMap?.(targetId) ?? null,
@@ -350,6 +372,7 @@ export class PoiEffectRuntime {
 
   /** 严格释放所有 Mesh、Material、ParticleSystem、Texture 和 Observer。 */
   dispose(): void {
+    this.disposed = true;
     if (this.beforeRenderObserver) this.scene.onBeforeRenderObservable.remove(this.beforeRenderObserver);
     this.bindings.dispose();
     this.targetEffects.dispose();

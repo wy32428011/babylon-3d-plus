@@ -507,8 +507,12 @@ export class ModelAssetRuntimeController {
   /** 阵列取消或降级时，只把本运行时主动移除的宿主 Mesh 放回场景。 */
   public restoreModelArrayHostMeshes(model: ModelRuntimeEntry): void {
     if (model.modelArraySuspendedMeshes.size === 0) return;
+    const sceneMeshes = new Set(this.context.scene.meshes);
     for (const mesh of model.modelArraySuspendedMeshes) {
-      if (!mesh.isDisposed() && !this.context.scene.meshes.includes(mesh)) this.context.scene.addMesh(mesh);
+      if (!mesh.isDisposed() && !sceneMeshes.has(mesh)) {
+        this.context.scene.addMesh(mesh);
+        sceneMeshes.add(mesh);
+      }
     }
     model.modelArraySuspendedMeshes.clear();
   }
@@ -597,7 +601,7 @@ export class ModelAssetRuntimeController {
   public refreshModelMeshes(model: ModelRuntimeEntry, metadata: Record<string, unknown>): void {
     // 只收集 contentRoot 下的模型自身内容：绑定货格挂在 model.root 下，混入会被阵列批次克隆、挂起时移出场景。
     model.meshes = [...new Set(model.contentRoot.getChildMeshes(false))]
-      .filter((mesh) => !mesh.isDisposed() && !mesh.metadata?.lightingDerived);
+      .filter((mesh) => !mesh.isDisposed() && !mesh.metadata?.lightingDerived && !mesh.metadata?.digitalTwinEffectProxy);
     repairInstancedMeshBufferContainers(model.meshes);
     for (const mesh of model.meshes) {
       mesh.metadata = { ...(mesh.metadata ?? {}), ...metadata };
@@ -664,10 +668,14 @@ export class ModelAssetRuntimeController {
       })),
       parameterScripts: modelAsset.parameterScriptMetadata ?? [],
       animationScripts: modelAsset.animationScriptMetadata ?? [],
-      dataDrivenConfig: modelAsset.dataDrivenConfig ?? null,
-      builtInSlotBindingConfig: modelAsset.builtInSlotBindingConfig ?? null,
-      layerChangePlatformBindingConfig: modelAsset.layerChangePlatformBindingConfig ?? null,
-      metaExtensions: modelAsset.metaExtensions ?? null,
+      ...(modelAsset.dataDrivenConfig != null ? { dataDrivenConfig: modelAsset.dataDrivenConfig } : {}),
+      ...(modelAsset.builtInSlotBindingConfig != null
+        ? { builtInSlotBindingConfig: modelAsset.builtInSlotBindingConfig }
+        : {}),
+      ...(modelAsset.layerChangePlatformBindingConfig != null
+        ? { layerChangePlatformBindingConfig: modelAsset.layerChangePlatformBindingConfig }
+        : {}),
+      ...(modelAsset.metaExtensions != null ? { metaExtensions: modelAsset.metaExtensions } : {}),
     });
 
     const runtimeMode = this.dependencies.telemetry.telemetryPreviewActive ? 'runtime' : 'edit';

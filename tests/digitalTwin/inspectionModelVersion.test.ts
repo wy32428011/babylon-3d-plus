@@ -122,3 +122,21 @@ test('自包含检查使用真实GLB字节并拒绝外部纹理与缓冲区', ()
   assert.throws(() => validateSelfContainedInspectionAsset(bytes.subarray(0, bytes.length - 1), '.glb'), /长度/);
   assert.throws(() => validateSelfContainedInspectionAsset(new Uint8Array([0xff]), '.gltf'), /JSON/);
 });
+
+test('反代前缀下受控相对路径保留前缀，固定件可省略方向，查询串仍被拒绝', () => {
+  assert.equal(
+    resolveInspectionModelVersionUrl('/api/v1/files/10/content', 'https://host.example/portal/app/'),
+    'https://host.example/portal/app/api/v1/files/10/content',
+  );
+  assert.throws(() => resolveInspectionModelVersionUrl('/api/v1/files/10/content?token=x', 'https://host.example/portal/app/'));
+  const message = loadMessage();
+  message.payload.inspection.model.fileUrl = '/api/v1/files/10/content';
+  message.payload.inspection.parts = [
+    { partKey: 'base', name: '底座', nodePath: 'Assembly/Base', fixed: true },
+    { partKey: 'cover', name: '顶盖', nodePath: 'Assembly/Cover', parentPartKey: 'base', axis: { x: 0, y: 1, z: 0 }, distanceMeters: 0.4, fixed: false },
+  ];
+  assert.deepEqual(parseDigitalTwinInspectionMessage(message), message);
+  const withQuery = structuredClone(message);
+  withQuery.payload.inspection.model.fileUrl = '/api/v1/files/10/content?token=x';
+  assert.equal(parseDigitalTwinInspectionMessage(withQuery), null);
+});

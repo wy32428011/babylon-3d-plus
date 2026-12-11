@@ -5,15 +5,15 @@ import { readModelResourceDependencies } from './modelResourceDependencies.js';
 /** 中台固定版本快照尚不包含外部 glTF 文件，因此只能使用自包含模型。 */
 export async function assertInspectionModelSelfContained(modelPath: string, packageRoot: string, signal: AbortSignal): Promise<void> {
   const extension = path.extname(modelPath).toLowerCase();
-  if (extension !== '.glb' && extension !== '.gltf') throw new Error('巡检高模必须是自包含的 GLB 或 glTF 模型。');
+  if (extension !== '.glb' && extension !== '.gltf') throw new Error('爆炸图高模必须是自包含的 GLB 或 glTF 模型。');
   let dependencies: string[];
   try {
     dependencies = await readModelResourceDependencies(modelPath, packageRoot, signal);
   } catch (error) {
     if (signal.aborted) throw error;
-    throw new Error('巡检高模无法验证为自包含模型，请使用内嵌缓冲区和纹理的 GLB 或 glTF。', { cause: error });
+    throw new Error('爆炸图高模无法验证为自包含模型，请使用内嵌缓冲区和纹理的 GLB 或 glTF。', { cause: error });
   }
-  if (dependencies.length) throw new Error('巡检高模暂不支持外部缓冲区或纹理，请使用自包含模型。');
+  if (dependencies.length) throw new Error('爆炸图高模暂不支持外部缓冲区或纹理，请使用自包含模型。');
 }
 
 type InspectionPart = NonNullable<InspectionModelVersionPreparationResult['parts']>[number];
@@ -60,15 +60,20 @@ export function parseInspectionMetadata(metadata: unknown): {
       || nodePath.split('/').some(segment => !segment || segment === '.' || segment === '..'))) {
       throw new Error(`零件 ${partKey} 的节点路径无效。`);
     }
-    if (keys.has(partKey) || paths.has(nodePath)) throw new Error('巡检零件标识或节点路径重复。');
+    if (keys.has(partKey) || paths.has(nodePath)) throw new Error('爆炸图零件标识或节点路径重复。');
     keys.add(partKey); paths.add(nodePath);
-    const axis = vector(item.axis, `零件 ${partKey} 的世界方向`);
-    if (axis.x === 0 && axis.y === 0 && axis.z === 0) throw new Error(`零件 ${partKey} 的世界方向不能为零。`);
-    if (typeof item.distanceMeters !== 'number' || !Number.isFinite(item.distanceMeters) || item.distanceMeters < 0
-      || typeof item.fixed !== 'boolean') throw new Error(`零件 ${partKey} 的距离或固定状态无效。`);
+    if (typeof item.fixed !== 'boolean') throw new Error(`零件 ${partKey} 的距离或固定状态无效。`);
+    const axis = item.axis === undefined && item.fixed
+      ? { x: 0, y: 1, z: 0 }
+      : vector(item.axis, `零件 ${partKey} 的世界方向`);
+    if (!item.fixed && axis.x === 0 && axis.y === 0 && axis.z === 0) throw new Error(`零件 ${partKey} 的世界方向不能为零。`);
+    const distanceMeters = item.distanceMeters === undefined && item.fixed ? 0 : item.distanceMeters;
+    if (typeof distanceMeters !== 'number' || !Number.isFinite(distanceMeters) || distanceMeters < 0) {
+      throw new Error(`零件 ${partKey} 的距离或固定状态无效。`);
+    }
     return { partKey, name: text(item.name, '零件名称', 256), nodePath,
       ...(item.parentPartKey === undefined ? {} : { parentPartKey: text(item.parentPartKey, '父零件标识', 256) }),
-      axis, distanceMeters: item.distanceMeters, fixed: item.fixed };
+      axis, distanceMeters, fixed: item.fixed };
   });
   const byKey = new Map(parts.map(part => [part.partKey, part]));
   const checked = new Set<string>();
@@ -87,12 +92,12 @@ export function parseInspectionMetadata(metadata: unknown): {
   const configuration = object(manifest.configuration, 'inspection.configuration');
   const rawParameters = object(configuration.parameters, 'inspection.configuration.parameters');
   const entries = Object.entries(rawParameters);
-  if (entries.length > 1024) throw new Error('巡检配置参数过多。');
+  if (entries.length > 1024) throw new Error('爆炸图配置参数过多。');
   const parameters = Object.fromEntries(entries.map(([key, value]): [string, InspectionParameter] => {
     text(key, '参数名称', 128);
     if ((typeof value === 'number' && Number.isFinite(value)) || typeof value === 'boolean'
       || (typeof value === 'string' && value.length <= 8192)) return [key, value];
     return [key, vector(value, `参数 ${key}`)];
   }));
-  return { parts, configuration: { id: text(configuration.id, '巡检配置标识', 256), parameters } };
+  return { parts, configuration: { id: text(configuration.id, '爆炸图配置标识', 256), parameters } };
 }

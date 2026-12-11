@@ -752,3 +752,88 @@ test('SceneShadowRuntime 按需为 PBR、Standard、冻结与离场实例材质�
   assert.ok(Math.abs(blobMat.alpha - 0.9) < 1e-4);
   assert.equal(blobMat.isFrozen, true);
 });
+
+test('SceneShadowRuntime 事件驱动增量同步：稳态帧短路、网格增删与等长替换即时响应且释放无观察者残留', async t => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const sun = new DirectionalLight('sun-incremental', new Vector3(-0.4, -1, 0.3), scene);
+  sun.intensity = 1.8;
+  const floor = MeshBuilder.CreateGround('floor-incremental', { width: 20, height: 20 }, scene);
+  floor.metadata = { editorEnvironmentMesh: true };
+  const initialBox = MeshBuilder.CreateBox('box-initial', { size: 1 }, scene);
+
+  const addedObserversBefore = scene.onNewMeshAddedObservable.observers.length;
+  const removedObserversBefore = scene.onMeshRemovedObservable.observers.length;
+  const shadowRuntime = new SceneShadowRuntime(scene);
+  t.after(() => {
+    shadowRuntime.dispose();
+    scene.dispose();
+    engine.dispose();
+  });
+  shadowRuntime.setManagedLight(sun);
+  shadowRuntime.applySettings({
+    enabled: true,
+    mode: 'realtime',
+    quality: 'balanced',
+    darkness: 0.3,
+    catcherEnabled: false,
+    sunAzimuthDegrees: 325,
+    sunElevationDegrees: 52,
+    sunIntensity: 1.8,
+    distanceMeters: 0,
+    bias: 0.0006,
+    normalBias: 0.018,
+    fillIntensity: 0.2,
+    iblIntensityMax: 0.4,
+  });
+
+  const renderList = () => shadowRuntime.getManagedRenderTargets().values().next().value?.renderList ?? [];
+  assert.ok(renderList().includes(initialBox), '初始化后已有网格必须注册为阴影投射物');
+
+  // 稳态帧不应触发任何重复 registerMesh 调用
+  let registerCalls = 0;
+  const internalRuntime = shadowRuntime as unknown as {
+    registerMesh: (...args: unknown[]) => void;
+    knownMeshes: Set<unknown>;
+  };
+  const originalRegister = internalRuntime.registerMesh.bind(shadowRuntime);
+  internalRuntime.registerMesh = (...args: unknown[]) => {
+    registerCalls += 1;
+    return originalRegister(...args);
+  };
+
+  scene.onBeforeRenderObservable.notifyObservers(scene);
+  scene.onBeforeRenderObservable.notifyObservers(scene);
+  assert.equal(registerCalls, 0, '稳态帧必须完全短路，不重复遍历或注册已有网格');
+
+  // 新增单个网格仅增量注册新增项，不重扫全场景已有网格
+  const addedBox = MeshBuilder.CreateBox('box-added', { size: 1 }, scene);
+  scene.onBeforeRenderObservable.notifyObservers(scene);
+  assert.equal(registerCalls, 1, '新增 1 个网格应仅增量注册该网格，而非全量重扫');
+  assert.ok(renderList().includes(addedBox), '新增网格必须进入阴影投射列表');
+
+  // 同帧等长替换（先删中间网格再新增网格，保持长度与首尾可能重合时仍能经事件即时响应）
+  registerCalls = 0;
+  initialBox.dispose();
+  const replacementBox = MeshBuilder.CreateBox('box-replacement', { size: 1 }, scene);
+  scene.onBeforeRenderObservable.notifyObservers(scene);
+  assert.equal(registerCalls, 1, '等长删增替换应走增量路径且仅注册新网格');
+  assert.equal(renderList().includes(initialBox), false, '已删除网格必须从阴影投射列表移除');
+  assert.ok(renderList().includes(replacementBox), '替换新增网格必须进入阴影投射列表');
+
+  // 绕过 observable 直接 push 到 scene.meshes 时，轻量哨兵兜底自动同步
+  registerCalls = 0;
+  const detachedMesh = MeshBuilder.CreateBox('box-bypass', { size: 1 }, scene);
+  scene.removeMesh(detachedMesh);
+  scene.onBeforeRenderObservable.notifyObservers(scene);
+  assert.equal(renderList().includes(detachedMesh), false);
+  scene.meshes.push(detachedMesh);
+  scene.onBeforeRenderObservable.notifyObservers(scene);
+  assert.ok(renderList().includes(detachedMesh), '绕过 observable 的直接 push 必须由轻量哨兵兜底同步');
+
+  // dispose 后观察者干净解绑（Babylon 9.12 Observable.remove 采用异步延迟反注册）
+  shadowRuntime.dispose();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(scene.onNewMeshAddedObservable.observers.length, addedObserversBefore);
+  assert.equal(scene.onMeshRemovedObservable.observers.length, removedObserversBefore);
+});

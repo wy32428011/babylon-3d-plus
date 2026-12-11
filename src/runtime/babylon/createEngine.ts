@@ -10,7 +10,7 @@ import { Axis } from '@babylonjs/core/Maths/math.axis.js';
 import { TmpVectors, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
 import { Scene } from '@babylonjs/core/scene.js';
 import { EDITOR_FILL_LIGHT_INTENSITY, EDITOR_FILL_LIGHT_NAME } from './SceneShadowRuntime';
-import { warmupLocalBabylonDecoders } from './localDecoderConfiguration';
+import { configureLocalBabylonDecoders } from './localDecoderConfiguration';
 import { registerKtx2WorkerEngine } from './ktx2WorkerDecoder';
 import { ScenePreparationFrameBudget } from './scenePreparationFrameBudget';
 import {
@@ -114,6 +114,10 @@ export type BabylonFocusOptions = CameraViewTransitionOptions & {
   useModelFocusAngle?: boolean;
   /** 聚焦距离倍率，>1 时比恰好容纳更远一些（点击事件聚焦默认 1.4，避免贴脸）。 */
   radiusScale?: number;
+  /** 自由透视轨道下若当前俯仰角过低（大于该上限），自动抬升至此俯视角，保留水平方向与标准视角锁。 */
+  maxOrbitBetaRadians?: number;
+  /** 超大范围聚焦（如多公里级 CAD 参考图）时自动抬升相机 maxZ 与 upperRadiusLimit，避免远裁剪面裁空。 */
+  ensureBoundsVisible?: boolean;
 };
 
 export type BabylonViewport = {
@@ -145,6 +149,75 @@ export type BabylonViewport = {
   getAdaptiveResolutionState: () => ReturnType<AdaptiveResolutionController['getSnapshot']> | null;
   dispose: () => void;
 };
+
+export const MIN_EDITOR_RENDER_PIXEL_RATIO = 1;
+export const MAX_EDITOR_RENDER_PIXEL_RATIO = 2;
+
+/** 计算编辑器主视口的基础 hardwareScalingLevel（目标像素比倒数，钳制在 [1, 2] 防止超高分屏像素爆炸）。 */
+export function resolveEditorViewportHardwareScalingLevel(
+  devicePixelRatio: number | undefined,
+  maxRenderPixelRatio: number = MAX_EDITOR_RENDER_PIXEL_RATIO,
+): number {
+  const clampedMax = Number.isFinite(maxRenderPixelRatio) && maxRenderPixelRatio >= MIN_EDITOR_RENDER_PIXEL_RATIO
+    ? maxRenderPixelRatio
+    : MAX_EDITOR_RENDER_PIXEL_RATIO;
+  const ratio = typeof devicePixelRatio === 'number' && Number.isFinite(devicePixelRatio) && devicePixelRatio > 0
+    ? Math.min(Math.max(devicePixelRatio, MIN_EDITOR_RENDER_PIXEL_RATIO), clampedMax)
+    : MIN_EDITOR_RENDER_PIXEL_RATIO;
+  return 1 / ratio;
+}
+
+/** 同步编辑器主视口基础 DPR 与画布尺寸，保持与 AdaptiveResolutionController 协作而不触发 yieldOwnership。 */
+export function syncEditorViewportRenderSize(
+  viewport: Pick<BabylonViewport, 'setBaseHardwareScalingLevel' | 'resize'>,
+  devicePixelRatio: number | undefined,
+  maxRenderPixelRatio: number = MAX_EDITOR_RENDER_PIXEL_RATIO,
+): number {
+  const level = resolveEditorViewportHardwareScalingLevel(devicePixelRatio, maxRenderPixelRatio);
+  viewport.setBaseHardwareScalingLevel(level);
+  viewport.resize();
+  return level;
+}
+
+/** 监听跨屏拖动或系统缩放变化引起的 devicePixelRatio 更新；不支持 matchMedia 时安全退化为空操作。 */
+export function subscribeDevicePixelRatioChange(
+  onChange: () => void,
+  hostWindow: Pick<Window, 'devicePixelRatio' | 'matchMedia'> | undefined =
+    typeof window !== 'undefined' ? window : undefined,
+): () => void {
+  if (!hostWindow || typeof hostWindow.matchMedia !== 'function') return () => undefined;
+  let disposed = false;
+  let detachCurrent: (() => void) | null = null;
+
+  const attach = (): void => {
+    if (disposed) return;
+    detachCurrent?.();
+    detachCurrent = null;
+    const dpr = Number.isFinite(hostWindow.devicePixelRatio) && hostWindow.devicePixelRatio > 0
+      ? hostWindow.devicePixelRatio
+      : 1;
+    const query = hostWindow.matchMedia(`(resolution: ${dpr}dppx)`);
+    const handleChange = (): void => {
+      if (disposed) return;
+      attach();
+      onChange();
+    };
+    if (typeof query.addEventListener === 'function') {
+      query.addEventListener('change', handleChange, { once: true });
+      detachCurrent = () => query.removeEventListener('change', handleChange);
+    } else if (typeof query.addListener === 'function') {
+      query.addListener(handleChange);
+      detachCurrent = () => query.removeListener(handleChange);
+    }
+  };
+
+  attach();
+  return () => {
+    disposed = true;
+    detachCurrent?.();
+    detachCurrent = null;
+  };
+}
 
 const SOFTWARE_WEBGL_RENDERER_PATTERNS = [
   /swiftshader/i,
@@ -293,15 +366,41 @@ export function focusArcRotateCameraViewOnBounds(
   bounds: EditorWorldBounds,
   options?: BabylonFocusOptions,
 ): void {
+  const isStandardView = cameraViewController.getCameraOrientation() !== 'orbit';
   // 正交投影只允许平移观察中心和缩放，不能因模型聚焦切换方向或解除六面硬锁。
   const preserveOrientation =
     camera.mode === Camera.ORTHOGRAPHIC_CAMERA
     || options?.useModelFocusAngle === false;
   const useModelFocusAngle = !preserveOrientation;
   const pose = getFocusCameraPose(camera, engine, bounds, options?.maxRadiusMeters, useModelFocusAngle);
+  if (
+    preserveOrientation
+    && !isStandardView
+    && camera.mode !== Camera.ORTHOGRAPHIC_CAMERA
+    && typeof options?.maxOrbitBetaRadians === 'number'
+    && Number.isFinite(options.maxOrbitBetaRadians)
+    && pose.beta > options.maxOrbitBetaRadians
+  ) {
+    pose.beta = Math.max(0.01, options.maxOrbitBetaRadians);
+  }
   const radiusScale = options?.radiusScale;
   if (typeof radiusScale === 'number' && Number.isFinite(radiusScale) && radiusScale > 0) {
     pose.radius *= radiusScale;
+  }
+  if (options?.ensureBoundsVisible) {
+    const safeBoundsRadius = Number.isFinite(bounds.radiusMeters) ? Math.max(bounds.radiusMeters, 0.5) : 1;
+    const requiredUpperRadius = Math.ceil(pose.radius * 1.5);
+    if (
+      camera.upperRadiusLimit !== null
+      && Number.isFinite(camera.upperRadiusLimit)
+      && camera.upperRadiusLimit < requiredUpperRadius
+    ) {
+      camera.upperRadiusLimit = requiredUpperRadius;
+    }
+    const requiredMaxZ = Math.ceil((pose.radius + safeBoundsRadius) * 1.35);
+    if (Number.isFinite(camera.maxZ) && camera.maxZ > 0 && camera.maxZ < requiredMaxZ) {
+      camera.maxZ = requiredMaxZ;
+    }
   }
   const transitionOptions: CameraViewTransitionOptions = options
     ? {
@@ -311,6 +410,10 @@ export function focusArcRotateCameraViewOnBounds(
         onCancelled: options.onCancelled,
       }
     : { animate: false };
+  if (preserveOrientation && !isStandardView && pose.beta !== camera.beta) {
+    cameraViewController.applyCameraPose(pose, transitionOptions);
+    return;
+  }
   if (preserveOrientation) {
     cameraViewController.applyCameraPosePreservingOrientation(pose, transitionOptions);
     return;
@@ -595,7 +698,8 @@ function createViewportResources(
 
   const scene = new Scene(engine);
   scene.clearColor.set(0.08, 0.08, 0.09, 1);
-  void warmupLocalBabylonDecoders();
+  // 仅配置本地解码器路径，保留 Babylon 按需懒加载，避免非 Draco 场景白拉 WASM。
+  configureLocalBabylonDecoders();
 
   const camera = new ArcRotateCamera(
     'EditorCamera',

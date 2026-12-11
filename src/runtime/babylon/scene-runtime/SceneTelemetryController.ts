@@ -50,7 +50,7 @@ type Dependencies = {
   readonly transforms: Pick<SceneTransformPreviewController, 'clearEntityArrayPreview' | 'clearFolderGroupGizmoTarget'>;
   readonly presentation: Pick<SceneMeshPresentationController, 'lightMarkerRuntime' | 'meshes'>;
   readonly patrol: Pick<ScenePatrolAndRoamController, 'autoPatrolMarkerRuntime' | 'manualRoamSpawnRuntime'>;
-  readonly effects: Pick<ScenePoiAndEffectsController, 'clickEventBindingRuntime' | 'cancelModelEntrance' | 'alarmRuntime' | 'alarmManagerIds' | 'modelEntranceRuntime' | 'modelEntranceVisible' | 'poiEffectRuntime'>;
+  readonly effects: Pick<ScenePoiAndEffectsController, 'clickEventBindingRuntime' | 'cancelModelEntrance' | 'alarmRuntime' | 'alarmManagerIds' | 'updateDeviceFloatingBoards' | 'resetDeviceFloatingBoards' | 'deviceFloatingBoardIds' | 'modelEntranceRuntime' | 'modelEntranceVisible' | 'poiEffectRuntime'>;
   readonly document: Pick<SceneDocumentController, 'isEntityVisible' | 'flushSingleTransformPreview' | 'shadowDocument' | 'isEntityScenePickable' | 'disposed'>;
   readonly selection: Pick<ScenePickingAndSelectionController, 'setLocalSlotHighlight' | 'outlinedModelArrayBatches' | 'rebuildModelSelectionOutline'>;
   readonly environment: Pick<EnvironmentAndSkyboxController, 'shadowRuntime' | 'lightingRuntime'>;
@@ -304,7 +304,9 @@ export class SceneTelemetryController {
     runSceneRuntimeCleanup(this.context, 'RGV 箭头预览', () => this.rgvMotionArrowSystem.clear());
     runSceneRuntimeCleanup(this.context, '提升机箭头预览', () => this.liftMotionArrowSystem.clear());
     runSceneRuntimeCleanup(this.context, '告警预览', () => this.dependencies.effects.alarmRuntime.reset());
+    runSceneRuntimeCleanup(this.context, '设备跟随立标预览', () => this.dependencies.effects.resetDeviceFloatingBoards());
     for (const id of this.dependencies.effects.alarmManagerIds) this.dependencies.presentation.meshes.get(id)?.setEnabled(this.dependencies.document.isEntityVisible(id));
+    for (const id of this.dependencies.effects.deviceFloatingBoardIds) this.dependencies.presentation.meshes.get(id)?.setEnabled(this.dependencies.document.isEntityVisible(id));
     this.dependencies.presentation.lightMarkerRuntime.setPreviewActive(false);
     this.dependencies.patrol.autoPatrolMarkerRuntime.setPreviewActive(false);
     this.dependencies.patrol.manualRoamSpawnRuntime.setPreviewActive(false);
@@ -474,7 +476,9 @@ export class SceneTelemetryController {
     this.dependencies.outputs.revealDrivenSpawnedDevices();
     this.dependencies.outputs.deviceSpawnerRuntime.applyFrame(nowMs);
     for (const id of this.dependencies.effects.alarmManagerIds) this.dependencies.presentation.meshes.get(id)?.setEnabled(false);
+    for (const id of this.dependencies.effects.deviceFloatingBoardIds) this.dependencies.presentation.meshes.get(id)?.setEnabled(false);
     this.dependencies.effects.alarmRuntime.update(nowMs);
+    this.dependencies.effects.updateDeviceFloatingBoards(nowMs, true);
   }
 
   /** 每帧把最新 MQTT 设备遥测分发到对应设备运行时。 */
@@ -496,8 +500,11 @@ export class SceneTelemetryController {
       this.dependencies.outputs.revealDrivenSpawnedDevices();
       this.dependencies.outputs.deviceSpawnerRuntime.applyFrame(Date.now());
       const alarmsStarted = startedAt !== null ? performance.now() : null;
+      const frameNow = Date.now();
       for (const id of this.dependencies.effects.alarmManagerIds) this.dependencies.presentation.meshes.get(id)?.setEnabled(false);
-      this.dependencies.effects.alarmRuntime.update(Date.now());
+      for (const id of this.dependencies.effects.deviceFloatingBoardIds) this.dependencies.presentation.meshes.get(id)?.setEnabled(false);
+      this.dependencies.effects.alarmRuntime.update(frameNow);
+      this.dependencies.effects.updateDeviceFloatingBoards(frameNow, false);
       if (alarmsStarted !== null) this.telemetryOuterStages.alarmsMs = performance.now() - alarmsStarted;
     } finally {
       if (startedAt !== null) {

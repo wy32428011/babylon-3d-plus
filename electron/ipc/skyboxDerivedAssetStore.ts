@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { assertRecoveryPathInsideRoot } from '../shared/recoveryPathBoundary.ts';
+import { readUtf8File } from '../shared/strictUtf8.js';
 import {
   inspectSkyboxEnvironmentBytes, isSkyboxEnvironmentFaceSize, normalizeSkyboxEnvironmentResource,
   SKYBOX_ENVIRONMENT_RECIPE, MAX_SKYBOX_ENVIRONMENT_BYTES,
@@ -201,7 +202,7 @@ export class SkyboxDerivedAssetStore {
       await assertRecoveryPathInsideRoot(this.options.cacheRoot, manifest);
       const stat = await fs.lstat(manifest);
       if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 64 * 1024) return null;
-      const resource = normalizeSkyboxEnvironmentResource(JSON.parse(await fs.readFile(manifest, 'utf8')));
+      const resource = normalizeSkyboxEnvironmentResource(JSON.parse(await readUtf8File(manifest, '天空盒派生环境清单')));
       if (resource.sourceSha256 !== sourceSha256 || resource.faceSize !== faceSize) return null;
       // manifest 中的路径不授予访问权限，只读取由内容哈希计算出的固定位置。
       const file = path.join(directory, `${resource.sha256}.env`);

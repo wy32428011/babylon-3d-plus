@@ -1,6 +1,11 @@
 import type { Entity } from './Entity';
 import type { Vector3Data } from './math';
 import type { SceneDocument } from './SceneDocument';
+import {
+  getSceneChildrenByParentId,
+  getSceneDependentsByHostId,
+  getSceneOccupiedIdentifiers,
+} from './sceneDerivedIndex';
 import { createArrayAssetNumber, type ArrayAssetNumberResult } from './arrayAssetNumbering';
 
 export const MODEL_ARRAY_COPY_COUNT_MAX = 1000;
@@ -183,10 +188,19 @@ export function getCompositionArrayInfo(scene: SceneDocument, sourceIds: string[
       stack.push(childId);
     }
   }
-  for (const entity of Object.values(scene.entities)) {
-    const hostId = entity.components.locator?.builtInBinding?.hostEntityId;
-    if (hostId && included.has(hostId) && !included.has(entity.id)) { included.add(entity.id); entityIds.push(entity.id); }
-    if (entity.parentId && included.has(entity.parentId) && !included.has(entity.id)) return result('组合成员结构已失效。');
+  const dependentsByHostId = getSceneDependentsByHostId(scene);
+  const childrenByParentId = getSceneChildrenByParentId(scene);
+  for (let index = 0; index < entityIds.length; index += 1) {
+    const memberId = entityIds[index];
+    for (const dependent of dependentsByHostId.get(memberId) ?? []) {
+      if (dependent.components.locator?.builtInBinding && !included.has(dependent.id)) {
+        included.add(dependent.id);
+        entityIds.push(dependent.id);
+      }
+    }
+    for (const child of childrenByParentId.get(memberId) ?? []) {
+      if (!included.has(child.id)) return result('组合成员结构已失效。');
+    }
   }
   for (const id of entityIds) {
     // 旧隐藏项需先经反序列化展开，避免低估数量或漏算几何跨度。
@@ -247,7 +261,7 @@ export function getEntityArrayIdentifierError(
   if (compositionInfo) {
     if (compositionInfo.error) return compositionInfo.error;
     if (assetNumberRule.trim()) return '组合内部成员自动生成新编号，不支持自定义资产编号规则。';
-    const names = new Set(Object.values(scene.entities).flatMap(entity => [entity.name, ...(entity.components.modelArray?.items.map(item => item.name) ?? [])]));
+    const names = new Set(getSceneOccupiedIdentifiers(scene).occupiedNames);
     for (let index = 1; index <= copyCount; index++) {
       const name = createEntityArrayName(scene.entities[sourceIds[0]].name, index);
       if (!name.ok) return name.error;
@@ -272,19 +286,9 @@ export function getEntityArrayIdentifierError(
     return '自定义资产编号规则仅支持一个带资产编号的源对象。';
   }
 
-  const occupiedNames = new Set<string>();
-  const occupiedAssetNumbers = new Set<string>();
-  for (const entity of Object.values(scene.entities)) {
-    occupiedNames.add(entity.name);
-    const assetNumber = getArrayAssetNumberTarget(entity)?.value.trim();
-    if (assetNumber) occupiedAssetNumbers.add(assetNumber);
-
-    for (const item of entity.components.modelArray?.items ?? []) {
-      occupiedNames.add(item.name);
-      const itemAssetCode = item.assetCode.trim();
-      if (itemAssetCode) occupiedAssetNumbers.add(itemAssetCode);
-    }
-  }
+  const occupied = getSceneOccupiedIdentifiers(scene);
+  const occupiedNames = new Set(occupied.occupiedNames);
+  const occupiedAssetNumbers = new Set(occupied.occupiedAssetNumbers);
 
   for (let copyIndex = 1; copyIndex <= normalizedCopyCount; copyIndex += 1) {
     for (const source of sources) {

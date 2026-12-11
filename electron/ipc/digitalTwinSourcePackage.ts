@@ -2,11 +2,17 @@ import { verifySkyboxEnvironmentFile } from './skyboxEnvironmentResources.ts';
 import { isAuthorizedAssetFile, decodeAssetUrl, encodeAssetUrl } from './assetRegistry.ts';
 import { collectSceneResourceReferences, collectSceneSkyboxReferences, visitSceneResourceValues, mapSceneResourceValues, sceneResourceFieldKind } from '../shared/sceneResourceTraversal.js';
 import { CURRENT_SCENE_FILE_VERSION, isSupportedSceneFileVersion } from '../shared/sceneFileVersion.js';
-import { ZipArchive } from 'archiver';
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, createWriteStream, promises as fs } from 'node:fs';
+import { promises as fs } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import {
+  archiveDirectoryWithSha256,
+  isNodeError,
+  isPathInsideOrEqual,
+  isPlainRecord as isPlainObject,
+  sha256File as computeSha256File,
+} from './ipcSharedUtils.ts';
 import type { SyncedImageAssetEntry } from '../types.js';
 import { readUtf8File } from '../shared/strictUtf8.js';
 import type { DeploymentCopyFile } from './deploymentExportFileSystem.js';
@@ -26,6 +32,7 @@ import { migrateSceneLightingDocument } from '../shared/sceneLightingConfig.js';
 import { captureSceneLightingBakeRelocation, stripLightingPolicyIdentityLocationHints } from '../shared/sceneLightingBakeRelocation.js';
 import { resolveSceneLightingBakeAssets } from './sceneLightingBakeResources.js';
 import { collectLightingMipArchiveStorePaths, applyLightingMipArchiveStore } from './lightingMipArchiveStore.js';
+import { loadCompositionRevisionPackage } from './compositionPackage.ts';
 import { readModelResourceDependencies } from './modelResourceDependencies.js';
 import { assertInspectionModelSelfContained } from './inspectionModelResource.js';
 
@@ -204,7 +211,7 @@ export async function buildDigitalTwinSourcePackage(
         isAuthorizedFile: file => isPathInsideOrEqual(sharedResourcesRoot, file) || Boolean(legacyWorkspaceRoot && isPathInsideOrEqual(legacyWorkspaceRoot, file)),
       }));
     }
-    const platformImageBundleMap = scenesResult.platformImageBundleMap;
+    const platformImageBundleMap = new Map(scenesResult.platformImageBundleMap);
     const entryScene = scenes.find((scene) => path.resolve(scene.sourcePath) === entrySceneFilePath);
     if (!entryScene) throw new Error('入口场景不在当前项目 Scenes 目录中。');
     const sourceEnvironmentPackages = await prepareSourceSceneEnvironments(
@@ -261,6 +268,25 @@ export async function buildDigitalTwinSourcePackage(
       cadBundleMap,
     );
     candidates.push(...openingSourceBundles(resolvedOpenings, projectRoot));
+    const generatorCompositionBundles = await prepareSourceSceneGeneratorCompositions(
+      scenes.map((scene) => scene.parsed),
+      projectRoot,
+      sharedResourcesRoot,
+      legacyWorkspaceRoot,
+      platformImageBundleMap,
+      options.isPlatformImageReference,
+      options.findSyncedImageForReference,
+      options.signal,
+    );
+    const existingCandidateKeys = new Set(candidates.map(
+      (bundle) => `${createPathKey(bundle.sourcePath)}\n${normalizeResourceDestinationKey(bundle.destinationRelativePath)}`,
+    ));
+    for (const bundle of generatorCompositionBundles) {
+      const key = `${createPathKey(bundle.sourcePath)}\n${normalizeResourceDestinationKey(bundle.destinationRelativePath)}`;
+      if (existingCandidateKeys.has(key)) continue;
+      existingCandidateKeys.add(key);
+      candidates.push(bundle);
+    }
     // 光照文件按显式清单收集，JSON 产物和 PNG 使用同等的内容完整性约束。
     const candidateBySource = new Map(candidates.map(bundle => [createPathKey(bundle.sourcePath), bundle]));
     for (const asset of lightingAssets) {
@@ -386,9 +412,15 @@ export async function buildDigitalTwinSourcePackage(
     options.onProgress?.('正在压缩源工程 ZIP…', estimatedFiles, estimatedFiles);
     const storedLightmaps = await collectLightingMipArchiveStorePaths(stagingRoot,
       scenes.map(scene => ({ relativePath: scene.relativePath, content: scene.portableContent })), options.signal);
-    await archiveDirectoryContents(stagingRoot, archivePath, options.signal, storedLightmaps);
+    const archived = await archiveDirectoryWithSha256(stagingRoot, archivePath, options.signal, {
+      abortMessage: '数字孪生源工程打包已取消。',
+      throwIfAborted,
+      entryTransform: storedLightmaps.size
+        ? (entry) => applyLightingMipArchiveStore(entry, storedLightmaps)
+        : undefined,
+    });
     const stat = await fs.stat(archivePath);
-    if (!stat.isFile() || stat.size <= 0) {
+    if (!stat.isFile() || stat.size <= 0 || stat.size !== archived.bytes) {
       throw new Error('源工程 ZIP 大小无效。');
     }
 
@@ -396,7 +428,7 @@ export async function buildDigitalTwinSourcePackage(
       filePath: archivePath,
       fileName,
       fileSize: stat.size,
-      sha256: await sha256File(archivePath, options.signal),
+      sha256: archived.sha256,
       entryScenePath: entryScene.relativePath,
       entrySceneName: entryScene.name,
       sceneCount: scenes.length,
@@ -406,8 +438,12 @@ export async function buildDigitalTwinSourcePackage(
       warnings,
       omittedResources,
       resourceFiles: resourcePlan.files,
-      sourceAssetContext: { projectRoot, sharedResourcesRoot,
-        platformImagePaths: new Map([...platformImageBundleMap].map(([reference, bundle]) => [reference, bundle.sourcePath])) },
+      sourceAssetContext: {
+        projectRoot,
+        sharedResourcesRoot,
+        ...(legacyWorkspaceRoot ? { legacyWorkspaceRoot } : {}),
+        platformImagePaths: new Map([...platformImageBundleMap].map(([reference, bundle]) => [reference, bundle.sourcePath])),
+      },
       entrySceneContent: JSON.stringify(entryScene.parsed),
     };
   } catch (error) {
@@ -560,6 +596,116 @@ function isPortableImageAssetReference(value: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** 显式校验并收集模型生成器引用的组合包及成员参数贴图，不依赖偶然存在的 thumbnailUrl。 */
+async function prepareSourceSceneGeneratorCompositions(
+  sceneFiles: readonly PlainObject[],
+  projectRoot: string,
+  sharedResourcesRoot: string,
+  legacyWorkspaceRoot: string | null,
+  platformImageBundleMap: Map<string, PlatformImageBundle>,
+  isPlatformImageReference: (value: string) => boolean,
+  findSyncedImageForReference: (editorRoots: readonly string[], reference: string) => Promise<SyncedImageAssetEntry | null>,
+  signal: AbortSignal,
+): Promise<ResourceBundle[]> {
+  const editorRoots = [...new Set([
+    projectRoot,
+    sharedResourcesRoot,
+    ...(legacyWorkspaceRoot ? [legacyWorkspaceRoot] : []),
+  ])];
+  const candidateRoots = [...new Set([
+    sharedResourcesRoot,
+    projectRoot,
+    ...(legacyWorkspaceRoot ? [legacyWorkspaceRoot] : []),
+  ])];
+  const seen = new Set<string>();
+  const bundles: ResourceBundle[] = [];
+
+  for (const sceneFile of sceneFiles) {
+    // 先宽容收集组合引用，保留上游环境/天空盒校验顺序；完整严格校验仍由后续 strict 遍历执行。
+    const references = collectSceneResourceReferences(sceneFile.scene, 'tolerant').generatorCompositions;
+    for (const reference of references) {
+      throwIfAborted(signal);
+      const dedupeKey = `${reference.libraryId}:${reference.revision}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+
+      const entry = await loadCompositionRevisionPackage(
+        candidateRoots,
+        reference.libraryId,
+        reference.revision,
+        candidateRoots,
+      );
+      const insideAllowedRoot = isPathInsideOrEqual(projectRoot, entry.packagePath)
+        || isPathInsideOrEqual(sharedResourcesRoot, entry.packagePath)
+        || Boolean(legacyWorkspaceRoot && isPathInsideOrEqual(path.join(legacyWorkspaceRoot, 'Assets'), entry.packagePath));
+      if (!insideAllowedRoot) {
+        throw new Error(`模型生成器引用的组合包不在允许目录内：${reference.libraryId}（版本 ${reference.revision}）。`);
+      }
+
+      bundles.push({
+        sourcePath: entry.packagePath,
+        destinationRelativePath: `Assets/Compositions/${reference.libraryId}/${reference.revision}`,
+      });
+
+      const imageReferences = new Set<string>();
+      const portableImages = new Set<string>();
+      for (const node of entry.definition.nodes) {
+        const modelAsset = isPlainObject(node.components.modelAsset) ? node.components.modelAsset : null;
+        if (!modelAsset || !isPlainObject(modelAsset.parameterValues)) continue;
+        visitSceneResourceValues(modelAsset.parameterValues, (value) => {
+          if (typeof value !== 'string') return;
+          if (isPlatformImageReference(value)) imageReferences.add(value);
+          else if (isPortableImageAssetReference(value)) portableImages.add(value);
+        });
+      }
+
+      for (const imageReference of [...imageReferences].sort()) {
+        throwIfAborted(signal);
+        if (platformImageBundleMap.has(imageReference)) continue;
+        const synced = await findSyncedImageForReference(editorRoots, imageReference);
+        if (!synced) {
+          throw new Error(`组合「${entry.name}」引用的数据中台图片未同步到当前项目：${imageReference}`);
+        }
+        const imageBundle: PlatformImageBundle = {
+          reference: imageReference,
+          sourcePath: synced.filePath,
+          destinationRelativePath: `Assets/Images/${toPortablePath(synced.fileName)}`,
+        };
+        platformImageBundleMap.set(imageReference, imageBundle);
+        bundles.push(imageBundle);
+      }
+
+      for (const portableImage of [...portableImages].sort()) {
+        throwIfAborted(signal);
+        const normalized = portableImage.trim();
+        let decoded = normalized;
+        if (normalized.startsWith(LOCAL_ASSET_URL_PREFIX)) {
+          try {
+            decoded = decodeURIComponent(new URL(normalized).pathname.slice(1));
+          } catch {
+            continue;
+          }
+        }
+        const rel = decoded.replace(/\\/g, '/');
+        if (!/^assets\/images\//i.test(rel) || rel.split('/').some((seg) => seg === '..')) continue;
+        for (const root of editorRoots) {
+          const candidatePath = path.resolve(root, ...rel.split('/'));
+          if (!isPathInsideOrEqual(path.join(root, 'Assets', 'Images'), candidatePath)) continue;
+          const stat = await fs.lstat(candidatePath).catch(() => null);
+          if (stat && !stat.isSymbolicLink() && stat.isFile()) {
+            bundles.push({
+              sourcePath: candidatePath,
+              destinationRelativePath: `Assets/Images/${toPortablePath(path.relative(path.join(root, 'Assets', 'Images'), candidatePath))}`,
+            });
+            break;
+          }
+        }
+      }
+    }
+  }
+  return bundles;
 }
 
 /** 按稳定 ID 解析 SOURCE 场景中的天空盒，并改写为源工程包内便携引用。 */
@@ -1078,7 +1224,7 @@ async function copySafeResource(
     if (copiedStat.isSymbolicLink() || !copiedStat.isFile() || copiedStat.size !== integrity.expectedSize) {
       throw new Error(`${integrity.label}复制文件大小与 Sidecar 索引不一致。`);
     }
-    const copiedSha256 = await sha256File(destination, signal);
+    const copiedSha256 = await computeSha256File(destination, signal, throwIfAborted);
     if (copiedSha256 !== integrity.expectedSha256) {
       throw new Error(`${integrity.label}复制文件 SHA-256 与 Sidecar 索引不一致。`);
     }
@@ -1118,48 +1264,6 @@ async function copySafeResource(
   return;
 }
 
-async function archiveDirectoryContents(stagingRoot: string, archivePath: string, signal: AbortSignal,
-  storedLightmaps: ReadonlySet<string> = new Set()): Promise<void> {
-  throwIfAborted(signal);
-  await new Promise<void>((resolve, reject) => {
-    const output = createWriteStream(archivePath, { flags: 'wx' });
-    const archive = new ZipArchive({ zlib: { level: 9 } });
-    let settled = false;
-    const settle = (error?: unknown): void => {
-      if (settled) return;
-      settled = true;
-      signal.removeEventListener('abort', abort);
-      if (error) reject(error);
-      else resolve();
-    };
-    const abort = (): void => {
-      void archive.abort();
-      output.destroy(new Error('数字孪生源工程打包已取消。'));
-      settle(new Error('数字孪生源工程打包已取消。'));
-    };
-    signal.addEventListener('abort', abort, { once: true });
-    output.once('close', () => settle());
-    output.once('error', settle);
-    archive.once('error', settle);
-    archive.once('warning', settle);
-    archive.pipe(output);
-    if (storedLightmaps.size) archive.directory(stagingRoot, false, entry => applyLightingMipArchiveStore(entry, storedLightmaps));
-    else archive.directory(stagingRoot, false);
-    void archive.finalize().catch(settle);
-  });
-  throwIfAborted(signal);
-}
-
-async function sha256File(filePath: string, signal: AbortSignal): Promise<string> {
-  const hash = createHash('sha256');
-  const stream = createReadStream(filePath);
-  for await (const chunk of stream) {
-    throwIfAborted(signal);
-    hash.update(chunk as Buffer);
-  }
-  return hash.digest('hex');
-}
-
 function sha256Text(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
@@ -1172,11 +1276,6 @@ function resolveInside(root: string, relativePath: string, label: string): strin
 
 function assertPathInsideOrEqual(root: string, candidate: string, label: string): void {
   if (!isPathInsideOrEqual(root, candidate)) throw new Error(`${label}不在允许目录内。`);
-}
-
-function isPathInsideOrEqual(root: string, candidate: string): boolean {
-  const relative = path.relative(path.resolve(root), path.resolve(candidate));
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
 }
 
 function createPathKey(value: string): string {
@@ -1202,12 +1301,4 @@ function throwIfAborted(signal: AbortSignal): void {
     error.name = 'AbortError';
     throw error;
   }
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isNodeError(value: unknown): value is NodeJS.ErrnoException {
-  return value instanceof Error && typeof (value as NodeJS.ErrnoException).code === 'string';
 }

@@ -105,9 +105,10 @@ function createDownload(bytesByUrl: ReadonlyMap<string, Buffer>, calls: string[]
     await fs.mkdir(path.dirname(options.destinationPath), { recursive: true });
     await fs.writeFile(options.destinationPath, bytes);
     options.onBytes?.(bytes.byteLength);
+    const contentType = options.remoteUrl.endsWith('.png') ? 'image/png' : 'model/gltf-binary';
     return {
       bytes: bytes.byteLength,
-      contentType: 'model/gltf-binary',
+      contentType,
       finalUrl: options.remoteUrl,
       etag: '"fixture"',
       resumedBytes: 0,
@@ -273,7 +274,7 @@ test('缩略图独立修订变化会重新校验包，但不标记运行时模�
       },
     });
 
-    assert.deepEqual(calls.sort(), [model.thumbnailUrl, model.url].sort());
+    assert.deepEqual(calls.sort(), [model.thumbnailUrl]);
     assert.equal(result.libraryChanged, true);
     assert.deepEqual(result.runtimeChangedResourceKeys, []);
   });
@@ -640,7 +641,10 @@ test('稳定版本包内元数据、脚本或缩略图缺失时按影响范围�
         },
       });
 
-      assert.deepEqual([...calls].sort(), expectedDownloads);
+      assert.deepEqual(
+        [...calls].sort(),
+        repair.label === 'thumbnail' ? [thumbnailUrl] : expectedDownloads,
+      );
       assert.deepEqual(
         result.runtimeChangedResourceKeys,
         repair.runtimeChanged ? ['model:1'] : [],
@@ -792,7 +796,14 @@ test('全库同步读取全部分页的普通和组合模型，不按场景引�
       downloadFile: createDownload(files, downloads),
       readAssetIndex: readProjectAssetIndexForTest,
     } });
-    assert.deepEqual(requests, [{ kind: 'model', pageNum: 1 }, { kind: 'model', pageNum: 2 }, { kind: 'combo', pageNum: 1 }]);
+    assert.deepEqual(
+      requests.filter(request => request.kind === 'model').map(request => request.pageNum),
+      [1, 2],
+    );
+    assert.deepEqual(
+      requests.filter(request => request.kind === 'combo').map(request => request.pageNum),
+      [1],
+    );
     const index = await readAssetIndex(editorRoot);
     assert.equal(index.assets.length, 103);
     assert.equal(downloads.length, 103);

@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { CompositionLibraryEntry } from '../shared/compositionTypes.js';
+import { readUtf8File } from '../shared/strictUtf8.js';
 import { compositionRoot, materializeComposition, readCompositionIndex, mutateCompositionIndex } from './compositionPackage.js';
 import { extractCompositionArchive, zipCompositionPackage } from './compositionRemote.js';
 
@@ -11,7 +12,7 @@ export async function importCompositionArchive(root: string, file: string): Prom
   let committed = false;
   try {
     await extractCompositionArchive(file, packagePath);
-    const raw = await fs.readFile(path.join(packagePath, 'composition.json'), 'utf8');
+    const raw = await readUtf8File(path.join(packagePath, 'composition.json'), '组合定义文件');
     const manifest = JSON.parse(raw);
     const entry: CompositionLibraryEntry = { id, revision, packagePath, name: manifest.definition.name,
       definition: manifest.definition, memberCount: manifest.definition.nodes.filter((n: {isFolder?: boolean}) => !n.isFolder).length, contentSha256: createHash('sha256').update(raw).digest('hex'), updatedAt: new Date().toISOString(), syncStatus: 'pending' };

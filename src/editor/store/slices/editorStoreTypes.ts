@@ -3,6 +3,7 @@ import { type SceneModelEntranceSettings } from '../../model/sceneModelEntrance'
 import { type SceneOpeningConfig } from '../../model/sceneOpeningAnimation';
 import { type FailedSceneResources } from '../../assets/restoreFailedSceneResources';
 import { type AlarmManagerComponent } from '../../model/alarmManager';
+import { type DeviceFloatingBoardComponent } from '../../model/deviceFloatingBoard';
 import { type EntityLightingSettings, type LightingNodeOverride, type LightingClassificationEntry, type SceneLightingBakeSettings, type SceneLightingBakeSnapshot } from '../../../../electron/shared/sceneLightingBakeContract';
 import type { SceneAppearanceConfig, SceneLightingConfig } from '../../../../electron/shared/sceneLightingConfig';
 import type { ManualRoamAvatar } from '../../model/components';
@@ -418,6 +419,8 @@ export type EditorState = {
   createChartMarker: (placementPosition?: Vector3Data) => void;
   createAlarmManager: (placementPosition?: Vector3Data) => void;
   updateAlarmManager: (entityId: string, patch: Partial<AlarmManagerComponent>) => void;
+  createDeviceFloatingBoard: (placementPosition?: Vector3Data) => void;
+  updateDeviceFloatingBoard: (entityId: string, patch: Partial<DeviceFloatingBoardComponent>) => void;
   updateChartMarker: (entityId: string, patch: Partial<ChartMarkerComponent>) => void;
   bindChartMarkerScreen: (entityId: string, source: DataPlatformChartAssetEntry | null) => boolean;
   createClickEventBinding: (placementPosition?: Vector3Data) => void;

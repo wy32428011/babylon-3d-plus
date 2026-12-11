@@ -190,6 +190,13 @@ export function syncDigitalTwinCameraPanScale(camera: ArcRotateCamera): void {
   const engine = camera.getEngine();
   const renderWidth = Math.max(1, engine.getRenderWidth());
   const renderHeight = Math.max(1, engine.getRenderHeight());
+  const rawHardwareScalingLevel = typeof engine.getHardwareScalingLevel === 'function'
+    ? engine.getHardwareScalingLevel()
+    : 1;
+  const hardwareScalingLevel = Number.isFinite(rawHardwareScalingLevel) && rawHardwareScalingLevel > 0
+    ? rawHardwareScalingLevel
+    : 1;
+  const cssViewportHeight = Math.max(1, renderHeight * hardwareScalingLevel);
   const aspectRatio = renderWidth / renderHeight;
   const cameraFov = Number.isFinite(camera.fov) ? camera.fov : 0.8;
   const configuredHalfFov = Math.min(Math.PI / 2 - 0.001, Math.max(0.01, cameraFov / 2));
@@ -201,7 +208,7 @@ export function syncDigitalTwinCameraPanScale(camera: ArcRotateCamera): void {
   const sensitivityMultiplier = panSensitivityMultiplierByCamera.get(camera) ?? 1;
 
   camera.movement.panSpeed = visibleWorldHeight
-    / renderHeight
+    / cssViewportHeight
     * DIGITAL_TWIN_CAMERA_CONTROL_STANDARD.pan.screenPixelsPerPointerPixelAtDefault
     * sensitivityMultiplier;
 }

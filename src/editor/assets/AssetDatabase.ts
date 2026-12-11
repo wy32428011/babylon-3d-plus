@@ -104,6 +104,7 @@ export type BuiltInAssetDragPayload =
   | { kind: 'click-event-binding' }
   | { kind: 'chart-marker' }
   | { kind: 'alarm-manager' }
+  | { kind: 'device-floating-board' }
   | { kind: 'poi-effect'; effectKind: PoiEffectKind }
   | { kind: 'mesh'; meshKind: 'cube' | 'sphere' | 'plane' }
   | { kind: 'virtual-conveyor' }
@@ -442,6 +443,7 @@ export function decodeBuiltInAssetDragPayload(rawPayload: string): BuiltInAssetD
     }
 
     if (payload.kind === 'alarm-manager') return { kind: 'alarm-manager' };
+    if (payload.kind === 'device-floating-board') return { kind: 'device-floating-board' };
     if (payload.kind === 'chart-marker') return { kind: 'chart-marker' };
 
     if (payload.kind === 'poi-effect') {

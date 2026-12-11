@@ -26,9 +26,11 @@ const hooks = registerHooks({
 let TargetModelEffects;
 let suspendTargetModelEffects;
 let AlarmColorOverrides;
+let isAlarmAppearanceEffectKind;
 try {
   ({ TargetModelEffects, suspendTargetModelEffects } = await import(new URL('runtime/babylon/effects/TargetModelEffects.ts', root).href));
   ({ AlarmColorOverrides } = await import(new URL('runtime/babylon/AlarmManagerRuntime.ts', root).href));
+  ({ isAlarmAppearanceEffectKind } = await import(new URL('editor/model/alarmManager.ts', root).href));
 }
 finally { hooks.deregister(); }
 
@@ -394,4 +396,39 @@ test('报警选用模型表面特效时接管常驻特效，解除恢复常驻�
   runtime.tick(0.3);
   assert.equal(mesh.material.alpha, 0.3);
   runtime.dispose(); assert.equal(mesh.material, original);
+});
+
+test('结构特效支持包装前缀路径、显式 axis:y、原位调距、外观并存且排除报警外观', t => {
+  assert.equal(isAlarmAppearanceEffectKind('explode'), false);
+  assert.equal(isAlarmAppearanceEffectKind('floor-expand'), false);
+  const { runtime, scene, target, mesh, original } = harness(t);
+  mesh.dispose();
+  const contentRoot = new TransformNode('pump_modelContentRoot', scene); contentRoot.parent = target;
+  const gltfRoot = new TransformNode('__root__', scene); gltfRoot.parent = contentRoot;
+  const assembly = new TransformNode('Assembly', scene); assembly.parent = gltfRoot;
+  const partA = MeshBuilder.CreateBox('PartA', {}, scene); partA.parent = assembly; partA.position.set(1, 0, 0); partA.material = original;
+  const partB = MeshBuilder.CreateBox('PartB', {}, scene); partB.parent = assembly; partB.position.set(-1, 0, 0); partB.material = original;
+  const explodeWithGroup = (amount, progress) => ({
+    ...component('explode', { axis: 'x', amount, progress }),
+    configuration: { parameters: { axis: 'x', amount, progress, structureGroups: [{ nodePath: 'Assembly/PartA', axis: 'y' }] } },
+  });
+  runtime.sync('explode-fx', explodeWithGroup(2, 1), true);
+  assert.ok(Math.abs(partA.position.y - 2) < 1e-6, '显式 axis:y 在整体轴为 x 时仍沿 Y 轴展开');
+  assert.equal(partA.position.x, 1);
+  // 外观特效与结构特效分通道并存，报警材质挂起也不中断结构展开
+  runtime.sync('xray-fx', component('xray'), true);
+  assert.notEqual(partA.material, original);
+  assert.ok(Math.abs(partA.position.y - 2) < 1e-6);
+  const releaseAlarm = suspendTargetModelEffects(partA);
+  try {
+    assert.equal(partA.material, original);
+    assert.ok(Math.abs(partA.position.y - 2) < 1e-6, '报警挂起材质不得复原已展开的结构位移');
+  } finally { releaseAlarm(); }
+  // 高频原位更新 amount 与 progress，零浮点累积漂移
+  for (let i = 1; i <= 40; i++) runtime.sync('explode-fx', explodeWithGroup(2 + (i % 5), (i % 10) / 10), true);
+  runtime.sync('explode-fx', explodeWithGroup(3, 0), true);
+  assert.deepEqual(partA.position.asArray(), [1, 0, 0]);
+  runtime.dispose();
+  assert.deepEqual(partA.position.asArray(), [1, 0, 0]);
+  assert.equal(partB.position.x, -1);
 });

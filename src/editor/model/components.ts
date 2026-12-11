@@ -5,6 +5,7 @@ import type { ModelMetaExtensions } from '../../../electron/shared/modelMetaExte
 import type { DigitalTwinEffectConfig, DigitalTwinEffectKind } from './digitalTwinEffect';
 import type { DataPlatformModelIdentity } from '../../../electron/shared/sceneModelUpdatePlan';
 import type { AlarmManagerComponent } from './alarmManager';
+import type { DeviceFloatingBoardComponent } from './deviceFloatingBoard';
 import type { Vector3Data } from './math';
 import type { InspectionBinding } from './inspectionBinding';
 import type { BuiltInSlotBindingConfig, LayerChangePlatformBindingConfig, LocatorBuiltInBinding } from './builtInSlotBinding';
@@ -601,6 +602,8 @@ export type EntityComponents = {
   /** POI 图表立标；面板直接绑定的大屏由 dataPlatformScreen 保存。 */
   chartMarker?: ChartMarkerComponent;
   alarmManager?: AlarmManagerComponent;
+  /** 按设备类型自动派生、跟随移动设备悬浮的数据面板规则。 */
+  deviceFloatingBoard?: DeviceFloatingBoardComponent;
   skybox?: SkyboxComponent;
   locator?: LocatorComponent;
   cadReference?: CadReferenceComponent;

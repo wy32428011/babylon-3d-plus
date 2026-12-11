@@ -21,6 +21,12 @@ export async function buildAlarmTestModules(includeRuntime = false) {
       SceneDocument: 'src/editor/model/SceneDocument.ts', SceneSerializer: 'src/editor/project/SceneSerializer.ts',
       editModeModelThinInstances: 'src/editor/model/editModeModelThinInstances.ts',
       editorStore: 'src/editor/store/editorStore.ts', AlarmManagerRuntime: 'src/runtime/babylon/AlarmManagerRuntime.ts',
+      ScenePoiAndEffectsController: 'src/runtime/babylon/scene-runtime/ScenePoiAndEffectsController.ts',
+      ModelAssetRuntimeController: 'src/runtime/babylon/scene-runtime/ModelAssetRuntimeController.ts',
+      SceneWorldBoundsController: 'src/runtime/babylon/scene-runtime/SceneWorldBoundsController.ts',
+      lightingClassificationRuntime: 'src/runtime/babylon/lightingClassificationRuntime.ts',
+      lightingRuntimeCapture: 'src/runtime/babylon/lightingRuntimeCapture.ts',
+      telemetryPreviewBaseline: 'src/runtime/babylon/telemetry/telemetryPreviewBaseline.ts',
     } : {}),
   };
   try {

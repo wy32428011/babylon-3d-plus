@@ -2,8 +2,11 @@ import { registerLightingMaterialExportBaseline } from './lightingGeometry';
 import { AssetContainer } from '@babylonjs/core/assetContainer.js';
 import { VertexBuffer } from '@babylonjs/core/Buffers/buffer.js';
 import { Material } from '@babylonjs/core/Materials/material.js';
+import { MultiMaterial } from '@babylonjs/core/Materials/multiMaterial.js';
 import { PBRMaterial } from '@babylonjs/core/Materials/PBR/pbrMaterial.js';
 import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial.js';
+import type { BaseTexture } from '@babylonjs/core/Materials/Textures/baseTexture.js';
+import { Texture } from '@babylonjs/core/Materials/Textures/texture.js';
 import { Color3 } from '@babylonjs/core/Maths/math.color.js';
 import { Matrix, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
 import { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh.js';
@@ -105,6 +108,99 @@ type PendingEnvironmentLoad = {
 };
 
 const ENVIRONMENT_ADJUSTMENT_BOUNDS_COLOR = '#37C9FF';
+export const ENVIRONMENT_TARGET_ANISOTROPIC_FILTERING_LEVEL = 16;
+
+const ANISOTROPIC_ELIGIBLE_SAMPLING_MODES = new Set<number>([
+  Texture.BILINEAR_SAMPLINGMODE,
+  Texture.TRILINEAR_SAMPLINGMODE,
+  Texture.LINEAR_LINEAR_MIPNEAREST,
+]);
+
+/** 按硬件 maxAnisotropy 计算环境常规贴图的目标各向异性等级；不支持扩展时返回 null 保留原值。 */
+export function resolveEnvironmentAnisotropicFilteringLevel(
+  maxAnisotropy: number,
+  desired = ENVIRONMENT_TARGET_ANISOTROPIC_FILTERING_LEVEL,
+): number | null {
+  if (!Number.isFinite(maxAnisotropy) || maxAnisotropy < 1) return null;
+  if (!Number.isFinite(desired) || desired < 1) return 1;
+  return Math.max(1, Math.min(Math.floor(desired), Math.floor(maxAnisotropy)));
+}
+
+/** 仅允许常规 2D 且采用双线性/三线性过滤的贴图提升各向异性，排除立方体、3D、RTT 与 NEAREST 采样。 */
+export function isEnvironmentAnisotropicTextureEligible(texture: BaseTexture): boolean {
+  if (texture.isCube || texture.is3D || texture.isRenderTarget) return false;
+  const samplingMode = (texture as BaseTexture & { samplingMode?: unknown }).samplingMode;
+  if (typeof samplingMode === 'number' && !ANISOTROPIC_ELIGIBLE_SAMPLING_MODES.has(samplingMode)) {
+    return false;
+  }
+  return true;
+}
+
+function collectEnvironmentMaterials(materials: readonly Material[]): Material[] {
+  const collected = new Set<Material>();
+  for (const material of materials) {
+    collected.add(material);
+    if (material instanceof MultiMaterial) {
+      for (const subMaterial of material.subMaterials) {
+        if (subMaterial) collected.add(subMaterial);
+      }
+    }
+  }
+  return [...collected];
+}
+
+/** 收集材质自身非表面/全局共享的特殊纹理引用，避免误改 lightmap、IBL 反射或默认 BRDF LUT。 */
+function collectExcludedAnisotropicTextures(material: Material): Set<BaseTexture> {
+  const excluded = new Set<BaseTexture>();
+  const record = material as unknown as Record<string, unknown>;
+  for (const key of ['lightmapTexture', 'reflectionTexture', 'refractionTexture', 'environmentBRDFTexture']) {
+    const candidate = record[key];
+    if (candidate && typeof candidate === 'object') excluded.add(candidate as BaseTexture);
+  }
+  return excluded;
+}
+
+/**
+ * 仅对环境工作副本材质启用 PBR 镜面高光抗锯齿（Specular AA）与最高 16x 各向异性过滤。
+ * 工作副本材质与纹理包装对象均由 EnvironmentAssetContainerCache 独立克隆，不会污染只读源缓存。
+ * 必须在 material.freeze() 前执行（若已冻结先解冻再重冻），保证 SPECULARAA define 正确编译。
+ */
+export function applyEnvironmentMaterialAntiAliasing(
+  materials: readonly Material[],
+  maxAnisotropy: number,
+): void {
+  const targetAnisotropy = resolveEnvironmentAnisotropicFilteringLevel(maxAnisotropy);
+  const visitedTextures = new Set<BaseTexture>();
+
+  for (const material of collectEnvironmentMaterials(materials)) {
+    const wasFrozen = material.isFrozen;
+    let shaderDefinesChanged = false;
+
+    if (material instanceof PBRMaterial && material.enableSpecularAntiAliasing !== true) {
+      if (wasFrozen) material.unfreeze();
+      // Babylon SPECULARAA 仅在片元阶段按几何法线导数提升有效粗糙度，不改动 alphaTest/depthWrite 语义。
+      material.enableSpecularAntiAliasing = true;
+      shaderDefinesChanged = true;
+    }
+
+    if (targetAnisotropy !== null) {
+      const excluded = collectExcludedAnisotropicTextures(material);
+      for (const texture of material.getActiveTextures()) {
+        if (visitedTextures.has(texture) || excluded.has(texture)) continue;
+        visitedTextures.add(texture);
+        if (!isEnvironmentAnisotropicTextureEligible(texture)) continue;
+        if (texture.anisotropicFilteringLevel < targetAnisotropy) {
+          texture.anisotropicFilteringLevel = targetAnisotropy;
+        }
+      }
+    }
+
+    if (shaderDefinesChanged && wasFrozen) {
+      material.freeze();
+      material.markDirty(true);
+    }
+  }
+}
 
 function vectorData(vector: Vector3) {
   return { x: vector.x, y: vector.y, z: vector.z };
@@ -561,6 +657,11 @@ export class SceneEnvironmentRuntime {
         } : null,
       }));
       for (const baseline of materialBaselines) registerLightingMaterialExportBaseline(baseline.material, baseline);
+      // 在工作副本冻结前开启环境 PBR 高光抗锯齿并提升常规贴图各向异性过滤，不触碰源容器模板。
+      applyEnvironmentMaterialAntiAliasing(
+        container.materials,
+        this.scene.getEngine().getCaps().maxAnisotropy,
+      );
 
       return {
         sourceUrl: environment.activeVariantUrl,

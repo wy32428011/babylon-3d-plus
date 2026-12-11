@@ -466,3 +466,352 @@ test('报警覆盖光照代理，模型表面特效沿原部件路径选择切�
     }
   } finally { runtime.dispose(); deviceTelemetryStore.clear(); scene.dispose(); engine.dispose(); }
 });
+
+test('RUNNING STATE 隔离隐藏的自定义属性，恢复正常后不误入仓库报警并还原材质', async () => {
+  const { NullEngine, Scene, MeshBuilder, StandardMaterial, Vector3 } = await import('@babylonjs/core');
+  const { AlarmManagerRuntime } = await server.ssrLoadModule('/src/runtime/babylon/AlarmManagerRuntime.ts');
+  const { deviceTelemetryStore } = await server.ssrLoadModule('/src/runtime/mqtt/deviceTelemetry.ts');
+
+  for (const residual of [
+    { customProperty: 'normal', customValue: 'true' },
+    { customProperty: 'errorCode', customValue: '0' },
+  ]) {
+    const manager = alarm.createAlarmManagerEntity({ x: 0, y: 0, z: 0 });
+    manager.components.alarmManager = alarm.normalizeAlarmManager({
+      ...manager.components.alarmManager,
+      listenProperty: 'RUNNING STATE',
+      runningState: 'alarm',
+      warehouseAlarm: true,
+      ...residual,
+      appearanceEffect: { effectKind: 'alarm-pulse' },
+      appearanceModel: null,
+      targets: [{ id: 'slot', model: null, entityId: model.id }],
+    });
+    const c = manager.components.alarmManager;
+    const faultSnapshot = { ...snapshot, receivedAt: 1000, faulted: true, fields: { normal: false, errorCode: 101, runningState: 'alarm' } };
+    const recoveredSnapshot = { ...snapshot, receivedAt: 1300, faulted: false, fields: { normal: true, errorCode: 0, runningState: 'running' } };
+    const warehouseSnapshot = { ...snapshot, receivedAt: 1600, faulted: false, fields: { normal: true, errorCode: 0, runningState: 'running', warehouseAlarm: true } };
+
+    assert.equal(alarm.resolveAlarmTrigger(c, model, faultSnapshot, 1000), 'device');
+    assert.equal(alarm.resolveAlarmTrigger(c, model, recoveredSnapshot, 1300), null);
+    assert.equal(alarm.resolveAlarmTrigger(c, model, warehouseSnapshot, 1600), 'warehouse');
+
+    const engine = new NullEngine(), scene = new Scene(engine);
+    const mesh = MeshBuilder.CreateBox('device', {}, scene);
+    const original = new StandardMaterial('original', scene);
+    mesh.material = original;
+    const doc = { ...createEmptySceneDocument('运行状态消警'), entityIds: [manager.id, model.id], entities: { [manager.id]: manager, [model.id]: model } };
+    const runtime = new AlarmManagerRuntime(scene, {
+      meshes: () => [mesh],
+      visible: () => true,
+      bounds: () => ({ minimum: Vector3.Zero(), maximum: Vector3.One() }),
+      activate: () => {},
+      report: message => { throw new Error(message); },
+    });
+    try {
+      runtime.sync(doc);
+      deviceTelemetryStore.upsert({ ...faultSnapshot, sourceId: 'default', deviceType: 'device', assetCode: model.id, sequence: 1, topic: 'test', sourceTimestamp: null });
+      runtime.update(1000);
+      assert.equal(runtime.isActive(manager.id, model.id), true);
+      assert.notEqual(mesh.material, original);
+
+      deviceTelemetryStore.upsert({ ...recoveredSnapshot, sourceId: 'default', deviceType: 'device', assetCode: model.id, sequence: 2, topic: 'test', sourceTimestamp: null });
+      runtime.update(1300);
+      assert.equal(runtime.isActive(manager.id, model.id), false);
+      assert.equal(mesh.material, original);
+    } finally {
+      runtime.dispose();
+      deviceTelemetryStore.clear();
+      scene.dispose();
+      engine.dispose();
+    }
+  }
+});
+
+test('模型外置脚本异步启动期间收到报警不抢先改写材质，脚本就绪后立即报警且消警完整还原', async () => {
+  const { NullEngine, Scene, MeshBuilder, StandardMaterial, TransformNode, Color3 } = await import('@babylonjs/core');
+  const { ScenePoiAndEffectsController } = await server.ssrLoadModule('/src/runtime/babylon/scene-runtime/ScenePoiAndEffectsController.ts');
+  const { SceneWorldBoundsController } = await server.ssrLoadModule('/src/runtime/babylon/scene-runtime/SceneWorldBoundsController.ts');
+  const { captureModelTelemetryPreviewBaseline, restoreModelTelemetryPreviewBaseline } = await server.ssrLoadModule('/src/runtime/babylon/telemetry/telemetryPreviewBaseline.ts');
+  const { deviceTelemetryStore } = await server.ssrLoadModule('/src/runtime/mqtt/deviceTelemetry.ts');
+
+  const engine = new NullEngine(), scene = new Scene(engine);
+  const root = new TransformNode('device-root', scene);
+  const contentRoot = new TransformNode('device-content', scene);
+  contentRoot.parent = root;
+
+  const baseMat = new StandardMaterial('glb-base', scene);
+  baseMat.diffuseColor = Color3.FromHexString('#3b82f6');
+  const bodyMesh = MeshBuilder.CreateBox('body', { size: 2 }, scene);
+  bodyMesh.parent = contentRoot;
+  bodyMesh.material = baseMat;
+
+  const sharedSource = MeshBuilder.CreateBox('shared-source', { size: 1 }, scene);
+  sharedSource.material = baseMat;
+  sharedSource.setEnabled(false);
+  const instMesh = sharedSource.createInstance('roller');
+  instMesh.parent = contentRoot;
+
+  const modelEntry = {
+    root,
+    contentRoot,
+    meshes: [bodyMesh, instMesh],
+    assetHandle: {},
+    externalScriptStarting: true,
+    stackerTelemetryReady: false,
+    measurementReady: false,
+    telemetryProxySource: null,
+  };
+  const models = new Map([[model.id, modelEntry]]);
+  const boundsController = new SceneWorldBoundsController(
+    { scene },
+    {
+      assets: { models },
+      arrays: { modelArrayInstanceEntities: new Map() },
+      document: { resolveRuntimeModelByEntityId: id => models.get(id) ?? null, syncedEntities: new Map(), resolveSpawnedDeviceModel: () => null },
+      locators: { locators: new Map() },
+      outputs: { modelGenerators: new Map(), generatedOutputOwners: new Map(), deviceSpawnerMarkers: new Map() },
+      cad: { cadReferences: new Map() },
+      presentation: { meshes: new Map(), lights: new Map() },
+      environment: { skyboxRuntime: { hasEntity: () => false } },
+      effects: { poiEffectRuntime: { hasEntity: () => false, getWorldBoundsMeshes: () => [] }, clickEventBindingRuntime: { getWorldBoundsMeshes: () => [] } },
+      patrol: { manualRoamSpawnRuntime: { getWorldBoundsMeshes: () => [] } },
+      variants: { modelArrayParameterVariantByEntityId: new Map() },
+    },
+  );
+  const poiController = new ScenePoiAndEffectsController(
+    { scene, pushLog: () => {}, callbackReceiver: {} },
+    {
+      assets: { models },
+      bounds: boundsController,
+      document: { isEntityVisible: () => true, syncedEntities: new Map() },
+      environment: { lightingRuntime: { getRenderMeshOverrides: () => undefined } },
+      presentation: { meshes: new Map() },
+    },
+  );
+  poiController.initializeAlarmRuntime();
+  const alarmRuntime = poiController.alarmRuntime;
+
+  const manager = alarm.createAlarmManagerEntity({ x: 0, y: 0, z: 0 });
+  manager.components.alarmManager = alarm.normalizeAlarmManager({
+    ...manager.components.alarmManager,
+    listenProperty: 'RUNNING STATE',
+    runningState: 'alarm',
+    warehouseAlarm: true,
+    appearanceEffect: { effectKind: 'alarm-pulse' },
+    appearanceModel: null,
+    targets: [{ id: 'slot', model: null, entityId: model.id }],
+  });
+  const doc = { ...createEmptySceneDocument('脚本异步门控'), entityIds: [manager.id, model.id], entities: { [manager.id]: manager, [model.id]: model } };
+
+  try {
+    alarmRuntime.sync(doc);
+    deviceTelemetryStore.upsert({
+      sourceId: 'default', topic: 'test', deviceType: 'device', assetCode: model.id, payloadDeviceCode: model.id,
+      sourceTimestamp: null, sequence: 1, receivedAt: 1000, fields: { normal: false, errorCode: 101 },
+      currentLocationKey: null, targetLocationKey: null, hasTargetLocation: false, faulted: true, message: '故障',
+    });
+    alarmRuntime.update(1000);
+
+    // 异步脚本未完成 onStart 前不能抢跑改写材质或禁用实例
+    assert.equal(alarmRuntime.isActive(manager.id, model.id), false);
+    assert.equal(bodyMesh.material, baseMat);
+    assert.equal(instMesh.isEnabled(false), true);
+
+    // 模拟参数化脚本 onStart 捕获原材质并应用正常外观材质
+    const capturedByScript = bodyMesh.material;
+    assert.equal(capturedByScript, baseMat);
+    const scriptNormalMat = capturedByScript.clone('script-normal-appearance');
+    scriptNormalMat.diffuseColor = Color3.FromHexString('#10b981');
+    bodyMesh.material = scriptNormalMat;
+    modelEntry.externalScriptStarting = false;
+    modelEntry.measurementReady = true;
+    modelEntry.stackerTelemetryReady = true;
+
+    // 模拟 SceneTelemetryController 同帧顺序：先捕获预览基线，再执行 alarmRuntime.update
+    const previewBaseline = captureModelTelemetryPreviewBaseline({ root, contentRoot });
+    alarmRuntime.update(1016);
+    assert.equal(alarmRuntime.isActive(manager.id, model.id), true, '脚本就绪后应在同帧立即触发报警');
+    assert.notEqual(bodyMesh.material, scriptNormalMat);
+    assert.equal(instMesh.isEnabled(false), false);
+    const alarmProxy = scene.meshes.find(mesh => mesh.name === 'roller_alarm');
+    assert.ok(alarmProxy);
+    assert.equal(alarmProxy.metadata?.digitalTwinEffectProxy, true);
+    assert.equal(alarmProxy.metadata?.alarmColorProxy, true);
+    assert.equal(alarmProxy.metadata?.digitalTwinEffectSourceMeshUniqueId, instMesh.uniqueId);
+
+    // 恢复正常消警
+    deviceTelemetryStore.upsert({
+      sourceId: 'default', topic: 'test', deviceType: 'device', assetCode: model.id, payloadDeviceCode: model.id,
+      sourceTimestamp: null, sequence: 2, receivedAt: 1300, fields: { normal: true, errorCode: 0, runningState: 'running' },
+      currentLocationKey: null, targetLocationKey: null, hasTargetLocation: false, faulted: false, message: '',
+    });
+    alarmRuntime.update(1300);
+
+    assert.equal(alarmRuntime.isActive(manager.id, model.id), false);
+    assert.equal(bodyMesh.material, scriptNormalMat, '消警后必须还原为脚本正常材质而非锁死在报警红');
+    assert.equal(instMesh.isEnabled(false), true);
+    assert.equal(alarmProxy.isDisposed(), true);
+    assert.equal(scene.meshes.some(mesh => mesh.metadata?.digitalTwinEffectProxy === true), false);
+
+    // 退出预览恢复基线时不得误把正常实例隐藏
+    restoreModelTelemetryPreviewBaseline(previewBaseline);
+    assert.equal(bodyMesh.isEnabled(false), true);
+    assert.equal(instMesh.isEnabled(false), true);
+  } finally {
+    alarmRuntime.dispose();
+    deviceTelemetryStore.clear();
+    scene.dispose();
+    engine.dispose();
+  }
+});
+
+test('InstancedMesh 报警期间刷新网格与光照分类不污染源状态，包围盒不坍缩且消警后完整还原', async () => {
+  const { NullEngine, Scene, MeshBuilder, StandardMaterial, TransformNode } = await import('@babylonjs/core');
+  const { AlarmManagerRuntime } = await server.ssrLoadModule('/src/runtime/babylon/AlarmManagerRuntime.ts');
+  const { createAlarmAppearancePreset } = await server.ssrLoadModule('/src/editor/model/alarmAppearancePresets.ts');
+  const { ModelAssetRuntimeController } = await server.ssrLoadModule('/src/runtime/babylon/scene-runtime/ModelAssetRuntimeController.ts');
+  const { SceneWorldBoundsController } = await server.ssrLoadModule('/src/runtime/babylon/scene-runtime/SceneWorldBoundsController.ts');
+  const { collectLightingRuntimeSources } = await server.ssrLoadModule('/src/runtime/babylon/lightingClassificationRuntime.ts');
+  const { lightingSourceVisible } = await server.ssrLoadModule('/src/runtime/babylon/lightingRuntimeCapture.ts');
+  const { captureModelTelemetryPreviewBaseline } = await server.ssrLoadModule('/src/runtime/babylon/telemetry/telemetryPreviewBaseline.ts');
+  const { deviceTelemetryStore } = await server.ssrLoadModule('/src/runtime/mqtt/deviceTelemetry.ts');
+
+  const engine = new NullEngine(), scene = new Scene(engine);
+  const root = new TransformNode('inst-device-root', scene);
+  const contentRoot = new TransformNode('inst-device-content', scene);
+  contentRoot.parent = root;
+
+  const originalMat = new StandardMaterial('shared-inst-mat', scene);
+  const sourceMesh = MeshBuilder.CreateBox('DevicePartSource', { size: 2 }, scene);
+  sourceMesh.material = originalMat;
+  sourceMesh.setEnabled(false);
+
+  const instMesh = sourceMesh.createInstance('DevicePart');
+  instMesh.parent = contentRoot;
+  instMesh.position.set(0, 1, 0);
+
+  const modelEntry = {
+    root,
+    contentRoot,
+    meshes: [instMesh],
+    assetHandle: {},
+    externalScriptStarting: false,
+    stackerTelemetryReady: true,
+    measurementReady: true,
+    telemetryProxySource: null,
+    modelArrayBatch: null,
+  };
+  const models = new Map([[model.id, modelEntry]]);
+  const assetController = Object.assign(Object.create(ModelAssetRuntimeController.prototype), {
+    context: { scene },
+    dependencies: {
+      readiness: { invalidateModelStatistics: () => {} },
+      environment: { lightingRuntime: { markDirty: () => {} } },
+    },
+  });
+  const boundsController = new SceneWorldBoundsController(
+    { scene },
+    {
+      assets: { models },
+      arrays: { modelArrayInstanceEntities: new Map() },
+      document: { resolveRuntimeModelByEntityId: id => models.get(id) ?? null, syncedEntities: new Map(), resolveSpawnedDeviceModel: () => null },
+      locators: { locators: new Map() },
+      outputs: { modelGenerators: new Map(), generatedOutputOwners: new Map(), deviceSpawnerMarkers: new Map() },
+      cad: { cadReferences: new Map() },
+      presentation: { meshes: new Map(), lights: new Map() },
+      environment: { skyboxRuntime: { hasEntity: () => false } },
+      effects: { poiEffectRuntime: { hasEntity: () => false, getWorldBoundsMeshes: () => [] }, clickEventBindingRuntime: { getWorldBoundsMeshes: () => [] } },
+      patrol: { manualRoamSpawnRuntime: { getWorldBoundsMeshes: () => [] } },
+      variants: { modelArrayParameterVariantByEntityId: new Map() },
+    },
+  );
+  const runtime = new AlarmManagerRuntime(scene, {
+    node: () => root,
+    meshes: () => modelEntry.meshes,
+    visible: () => true,
+    bounds: id => boundsController.getEntityWorldBounds(id),
+    activate: () => {},
+    report: message => { throw new Error(message); },
+  });
+
+  let seq = 0;
+  let now = 1000;
+  const send = faulted => {
+    seq += 1;
+    now += 300;
+    deviceTelemetryStore.upsert({
+      sourceId: 'default', topic: 'test', deviceType: 'device', assetCode: model.id, payloadDeviceCode: model.id,
+      sourceTimestamp: null, sequence: seq, receivedAt: now,
+      fields: faulted ? { normal: false, errorCode: 101 } : { normal: true, errorCode: 0, runningState: 'running' },
+      currentLocationKey: null, targetLocationKey: null, hasTargetLocation: false, faulted, message: faulted ? '报警' : '',
+    });
+    runtime.update(now);
+  };
+
+  try {
+    for (const preset of [{ effectKind: 'alarm-pulse' }, createAlarmAppearancePreset('device-color'), createAlarmAppearancePreset('outline')]) {
+      const manager = alarm.createAlarmManagerEntity({ x: 0, y: 0, z: 0 });
+      manager.components.alarmManager = alarm.normalizeAlarmManager({
+        ...manager.components.alarmManager,
+        listenProperty: 'RUNNING STATE',
+        runningState: 'alarm',
+        warehouseAlarm: false,
+        appearanceEffect: preset,
+        appearanceModel: null,
+        targets: [{ id: 'slot', model: null, entityId: model.id }],
+      });
+      const doc = { ...createEmptySceneDocument('实例代理隔离'), entityIds: [manager.id, model.id], entities: { [manager.id]: manager, [model.id]: model } };
+      runtime.sync(doc);
+
+      send(true);
+      assert.equal(runtime.isActive(manager.id, model.id), true);
+      assert.equal(instMesh.isEnabled(false), false);
+
+      // 报警期间刷新模型网格不能把 _alarm / _digitalTwinEffect 吸入 model.meshes
+      assetController.refreshModelMeshes(modelEntry, { editorEntityId: model.id });
+      assert.deepEqual(modelEntry.meshes, [instMesh]);
+
+      // 报警期间光照分类源不得包含临时代理，且源实例逻辑可见性保持为 true
+      const lightingSources = collectLightingRuntimeSources({
+        scene,
+        document: doc,
+        models,
+        batches: [],
+        primitiveMeshes: new Map(),
+        environment: [],
+        readEntityId: mesh => mesh.metadata?.editorEntityId ?? null,
+        getMotionTargets: () => ({ moving: [], fixed: [], known: false }),
+      });
+      assert.equal(lightingSources.some(item => item.mesh.metadata?.digitalTwinEffectProxy === true), false);
+      const instLightingSource = lightingSources.find(item => item.mesh === instMesh);
+      assert.ok(instLightingSource);
+      assert.equal(lightingSourceVisible(instLightingSource), true);
+
+      // 纯 InstancedMesh 报警期间包围盒仍反映真实 2m 盒体而非坍缩为单点
+      const activeBounds = boundsController.getEntityWorldBounds(model.id);
+      assert.ok(activeBounds);
+      assert.ok(activeBounds.maximum.y - activeBounds.minimum.y >= 1.9, '纯实例模型报警期间包围盒不应坍缩');
+
+      // 替身存活期间捕获预览基线不得收入代理网格且源实例记录为 enabled=true
+      const baselineDuringAlarm = captureModelTelemetryPreviewBaseline({ root, contentRoot });
+      assert.equal(baselineDuringAlarm.nodes.some(item => item.node.metadata?.digitalTwinEffectProxy === true), false);
+      const sourceBaseline = baselineDuringAlarm.nodes.find(item => item.node === instMesh);
+      assert.equal(sourceBaseline?.enabled, true);
+
+      // 恢复正常消警后彻底还原
+      send(false);
+      assert.equal(runtime.isActive(manager.id, model.id), false);
+      assert.equal(instMesh.isEnabled(false), true);
+      assert.equal(Boolean(instMesh.renderOutline), false);
+      assert.equal(instMesh.material, originalMat);
+      assert.equal(modelEntry.meshes.some(mesh => mesh.isDisposed()), false);
+      assert.equal(scene.meshes.some(mesh => mesh.metadata?.digitalTwinEffectProxy === true), false);
+    }
+  } finally {
+    runtime.dispose();
+    deviceTelemetryStore.clear();
+    scene.dispose();
+    engine.dispose();
+  }
+});

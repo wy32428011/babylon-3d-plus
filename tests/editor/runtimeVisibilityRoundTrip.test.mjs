@@ -91,7 +91,7 @@ test('完整 sync 路径下隐藏实例重新显示必须回到合批矩阵', as
   const sourceEntry = {
     sourceUrl: 'formal.glb',
     assetRevision: null,
-    assetSignature: JSON.stringify({ sourceUrl: 'formal.glb', assetRevision: null, lengthUnit: 'meter', unitScaleToMeters: 1, instancingMode: 'shared-instance' }),
+    assetSignature: runtime.assets.createModelAssetSignature(createSourceEntity().components.modelAsset),
     entitySnapshot: createSourceEntity(),
     assetCode: 'FORMAL0000',
     telemetryBinding: null,
@@ -246,7 +246,7 @@ async function setupRuntime(context) {
   const sourceEntry = {
     sourceUrl: 'formal.glb',
     assetRevision: null,
-    assetSignature: JSON.stringify({ sourceUrl: 'formal.glb', assetRevision: null, lengthUnit: 'meter', unitScaleToMeters: 1, instancingMode: 'shared-instance' }),
+    assetSignature: runtime.assets.createModelAssetSignature(createSourceEntity().components.modelAsset),
     entitySnapshot: null,
     assetCode: 'FORMAL0000',
     telemetryBinding: null,
@@ -343,4 +343,104 @@ test('单个模型隐藏后重开点击显示必须恢复根节点', async (cont
   runtime.sync(doc2, [], { modelArrayIdentityMode: 'visual' });
   console.log('single model shown: root enabled =', root.isEnabled());
   assert.equal(root.isEnabled(), true, '点击显示后模型根节点必须恢复启用');
+});
+
+test('旧场景解除薄实例后，改参保持编辑态的独立模型形态', async (context) => {
+  const entry = '/src/editor/model/editModeModelThinInstances.ts';
+  const server = await createP4SsrTestModules([entry]);
+  context.after(() => server.close());
+  const {
+    createEditModeModelThinInstancePlan,
+    patchEditModeModelThinInstancePlanForModelParameters,
+    resolveModelParameterOnlySceneChangeEntityId,
+  } = await server.ssrLoadModule(entry);
+
+  const source = createSourceEntity();
+  const instance = createInstanceEntity('A', true);
+  // 旧场景已保存实例关系，但运动配置要求编辑态保留独立模型。
+  instance.components.modelAsset.dataDrivenConfig = {
+    device: { devType: 'conveyor' },
+    motion: {},
+    fixedNodes: [],
+  };
+  const scene = { ...makeDocument([source, instance]), selectedEntityId: instance.id };
+  const previousPlan = createEditModeModelThinInstancePlan(scene);
+  assert.equal(Object.hasOwn(previousPlan.entities[instance.id].components, 'modelArrayInstance'), false);
+
+  const parameterValues = { width: 2 };
+  const edited = {
+    ...instance,
+    components: {
+      ...instance.components,
+      modelAsset: { ...instance.components.modelAsset, parameterValues },
+    },
+  };
+  const nextScene = { ...scene, entities: { ...scene.entities, [instance.id]: edited } };
+  const entityId = resolveModelParameterOnlySceneChangeEntityId(scene, nextScene);
+  assert.equal(entityId, instance.id);
+  const nextPlan = patchEditModeModelThinInstancePlanForModelParameters(nextScene, previousPlan, entityId);
+  const nextComponents = nextPlan.entities[entityId].components;
+
+  assert.equal(Object.hasOwn(nextComponents, 'modelArrayInstance'), false);
+  assert.deepEqual(nextComponents.modelAsset.parameterValues, parameterValues);
+  assert.equal(nextPlan.entities[source.id], previousPlan.entities[source.id]);
+  assert.deepEqual(nextScene.entities[entityId].components.modelArrayInstance, { sourceEntityId: source.id });
+});
+
+test('改参同步在薄实例与独立模型之间切换时清理旧渲染', async (context) => {
+  const { runtime, sourceEntry, root } = await setupRuntime(context);
+  const scene = root.getScene();
+  const engine = scene.getEngine();
+  context.after(() => { runtime.dispose(); scene.dispose(); engine.dispose(); });
+  // 用内存网格替代模型文件加载，保留正式模型初始化与释放路径。
+  runtime.assets.loadModelRuntimeAssets = async () => {
+    const mesh = MeshBuilder.CreateBox('A-box', { size: 1 }, scene);
+    return {
+      kind: 'owned-container',
+      meshes: [mesh],
+      transformNodes: [],
+      handle: { kind: 'owned-container', animationGroups: [], dispose: () => mesh.dispose() },
+    };
+  };
+
+  const source = createSourceEntity();
+  const instance = createInstanceEntity('A', true);
+  const { id } = instance;
+  const { modelArrayInstance, ...independentComponents } = instance.components;
+  const independent = { ...instance, components: independentComponents };
+  const options = { modelArrayIdentityMode: 'visual' };
+  const batchedDocument = makeDocument([source, instance]);
+  runtime.sync(batchedDocument, [], options);
+  assert.equal(runtime.arrays.modelArrayInstanceEntities.get(id).components.modelArrayInstance, modelArrayInstance);
+  assert.equal(sourceEntry.modelArrayBatch?.hasEntityId(id), true);
+  const initialFullSyncCount = runtime.getPerformanceMetrics().fullSyncCount;
+
+  runtime.syncModelParameters(makeDocument([source, independent]), id, [], options);
+  await new Promise(setImmediate);
+  const independentEntry = runtime.assets.models.get(id);
+  assert.ok(independentEntry?.meshes.length);
+  const [independentMesh] = independentEntry.meshes;
+  assert.equal(runtime.getPerformanceMetrics().fullSyncCount, initialFullSyncCount + 1);
+  assert.equal(runtime.arrays.modelArrayInstanceEntities.has(id), false);
+  assert.equal(sourceEntry.modelArrayBatch?.hasEntityId(id) ?? false, false);
+  assert.equal(independentMesh.isDisposed(), false);
+
+  const edited = {
+    ...independent,
+    components: {
+      ...independent.components,
+      modelAsset: { ...independent.components.modelAsset, parameterValues: { width: 2 } },
+    },
+  };
+  runtime.syncModelParameters(makeDocument([source, edited]), id, [], options);
+  assert.equal(runtime.getPerformanceMetrics().fullSyncCount, initialFullSyncCount + 1);
+  assert.equal(runtime.assets.models.get(id), independentEntry);
+  assert.equal(independentEntry.entitySnapshot, edited);
+
+  runtime.syncModelParameters(batchedDocument, id, [], options);
+  assert.equal(runtime.getPerformanceMetrics().fullSyncCount, initialFullSyncCount + 2);
+  assert.equal(runtime.assets.models.has(id), false);
+  assert.equal(independentMesh.isDisposed(), true);
+  assert.equal(runtime.arrays.modelArrayInstanceEntities.has(id), true);
+  assert.equal(sourceEntry.modelArrayBatch?.hasEntityId(id), true);
 });

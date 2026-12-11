@@ -53,15 +53,14 @@ export function createViewerModelClickHandler(scene: SceneDocument, effects: Vie
     }
     const assetClickedPayload = buildClickEventAssetClickedPayload(scene, resolution);
     if (assetClickedPayload) effects.emitAssetClicked?.(assetClickedPayload);
-    if (resolution.kind === 'trigger' || resolution.kind === 'trigger-cell') {
-      effects.emitInspectionDeviceSelected?.(resolution.entityId, Boolean(options.generatedUnit));
-    }
-    if (!options.fromFocusCommand && (resolution.kind === 'trigger' || resolution.kind === 'trigger-cell')
-      && (resolution.effects as readonly string[]).includes('open-inspection-detail')) {
-      effects.openInspectionDetail?.(resolution.entityId, Boolean(options.generatedUnit));
-    }
-    if ((resolution.kind === 'trigger' || resolution.kind === 'trigger-cell') && resolution.screen) {
-      effects.showScreen?.(resolution.screen);
+    const isTrigger = resolution.kind === 'trigger' || resolution.kind === 'trigger-cell';
+    if (isTrigger) {
+      const generated = Boolean(options.generatedUnit);
+      effects.emitInspectionDeviceSelected?.(resolution.entityId, generated);
+      if (!options.fromFocusCommand && (resolution.effects as readonly string[]).includes('open-inspection-detail')) {
+        effects.openInspectionDetail?.(resolution.entityId, generated);
+      }
+      if (resolution.screen) effects.showScreen?.(resolution.screen);
     }
     if (resolution.kind === 'pass-through') {
       if (entityId) effects.emitInspectionDeviceSelected?.(entityId, Boolean(options.generatedUnit));
@@ -77,32 +76,23 @@ export function createViewerModelClickHandler(scene: SceneDocument, effects: Vie
       return;
     }
     if (resolution.kind === 'ignore') return;
-    if (resolution.kind === 'trigger-cell') {
+    const isCell = resolution.kind === 'trigger-cell';
+    const hasHighlight = resolution.effects.includes('highlight');
+    if (isCell) {
       effects.setHighlightExcludeTrack([]);
-      if (resolution.effects.includes('highlight')) {
-        effects.updateSelection([]);
-        effects.setSlotHighlight(resolution.locatorEntityId, resolution.cell);
-        effects.triggerManualEvents(resolution.entityId);
-      } else {
-        effects.setSlotHighlight('', null);
-      }
-      if (options.focus !== false && resolution.effects.includes('follow')) {
-        effects.followTarget?.(resolution.locatorEntityId, resolution.cell);
-      } else if (options.focus !== false && resolution.effects.includes('focus')) {
-        effects.focusTarget(resolution.locatorEntityId, resolution.cell);
-      }
-      return;
+      effects.updateSelection([]);
+      effects.setSlotHighlight(hasHighlight ? resolution.locatorEntityId : '', hasHighlight ? resolution.cell : null);
+    } else {
+      effects.setSlotHighlight('', null);
+      effects.setHighlightExcludeTrack(resolution.highlightExcludeFixedTrack ? [resolution.entityId] : []);
+      effects.updateSelection(hasHighlight ? [resolution.entityId] : []);
     }
-    effects.setSlotHighlight('', null);
-    effects.setHighlightExcludeTrack(resolution.highlightExcludeFixedTrack ? [resolution.entityId] : []);
-    if (resolution.effects.includes('highlight')) {
-      effects.updateSelection([resolution.entityId]);
-      effects.triggerManualEvents(resolution.entityId);
-    }
-    if (options.focus !== false && resolution.effects.includes('follow')) {
-      effects.followTarget?.(resolution.entityId);
-    } else if (options.focus !== false && resolution.effects.includes('focus')) {
-      effects.focusTarget(resolution.entityId);
+    if (hasHighlight) effects.triggerManualEvents(resolution.entityId);
+    if (options.focus !== false) {
+      const targetId = isCell ? resolution.locatorEntityId : resolution.entityId;
+      const cell = isCell ? resolution.cell : undefined;
+      if (resolution.effects.includes('follow')) effects.followTarget?.(targetId, cell);
+      else if (resolution.effects.includes('focus')) effects.focusTarget(targetId, cell);
     }
   };
 }

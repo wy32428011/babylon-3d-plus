@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import packageInfo from '../../../package.json' with { type: 'json' };
+import { version as packageVersion } from '../../../package.json';
 import { useEditorStore } from '../store/editorStore';
 import { APPLICATION_NAME, BrandLogo } from '../ui/BrandLogo';
 import { createProjectOpenSession } from './projectLoadingCancellation';
@@ -600,7 +600,7 @@ export function HomePage({
           ? `${activeProjectSearch ? '搜索 · ' : ''}${dataPlatformProjects.length} / ${dataPlatformProjectTotal} 项`
           : `${activeProjectSearch ? '搜索 · ' : ''}${dataPlatformProjects.length} 项`;
   // 试打包（dist:win:test）用 VITE_APP_VERSION 覆盖首页显示版本，不改 package.json。
-  const appVersion = import.meta.env.VITE_APP_VERSION || packageInfo.version;
+  const appVersion = import.meta.env.VITE_APP_VERSION || packageVersion;
 
   return (
     <main className="home-page" aria-label="编辑器首页">

@@ -38,7 +38,7 @@ type Dependencies = {
   readonly selection: Pick<ScenePickingAndSelectionController, 'selectedEntityIds' | 'setHierarchySelectionIds' | 'isEntityHighlighted' | 'rebuildModelSelectionOutline' | 'resolveSelectedEntityIds' | 'localHighlightedEntityIds' | 'externalHighlightedEntityIds' | 'selectionSyncCount' | 'lastSelectionSyncDurationMs' | 'maxSelectionSyncDurationMs' | 'lastSelectionChangedEntityCount' | 'applyModelSelection'>;
   readonly readiness: Pick<SceneTriangleAndReadinessController, 'invalidateModelStatistics' | 'modelStatisticsEnvironmentSourceUrl' | 'modelReadinessErrors'>;
   readonly environment: Pick<EnvironmentAndSkyboxController, 'lightingRuntime' | 'syncAppearance' | 'syncLighting' | 'syncSkybox' | 'skyboxRuntime' | 'syncSkyboxEntity' | 'lightRigRuntime' | 'shadowRuntime'>;
-  readonly effects: Pick<ScenePoiAndEffectsController, 'alarmRuntime' | 'alarmManagerIds' | 'poiEffectRuntime' | 'effectPoseNodes' | 'clickEventBindingRuntime' | 'dataPlatformScreenTextures'>;
+  readonly effects: Pick<ScenePoiAndEffectsController, 'alarmRuntime' | 'alarmManagerIds' | 'syncDeviceFloatingBoards' | 'deviceFloatingBoardIds' | 'poiEffectRuntime' | 'effectPoseNodes' | 'clickEventBindingRuntime' | 'dataPlatformScreenTextures'>;
   readonly outputs: Pick<GeneratedModelOutputController, 'defaultCargoGeneratorId' | 'modelGenerators' | 'disposeModelGenerator' | 'deviceSpawnerMarkers' | 'disposeDeviceSpawnerMarker' | 'applyModelGeneratorPresentation' | 'syncModelGeneratorEntity' | 'syncDeviceSpawnerEntity' | 'spawnedDeviceModels'>;
   readonly patrol: Pick<ScenePatrolAndRoamController, 'autoPatrolMarkerRuntime' | 'manualRoamSpawnRuntime'>;
   readonly presentation: Pick<SceneMeshPresentationController, 'meshes' | 'disposeMesh' | 'conveyorTrajectories' | 'disposeConveyorTrajectory' | 'lights' | 'disposeLight' | 'lightMarkerRuntime' | 'applyMeshInteractivity' | 'applyPrimitiveMeshAppearance' | 'applyTransform' | 'refreshConveyorTrajectoryRoot' | 'syncPrimitiveMeshEntity' | 'syncDataPlatformScreenEntity' | 'syncLightEntity'>;
@@ -325,7 +325,11 @@ export class SceneDocumentController {
     this.dependencies.transforms.cancelFolderGroupTransforms();
     const entity = document.entities[entityId];
     const previousEntity = this.syncedEntities.get(entityId);
-    if (!entity?.components.modelAsset || !previousEntity?.components.modelAsset) {
+    if (
+      !entity?.components.modelAsset
+      || !previousEntity?.components.modelAsset
+      || Boolean(entity.components.modelArrayInstance) !== Boolean(previousEntity.components.modelArrayInstance)
+    ) {
       this.sync(document, hierarchySelectionIds, { modelArrayIdentityMode: this.dependencies.arrays.modelArrayIdentityMode });
       return;
     }
@@ -429,6 +433,7 @@ export class SceneDocumentController {
       document = { ...document, entities };
     }
     this.dependencies.effects.alarmRuntime.sync(document);
+    this.dependencies.effects.syncDeviceFloatingBoards(document);
     this.dependencies.outputs.defaultCargoGeneratorId = document.sceneSettings.defaultCargoGeneratorId ?? null;
     this.dependencies.effects.poiEffectRuntime.setDocument(document);
     for (const [id, node] of this.dependencies.effects.effectPoseNodes) if (!document.entities[id]) { node.dispose(); this.dependencies.effects.effectPoseNodes.delete(id); }
@@ -465,6 +470,7 @@ export class SceneDocumentController {
     let hasRgvArrows = false;
     let hasLiftArrows = false;
     this.dependencies.effects.alarmManagerIds.clear();
+    this.dependencies.effects.deviceFloatingBoardIds.clear();
     for (const entityId of document.entityIds) {
       const entity = document.entities[entityId];
       if (!entity) continue;
@@ -488,6 +494,7 @@ export class SceneDocumentController {
       if (components.manualRoamSpawn) manualRoamSpawnIds.add(entityId);
       if (this.isClickEventBindingMarkerEntity(entity)) clickEventBindingIds.add(entityId);
       if (components.alarmManager) this.dependencies.effects.alarmManagerIds.add(entityId);
+      if (components.deviceFloatingBoard) this.dependencies.effects.deviceFloatingBoardIds.add(entityId);
       if (components.dataPlatformScreen) dataPlatformScreenIds.add(entityId);
       const binding = components.telemetryBinding;
       if (binding?.stackerMotionArrows?.enabled) hasStackerArrows = true;

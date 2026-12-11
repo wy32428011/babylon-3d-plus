@@ -25,6 +25,11 @@ type BlobEntry = {
 const BLOB_TEXTURE_SIZE = 128;
 const BLOB_Y_OFFSET_METERS = 0.012;
 const BLOB_FOOTPRINT_PADDING = 1.18;
+const _blobInvRoot = new Matrix();
+const _blobLocalCorner = new Vector3();
+const _blobWorldCenter = new Vector3();
+const _blobForward = new Vector3();
+const _blobForwardAxis = Vector3.Forward();
 
 function sampleRadialShadowAlpha(normalizedRadius: number): number {
   if (normalizedRadius <= 0.15) return 0.72;
@@ -61,51 +66,51 @@ function isModelMobileEquipment(model: ModelRuntimeEntry): boolean {
   return isMobileEquipmentDeviceType(devType);
 }
 
-function collectVisibleMeshes(model: ModelRuntimeEntry): AbstractMesh[] {
-  const result: AbstractMesh[] = [];
-  for (const mesh of model.meshes) {
-    if (mesh.isDisposed() || !mesh.isEnabled() || !mesh.isVisible) continue;
-    if ((mesh.layerMask & 0x0fffffff) === 0 || mesh.getTotalVertices() <= 0) continue;
-    result.push(mesh);
-  }
-  return result;
+function isVisibleBlobMesh(mesh: AbstractMesh): boolean {
+  return !mesh.isDisposed() && mesh.isEnabled() && mesh.isVisible
+    && (mesh.layerMask & 0x0fffffff) !== 0 && mesh.getTotalVertices() > 0;
 }
 
-function computeLocalFootprint(model: ModelRuntimeEntry, activeMeshes: readonly AbstractMesh[]): BlobFootprint {
-  model.root.computeWorldMatrix(true);
-  const invRoot = Matrix.Invert(model.root.getWorldMatrix());
+function countVisibleMeshes(model: ModelRuntimeEntry): number {
+  let count = 0;
+  for (const mesh of model.meshes) if (isVisibleBlobMesh(mesh)) count += 1;
+  return count;
+}
+
+function computeLocalFootprint(model: ModelRuntimeEntry, visibleCount: number): BlobFootprint {
+  const rootWorld = model.root.computeWorldMatrix(true);
+  const det = rootWorld.determinant();
+  if (!Number.isFinite(det) || Math.abs(det) <= 1e-12) {
+    return { meshCount: visibleCount, localCenter: new Vector3(0, 0, 0), width: 1.2, depth: 1.4 };
+  }
+  rootWorld.invertToRef(_blobInvRoot);
   let minX = Infinity;
   let minY = Infinity;
   let minZ = Infinity;
   let maxX = -Infinity;
   let maxZ = -Infinity;
 
-  for (const mesh of activeMeshes) {
+  for (const mesh of model.meshes) {
+    if (!isVisibleBlobMesh(mesh)) continue;
     mesh.computeWorldMatrix(true);
     const boundingBox = mesh.getBoundingInfo()?.boundingBox;
     if (!boundingBox) continue;
     for (const corner of boundingBox.vectorsWorld) {
-      const local = Vector3.TransformCoordinates(corner, invRoot);
-      if (local.x < minX) minX = local.x;
-      if (local.y < minY) minY = local.y;
-      if (local.z < minZ) minZ = local.z;
-      if (local.x > maxX) maxX = local.x;
-      if (local.z > maxZ) maxZ = local.z;
+      Vector3.TransformCoordinatesToRef(corner, _blobInvRoot, _blobLocalCorner);
+      if (_blobLocalCorner.x < minX) minX = _blobLocalCorner.x;
+      if (_blobLocalCorner.y < minY) minY = _blobLocalCorner.y;
+      if (_blobLocalCorner.z < minZ) minZ = _blobLocalCorner.z;
+      if (_blobLocalCorner.x > maxX) maxX = _blobLocalCorner.x;
+      if (_blobLocalCorner.z > maxZ) maxZ = _blobLocalCorner.z;
     }
   }
 
   if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
-    return {
-      meshCount: activeMeshes.length,
-      localCenter: new Vector3(0, 0, 0),
-      width: 1.2,
-      depth: 1.4,
-    };
+    return { meshCount: visibleCount, localCenter: new Vector3(0, 0, 0), width: 1.2, depth: 1.4 };
   }
-
   const clampSpan = (span: number) => Math.min(25, Math.max(0.45, span * BLOB_FOOTPRINT_PADDING));
   return {
-    meshCount: activeMeshes.length,
+    meshCount: visibleCount,
     localCenter: new Vector3((minX + maxX) * 0.5, minY, (minZ + maxZ) * 0.5),
     width: clampSpan(maxX - minX),
     depth: clampSpan(maxZ - minZ),
@@ -131,6 +136,7 @@ export class MobileBlobShadowRuntime {
   private appliedColor = '#000000';
   private appliedOpacityScale = 1;
   private readonly entries = new Map<ModelRuntimeEntry, BlobEntry>();
+  private readonly seenModels = new Set<ModelRuntimeEntry>();
   private observer: Observer<Scene> | null = null;
 
   constructor(scene: Scene) {
@@ -231,15 +237,15 @@ export class MobileBlobShadowRuntime {
 
   private updateFrame(): void {
     if (this.disposed || !this.enabled || !this.material) return;
-    const seen = new Set<ModelRuntimeEntry>();
+    this.seenModels.clear();
 
     for (const model of this.getModels()) {
       if (model.root.isDisposed() || !isModelMobileEquipment(model)) continue;
-      seen.add(model);
+      this.seenModels.add(model);
 
-      const visible = model.root.isEnabled() ? collectVisibleMeshes(model) : [];
+      const visibleCount = model.root.isEnabled() ? countVisibleMeshes(model) : 0;
       let entry = this.entries.get(model);
-      if (visible.length === 0) {
+      if (visibleCount === 0) {
         if (entry) entry.mesh.isVisible = false;
         continue;
       }
@@ -251,25 +257,25 @@ export class MobileBlobShadowRuntime {
         mesh.receiveShadows = false;
         mesh.material = this.material;
         mesh.metadata = { editorShadowCatcher: true, lightingDerived: true };
-        entry = { mesh, footprint: computeLocalFootprint(model, visible) };
+        entry = { mesh, footprint: computeLocalFootprint(model, visibleCount) };
         this.entries.set(model, entry);
-      } else if (entry.footprint.meshCount !== visible.length) {
-        entry.footprint = computeLocalFootprint(model, visible);
+      } else if (entry.footprint.meshCount !== visibleCount) {
+        entry.footprint = computeLocalFootprint(model, visibleCount);
       }
 
       const worldMatrix = model.root.computeWorldMatrix(true);
-      const worldCenter = Vector3.TransformCoordinates(entry.footprint.localCenter, worldMatrix);
-      const forward = Vector3.TransformNormal(Vector3.Forward(), worldMatrix);
-      const yaw = Math.hypot(forward.x, forward.z) > 1e-5 ? Math.atan2(forward.x, forward.z) : 0;
+      Vector3.TransformCoordinatesToRef(entry.footprint.localCenter, worldMatrix, _blobWorldCenter);
+      Vector3.TransformNormalToRef(_blobForwardAxis, worldMatrix, _blobForward);
+      const yaw = Math.hypot(_blobForward.x, _blobForward.z) > 1e-5 ? Math.atan2(_blobForward.x, _blobForward.z) : 0;
 
       entry.mesh.isVisible = true;
-      entry.mesh.position.set(worldCenter.x, worldCenter.y + BLOB_Y_OFFSET_METERS, worldCenter.z);
+      entry.mesh.position.set(_blobWorldCenter.x, _blobWorldCenter.y + BLOB_Y_OFFSET_METERS, _blobWorldCenter.z);
       entry.mesh.rotation.set(0, yaw, 0);
       entry.mesh.scaling.set(entry.footprint.width, 1, entry.footprint.depth);
     }
 
     for (const [model, entry] of this.entries) {
-      if (seen.has(model)) continue;
+      if (this.seenModels.has(model)) continue;
       entry.mesh.dispose(false, false);
       this.entries.delete(model);
     }
@@ -284,6 +290,7 @@ export class MobileBlobShadowRuntime {
       entry.mesh.dispose(false, false);
     }
     this.entries.clear();
+    this.seenModels.clear();
     if (this.material) {
       this.material.dispose(true, false);
       this.material = null;

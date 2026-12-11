@@ -187,6 +187,22 @@ export function refreshSceneModelAssetsFromImportedAssets(
         entityChanged = true;
       }
     }
+    const floatingBoard = entity.components.deviceFloatingBoard;
+    if (floatingBoard?.targetModel) {
+      const targetRefresh = refreshModelGeneratorTargetFromImportedAssets(
+        floatingBoard.targetModel,
+        indexes,
+        preserveResolvedSnapshots,
+      );
+      if (targetRefresh.refreshedCount > 0) {
+        components = {
+          ...components,
+          deviceFloatingBoard: { ...floatingBoard, targetModel: targetRefresh.target },
+        };
+        refreshedCount += targetRefresh.refreshedCount;
+        entityChanged = true;
+      }
+    }
     const avatar = entity.components.manualRoamSpawn?.avatar;
     if (avatar) {
       const importedAsset = findAssetForSceneRefresh(avatar, indexes, preserveResolvedSnapshots);

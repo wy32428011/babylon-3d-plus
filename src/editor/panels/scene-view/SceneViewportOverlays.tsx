@@ -10,9 +10,14 @@ import { ViewportOrientationCompass } from '../../ui/ViewportOrientationCompass'
 import { AutoPatrolControls } from '../../../shared/ui/AutoPatrolControls';
 import { DataPlatformScreenOverlay } from '../../../runtime/babylon/DataPlatformScreenOverlay';
 import { DataPlatformViewportScreenOverlay } from '../../../runtime/babylon/DataPlatformViewportScreenOverlay';
+
+const DeviceBoardScreenOverlay = lazy(async () => {
+  const mod = await import('../../../runtime/babylon/DeviceBoardScreenOverlay');
+  return { default: mod.DeviceBoardScreenOverlay };
+});
 import { ManualRoamControls } from '../../../shared/ui/ManualRoamControls';
 import { type ManualRoamRuntime, type ManualRoamSnapshot } from '../../../runtime/roam/ManualRoamRuntime';
-import type { ComponentProps, RefObject } from 'react';
+import { Suspense, lazy, type ComponentProps, type RefObject } from 'react';
 import { type useEditorStore } from '../../store/editorStore';
 type EditorState = ReturnType<typeof useEditorStore.getState>;
 type Props = {
@@ -84,6 +89,17 @@ export function SceneViewportOverlays({
                 : []}
             scene={overlayViewport.scene}
           />
+        ) : null}
+        {overlayViewport && overlayRuntime && isRuntimePreview && sceneDocument.entityIds.some((id) => Boolean(sceneDocument.entities[id]?.components.deviceFloatingBoard)) ? (
+          <Suspense fallback={null}>
+            <DeviceBoardScreenOverlay
+              active={isRuntimePreview}
+              canvas={canvasRef.current}
+              interactive={isRuntimePreview}
+              runtime={overlayRuntime}
+              scene={overlayViewport.scene}
+            />
+          </Suspense>
         ) : null}
         <DataPlatformViewportScreenOverlay
           interactive={isRuntimePreview}

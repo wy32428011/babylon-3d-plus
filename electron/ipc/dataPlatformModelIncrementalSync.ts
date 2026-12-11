@@ -1,6 +1,5 @@
 import { modelDeviceTypeField } from '../shared/modelDeviceType.ts';
 import { MODEL_METADATA_SCHEMA_VERSION } from '../shared/modelMetaExtensions.ts';
-import { replaceAsciiControlCharacters } from '../shared/asciiControlCharacters.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -9,10 +8,9 @@ import type {
   ProjectAssetIndex,
   ProjectModelAssetEntry,
 } from '../types.js';
-import { readUtf8File } from '../shared/strictUtf8.js';
 import { RemoteDownloadTracker } from '../shared/remoteDownloadProgress.js';
+import { readUtf8File } from '../shared/strictUtf8.js';
 import { runBoundedAssetPipeline } from '../shared/boundedAssetPipeline.js';
-import { DEFAULT_MODEL_LENGTH_UNIT_INFO } from '../modelUnits.js';
 import { sanitizeSceneModelPackageName, type SceneModelCatalogEntry } from '../shared/sceneModelUpdatePlan.js';
 import { encodeAssetUrl } from './assetRegistry.js';
 import { assertRecoveryPathInsideRoot } from '../shared/recoveryPathBoundary.js';
@@ -32,7 +30,7 @@ import {
   type DataPlatformModelIndexEntry,
   type DataPlatformModelSyncDescriptor,
 } from './dataPlatformModelIndex.js';
-import { scanModelPackage, validateGlbModelFile } from './modelPackageScanner.js';
+import { scanModelPackage } from './modelPackageScanner.js';
 import { createSourceResourcePlan } from './digitalTwinSourceResourcePlan.js';
 import { assertInspectionModelSelfContained } from './inspectionModelResource.js';
 import {
@@ -45,22 +43,49 @@ import {
   type DownloadRemoteFileOptions,
   type DownloadRemoteFileResult,
 } from './dataPlatformTransfer.js';
+import {
+  isNodeError,
+  isPlainObject,
+  isSameFilePath as isSameLocalPath,
+  pathExists,
+  renamePathWithWindowsRetry,
+  runWithConcurrency,
+  toErrorMessage,
+} from './ipcSharedUtils.ts';
+import { stableStringify } from './dataPlatformSidecarIndexCore.ts';
+import {
+  createDataPlatformSyncSession,
+  createKeyedSerialQueue,
+  createLazyElectronProgressBroadcaster,
+  createSyncAbortGuard,
+  normalizeSyncRunId,
+  promoteStagedBatchWithRollback,
+  type StagedPromotionItem,
+} from './dataPlatformSyncSessionCore.ts';
+import {
+  COMBO_MODEL_QUERY_PATH,
+  fileNameFromUrl,
+  maxBytesForModelDownloadKind,
+  MAX_SYNC_DOWNLOAD_BYTES,
+  MODEL_QUERY_PATH,
+  modelKindLabel,
+  normalizeLocalModelMetadata,
+  normalizeModelFileName,
+  normalizeOptionalModelString as normalizeOptionalString,
+  normalizeOptionalTypeScriptFileName,
+  normalizeRequiredModelId as normalizeRequiredId,
+  normalizeRequiredModelUrl as normalizeRequiredUrl,
+  requireModelRecord as requireRecord,
+  splitLegacyScriptField,
+  validateDownloadedModelFile as validateModelFile,
+} from './dataPlatformModelCommon.ts';
 
-const MODEL_QUERY_PATH = 'api/v1/models/query';
-const COMBO_MODEL_QUERY_PATH = 'api/v1/combo-models/query';
 const MAX_CONCURRENT_DOWNLOADS = 4;
 const MAX_CONCURRENT_PACKAGE_VALIDATIONS = 2;
 const MAX_CONCURRENT_CACHE_CHECKS = 16;
 const QUERY_TIMEOUT_MS = 20_000;
 const FILE_DOWNLOAD_TIMEOUT_MS = 5 * 60_000;
-const MAX_MODEL_FILE_BYTES = 512 * 1024 * 1024;
-const MAX_METADATA_FILE_BYTES = 10 * 1024 * 1024;
-const MAX_SCRIPT_FILE_BYTES = 10 * 1024 * 1024;
-const MAX_SYNC_DOWNLOAD_BYTES = 8 * 1024 * 1024 * 1024;
-const MODEL_EXTENSIONS = new Set(['.glb', '.gltf']);
-const RUN_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
-const WINDOWS_RENAME_RETRY_DELAYS_MS = [50, 100, 200, 400, 800, 1_200, 1_600] as const;
-const WINDOWS_RENAME_RETRY_ERROR_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const MODEL_SYNC_CANCELED_MESSAGE = '数据中台模型同步已取消。';
 const NO_THUMBNAIL_FINGERPRINT = createHash('sha256')
   .update('data-platform-model-thumbnail:none', 'utf8')
   .digest('hex');
@@ -70,14 +95,6 @@ type ModelSyncContext = {
   editorRoot: string;
   contextKey: string;
   forceRefresh?: boolean;
-};
-
-type ActiveModelSync = {
-  runId: string;
-  contextKey: string;
-  forceRefresh?: boolean;
-  controller: AbortController;
-  promise: Promise<void>;
 };
 
 type ModelRemoteVersion = {
@@ -142,14 +159,6 @@ type DownloadJob = {
   destinationPath: string;
   kind: 'model' | 'metadata' | 'script' | 'thumbnail';
   preparedPackage: PreparedPackage;
-};
-
-type PromotionItem = {
-  type: 'directory' | 'file';
-  label: string;
-  target: string;
-  staged: string;
-  backup: string;
 };
 
 type ModelSyncDependencies = {
@@ -266,126 +275,61 @@ export function getSceneModelLibraryAssets(sharedRoot: string): ProjectModelAsse
   return sceneModelLibrary?.root === comparableModelRoot(sharedRoot) ? [...sceneModelLibrary.assets.values()] : [];
 }
 
-const modelSyncExecutionQueues = new Map<string, Promise<void>>();
-let activeModelSync: ActiveModelSync | null = null;
-let queuedModelSyncContext: ModelSyncContext | null = null;
-let latestModelSyncProgress: DataPlatformModelSyncProgress | null = null;
-let lastModelSyncContext: ModelSyncContext | null = null;
-let modelSyncShuttingDown = false;
-let browserWindowLoader: (() => Promise<typeof import('electron').BrowserWindow>) | null = null;
-
-/** 后台增量同步场景低模和组合模型。切换工作区时取消旧任务并排队最新上下文。 */
-export function startDataPlatformModelSync(baseUrl: string, editorRoot: string, forceRefresh = false): boolean {
-  if (modelSyncShuttingDown) return false;
-  const context = { ...createModelSyncContext(baseUrl, editorRoot), forceRefresh };
-  // 自动刷新不能把同一工作区已排队的显式覆盖降级为缓存复用。
-  if (queuedModelSyncContext?.contextKey === context.contextKey && queuedModelSyncContext.forceRefresh) context.forceRefresh = true;
-  lastModelSyncContext = { ...context };
-  if (activeModelSync) {
-    if (
-      activeModelSync.contextKey === context.contextKey
-      && !activeModelSync.controller.signal.aborted
-      && (!context.forceRefresh || activeModelSync.forceRefresh)
-    ) {
-      lastModelSyncContext = { ...context, forceRefresh: activeModelSync.forceRefresh };
-      return true;
-    }
-    queuedModelSyncContext = context;
-    if (!activeModelSync.controller.signal.aborted) activeModelSync.controller.abort();
-    return true;
-  }
-  return launchModelSync(context);
-}
-
-export function retryDataPlatformModelSync(): boolean {
-  if (activeModelSync || !lastModelSyncContext || modelSyncShuttingDown) return false;
-  return launchModelSync(lastModelSyncContext);
-}
-
-export function getLatestDataPlatformModelSyncProgress(): DataPlatformModelSyncProgress | null {
-  return latestModelSyncProgress
-    ? {
-        ...latestModelSyncProgress,
-        runtimeChangedResourceKeys: [...(latestModelSyncProgress.runtimeChangedResourceKeys ?? [])],
-      }
-    : null;
-}
-
-export function clearDataPlatformModelSyncRetryContext(): void {
-  lastModelSyncContext = null;
-  queuedModelSyncContext = null;
-}
-
-/** 退出项目时等待旧同步释放并清空进度，允许下一项目重新启动同步。 */
-export async function resetDataPlatformModelSyncSession(): Promise<void> {
-  clearDataPlatformModelSyncRetryContext();
-  const active = activeModelSync;
-  active?.controller.abort();
-  if (active) await active.promise;
-  latestModelSyncProgress = null;
-}
-
-export async function disposeDataPlatformModelSync(): Promise<void> {
-  modelSyncShuttingDown = true;
-  queuedModelSyncContext = null;
-  const active = activeModelSync;
-  if (!active) return;
-  active.controller.abort();
-  await active.promise;
-}
-
-export function cancelDataPlatformModelSync(): boolean {
-  const requested = activeModelSync !== null || queuedModelSyncContext !== null;
-  queuedModelSyncContext = null;
-  activeModelSync?.controller.abort();
-  return requested;
-}
-
-function launchModelSync(context: ModelSyncContext): boolean {
-  if (modelSyncShuttingDown || activeModelSync) return false;
-  const runId = randomUUID();
-  const controller = new AbortController();
-  const promise = executeDataPlatformModelSync({
+const modelSyncExecutionQueue = createKeyedSerialQueue();
+const modelSyncSession = createDataPlatformSyncSession<ModelSyncContext, DataPlatformModelSyncProgress>({
+  getScopeKey: (context) => context.contextKey,
+  isForceRefresh: (context) => context.forceRefresh === true,
+  withForceRefresh: (context, forceRefresh) => ({ ...context, forceRefresh }),
+  cloneProgress: (progress) => ({
+    ...progress,
+    runtimeChangedResourceKeys: [...(progress.runtimeChangedResourceKeys ?? [])],
+  }),
+  execute: (context, runId, signal) => executeDataPlatformModelSync({
     baseUrl: context.baseUrl,
     editorRoot: context.editorRoot,
     forceRefresh: context.forceRefresh,
     runId,
-    signal: controller.signal,
-  })
-    .then(() => undefined)
-    .catch(() => undefined)
-    .finally(() => {
-      if (activeModelSync?.runId === runId) activeModelSync = null;
-      const queued = queuedModelSyncContext;
-      queuedModelSyncContext = null;
-      if (!modelSyncShuttingDown && queued) launchModelSync(queued);
-    });
-  activeModelSync = { runId, contextKey: context.contextKey, forceRefresh: context.forceRefresh, controller, promise };
-  return true;
+    signal,
+  }),
+  broadcastProgress: createLazyElectronProgressBroadcaster('data-platform:modelSyncProgress'),
+});
+
+/** 后台增量同步场景低模和组合模型。切换工作区时取消旧任务并排队最新上下文。 */
+export function startDataPlatformModelSync(baseUrl: string, editorRoot: string, forceRefresh = false): boolean {
+  if (modelSyncSession.isShuttingDown()) return false;
+  return modelSyncSession.start({ ...createModelSyncContext(baseUrl, editorRoot), forceRefresh });
+}
+
+export function retryDataPlatformModelSync(): boolean {
+  return modelSyncSession.retry();
+}
+
+export function getLatestDataPlatformModelSyncProgress(): DataPlatformModelSyncProgress | null {
+  return modelSyncSession.getLatestProgress();
+}
+
+export function clearDataPlatformModelSyncRetryContext(): void {
+  modelSyncSession.clearRetryContext();
+}
+
+/** 退出项目时等待旧同步释放并清空进度，允许下一项目重新启动同步。 */
+export async function resetDataPlatformModelSyncSession(): Promise<void> {
+  await modelSyncSession.reset();
+}
+
+export async function disposeDataPlatformModelSync(): Promise<void> {
+  await modelSyncSession.dispose();
+}
+
+export function cancelDataPlatformModelSync(): boolean {
+  return modelSyncSession.cancel(true);
 }
 
 /** 同一索引的事务串行提交；场景资源使用独立缓存，可与其他资源并行准备。 */
 function queueModelSync<T>(run: () => Promise<T>, signal?: AbortSignal, queueKey = 'shared-model-library'): Promise<T> {
-  let started = false;
-  const result = (modelSyncExecutionQueues.get(queueKey) ?? Promise.resolve()).then(() => {
-    if (signal) assertNotAborted(signal);
-    started = true;
-    return run();
-  });
-  const completion = result.then(() => undefined, () => undefined);
-  modelSyncExecutionQueues.set(queueKey, completion);
-  void completion.then(() => {
-    if (modelSyncExecutionQueues.get(queueKey) === completion) modelSyncExecutionQueues.delete(queueKey);
-  });
-  if (!signal) return result;
-  return new Promise<T>((resolve, reject) => {
-    // 已启动的事务必须等待取消清理/回滚完成，应用退出才能安全释放资源。
-    const onAbort = () => {
-      if (!started) reject(new Error('数据中台模型同步已取消。'));
-    };
-    if (signal.aborted) onAbort();
-    else signal.addEventListener('abort', onAbort, { once: true });
-    result.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  return modelSyncExecutionQueue.enqueue(queueKey, run, {
+    signal,
+    createAbortError: () => new Error(MODEL_SYNC_CANCELED_MESSAGE),
   });
 }
 
@@ -760,7 +704,7 @@ async function persistPinnedModelScriptOrder(
   await assertRecoveryPathInsideRoot(versionRoot, file);
   const content = JSON.stringify(asset.scriptPaths.map(script => path.basename(script)));
   try {
-    if ((await fs.stat(file)).size === Buffer.byteLength(content) && await fs.readFile(file, 'utf8') === content) return;
+    if ((await fs.stat(file)).size === Buffer.byteLength(content) && await readUtf8File(file, '固定模型脚本顺序记录') === content) return;
   } catch (error) {
     if (!isNodeError(error) || error.code !== 'ENOENT') throw error;
   }
@@ -927,11 +871,19 @@ async function runDataPlatformModelSync(
     const jobs = createDownloadJobs(prepared).filter(job => job.kind === 'thumbnail' || !thumbnailOnly.has(job.preparedPackage));
     const expectedByJob = new Map<DownloadJob, ModelSnapshotExpectedFile>();
     if (options.expectedFiles !== undefined) {
+      const expectedByKey = new Map<string, ModelSnapshotExpectedFile[]>();
+      for (const file of options.expectedFiles) {
+        const expectedHref = resolveDataPlatformRemoteUrl(baseUrl, file.fileUrl).href;
+        const lookupKey = `${file.kind}\0${file.resourceId}\0${file.role}\0${expectedHref}`;
+        const bucket = expectedByKey.get(lookupKey);
+        if (bucket) bucket.push(file);
+        else expectedByKey.set(lookupKey, [file]);
+      }
       const matched = new Set<ModelSnapshotExpectedFile>();
       for (const job of jobs) {
-        const expected = options.expectedFiles.filter(file => file.kind === job.preparedPackage.record.kind
-          && file.resourceId === job.preparedPackage.record.id && file.role === job.kind
-          && resolveDataPlatformRemoteUrl(baseUrl, file.fileUrl).href === resolveDataPlatformRemoteUrl(baseUrl, job.remoteUrl).href);
+        const jobHref = resolveDataPlatformRemoteUrl(baseUrl, job.remoteUrl).href;
+        const lookupKey = `${job.preparedPackage.record.kind}\0${job.preparedPackage.record.id}\0${job.kind}\0${jobHref}`;
+        const expected = expectedByKey.get(lookupKey) ?? [];
         if (expected.length !== 1) {
           // 未登记的外部缩略图只有URL语义；主文件、脚本和元数据必须有服务端字节证明。
           if (job.kind === 'thumbnail' && expected.length === 0) continue;
@@ -979,15 +931,24 @@ async function runDataPlatformModelSync(
       transfer: async (job) => {
         assertNotAborted(signal);
         tracker.start(job.destinationPath);
+        const expected = expectedByJob.get(job);
+        const streamDigest = expected ? createHash('sha256') : null;
+        let streamHashedBytes = 0;
         const result = await dependencies.downloadFile({
           baseUrl,
           remoteUrl: job.remoteUrl,
           destinationPath: job.destinationPath,
-          maxBytes: maxBytesForDownloadKind(job.kind),
+          maxBytes: maxBytesForModelDownloadKind(job.kind, MAX_THUMBNAIL_FILE_BYTES),
           signal,
           timeoutMs: FILE_DOWNLOAD_TIMEOUT_MS,
           context: `下载${job.label}`,
           onProgress: (progress) => tracker.update(job.destinationPath, progress),
+          ...(streamDigest ? {
+            onChunk: (chunk: Uint8Array) => {
+              streamDigest.update(chunk);
+              streamHashedBytes += chunk.byteLength;
+            },
+          } : {}),
           onBytes: (bytes) => {
             downloadedBytes += bytes;
             if (downloadedBytes > MAX_SYNC_DOWNLOAD_BYTES) {
@@ -996,13 +957,18 @@ async function runDataPlatformModelSync(
           },
         });
         assertNotAborted(signal);
-        const expected = expectedByJob.get(job);
         if (expected) {
           const info = await fs.stat(job.destinationPath);
           if (String(info.size) !== expected.size) throw new ModelSnapshotIntegrityError(`快照原始文件大小不一致：${job.label}`);
-          const digest = createHash('sha256');
-          for await (const chunk of createReadStream(job.destinationPath, { signal })) digest.update(chunk);
-          if (digest.digest('hex') !== expected.sha256.toLowerCase()) throw new ModelSnapshotIntegrityError(`快照原始文件摘要不一致：${job.label}`);
+          let actualSha256: string;
+          if (streamDigest && result.resumedBytes === 0 && streamHashedBytes === info.size) {
+            actualSha256 = streamDigest.digest('hex');
+          } else {
+            const digest = createHash('sha256');
+            for await (const chunk of createReadStream(job.destinationPath, { signal })) digest.update(chunk);
+            actualSha256 = digest.digest('hex');
+          }
+          if (actualSha256 !== expected.sha256.toLowerCase()) throw new ModelSnapshotIntegrityError(`快照原始文件摘要不一致：${job.label}`);
         }
         tracker.finish(job.destinationPath, result.bytes);
 
@@ -1451,13 +1417,6 @@ function normalizeModelScripts(
   return scripts;
 }
 
-function splitLegacyScriptField(value: unknown): string[] {
-  const normalized = normalizeOptionalString(value);
-  return normalized
-    ? normalized.split(/\r?\n/).map((item) => item.trim()).filter(Boolean)
-    : [];
-}
-
 function createSyncDescriptor(
   record: SyncModelRecord,
   existingPackageRelativePath?: string,
@@ -1722,46 +1681,14 @@ async function validatePreparedPackage(
 }
 
 async function normalizeLocalMetadata(prepared: PreparedPackage): Promise<void> {
-  let metadata: Record<string, unknown> = {};
-  try {
-    const content = await readUtf8File(prepared.metadataPath, '模型资源断点元数据');
-    const parsed = JSON.parse(content) as unknown;
-    if (!isPlainObject(parsed)) throw new Error('meta.json 根节点必须是对象。');
-    metadata = parsed;
-  } catch (error) {
-    if (!isNodeError(error) || error.code !== 'ENOENT') {
-      throw new Error(`${modelKindLabel(prepared.record.kind)}“${prepared.record.name}” meta.json 无效：${toErrorMessage(error)}`, { cause: error });
-    }
-  }
-  const metadataLengthUnit = metadata.lengthUnit;
-  if (
-    metadataLengthUnit === undefined
-    || metadataLengthUnit === null
-    || (typeof metadataLengthUnit === 'string' && !metadataLengthUnit.trim())
-  ) {
-    metadata.lengthUnit = DEFAULT_MODEL_LENGTH_UNIT_INFO.lengthUnit;
-  }
-  if (prepared.thumbnailPath) metadata.thumbnail = path.basename(prepared.thumbnailPath);
-  else delete metadata.thumbnail;
-  await fs.mkdir(path.dirname(prepared.metadataPath), { recursive: true });
-  await fs.writeFile(prepared.metadataPath, `${JSON.stringify(metadata, null, 2)}\n`, 'utf8');
-}
-
-async function validateModelFile(filePath: string): Promise<void> {
-  const extension = path.extname(filePath).toLowerCase();
-  if (!MODEL_EXTENSIONS.has(extension)) throw new Error(`模型扩展名不受支持：${extension || '无扩展名'}`);
-  if (extension === '.glb') {
-    if (!await validateGlbModelFile(filePath)) {
-      throw new Error(`GLB 文件结构无效或已损坏：${path.basename(filePath)}`);
-    }
-    return;
-  }
-  try {
-    const parsed = JSON.parse(await readUtf8File(filePath, '模型资源元数据')) as unknown;
-    if (!isPlainObject(parsed) || !isPlainObject(parsed.asset)) throw new Error('缺少 glTF asset 节点。');
-  } catch (error) {
-    throw new Error(`glTF 文件无效：${path.basename(filePath)}（${toErrorMessage(error)}）`, { cause: error });
-  }
+  await normalizeLocalModelMetadata({
+    metadataPath: prepared.metadataPath,
+    thumbnailPath: prepared.thumbnailPath,
+    kind: prepared.record.kind,
+    name: prepared.record.name,
+    deleteMissingThumbnail: true,
+    ensureDir: true,
+  });
 }
 
 function relocateAssetEntry(
@@ -1864,10 +1791,7 @@ async function rescanCachedModelAsset(
 }
 
 function stableRuntimeJson(value: unknown): string {
-  return JSON.stringify(value ?? null, (_key, item: unknown) => {
-    if (!isPlainObject(item)) return item;
-    return Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]]));
-  });
+  return stableStringify(value ?? null);
 }
 
 function hasRuntimeAssetMetadataChanged(
@@ -2047,8 +1971,8 @@ async function promoteModelChanges(options: {
   signal: AbortSignal;
 }): Promise<void> {
   const backupRoot = path.join(options.stagingRoot, 'rollback');
-  const items: PromotionItem[] = options.packages.map((item) => ({
-    type: 'directory',
+  const items: StagedPromotionItem[] = options.packages.map((item) => ({
+    recursive: true,
     label: `${modelKindLabel(item.prepared.record.kind)} ${item.prepared.record.id}`,
     target: resolvePackageRelativePath(options.editorRoot, item.prepared.packageRelativePath),
     staged: item.prepared.packagePath,
@@ -2056,7 +1980,6 @@ async function promoteModelChanges(options: {
   }));
   if (options.stagedAssetIndexPath) {
     items.push({
-      type: 'file',
       label: '模型资产索引',
       target: getProjectAssetIndexPath(options.editorRoot),
       staged: options.stagedAssetIndexPath,
@@ -2065,157 +1988,30 @@ async function promoteModelChanges(options: {
   }
   if (options.stagedModelIndexPath) {
     items.push({
-      type: 'file',
       label: '模型 Sidecar 索引',
       target: getDataPlatformModelIndexPath(options.editorRoot),
       staged: options.stagedModelIndexPath,
       backup: path.join(backupRoot, '.babylon-editor', 'data-platform-model-index.json'),
     });
   }
-  const states = items.map((item) => ({ item, previousMoved: false, stagedMoved: false }));
   await fs.mkdir(backupRoot, { recursive: true });
-  try {
-    for (const state of states) {
-      assertNotAborted(options.signal);
-      assertPathInside(options.editorRoot, state.item.target, `${state.item.label}目标`);
-      await fs.mkdir(path.dirname(state.item.target), { recursive: true });
-      if (await pathExists(state.item.target)) {
-        await fs.mkdir(path.dirname(state.item.backup), { recursive: true });
-        await renamePathWithWindowsRetry(state.item.target, state.item.backup);
-        state.previousMoved = true;
-      }
-      await renamePathWithWindowsRetry(state.item.staged, state.item.target);
-      state.stagedMoved = true;
-    }
-  } catch (error) {
-    const rollbackErrors: string[] = [];
-    for (const state of [...states].reverse()) {
-      try {
-        if (state.stagedMoved && await pathExists(state.item.target)) {
-          await fs.rm(state.item.target, { recursive: state.item.type === 'directory', force: true });
-        }
-        if (state.previousMoved && await pathExists(state.item.backup)) {
-          await fs.mkdir(path.dirname(state.item.target), { recursive: true });
-          await renamePathWithWindowsRetry(state.item.backup, state.item.target);
-        }
-      } catch (rollbackError) {
-        rollbackErrors.push(`${state.item.label}：${toErrorMessage(rollbackError)}`);
-      }
-    }
-    if (rollbackErrors.length > 0) {
-      throw new DataPlatformRollbackError(
-        `${toErrorMessage(error)}；模型增量同步回滚不完整：${rollbackErrors.join('；')}；已保留恢复目录：${backupRoot}`,
-      );
-    }
-    throw error;
-  }
+  await promoteStagedBatchWithRollback({
+    items,
+    signal: options.signal,
+    assertNotAborted,
+    prepareTarget: async (item) => {
+      assertPathInside(options.editorRoot, item.target, `${item.label}目标`);
+      await fs.mkdir(path.dirname(item.target), { recursive: true });
+    },
+    prepareRestoreOnRollback: async (item) => { await fs.mkdir(path.dirname(item.target), { recursive: true }); },
+    formatRollbackError: (error, rollbackErrors) => ({
+      message: `${toErrorMessage(error)}；模型增量同步回滚不完整：${rollbackErrors.join('；')}；已保留恢复目录：${backupRoot}`,
+    }),
+  });
 }
 
 function updateModelSyncProgress(progress: DataPlatformModelSyncProgress): void {
-  latestModelSyncProgress = {
-    ...progress,
-    runtimeChangedResourceKeys: [...(progress.runtimeChangedResourceKeys ?? [])],
-  };
-  const loadBrowserWindow = browserWindowLoader ??= async () => (await import('electron')).BrowserWindow;
-  void loadBrowserWindow().then((ElectronBrowserWindow) => {
-    for (const window of ElectronBrowserWindow.getAllWindows()) {
-      if (!window.isDestroyed()) {
-        window.webContents.send('data-platform:modelSyncProgress', latestModelSyncProgress);
-      }
-    }
-  }).catch(() => undefined);
-}
-
-async function runWithConcurrency<T>(
-  values: readonly T[],
-  concurrency: number,
-  worker: (value: T) => Promise<void>,
-): Promise<void> {
-  let nextIndex = 0;
-  let firstError: unknown = null;
-  const workers = Array.from({ length: Math.min(concurrency, values.length) }, async () => {
-    while (firstError === null && nextIndex < values.length) {
-      const currentIndex = nextIndex;
-      nextIndex += 1;
-      try {
-        await worker(values[currentIndex]);
-      } catch (error) {
-        if (firstError === null) firstError = error;
-      }
-    }
-  });
-  await Promise.all(workers);
-  if (firstError !== null) throw firstError;
-}
-
-function normalizeModelFileName(fileName: string | null, fileUrl: string, id: string): string {
-  const fromField = fileName ? sanitizeFileName(fileName) : '';
-  const fromUrl = sanitizeFileName(fileNameFromUrl(fileUrl));
-  const candidate = fromField || fromUrl || `model-${id}.glb`;
-  const extension = path.extname(candidate).toLowerCase();
-  if (!MODEL_EXTENSIONS.has(extension)) {
-    throw new Error(`数据中台模型主文件扩展名不受支持：${candidate}`);
-  }
-  return candidate;
-}
-
-function isRuntimeTypeScriptFileName(fileName: string): boolean {
-  const normalized = fileName.toLowerCase();
-  return normalized.endsWith('.ts') && !normalized.endsWith('.d.ts');
-}
-
-function normalizeOptionalTypeScriptFileName(
-  fileName: string | null,
-  fileUrl: string,
-  index: number,
-  usedNames: Set<string>,
-): string | null {
-  const fromField = fileName ? sanitizeFileName(fileName) : '';
-  const fromUrl = sanitizeFileName(fileNameFromUrl(fileUrl));
-  const candidate = [fromField, fromUrl].find(isRuntimeTypeScriptFileName);
-  if (!candidate) return null;
-  const base = path.parse(candidate).name || `script-${index + 1}`;
-  let uniqueName = `${base}.ts`;
-  let suffix = 2;
-  while (usedNames.has(uniqueName.toLowerCase())) {
-    uniqueName = `${base}-${suffix}.ts`;
-    suffix += 1;
-  }
-  usedNames.add(uniqueName.toLowerCase());
-  return uniqueName;
-}
-
-function fileNameFromUrl(value: string): string {
-  try {
-    return decodeURIComponent(path.posix.basename(new URL(value, 'http://placeholder.invalid/').pathname));
-  } catch {
-    return '';
-  }
-}
-
-function sanitizeFileName(value: string): string {
-  const baseName = path.posix.basename(value.replace(/\\/g, '/'));
-  const normalized = replaceAsciiControlCharacters(baseName, '_').replace(/[<>:"/\\|?*]/g, '_')
-    .trim()
-    .replace(/[. ]+$/g, '')
-    .slice(0, 180);
-  return avoidWindowsReservedName(normalized);
-}
-
-function avoidWindowsReservedName(value: string): string {
-  const stem = value.split('.', 1)[0]?.toUpperCase() ?? '';
-  return /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/.test(stem) ? `_${value}` : value;
-}
-
-function maxBytesForDownloadKind(kind: DownloadJob['kind']): number {
-  if (kind === 'model') return MAX_MODEL_FILE_BYTES;
-  if (kind === 'metadata') return MAX_METADATA_FILE_BYTES;
-  if (kind === 'script') return MAX_SCRIPT_FILE_BYTES;
-  return MAX_THUMBNAIL_FILE_BYTES;
-}
-
-function modelKindLabel(kind: SyncModelRecord['kind']): string {
-  return kind === 'model' ? '普通模型' : '组合模型';
+  modelSyncSession.updateProgress(progress);
 }
 
 function assertUniqueModelRecords(records: readonly SyncModelRecord[]): void {
@@ -2258,53 +2054,6 @@ function compareResourceKeys(left: string, right: string): number {
   return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
 }
 
-function requireRecord(value: unknown, label: string, index: number): Record<string, unknown> {
-  if (!isPlainObject(value)) throw new Error(`数据中台${label}第 ${index + 1} 项不是对象。`);
-  return value;
-}
-
-function normalizeRequiredId(value: unknown, label: string, index: number): string {
-  if (typeof value === 'string') {
-    const normalized = value.trim();
-    if (/^\d{1,64}$/.test(normalized)) return normalized;
-  }
-  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return String(value);
-  throw new Error(`数据中台${label}第 ${index + 1} 项 id 无效。`);
-}
-
-function normalizeRequiredUrl(value: unknown, label: string, index: number): string {
-  const normalized = normalizeOptionalString(value);
-  if (!normalized) throw new Error(`数据中台${label}第 ${index + 1} 项 fileUrl 为空。`);
-  return normalized;
-}
-
-function normalizeOptionalString(value: unknown): string | null {
-  return typeof value === 'string' && value.trim() ? value.trim() : null;
-}
-
-async function renamePathWithWindowsRetry(sourcePath: string, targetPath: string): Promise<void> {
-  let retryIndex = 0;
-  while (true) {
-    try {
-      await fs.rename(sourcePath, targetPath);
-      return;
-    } catch (error) {
-      const retryDelayMs = WINDOWS_RENAME_RETRY_DELAYS_MS[retryIndex];
-      if (
-        process.platform !== 'win32'
-        || retryDelayMs === undefined
-        || !isNodeError(error)
-        || typeof error.code !== 'string'
-        || !WINDOWS_RENAME_RETRY_ERROR_CODES.has(error.code)
-      ) {
-        throw error;
-      }
-      retryIndex += 1;
-      await new Promise<void>((resolve) => setTimeout(resolve, retryDelayMs));
-    }
-  }
-}
-
 async function isFilePath(targetPath: string): Promise<boolean> {
   try {
     const stat = await fs.lstat(targetPath);
@@ -2314,41 +2063,5 @@ async function isFilePath(targetPath: string): Promise<boolean> {
   }
 }
 
-async function pathExists(targetPath: string): Promise<boolean> {
-  try {
-    await fs.access(targetPath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function isSameLocalPath(left: string, right: string): boolean {
-  const normalizedLeft = path.resolve(left);
-  const normalizedRight = path.resolve(right);
-  return process.platform === 'win32'
-    ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
-    : normalizedLeft === normalizedRight;
-}
-
-function normalizeRunId(value: string): string {
-  if (!RUN_ID_PATTERN.test(value)) throw new Error('模型同步 runId 无效。');
-  return value;
-}
-
-function assertNotAborted(signal: AbortSignal): void {
-  if (signal.aborted) throw new Error('数据中台模型同步已取消。');
-}
-
-function toErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    && Object.getPrototypeOf(value) === Object.prototype;
-}
-
-function isNodeError(error: unknown): error is NodeJS.ErrnoException {
-  return error instanceof Error && 'code' in error;
-}
+const normalizeRunId = (value: string) => normalizeSyncRunId(value, '模型同步 runId 无效。');
+const assertNotAborted = createSyncAbortGuard(MODEL_SYNC_CANCELED_MESSAGE);

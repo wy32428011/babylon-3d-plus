@@ -383,8 +383,8 @@ export class SceneWorldBoundsController {
 
     let mergedBounds: RuntimeWorldBounds | null = null;
 
-    for (const mesh of model.meshes) {
-      if (!this.isModelBoundsMesh(model, mesh)) continue;
+    for (const mesh of new Set([...model.meshes, ...model.contentRoot.getChildMeshes(false)])) {
+      if (mesh.metadata?.lightingDerived || !this.isModelBoundsMesh(model, mesh)) continue;
       const bounds = getMeshWorldBounds(mesh);
       if (!bounds) continue;
       mergedBounds = mergedBounds ? mergeWorldBounds(mergedBounds, bounds) : bounds;
@@ -506,11 +506,28 @@ export class SceneWorldBoundsController {
     return createPointWorldBounds(modelGenerator.markerRoot.getAbsolutePosition());
   }
 
-  /** CAD 取景包含所有 INSERT 实例，不能使用只描述原型尺寸的模型包围盒。 */
+  /** CAD 取景包含所有 INSERT 实例；存在极端离群图元时优先按主体内容包围盒取景。 */
   public getCadReferenceWorldBounds(cadReference: CadReferenceRuntimeEntry): RuntimeWorldBounds | null {
+    cadReference.root.computeWorldMatrix(true);
+    cadReference.drawingRoot?.computeWorldMatrix(true);
+
+    if (cadReference.contentBounds && cadReference.lineMeshes.length > 0) {
+      const hostNode = cadReference.drawingRoot ?? cadReference.root;
+      const { min, max } = cadReference.contentBounds;
+      const transformed = transformWorldBounds(
+        {
+          minimum: new Vector3(min.x, min.y, min.z),
+          maximum: new Vector3(max.x, max.y, max.z),
+        },
+        hostNode.getWorldMatrix(),
+      );
+      if (transformed) return transformed;
+    }
+
     let mergedBounds: RuntimeWorldBounds | null = null;
 
     for (const lineMesh of cadReference.lineMeshes) {
+      if (lineMesh.isDisposed() || lineMesh.getTotalVertices() <= 0) continue;
       const bounds = getThinInstanceMeshWorldBounds(lineMesh) ?? getMeshWorldBounds(lineMesh);
       if (!bounds) continue;
       mergedBounds = mergedBounds ? mergeWorldBounds(mergedBounds, bounds) : bounds;
@@ -518,7 +535,6 @@ export class SceneWorldBoundsController {
 
     if (mergedBounds) return mergedBounds;
 
-    cadReference.root.computeWorldMatrix(true);
     return createPointWorldBounds(cadReference.root.getAbsolutePosition());
   }
 

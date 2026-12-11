@@ -1,3 +1,5 @@
+import { isValidDeploymentCompositionSegment } from '../shared/deploymentCompositionUrl.ts';
+import { readUtf8File } from '../shared/strictUtf8.js';
 import { validateComposition } from '../shared/compositionValidation.js';
 import {
   getClickEventModelResourceKey,
@@ -46,7 +48,7 @@ export async function readCompositionIndex(root: string): Promise<CompositionLib
   try {
     const file = path.join(compositionRoot(root), 'index.json');
     if ((await fs.stat(file)).size > 10 * 1024 * 1024) throw new Error('组合库索引超过限制。');
-    const entries = JSON.parse(await fs.readFile(file, 'utf8')) as CompositionLibraryEntry[];
+    const entries = JSON.parse(await readUtf8File(file, '组合库索引')) as CompositionLibraryEntry[];
     if (!Array.isArray(entries) || entries.length > 10000 || entries.some(e => !ID.test(e.id) || !ID.test(e.revision))) throw new Error('组合库索引无效。');
     for (const entry of entries) {
       const expected = path.resolve(compositionRoot(root), entry.id, entry.revision);
@@ -56,7 +58,11 @@ export async function readCompositionIndex(root: string): Promise<CompositionLib
   } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
 }
 function visitPaths(value: unknown, rewrite: (value: string) => string, field = ''): unknown {
-  if (typeof value === 'string') return PATH_KEYS.has(field) || field === 'scriptPaths' || value.startsWith('editor-asset://') ? rewrite(value) : value;
+  if (typeof value === 'string') {
+    return PATH_KEYS.has(field) || field === 'scriptPaths' || value.startsWith('editor-asset://')
+      || value.startsWith('composition-file:') || value.startsWith('composition-path:')
+      ? rewrite(value) : value;
+  }
   if (Array.isArray(value)) return value.map(v => visitPaths(v, rewrite, field));
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v]) => [k, visitPaths(v, rewrite, k)]));
   return value;
@@ -90,7 +96,7 @@ function inferSharedRootFromCompositionPackagePath(packagePath: string): string 
 
 async function readAssetIndexOriginHints(root: string): Promise<IndexedAssetOriginHint[]> {
   try {
-    const raw = await fs.readFile(path.join(root, '.babylon-editor', 'asset-index.json'), 'utf8');
+    const raw = await readUtf8File(path.join(root, '.babylon-editor', 'asset-index.json'), '项目资产索引');
     const parsed = JSON.parse(raw) as { assets?: unknown };
     if (!Array.isArray(parsed?.assets)) return [];
     const entries: IndexedAssetOriginHint[] = [];
@@ -290,7 +296,7 @@ export async function materializeComposition(
 ): Promise<CompositionLibraryEntry> {
   const manifestFile = path.join(entry.packagePath, 'composition.json');
   if ((await fs.stat(manifestFile)).size > 10 * 1024 * 1024) throw new Error('组合定义超过 10 MB。');
-  const raw = await fs.readFile(manifestFile, 'utf8');
+  const raw = await readUtf8File(manifestFile, '组合定义文件');
   if (digest(raw) !== entry.contentSha256) throw new Error(`组合“${entry.name}”定义校验失败。`);
   const manifest = JSON.parse(raw) as CompositionManifest;
   validateComposition(manifest.definition);
@@ -347,7 +353,7 @@ export async function loadCompositionPackage(root: string, id: string, revision?
   if (revision && revision !== entry.revision) {
     if (!ID.test(revision)) throw new Error('组合版本无效。');
     const directory = path.join(compositionRoot(root), id, revision);
-    const previous = JSON.parse(await fs.readFile(path.join(directory, 'entry.json'), 'utf8')) as CompositionLibraryEntry;
+    const previous = JSON.parse(await readUtf8File(path.join(directory, 'entry.json'), '组合历史版本元数据')) as CompositionLibraryEntry;
     if (previous.id !== id || previous.revision !== revision || path.resolve(previous.packagePath) !== path.resolve(directory)) throw new Error('组合版本身份不一致。');
     entry = { ...previous, resourceId: previous.resourceId ?? entry.resourceId, sourceKey: previous.sourceKey ?? entry.sourceKey };
   }
@@ -356,6 +362,169 @@ export async function loadCompositionPackage(root: string, id: string, revision?
   const running = inflightLoads.get(key); if (running) return running;
   const pending = materializeComposition(entry, { libraryRoot: root, assetIndexRoots }).finally(() => inflightLoads.delete(key));
   inflightLoads.set(key, pending); return pending;
+}
+
+function dedupeExistingRoots(roots: readonly (string | null | undefined)[]): string[] {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const candidate of roots) {
+    if (typeof candidate !== 'string' || !candidate.trim()) continue;
+    const resolved = path.resolve(candidate);
+    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(resolved);
+  }
+  return unique;
+}
+
+async function resolveSafeCompositionRevisionDirectory(root: string, id: string, revision: string): Promise<string | null> {
+  const compRoot = path.resolve(compositionRoot(root));
+  const directory = path.resolve(compRoot, id, revision);
+  const relative = path.relative(compRoot, directory);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+    throw new Error('组合包目录越界。');
+  }
+  let dirStat;
+  try {
+    dirStat = await fs.lstat(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error('组合包目录无效或包含符号链接。');
+  }
+  const [realRoot, realDirectory] = await Promise.all([fs.realpath(compRoot), fs.realpath(directory)]);
+  const realRelative = path.relative(realRoot, realDirectory);
+  if (!realRelative || realRelative.startsWith('..') || path.isAbsolute(realRelative)) {
+    throw new Error('组合包真实路径逃逸组合库根目录。');
+  }
+  return directory;
+}
+
+async function readEntryFromCompositionRevisionDirectory(
+  root: string,
+  directory: string,
+  id: string,
+  revision: string,
+): Promise<CompositionLibraryEntry | null> {
+  const indexed = (await readCompositionIndex(root)).find((item) => item.id === id);
+  const entryFile = path.join(directory, 'entry.json');
+  try {
+    const stat = await fs.lstat(entryFile);
+    if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('组合版本元数据文件无效。');
+    if (stat.size > 10 * 1024 * 1024) throw new Error('组合版本元数据超过 10 MB。');
+    const parsed = JSON.parse(await readUtf8File(entryFile, '组合版本元数据')) as CompositionLibraryEntry;
+    if (
+      parsed.id !== id
+      || parsed.revision !== revision
+      || typeof parsed.contentSha256 !== 'string'
+      || !LOWERCASE_HEX_SHA256.test(parsed.contentSha256)
+    ) {
+      throw new Error('组合版本身份或摘要无效。');
+    }
+    return {
+      ...parsed,
+      packagePath: directory,
+      resourceId: parsed.resourceId ?? indexed?.resourceId,
+      sourceKey: parsed.sourceKey ?? indexed?.sourceKey,
+    };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+
+  const manifestFile = path.join(directory, 'composition.json');
+  try {
+    const stat = await fs.lstat(manifestFile);
+    if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('组合定义文件无效。');
+    if (stat.size > 10 * 1024 * 1024) throw new Error('组合定义超过 10 MB。');
+    const raw = await readUtf8File(manifestFile, '组合定义');
+    const manifest = JSON.parse(raw) as CompositionManifest;
+    validateComposition(manifest.definition);
+    const memberCount = manifest.definition.nodes.filter(
+      (node) => !node.isFolder && Boolean(node.components.modelAsset || node.components.meshRenderer),
+    ).length;
+    return {
+      id,
+      name: manifest.definition.name,
+      revision,
+      memberCount,
+      definition: manifest.definition,
+      packagePath: directory,
+      updatedAt: stat.mtime.toISOString(),
+      contentSha256: digest(raw),
+      resourceId: indexed?.resourceId,
+      resourceType: indexed?.resourceType,
+      sourceKey: indexed?.sourceKey,
+      syncStatus: indexed?.syncStatus ?? 'local',
+    };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+/** 轻量读取指定固定版本组合的元数据（不校验全部 GLB），供发布协议查询 resourceId/contentSha256。 */
+export async function readCompositionRevisionMetadata(
+  roots: readonly (string | null | undefined)[],
+  id: string,
+  revision: string,
+): Promise<CompositionLibrarySummary | null> {
+  if (!isValidDeploymentCompositionSegment(id) || !isValidDeploymentCompositionSegment(revision)) {
+    return null;
+  }
+  for (const root of dedupeExistingRoots(roots)) {
+    const indexed = (await readCompositionIndex(root)).find((item) => item.id === id && item.revision === revision);
+    if (indexed) {
+      const { definition: _definition, ...summary } = indexed;
+      return summary;
+    }
+    const directory = await resolveSafeCompositionRevisionDirectory(root, id, revision);
+    if (!directory) continue;
+    const entry = await readEntryFromCompositionRevisionDirectory(root, directory, id, revision);
+    if (entry) {
+      const { definition: _definition, ...summary } = entry;
+      return summary;
+    }
+  }
+  return null;
+}
+
+/**
+ * 跨共享库与项目目录安全加载固定版本组合包（兼容解压后的 SOURCE 工程与历史修订目录），
+ * 完整执行 composition.json 与全部成员文件的 size/SHA-256 完整性校验。
+ */
+export async function loadCompositionRevisionPackage(
+  roots: readonly (string | null | undefined)[],
+  id: string,
+  revision: string,
+  assetIndexRoots?: readonly string[],
+): Promise<CompositionLibraryEntry> {
+  if (!isValidDeploymentCompositionSegment(id) || !isValidDeploymentCompositionSegment(revision)) {
+    throw new Error(`组合标识或版本无效：${String(id)}@${String(revision)}`);
+  }
+  const candidateRoots = dedupeExistingRoots(roots);
+  const resolvedIndexRoots = assetIndexRoots ?? candidateRoots;
+  for (const root of candidateRoots) {
+    if (ID.test(id) && ID.test(revision)) {
+      try {
+        return await loadCompositionPackage(root, id, revision, resolvedIndexRoots);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code !== 'ENOENT' && message !== '组合卡片已不存在。' && message !== '组合版本身份不一致。') {
+          throw error;
+        }
+      }
+    }
+    const directory = await resolveSafeCompositionRevisionDirectory(root, id, revision);
+    if (!directory) continue;
+    const entry = await readEntryFromCompositionRevisionDirectory(root, directory, id, revision);
+    if (!entry) continue;
+    return materializeComposition(entry, { libraryRoot: root, assetIndexRoots: resolvedIndexRoots });
+  }
+  throw new Error(`组合包不存在：${id}（版本 ${revision}）。请先同步组合库或重新选择组合目标。`);
 }
 export async function listCompositionPackages(root: string, assetIndexRoots?: readonly string[]) {
   const result: CompositionLibraryEntry[] = [];
@@ -399,7 +568,7 @@ export async function resolveLegacyCompositionMemberOriginModels(
     const key = process.platform === 'win32' ? packageDir.toLowerCase() : packageDir;
     if (manifestCache.has(key)) return manifestCache.get(key) ?? null;
     try {
-      const raw = await fs.readFile(path.join(packageDir, 'composition.json'), 'utf8');
+      const raw = await readUtf8File(path.join(packageDir, 'composition.json'), '组合定义文件');
       const parsed = JSON.parse(raw) as CompositionManifest;
       if (parsed?.schemaVersion === 1 && Array.isArray(parsed.definition?.nodes) && Array.isArray(parsed.files)) {
         manifestCache.set(key, parsed);
@@ -626,13 +795,13 @@ export async function restoreCompositionPackage(root: string, id: string, expect
   const revisions: CompositionLibraryEntry[] = [];
   for (const rev of await fs.readdir(path.join(compositionRoot(root), id))) {
     if (!ID.test(rev) || rev === current.revision) continue;
-    try { revisions.push(JSON.parse(await fs.readFile(path.join(compositionRoot(root), id, rev, 'entry.json'), 'utf8'))); }
+    try { revisions.push(JSON.parse(await readUtf8File(path.join(compositionRoot(root), id, rev, 'entry.json'), '组合历史版本元数据'))); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   }
   const previous = current.previousRevision ? revisions.find(e => e.revision === current.previousRevision) : revisions.filter(e => e.updatedAt <= current.updatedAt).sort((a,b) => b.updatedAt.localeCompare(a.updatedAt))[0];
   if (!previous) throw new Error('没有可恢复的上一版本。');
   const restored = await materializeComposition(previous, { libraryRoot: root, assetIndexRoots });
-  const manifest = JSON.parse(await fs.readFile(path.join(previous.packagePath, 'composition.json'), 'utf8')) as CompositionManifest;
+  const manifest = JSON.parse(await readUtf8File(path.join(previous.packagePath, 'composition.json'), '组合定义文件')) as CompositionManifest;
   const thumbnailDataUrl = restored.thumbnailUrl ? 'data:image/png;base64,' + (await fs.readFile(path.join(previous.packagePath, 'thumbnail.png'))).toString('base64') : undefined;
   const previewGlb = manifest.files.some(f => f.path === 'preview.glb') ? await fs.readFile(path.join(previous.packagePath, 'preview.glb')) : undefined;
   return saveCompositionPackage(root, { targetId: id, expectedRevision, definition: restored.definition, thumbnailDataUrl, previewGlb });

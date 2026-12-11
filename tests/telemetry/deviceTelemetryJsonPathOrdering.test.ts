@@ -106,6 +106,51 @@ test('内容相同但序号递增的心跳仍刷新当前快照和在线时间',
   assert.equal(store.getSnapshot('A-JSON-01', 'stacker')?.receivedAt, 1700000001000);
 });
 
+test('无序号但同 sourceTimestamp 的状态变更快照按到达顺序更新，重复内容与旧时间戳仍拒绝', () => {
+  const store = new DeviceTelemetryStore();
+  const alarmFrame = createSnapshot({
+    sequence: null,
+    sourceTimestamp: 1700000000,
+    receivedAt: 1700000000100,
+    faulted: true,
+    fields: { normal: false, errorCode: 101 },
+  });
+  const duplicateAlarm = createSnapshot({
+    sequence: null,
+    sourceTimestamp: 1700000000,
+    receivedAt: 1700000000200,
+    faulted: true,
+    fields: { normal: false, errorCode: 101 },
+  });
+  const recoveredSameSecond = createSnapshot({
+    sequence: null,
+    sourceTimestamp: 1700000000,
+    receivedAt: 1700000000400,
+    faulted: false,
+    fields: { normal: true, errorCode: 0 },
+  });
+  const staleOlderTimestamp = createSnapshot({
+    sequence: null,
+    sourceTimestamp: 1699999999,
+    receivedAt: 1700000000600,
+    faulted: true,
+    fields: { normal: false, errorCode: 102 },
+  });
+
+  assert.equal(store.upsert(alarmFrame), true);
+  assert.equal(store.upsert(duplicateAlarm), false);
+  assert.equal(store.upsert(recoveredSameSecond), true);
+  assert.equal(store.upsert(staleOlderTimestamp), false);
+
+  const current = store.getSnapshot('A-JSON-01', 'stacker');
+  assert.equal(current?.faulted, false);
+  assert.deepEqual(current?.fields, { normal: true, errorCode: 0 });
+  assert.deepEqual(store.getSnapshotHistory('A-JSON-01', 'stacker'), {
+    previous: alarmFrame,
+    current: recoveredSameSecond,
+  });
+});
+
 /** 创建设备遥测快照测试数据。 */
 function createSnapshot(overrides: Partial<DeviceTelemetrySnapshot>): DeviceTelemetrySnapshot {
   return {

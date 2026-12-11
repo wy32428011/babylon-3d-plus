@@ -20,6 +20,7 @@ import { AgvTaskRouteHighlight } from '../../agv/AgvTaskRouteHighlight';
 import { findModelNodesByName, getNodesWorldBounds, worldDeltaToParentLocalDelta } from '../../runtimeNodeGeometry';
 import { isPlainRecord, readStringArrayPath, sanitizeBabylonName } from '../../runtimeValueUtils';
 import { normalizeCargoTask, type GeneratedCargoRuntimeEntry, type SpecializedTelemetryDriverContext } from './types';
+import { readTelemetrySnapshotTime, resolveTelemetrySegmentDuration } from './kinematicDriverShared';
 
 export type AgvModelForwardAxis = NonNullable<TelemetryBindingComponent['modelForwardAxis']>;
 
@@ -80,23 +81,18 @@ function resolveClosestAgvYaw(targetYaw: number, referenceYaw: number): number {
 export const AGV_MOTION_DEFAULT_SEGMENT_SECONDS = 0.5;
 const AGV_MOTION_MIN_SEGMENT_SECONDS = 1 / 60;
 
-function readSnapshotTime(snapshot: DeviceTelemetrySnapshot): number {
-  return snapshot.sourceTimestamp ?? snapshot.receivedAt;
-}
-
-function resolveSegmentDuration(
+const readSnapshotTime = readTelemetrySnapshotTime;
+const resolveSegmentDuration = (
   model: ModelRuntimeEntry,
   previousTimeMs: number,
   nextTimeMs: number,
-): number {
-  const measuredSeconds = (nextTimeMs - previousTimeMs) / 1000;
-  if (Number.isFinite(measuredSeconds) && measuredSeconds > 0) {
-    return Math.max(AGV_MOTION_MIN_SEGMENT_SECONDS, measuredSeconds);
-  }
-  const expectedSeconds = (model.telemetryBinding?.expectedIntervalMs
-    ?? AGV_MOTION_DEFAULT_SEGMENT_SECONDS * 1000) / 1000;
-  return Math.max(AGV_MOTION_MIN_SEGMENT_SECONDS, expectedSeconds);
-}
+): number => resolveTelemetrySegmentDuration(
+  model,
+  previousTimeMs,
+  nextTimeMs,
+  AGV_MOTION_DEFAULT_SEGMENT_SECONDS,
+  AGV_MOTION_MIN_SEGMENT_SECONDS,
+);
 
 function readTaskPoint(snapshot: DeviceTelemetrySnapshot, key: string): string | null {
   return readStringField(snapshot.fields, key)?.trim() || null;

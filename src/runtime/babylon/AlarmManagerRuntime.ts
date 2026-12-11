@@ -29,6 +29,7 @@ import { resolveRuntimeAssetUrl } from '../assets/editorAssetUrl';
 
 export type AlarmActivation = { managerId: string; targetId: string; focusCamera: boolean; theme: ChartMarkerThemeScreen | null };
 type Host = {
+  isTargetLoading?: (id: string) => boolean;
   meshes: (id: string) => readonly AbstractMesh[];
   getRenderMeshOverrides?: ResolveRenderMeshOverrides;
   node?: (id: string) => TransformNode | AbstractMesh | null;
@@ -67,7 +68,7 @@ export class AlarmColorOverrides {
       entry.releaseModelEffectLease();
     }
     for (const [mesh, color] of desired) {
-      if (mesh.isDisposed()) continue;
+      if (mesh.isDisposed() || mesh.metadata?.digitalTwinEffectProxy) continue;
       let entry = this.entries.get(mesh);
       if (!entry) {
         const releaseModelEffectLease = suspendTargetModelEffects(mesh);
@@ -82,7 +83,14 @@ export class AlarmColorOverrides {
           proxy = mesh.sourceMesh.clone(mesh.name + '_alarm', mesh.parent, true, false);
           proxy.material = material;
           proxy.isPickable = mesh.isPickable;
-          proxy.metadata = mesh.metadata;
+          proxy.visibility = mesh.visibility;
+          proxy.isVisible = mesh.isVisible;
+          proxy.metadata = {
+            ...(mesh.metadata ?? {}),
+            digitalTwinEffectProxy: true,
+            alarmColorProxy: true,
+            digitalTwinEffectSourceMeshUniqueId: mesh.uniqueId,
+          };
           proxy.setEnabled(originalEnabled && !this.modelEntranceHidden);
           mesh.setEnabled(false);
         }
@@ -99,6 +107,7 @@ export class AlarmColorOverrides {
       if (entry.proxy) {
         entry.proxy.position.copyFrom(mesh.position); entry.proxy.scaling.copyFrom(mesh.scaling);
         entry.proxy.rotation.copyFrom(mesh.rotation); entry.proxy.rotationQuaternion = mesh.rotationQuaternion?.clone() ?? null;
+        entry.proxy.visibility = mesh.visibility; entry.proxy.isVisible = mesh.isVisible;
       }
     }
   }
@@ -169,7 +178,10 @@ export class AlarmManagerRuntime {
 
   update(now = Date.now()): void {
     if (this.disposed) return;
-    if (Math.abs(now - this.lastEvaluation) >= 250) { this.evaluate(now); this.lastEvaluation = now; }
+    if (Math.abs(now - this.lastEvaluation) >= 250) {
+      const hasLoadingTargets = this.evaluate(now);
+      this.lastEvaluation = hasLoadingTargets ? -Infinity : now;
+    }
     const phase = Number.isFinite(now) ? (now % ALARM_BREATHING_PERIOD_MS) / ALARM_BREATHING_PERIOD_MS : 0;
     const breathingStrength = STATIC_EMISSIVE_STRENGTH + (1 - STATIC_EMISSIVE_STRENGTH) * (0.5 - 0.5 * Math.cos(phase * Math.PI * 2));
     this.colors.apply(this.desiredColors, this.breathingMeshes, breathingStrength);
@@ -220,7 +232,8 @@ export class AlarmManagerRuntime {
     this.effects.disposeMissing(effectIds);
   }
 
-  private evaluate(now: number): void {
+  private evaluate(now: number): boolean {
+    let hasLoadingTriggeredTargets = false;
     const desired = new Set<string>();
     const colors = new Map<AbstractMesh, string>();
     const breathingMeshes = new Set<AbstractMesh>();
@@ -240,7 +253,10 @@ export class AlarmManagerRuntime {
         const key = manager.id + ':alarm:' + target.id;
         if (!trigger) { this.resumedActivations.delete(key); continue; }
         const sources = this.host.meshes(target.id);
-        if (!sources.length) continue;
+        if (!sources.length) {
+          if (this.host.isTargetLoading?.(target.id)) hasLoadingTriggeredTargets = true;
+          continue;
+        }
         const overrides = this.host.getRenderMeshOverrides?.(target.id);
         const meshes = overrides
           ? sources.flatMap(source => Array.from(overrides.get(source) ?? [source]))
@@ -278,6 +294,7 @@ export class AlarmManagerRuntime {
     for (const mesh of modelAppearanceMeshes) colors.delete(mesh);
     this.desiredColors = colors;
     this.breathingMeshes = breathingMeshes;
+    return hasLoadingTriggeredTargets;
   }
 
   private createEntry(key: string, manager: Entity, target: Entity, trigger: AlarmTriggerKind, activatedAt: number): void {

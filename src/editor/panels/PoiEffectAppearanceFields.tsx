@@ -23,7 +23,10 @@ const NUMBER_FIELDS: readonly NumberField[] = [
 const STATIC_EFFECTS = new Set(['glow-strip', 'model-color', 'alarm-label', 'alarm-zone', 'model-outline', 'model-edges', 'model-emissive', 'height-gradient', 'xray', 'floor-expand', 'explode', 'clip-section', 'roof-fade', 'heatmap', 'region-level', 'data-bars', 'camera-frustum', 'environment-fog']);
 const DENSITY_EFFECTS = new Set(['rain', 'snow', 'flame', 'smoke-plume', 'flow-arrows', 'pipe-flow']);
 
+const STRUCTURE_NO_COLOR_EFFECTS = new Set(['floor-expand', 'explode']);
+
 function commonFieldVisible(kind: PoiEffectKind, field: NumberField['key']): boolean {
+  if (field === 'intensity') return !STRUCTURE_NO_COLOR_EFFECTS.has(kind);
   if (field === 'speed') return !STATIC_EFFECTS.has(kind);
   if (field === 'density') return DENSITY_EFFECTS.has(kind);
   return true;
@@ -33,14 +36,15 @@ function commonFieldVisible(kind: PoiEffectKind, field: NumberField['key']): boo
 export function PoiEffectAppearanceFields({ component, disabled, onChange, instanceKey, alarmAppearance = false }: Props) {
   const digitalTwin = isDigitalTwinEffectKind(component.effectKind);
   const conveyorArrow = isConveyorArrowEffectKind(component.effectKind);
+  const hideColorFields = STRUCTURE_NO_COLOR_EFFECTS.has(component.effectKind);
   const commit = (next: PoiEffectComponent, label: string) => { if (!disabled) onChange(next, label); };
   return <>
     {component.effectKind === 'light-wall-fence' ? <LightWallFenceInspector key={instanceKey} component={component} disabled={disabled} onChange={commit} /> : <>
-      <label className="inspector-row"><span>主颜色</span>
+      {!hideColorFields && <label className="inspector-row"><span>主颜色</span>
         <input aria-label="主颜色" disabled={disabled} type="color" value={component.primaryColor}
           onChange={event => commit({ ...component, primaryColor: event.target.value }, '更新特效主颜色')} />
-      </label>
-      {component.effectKind !== 'glow-strip' && <label className="inspector-row"><span>辅助颜色</span>
+      </label>}
+      {!hideColorFields && component.effectKind !== 'glow-strip' && <label className="inspector-row"><span>辅助颜色</span>
         <input aria-label="辅助颜色" disabled={disabled} type="color" value={component.secondaryColor}
           onChange={event => commit({ ...component, secondaryColor: event.target.value }, '更新特效辅助颜色')} />
       </label>}

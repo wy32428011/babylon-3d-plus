@@ -4359,7 +4359,7 @@
     },
     {
       "file": "scripts/test-entry-manifest.json",
-      "sha256": "ca3bd4cd28accf54460081aa93b78b48965b6f405afa73d446d4c48c81fa7eea",
+      "sha256": "5779ffde85c7f6e462e864b493962e162f31922594c17dfd4eece44d92840f35",
       "disposition": "metadata",
       "domain": null,
       "command": "npm run test:entries",
@@ -4378,11 +4378,11 @@
           "line": 2
         }
       ],
-      "reviewNote": "保留既有登记；2026-10-26仅追加六个原生天空入口，逐一核对命令与GPU/Electron/Blender前置，不把登记视为运行通过。同日Babylon专项追加两个定向入口，Electron入口须构建并显式提供已有开发服务，非GI夹具不证明工厂或GI性能。2026-11-11追加详情绑定、表单浏览器、硬件WebGL和跨仓桥接独立入口；图形检查须串行，跨仓检查需显式指定中台源码，夹具不代表真实业务资源。2026-11-11在原test:inspection入口增加平台固定版本协议及自包含资源校验；保持独立进程和GPU分离。2026-11-19追加AGV地图定向入口，使用Node原生strip-types、Vite SSR和NullEngine，不替代真实GPU/Electron验收。"
+      "reviewNote": "保留既有登记；2026-10-26仅追加六个原生天空入口，逐一核对命令与GPU/Electron/Blender前置，不把登记视为运行通过。同日Babylon专项追加两个定向入口，Electron入口须构建并显式提供已有开发服务，非GI夹具不证明工厂或GI性能。2026-11-11追加详情绑定、表单浏览器、硬件WebGL和跨仓桥接独立入口；图形检查须串行，跨仓检查需显式指定中台源码，夹具不代表真实业务资源。2026-11-11在原test:inspection入口增加平台固定版本协议及自包含资源校验；保持独立进程和GPU分离。2026-11-19追加AGV地图定向入口，使用Node原生strip-types、Vite SSR和NullEngine，不替代真实GPU/Electron验收。2026-12-04在test:digital-twin:unit追加tests/runtime/compositionCargoCache.test.ts（并由tests/digitalTwin/*.test.ts涵盖modelGeneratorCompositionPublish.test.ts），使用Node原生transform-types运行纯单元回归，不替代真实Electron/Web Viewer验收。2026-12-11追加test:model-optimization-tiering（纳入core，纯Node/NullEngine+内置Draco WASM隔离单测）、test:local-decoders:electron（纳入integration，隔离临时目录启动真实Electron 42验证file:// Draco解码与懒加载）与test:viewport-antialiasing（纳入core，覆盖高分屏DPR交互/辅助视觉补偿、SSAO textureSamples/MSAA、SSAO2->FXAA后处理顺序与环境材质高光抗锯齿/16x各向异性的隔离Node/NullEngine回归）。"
     },
     {
       "file": "scripts/test-groups.mjs",
-      "sha256": "642d045a535bfceb86ee9c3210431d4e02f4f6f668213cb8609ae3b372d96c4e",
+      "sha256": "49d91e3309ff53f8d5f91fff8dc31625ab2b6ba2dbc9748c75aa76fa3a8463cd",
       "disposition": "tooling",
       "domain": null,
       "command": "node scripts/test-groups.mjs --check",
@@ -6590,7 +6590,7 @@
     },
     {
       "file": "tests/editor/alarmManager.test.mjs",
-      "sha256": "c277ff624e09a1c281fffccd5226a051eeb9940b55ce7bef8d8defc2c3b87ecc",
+      "sha256": "9a52fead600dd91e71dae7e3344a83491834845bf5059b845a1e0a3d35a628ef",
       "disposition": "node-contract",
       "domain": "effects",
       "command": "node --experimental-transform-types --test --test-concurrency=1 tests/editor/alarmManager.test.mjs",
@@ -9396,11 +9396,11 @@
     },
     {
       "file": "tests/editor/runtimeVisibilityRoundTrip.test.mjs",
-      "sha256": "e04e134630a10a84e38ad51588ba7adbf3327dc6184e632b3bebbdafc88102f0",
+      "sha256": "5f26b6822f7c910a36cd12920798e5c1021d221d43cd1fe2cb89ef7a54daf9bd",
       "disposition": "node-contract",
       "domain": "editor",
       "command": "node --experimental-transform-types --test --test-concurrency=1 tests/editor/runtimeVisibilityRoundTrip.test.mjs",
-      "purpose": "完整 sync 路径下隐藏实例重新显示必须回到合批矩阵",
+      "purpose": "覆盖场景重开后恢复模型显隐、改参保留独立形态及独立模型与薄实例双向切换时清理旧渲染",
       "prerequisites": [
         "安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过",
         "NullEngine 仅验证 CPU/几何/状态契约，不证明 GPU 像素或 FPS",
@@ -9446,9 +9446,17 @@
         {
           "line": 278,
           "text": "liftTelemetry: createLiftTelemetryState(root),"
+        },
+        {
+          "line": 348,
+          "text": "test('旧场景解除薄实例后，改参保持编辑态的独立模型形态', async (context) => {"
+        },
+        {
+          "line": 390,
+          "text": "test('改参同步在薄实例与独立模型之间切换时清理旧渲染', async (context) => {"
         }
       ],
-      "reviewNote": "真实六域红后修旧ModelRuntimeEntry夹具：补正式liftCapable及shuttle/lift/hclift三类真实工厂状态；2处夹具均不缺必需字段。22原assert逐字节保持，ModelAssetRuntimeController与P4 baseline字节一致；SSR agent实际6/6通过，未改产品源",
+      "reviewNote": "夹具使用正式资产签名和遥测初始状态，覆盖完整同步、改参快路径及两种渲染形态切换。旧场景计划保留原文档的实例组件，仅调整派生实体。两组测试共享现有 SSR 构建和进程隔离要求。",
       "moduleGraph": [
         [
           "/src/runtime/babylon/SceneRuntime.ts",
@@ -9457,6 +9465,9 @@
         [
           "/src/runtime/babylon/SceneRuntime.ts",
           "/src/runtime/babylon/telemetry/specialized/specializedModelAssets.ts"
+        ],
+        [
+          "/src/editor/model/editModeModelThinInstances.ts"
         ]
       ]
     },
@@ -10256,7 +10267,7 @@
     },
     {
       "file": "tests/runtime/cadReferenceRuntime.test.mjs",
-      "sha256": "266b603c71a0964492de94443a75426a75689a120be77073e0f4062c4bfae749",
+      "sha256": "ff55fe9077914858ac450e419290315db6604c18f81ba0516d5c66d495d2228d",
       "disposition": "node-contract",
       "domain": "resources",
       "command": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/cadReferenceRuntime.test.mjs",
@@ -12439,7 +12450,7 @@
     },
     {
       "file": "tests/runtime/targetModelEffects.test.mjs",
-      "sha256": "3dc2658244d207d10adfa3d5319c70ffa775887e8c364ce9db2e2e33a67ce74e",
+      "sha256": "90c90d21a858fcd68a9dcb232f1f6b659fa77d472d45a6d0d3658042c972362d",
       "disposition": "node-contract",
       "domain": "effects",
       "command": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/targetModelEffects.test.mjs",

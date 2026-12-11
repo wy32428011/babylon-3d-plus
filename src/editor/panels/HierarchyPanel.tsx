@@ -12,7 +12,11 @@ import {
   type MouseEvent,
   type UIEvent,
 } from 'react';
-import { buildHierarchyRows, type HierarchyRow } from '../hierarchy/hierarchyRows';
+import { type HierarchyRow } from '../hierarchy/hierarchyRows';
+import {
+  createHierarchyPanelStructureSelector,
+  createHierarchyStructureCache,
+} from '../hierarchy/hierarchyStructureCache';
 import {
   calculateHierarchyVirtualWindow,
   getHierarchyScrollTopForIndex,
@@ -76,10 +80,9 @@ type HierarchyPanelProps = {
 };
 
 export function HierarchyPanel(props: HierarchyPanelProps) {
-  const scene = useEditorStore((state) => state.scene);
   const sceneName = useEditorStore((state) => state.scene.name);
-  const entityIds = useEditorStore((state) => state.scene.entityIds);
-  const entities = useEditorStore((state) => state.scene.entities);
+  const structureSelector = useMemo(() => createHierarchyPanelStructureSelector(), []);
+  const { entityIds, entities, folderIds } = useEditorStore(structureSelector);
   const selectedEntityId = useEditorStore((state) => state.scene.selectedEntityId);
   const hierarchySelectionIds = useEditorStore((state) => state.hierarchySelectionIds);
   const createFolder = useEditorStore((state) => state.createFolder);
@@ -113,14 +116,11 @@ export function HierarchyPanel(props: HierarchyPanelProps) {
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
+  const hierarchyCache = useMemo(() => createHierarchyStructureCache(), []);
 
-  const folderIds = useMemo(
-    () => entityIds.filter((entityId) => entities[entityId]?.isFolder === true),
-    [entityIds, entities],
-  );
-  const rows = useMemo(
-    () => buildHierarchyRows(entityIds, entities, searchText, collapsedFolderIds),
-    [entityIds, entities, searchText, collapsedFolderIds],
+  const rows = useMemo<HierarchyRow[]>(
+    () => hierarchyCache.getRows(entityIds, entities, searchText, collapsedFolderIds).rows,
+    [hierarchyCache, entityIds, entities, searchText, collapsedFolderIds],
   );
   const hierarchySelectionIdSet = useMemo(() => new Set(hierarchySelectionIds), [hierarchySelectionIds]);
   const rowIndexByEntityId = useMemo(() => {
@@ -144,7 +144,12 @@ export function HierarchyPanel(props: HierarchyPanelProps) {
     () => hierarchySelectionIds.filter((entityId) => Boolean(entities[entityId])),
     [hierarchySelectionIds, entities],
   );
-  const activeSelectionEntities = activeSelectionIds.map((entityId) => entities[entityId]).filter((entity): entity is Entity => Boolean(entity));
+  const activeSelectionEntities = useMemo(
+    () => activeSelectionIds
+      .map((entityId) => entities[entityId])
+      .filter((entity): entity is Entity => Boolean(entity)),
+    [activeSelectionIds, entities],
+  );
   const hasSelection = activeSelectionIds.length > 0;
   const canMutateSelection = !props.readOnly && activeSelectionEntities.some((entity) => !isEntityEffectivelyLocked(entities, entity));
   const hasManualRoamSpawnSelection = activeSelectionEntities.some((entity) => Boolean(entity.components.manualRoamSpawn));
@@ -182,27 +187,42 @@ export function HierarchyPanel(props: HierarchyPanelProps) {
     (entity.isFolder || Boolean(entity.parentId))
     && !isEntityEffectivelyLocked(entities, entity)
   ));
-  const compositionArrayInfo = getCompositionArrayInfo(scene, activeSelectionIds, arrayDialog?.copyCount ?? 1);
+  const compositionArrayInfo = useMemo(() => {
+    if (!activeSelectionIds.some((entityId) => Boolean(entities[entityId]?.composition))) return null;
+    return getCompositionArrayInfo(
+      useEditorStore.getState().scene,
+      activeSelectionIds,
+      arrayDialog?.copyCount ?? 1,
+    );
+  }, [entities, activeSelectionIds, arrayDialog?.copyCount]);
   const canArraySelection = !props.readOnly && (compositionArrayInfo
     ? activeSelectionEntities.length === 1 && Boolean(activeSelectionEntities[0]?.composition)
     : canMutateRuntimeSelection);
-  const arraySourceEntities = compositionArrayInfo ? activeSelectionEntities : activeSelectionEntities.filter(
-    (entity) => !entity.isFolder
-      && !entity.components.skybox
-      && !entity.components.manualRoamSpawn
-      && !isEntityEffectivelyLocked(entities, entity),
+  const arraySourceEntities = useMemo(
+    () => (compositionArrayInfo
+      ? activeSelectionEntities
+      : activeSelectionEntities.filter(
+        (entity) => !entity.isFolder
+          && !entity.components.skybox
+          && !entity.components.manualRoamSpawn
+          && !isEntityEffectivelyLocked(entities, entity),
+      )),
+    [activeSelectionEntities, compositionArrayInfo, entities],
   );
   const assetNumberedArraySourceCount = arraySourceEntities.filter(
     (entity) => Boolean(entity.components.modelAsset || entity.components.locator),
   ).length;
-  const arrayValidationError = arrayDialog
-    ? compositionArrayInfo?.error ?? getEntityArrayIdentifierError(
-        scene,
+  const arrayValidationError = useMemo(
+    () => (arrayDialog
+      ? compositionArrayInfo?.error ?? getEntityArrayIdentifierError(
+        useEditorStore.getState().scene,
         arraySourceEntities.map((entity) => entity.id),
         arrayDialog.copyCount,
         arrayDialog.assetNumberRule,
       )
-    : null;
+      : null),
+    [arrayDialog, compositionArrayInfo, arraySourceEntities],
+  );
 
   /** 执行菜单动作后统一收起菜单，保持右键菜单只响应一次命令。 */
   function runContextMenuAction(action: () => void): void {
@@ -393,7 +413,7 @@ export function HierarchyPanel(props: HierarchyPanelProps) {
 
     if (event.ctrlKey || event.metaKey) {
       const nextSelection = toggleHierarchyEntitySelection(
-        scene,
+        useEditorStore.getState().scene,
         hierarchySelectionIds,
         selectedEntityId,
         entityId,

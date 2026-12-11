@@ -26,6 +26,24 @@ import {
   type DownloadRemoteFileResult,
 } from './dataPlatformTransfer.js';
 import { validateSkyboxSourceFile } from './skyboxAssetStore.js';
+import {
+  isNodeError,
+  pathLstatExists as pathExists,
+  runWithConcurrency,
+  toErrorMessage,
+} from './ipcSharedUtils.ts';
+import { broadcastSyncProgressToWindows } from './dataPlatformModelCommon.ts';
+import { inspectSidecarAncestors } from './dataPlatformSidecarIndexCore.ts';
+import {
+  createDataPlatformSyncSession,
+  createKeyedSerialQueue,
+  createStagedDownloadEntries,
+  createSyncAbortGuard,
+  normalizeOptionalSyncContextKey,
+  normalizeSyncRunId,
+  promoteStagedBatchWithRollback,
+  type StagedPromotionItem,
+} from './dataPlatformSyncSessionCore.ts';
 
 export { DataPlatformRollbackError };
 
@@ -34,12 +52,11 @@ const SKYBOX_QUERY_PAGE_SIZE = 100;
 const MAX_SKYBOX_QUERY_PAGES = 1_000;
 const MAX_SKYBOX_RECORDS = 100_000;
 const MAX_CONCURRENT_DOWNLOADS = 2;
+const MAX_CONCURRENT_PATH_CHECKS = 16;
 const QUERY_TIMEOUT_MS = 20_000;
 const FILE_DOWNLOAD_TIMEOUT_MS = 5 * 60_000;
-const RUN_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
-// 与现有模型同步保持相同的 Windows 文件占用退避策略。
-const WINDOWS_RENAME_RETRY_DELAYS_MS = [50, 100, 200, 400, 800, 1_200, 1_600] as const;
-const WINDOWS_RENAME_RETRY_ERROR_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const SKYBOX_SYNC_CANCELED_MESSAGE = '数据中台天空盒同步已取消。';
+const SKYBOX_CONTEXT_KEY_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
 export type DataPlatformSkyboxSyncPhase =
   | 'querying'
@@ -79,23 +96,9 @@ export type ExecuteDataPlatformSkyboxSyncOptions = DataPlatformSkyboxSyncContext
   runId?: string;
 };
 
-type ActiveSkyboxSync = {
-  runId: string;
-  contextKey: string | null;
-  controller: AbortController;
-  promise: Promise<void>;
-};
-
 type StagedDownload = {
   plan: DataPlatformSkyboxDownloadPlan;
   stagedPath: string;
-};
-
-type PromotionItem = {
-  label: string;
-  target: string;
-  staged: string;
-  backup: string;
 };
 
 const DEFAULT_DEPENDENCIES: DataPlatformSkyboxSyncDependencies = {
@@ -106,12 +109,22 @@ const DEFAULT_DEPENDENCIES: DataPlatformSkyboxSyncDependencies = {
   randomId: randomUUID,
 };
 
-let activeSkyboxSync: ActiveSkyboxSync | null = null;
-let queuedSkyboxSyncContext: DataPlatformSkyboxSyncContext | null = null;
-let latestSkyboxSyncProgress: DataPlatformSkyboxSyncProgress | null = null;
-let lastSkyboxSyncContext: DataPlatformSkyboxSyncContext | null = null;
-let skyboxSyncShuttingDown = false;
-const skyboxRootQueues = new Map<string, Promise<void>>();
+const skyboxRootQueue = createKeyedSerialQueue();
+const skyboxSyncSession = createDataPlatformSyncSession<
+  DataPlatformSkyboxSyncContext,
+  DataPlatformSkyboxSyncProgress
+>({
+  getScopeKey: (context) => (context.contextKey === null ? 'null' : `key:${context.contextKey}`),
+  preserveLastContextOnReuse: true,
+  execute: (context, runId, signal) => executeDataPlatformSkyboxSync({ ...context, runId, signal }),
+  broadcastProgress: (progress) => {
+    broadcastSyncProgressToWindows(
+      () => BrowserWindow.getAllWindows(),
+      'data-platform:skyboxSyncProgress',
+      progress,
+    );
+  },
+});
 
 /** 所有入口按缓存根串行；防止发布补全与后台同步同时推广同一份索引。 */
 export async function executeDataPlatformSkyboxSync(
@@ -120,22 +133,11 @@ export async function executeDataPlatformSkyboxSync(
   const editorRoot = normalizeEditorRoot(options.editorRoot);
   const key = process.platform === 'win32' ? editorRoot.toLowerCase() : editorRoot;
   const signal = options.signal ?? new AbortController().signal;
-  signal.throwIfAborted();
-  let started = false;
-  const task = (skyboxRootQueues.get(key) ?? Promise.resolve()).then(async () => {
-    signal.throwIfAborted();
-    started = true;
-    await executeDataPlatformSkyboxSyncInternal({ ...options, editorRoot, signal });
-  });
-  const settled = task.then(() => undefined, () => undefined);
-  skyboxRootQueues.set(key, settled);
-  void settled.then(() => { if (skyboxRootQueues.get(key) === settled) skyboxRootQueues.delete(key); });
-  await new Promise<void>((resolve, reject) => {
-    const abortQueued = () => { if (!started) reject(signal.reason); };
-    signal.addEventListener('abort', abortQueued, { once: true });
-    task.then(resolve, reject).finally(() => signal.removeEventListener('abort', abortQueued));
-    if (signal.aborted) abortQueued();
-  });
+  await skyboxRootQueue.enqueue(
+    key,
+    () => executeDataPlatformSkyboxSyncInternal({ ...options, editorRoot, signal }),
+    { signal, throwBeforeEnqueue: true },
+  );
 }
 
 /** 执行一次完整的查询、下载、校验和原子推广，由同根队列独占调用。 */
@@ -327,93 +329,47 @@ async function executeDataPlatformSkyboxSyncInternal(
   }
 }
 
-function launchDataPlatformSkyboxSync(context: DataPlatformSkyboxSyncContext): boolean {
-  if (skyboxSyncShuttingDown || activeSkyboxSync) return false;
-
-  const runId = randomUUID();
-  const controller = new AbortController();
-  const promise = executeDataPlatformSkyboxSync({ ...context, runId, signal: controller.signal })
-    .catch(() => undefined)
-    .finally(() => {
-      if (activeSkyboxSync?.runId === runId) activeSkyboxSync = null;
-      const queued = queuedSkyboxSyncContext;
-      queuedSkyboxSyncContext = null;
-      if (!skyboxSyncShuttingDown && queued) launchDataPlatformSkyboxSync(queued);
-    });
-  activeSkyboxSync = { runId, contextKey: context.contextKey, controller, promise };
-  return true;
-}
-
 /** 启动全局天空盒同步；同一业务 context 复用当前任务，切换项目时取消旧任务并串行启动最新 context。 */
 export function startDataPlatformSkyboxSync(
   baseUrl: string,
   editorRoot: string,
   contextKey: string | null = null,
 ): boolean {
-  if (skyboxSyncShuttingDown) return false;
-  const context: DataPlatformSkyboxSyncContext = {
+  if (skyboxSyncSession.isShuttingDown()) return false;
+  return skyboxSyncSession.start({
     baseUrl,
     editorRoot,
     contextKey: normalizeSyncContextKey(contextKey),
-  };
-
-  if (activeSkyboxSync) {
-    if (activeSkyboxSync.contextKey === context.contextKey) {
-      if (activeSkyboxSync.controller.signal.aborted) {
-        queuedSkyboxSyncContext = context;
-        lastSkyboxSyncContext = { ...context };
-      } else {
-        queuedSkyboxSyncContext = null;
-      }
-      return true;
-    }
-    queuedSkyboxSyncContext = context;
-    lastSkyboxSyncContext = { ...context };
-    activeSkyboxSync.controller.abort();
-    return true;
-  }
-  lastSkyboxSyncContext = { ...context };
-  return launchDataPlatformSkyboxSync(context);
+  });
 }
 
 /** 使用最近一次 context 重试。 */
 export function retryDataPlatformSkyboxSync(): boolean {
-  if (activeSkyboxSync || !lastSkyboxSyncContext || skyboxSyncShuttingDown) return false;
-  return startDataPlatformSkyboxSync(
-    lastSkyboxSyncContext.baseUrl,
-    lastSkyboxSyncContext.editorRoot,
-    lastSkyboxSyncContext.contextKey,
-  );
+  return skyboxSyncSession.retry((last) => startDataPlatformSkyboxSync(
+    last.baseUrl,
+    last.editorRoot,
+    last.contextKey,
+  ));
 }
 
 /** 返回最近进度快照。 */
 export function getLatestDataPlatformSkyboxSyncProgress(): DataPlatformSkyboxSyncProgress | null {
-  return latestSkyboxSyncProgress ? { ...latestSkyboxSyncProgress } : null;
+  return skyboxSyncSession.getLatestProgress();
 }
 
 /** 清除重试 context，不影响正在运行的任务。 */
 export function clearDataPlatformSkyboxSyncRetryContext(): void {
-  lastSkyboxSyncContext = null;
-  queuedSkyboxSyncContext = null;
+  skyboxSyncSession.clearRetryContext();
 }
 
 /** 退出项目时等待旧同步释放并清空进度，允许下一项目重新启动同步。 */
 export async function resetDataPlatformSkyboxSyncSession(): Promise<void> {
-  clearDataPlatformSkyboxSyncRetryContext();
-  const active = activeSkyboxSync;
-  active?.controller.abort();
-  if (active) await active.promise;
-  latestSkyboxSyncProgress = null;
+  await skyboxSyncSession.reset();
 }
 
 /** 取消并等待活动任务完全释放。 */
 export async function disposeDataPlatformSkyboxSync(): Promise<void> {
-  skyboxSyncShuttingDown = true;
-  queuedSkyboxSyncContext = null;
-  const active = activeSkyboxSync;
-  if (!active) return;
-  active.controller.abort();
-  await active.promise;
+  await skyboxSyncSession.dispose();
 }
 
 async function queryAllSkyboxes(
@@ -483,58 +439,38 @@ async function collectExistingSkyboxPaths(
   entries: readonly { relativePath: string }[],
 ): Promise<Set<string>> {
   const existingPaths = new Set<string>();
-  for (const entry of entries) {
+  const ancestorSafetyCache = new Map<string, Promise<boolean>>();
+  const checkAncestors = (targetPath: string): Promise<boolean> => {
+    const parent = path.dirname(path.resolve(targetPath));
+    let pending = ancestorSafetyCache.get(parent);
+    if (!pending) {
+      pending = hasSafeExistingAncestors(editorRoot, targetPath);
+      ancestorSafetyCache.set(parent, pending);
+    }
+    return pending;
+  };
+  await runWithConcurrency(entries, MAX_CONCURRENT_PATH_CHECKS, async (entry) => {
     const targetPath = resolveSkyboxIndexEntryPath(editorRoot, entry.relativePath);
     assertPathInside(editorRoot, targetPath, '天空盒索引目标');
-    if (!await hasSafeExistingAncestors(editorRoot, targetPath)) continue;
+    if (!await checkAncestors(targetPath)) return;
     try {
       const stat = await fs.lstat(targetPath);
       if (!stat.isSymbolicLink() && stat.isFile()) existingPaths.add(entry.relativePath);
     } catch (error) {
-      if (isNodeError(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) continue;
+      if (isNodeError(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return;
       throw error;
     }
-  }
+  });
   return existingPaths;
 }
 
 
 async function hasSafeExistingAncestors(rootPath: string, targetPath: string): Promise<boolean> {
-  const root = path.resolve(rootPath);
-  const parent = path.dirname(path.resolve(targetPath));
-  try {
-    const rootStat = await fs.lstat(root);
-    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return false;
-  } catch (error) {
-    if (isNodeError(error) && error.code === 'ENOENT') return false;
-    throw error;
-  }
-
-  const relative = path.relative(root, parent);
-  if (!relative) return true;
-  let current = root;
-  for (const segment of relative.split(path.sep)) {
-    current = path.join(current, segment);
-    try {
-      const stat = await fs.lstat(current);
-      if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
-    } catch (error) {
-      if (isNodeError(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return false;
-      throw error;
-    }
-  }
-  return true;
+  return (await inspectSidecarAncestors(rootPath, targetPath, { allowMissing: true, checkRoot: true })) === null;
 }
 
-function createStagedDownloads(
-  stagingRoot: string,
-  downloads: readonly DataPlatformSkyboxDownloadPlan[],
-): StagedDownload[] {
-  return downloads.map((plan) => {
-    const stagedPath = path.join(stagingRoot, 'downloads', ...plan.relativePath.split('/'));
-    assertPathInside(stagingRoot, stagedPath, '天空盒 staging 文件');
-    return { plan, stagedPath };
-  });
+function createStagedDownloads(stagingRoot: string, downloads: readonly DataPlatformSkyboxDownloadPlan[]): StagedDownload[] {
+  return createStagedDownloadEntries(stagingRoot, downloads, '天空盒 staging 文件');
 }
 
 function assertDownloadedMetadata(
@@ -566,7 +502,7 @@ async function promoteSkyboxBatch(options: {
 }): Promise<void> {
   const backupRoot = path.join(options.stagingRoot, 'backup');
   assertPathInside(options.stagingRoot, backupRoot, '天空盒恢复目录');
-  const items: PromotionItem[] = options.stagedDownloads.map((download) => {
+  const items: StagedPromotionItem[] = options.stagedDownloads.map((download) => {
     const target = resolveSkyboxIndexEntryPath(options.editorRoot, download.plan.relativePath);
     const backup = path.join(backupRoot, ...download.plan.relativePath.split('/'));
     assertPathInside(options.editorRoot, target, '天空盒推广目标');
@@ -591,111 +527,35 @@ async function promoteSkyboxBatch(options: {
     backup: indexBackup,
   });
 
-  const states = items.map((item) => ({ item, previousMoved: false, stagedMoved: false }));
   await fs.mkdir(backupRoot, { recursive: true });
-
-  try {
-    for (const state of states) {
-      assertNotAborted(options.signal);
-      await ensureSafePathAncestors(options.editorRoot, state.item.target, state.item.label);
-      await fs.mkdir(path.dirname(state.item.target), { recursive: true });
-      if (await pathExists(state.item.target)) {
-        await fs.mkdir(path.dirname(state.item.backup), { recursive: true });
-        await renamePathWithWindowsRetry(state.item.target, state.item.backup);
-        state.previousMoved = true;
-      }
-      assertNotAborted(options.signal);
-      await renamePathWithWindowsRetry(state.item.staged, state.item.target);
-      state.stagedMoved = true;
-    }
-  } catch (error) {
-    const rollbackErrors: string[] = [];
-    for (const state of [...states].reverse()) {
-      try {
-        if (state.stagedMoved && await pathExists(state.item.target)) {
-          assertPathInside(options.editorRoot, state.item.target, `${state.item.label}回滚目标`);
-          await ensureSafePathAncestors(options.editorRoot, state.item.target, `${state.item.label}回滚目标`);
-          await fs.rm(state.item.target, { recursive: true, force: true });
-        }
-        if (state.previousMoved && await pathExists(state.item.backup)) {
-          await ensureSafePathAncestors(options.editorRoot, state.item.target, `${state.item.label}恢复目标`);
-          await fs.mkdir(path.dirname(state.item.target), { recursive: true });
-          await renamePathWithWindowsRetry(state.item.backup, state.item.target);
-        }
-      } catch (rollbackError) {
-        rollbackErrors.push(`${state.item.label}：${toErrorMessage(rollbackError)}`);
-      }
-    }
-
-    if (rollbackErrors.length > 0) {
-      throw new DataPlatformRollbackError(
-        `${toErrorMessage(error)}；天空盒库回滚不完整：${rollbackErrors.join('；')}；已保留恢复目录：${backupRoot}`,
-      );
-    }
-    throw error;
-  }
+  await promoteStagedBatchWithRollback({
+    items,
+    signal: options.signal,
+    assertNotAborted,
+    exists: pathExists,
+    prepareTarget: async (item) => {
+      await ensureSafePathAncestors(options.editorRoot, item.target, item.label);
+      await fs.mkdir(path.dirname(item.target), { recursive: true });
+    },
+    beforeMoveStaged: async () => { assertNotAborted(options.signal); },
+    removeTargetOnRollback: async (item) => {
+      assertPathInside(options.editorRoot, item.target, `${item.label}回滚目标`);
+      await ensureSafePathAncestors(options.editorRoot, item.target, `${item.label}回滚目标`);
+      await fs.rm(item.target, { recursive: true, force: true });
+    },
+    prepareRestoreOnRollback: async (item) => {
+      await ensureSafePathAncestors(options.editorRoot, item.target, `${item.label}恢复目标`);
+      await fs.mkdir(path.dirname(item.target), { recursive: true });
+    },
+    formatRollbackError: (error, rollbackErrors) => ({
+      message: `${toErrorMessage(error)}；天空盒库回滚不完整：${rollbackErrors.join('；')}；已保留恢复目录：${backupRoot}`,
+    }),
+  });
 }
 
 function updateSkyboxSyncProgress(progress: DataPlatformSkyboxSyncProgress): void {
-  latestSkyboxSyncProgress = { ...progress };
-  for (const window of BrowserWindow.getAllWindows()) {
-    if (window.isDestroyed()) continue;
-    try {
-      window.webContents.send('data-platform:skyboxSyncProgress', { ...progress });
-    } catch {
-      // 单个窗口已进入销毁竞态时，不应中断同步事务或阻止其他窗口收到进度。
-    }
-  }
+  skyboxSyncSession.updateProgress(progress);
 }
-
-async function runWithConcurrency<T>(
-  values: readonly T[],
-  concurrency: number,
-  worker: (value: T) => Promise<void>,
-): Promise<void> {
-  let nextIndex = 0;
-  let hasError = false;
-  let firstError: unknown;
-  const workers = Array.from({ length: Math.min(concurrency, values.length) }, async () => {
-    while (!hasError && nextIndex < values.length) {
-      const currentIndex = nextIndex;
-      nextIndex += 1;
-      try {
-        await worker(values[currentIndex]);
-      } catch (error) {
-        if (!hasError) {
-          hasError = true;
-          firstError = error;
-        }
-      }
-    }
-  });
-  await Promise.all(workers);
-  if (hasError) throw firstError;
-}
-
-async function renamePathWithWindowsRetry(sourcePath: string, targetPath: string): Promise<void> {
-  let retryIndex = 0;
-  while (true) {
-    try {
-      await fs.rename(sourcePath, targetPath);
-      return;
-    } catch (error) {
-      const retryDelayMs = WINDOWS_RENAME_RETRY_DELAYS_MS[retryIndex];
-      if (
-        process.platform !== 'win32'
-        || retryDelayMs === undefined
-        || !isNodeError(error)
-        || !WINDOWS_RENAME_RETRY_ERROR_CODES.has(error.code ?? '')
-      ) {
-        throw error;
-      }
-      retryIndex += 1;
-      await new Promise<void>((resolve) => setTimeout(resolve, retryDelayMs));
-    }
-  }
-}
-
 
 async function cleanupCommittedStaging(editorRoot: string, stagingRoot: string): Promise<string | null> {
   try {
@@ -730,31 +590,9 @@ async function ensureSafePathAncestors(rootPath: string, targetPath: string, lab
     }
   }
 
-  const parent = path.dirname(target);
-  const relative = path.relative(root, parent);
-  if (!relative) return;
-  let current = root;
-  for (const segment of relative.split(path.sep)) {
-    current = path.join(current, segment);
-    try {
-      const stat = await fs.lstat(current);
-      if (stat.isSymbolicLink()) throw new Error(`${label} 的父目录包含符号链接。`);
-      if (!stat.isDirectory()) throw new Error(`${label} 的父路径不是目录。`);
-    } catch (error) {
-      if (isNodeError(error) && error.code === 'ENOENT') return;
-      throw error;
-    }
-  }
-}
-
-async function pathExists(targetPath: string): Promise<boolean> {
-  try {
-    await fs.lstat(targetPath);
-    return true;
-  } catch (error) {
-    if (isNodeError(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return false;
-    throw error;
-  }
+  const issue = await inspectSidecarAncestors(root, target, { allowMissing: true });
+  if (issue === 'symbolic-link') throw new Error(`${label} 的父目录包含符号链接。`);
+  if (issue === 'not-file') throw new Error(`${label} 的父路径不是目录。`);
 }
 
 function normalizeEditorRoot(value: string): string {
@@ -762,34 +600,17 @@ function normalizeEditorRoot(value: string): string {
   return path.resolve(value);
 }
 
-function normalizeSyncContextKey(value: string | null | undefined): string | null {
-  if (value === null || value === undefined) return null;
-  const normalized = value.trim();
-  if (!/^[A-Za-z0-9._:-]{1,128}$/.test(normalized)) {
-    throw new Error('天空盒同步 contextKey 格式不安全。');
-  }
-  return normalized;
-}
-
-function normalizeRunId(value: string): string {
-  if (typeof value !== 'string' || !RUN_ID_PATTERN.test(value)) {
-    throw new Error('天空盒同步 runId 格式不安全。');
-  }
-  return value;
-}
+const normalizeSyncContextKey = (value: string | null | undefined) => (
+  normalizeOptionalSyncContextKey(value, SKYBOX_CONTEXT_KEY_PATTERN, '天空盒同步 contextKey 格式不安全。')
+);
+const normalizeRunId = (value: string) => normalizeSyncRunId(value, '天空盒同步 runId 格式不安全。');
+const assertNotAborted = createSyncAbortGuard(SKYBOX_SYNC_CANCELED_MESSAGE);
+const createCanceledError = () => new Error(SKYBOX_SYNC_CANCELED_MESSAGE);
 
 function normalizeNow(value: Date | string | number): Date {
   const normalized = value instanceof Date ? new Date(value.getTime()) : new Date(value);
   if (Number.isNaN(normalized.getTime())) throw new Error('天空盒同步 now 返回了无效时间。');
   return normalized;
-}
-
-function assertNotAborted(signal: AbortSignal): void {
-  if (signal.aborted) throw createCanceledError();
-}
-
-function createCanceledError(): Error {
-  return new Error('数据中台天空盒同步已取消。');
 }
 
 function toSafeErrorMessage(error: unknown): string {
@@ -798,12 +619,4 @@ function toSafeErrorMessage(error: unknown): string {
   } catch {
     return '数据中台天空盒同步失败，错误详情不可读取。';
   }
-}
-
-function toErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function isNodeError(value: unknown): value is NodeJS.ErrnoException {
-  return value instanceof Error && typeof (value as NodeJS.ErrnoException).code === 'string';
 }

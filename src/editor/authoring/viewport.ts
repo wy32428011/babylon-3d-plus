@@ -3,6 +3,7 @@ import { PointerEventTypes } from '@babylonjs/core/Events/pointerEvents.js';
 import { HighlightLayer } from '@babylonjs/core/Layers/highlightLayer.js';
 import '@babylonjs/loaders/glTF/index.js';
 import { BabylonCore as B } from '../../runtime/babylon/babylonScriptRuntimeNamespace';
+import { configureLocalBabylonDecoders } from '../../runtime/babylon/localDecoderConfiguration';
 import { createAuthoringGeometry } from './portableGeometry';
 import { createAuthoringAppearance } from './portableAppearance';
 import { evaluateExpression, resolveParameterValues, validateProject } from './expression';
@@ -19,6 +20,7 @@ type Callbacks = {
 };
 const tuple = (v: Vector3): Vec3 => [v.x, v.y, v.z];
 const vector = (v: Vec3) => B.Vector3.FromArray(v);
+configureLocalBabylonDecoders();
 
 export class AuthoringViewport {
   readonly engine: Engine;
@@ -56,8 +58,15 @@ export class AuthoringViewport {
   private keyHandler: (e: KeyboardEvent) => void;
 
   constructor(private canvas: HTMLCanvasElement, private callbacks: Callbacks) {
+    configureLocalBabylonDecoders();
     this.engine = new B.Engine(canvas, true, { preserveDrawingBuffer: true, stencil: true, antialias: true });
-    this.engine.setHardwareScalingLevel(Math.max(1, window.devicePixelRatio / 1.5));
+    const syncHardwareScaling = () => {
+      const level = 1 / Math.min(1.5, Math.max(1, window.devicePixelRatio || 1));
+      if (Math.abs(this.engine.getHardwareScalingLevel() - level) > 0.001) {
+        this.engine.setHardwareScalingLevel(level);
+      }
+    };
+    syncHardwareScaling();
     this.scene = new B.Scene(this.engine);
     this.scene.clearColor = new B.Color4(0.89, 0.92, 0.945, 1);
     this.scene.ambientColor = new B.Color3(0.55, 0.58, 0.62);
@@ -90,7 +99,10 @@ export class AuthoringViewport {
     this.highlight.innerGlow = false;
     this.highlight.blurHorizontalSize = 0.6;
     this.highlight.blurVerticalSize = 0.6;
-    this.resizeObserver = new ResizeObserver(() => this.engine.resize());
+    this.resizeObserver = new ResizeObserver(() => {
+      syncHardwareScaling();
+      this.engine.resize();
+    });
     this.resizeObserver.observe(canvas);
     this.scene.onPointerObservable.add(info => this.handlePointer(info));
     this.keyHandler = e => {

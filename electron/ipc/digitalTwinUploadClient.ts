@@ -6,6 +6,7 @@ import { resolveDataPlatformRemoteUrl } from './dataPlatformTransfer.js';
 import type { DigitalTwinRuntimeConfigSavePayload } from '../shared/digitalTwinRuntimeConfig.js';
 import { decodeUtf8Text } from '../shared/strictUtf8.js';
 import { parseDataPlatformJson } from '../shared/dataPlatformJson.js';
+import { isPlainRecord as isPlainObject } from './ipcSharedUtils.ts';
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const COMMIT_TIMEOUT_MS = 10 * 60_000;
@@ -251,7 +252,7 @@ export class DigitalTwinUploadClient {
     return normalizeUploadSession(await this.requestJson(
       `api/v1/digital-twin/uploads/${uploadId}/chunks/${chunkIndex}`,
       'PUT',
-      new Uint8Array(body),
+      new Uint8Array(body.buffer, body.byteOffset, body.byteLength),
       signal,
     ));
   }
@@ -278,7 +279,11 @@ export class DigitalTwinUploadClient {
       const requestBody: BodyInit | undefined = method === 'GET'
         ? undefined
         : binaryBody
-          ? Uint8Array.from(body).buffer
+          ? (body.byteOffset === 0
+            && body.byteLength === body.buffer.byteLength
+            && body.buffer instanceof ArrayBuffer
+            ? body.buffer
+            : body.slice().buffer)
           : JSON.stringify(body ?? {});
       const response = await net.fetch(endpoint.toString(), {
         method,
@@ -337,6 +342,7 @@ function isTransientError(error: unknown): boolean {
 }
 
 async function wait(milliseconds: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) throw createAbortError();
   await new Promise<void>((resolve, reject) => {
     const timeout = setTimeout(() => {
       signal.removeEventListener('abort', abort);
@@ -607,10 +613,6 @@ function requiredHash(value: unknown): string {
 function requireObject(value: unknown, label: string): Record<string, unknown> {
   if (!isPlainObject(value)) throw new Error(`${label}响应结构无效。`);
   return value;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function throwIfAborted(signal: AbortSignal): void {

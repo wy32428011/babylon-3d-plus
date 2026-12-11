@@ -614,6 +614,18 @@ export class SceneRuntime {
 
   getDataPlatformScreenOverlayItems(): DataPlatformScreenOverlayItem[] { return this.effects.getDataPlatformScreenOverlayItems(); }
 
+  getDeviceFloatingBoardScreenItems() {
+    return this.effects.getDeviceFloatingBoardScreenItems();
+  }
+
+  setDeviceFloatingBoardOverlayManagedKeys(keys: ReadonlySet<string>): void {
+    this.effects.setDeviceFloatingBoardOverlayManagedKeys(keys);
+  }
+
+  resolvePickedDeviceFloatingBoard(mesh: AbstractMesh | null | undefined, thinInstanceIndex: number) {
+    return this.effects.resolvePickedDeviceFloatingBoard(mesh, thinInstanceIndex);
+  }
+
   public getModelStatistics(): SceneModelStatisticsSnapshot { return this.readiness.getModelStatistics(); }
 
   getPerformanceMetrics(): SceneRuntimePerformanceMetrics { return this.readiness.getPerformanceMetrics(); }

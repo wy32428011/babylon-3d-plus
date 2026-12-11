@@ -26,7 +26,7 @@ function observable() {
 }
 function fixture({ supportMSAA = true, maxSamples = 8 } = {}) {
   let maximum = maxSamples, capsReads = 0;
-  const pipelines = [], before = observable(), restored = observable();
+  const pipelines = [], fxaaPasses = [], ssaoTextureSampleCalls = [], before = observable(), restored = observable();
   const engine = { _features: { supportMSAA }, getCaps() { capsReads++; return { maxMSAASamples: maximum }; }, onContextRestoredObservable: restored };
   const image = { applyByPostProcess: false, exposure: 1, contrast: 1, toneMappingEnabled: false, toneMappingType: 0 };
   const color = { r: 0.1, g: 0.2, b: 0.3, a: 1, clone() { return { r: this.r, g: this.g, b: this.b, a: this.a }; },
@@ -41,12 +41,27 @@ function fixture({ supportMSAA = true, maxSamples = 8 } = {}) {
     removeCamera(camera) { this.cameras = this.cameras.filter(value => value !== camera); }
     dispose() { this.disposeCount++; }
   }
+  class FxaaPass {
+    constructor(name, options, camera) { this.name = name; this.options = options; this.camera = camera; this.disposeCount = 0; fxaaPasses.push(this); }
+    dispose() { this.disposeCount++; }
+  }
+  class MockSsaoRuntime {
+    constructor() { this.mode = 'off'; this.textureSamples = 1; }
+    sync(mode) { const changed = mode !== 'off' && mode !== this.mode; this.mode = mode; return changed; }
+    setTextureSamples(value) { ssaoTextureSampleCalls.push(value); this.textureSamples = value ?? 1; }
+    setSamples(value) { this.setTextureSamples(value); }
+    getConfiguredTextureSamples() { return this.mode === 'off' ? 1 : this.textureSamples; }
+    getState() { return Object.freeze({ requested: this.mode !== 'off', active: this.mode !== 'off', mode: this.mode, reason: this.mode === 'off' ? 'disabled' : 'active' }); }
+    dispose() { this.mode = 'off'; }
+  }
   const api = runInNewContext(runtimeExecutable, { DefaultRenderingPipeline: Pipeline,
+    FxaaPostProcess: FxaaPass,
+    SceneSsaoRuntime: MockSsaoRuntime,
     ImageProcessingConfiguration: { TONEMAPPING_ACES: 1 },
     Color3: { FromHexString(value) { return { r: parseInt(value.slice(1, 3), 16) / 255, g: parseInt(value.slice(3, 5), 16) / 255, b: parseInt(value.slice(5, 7), 16) / 255 }; } },
     refreshSceneLightingMaterialDrawCaches() {},
   });
-  return { ...api, scene, engine, pipelines, before, restored, image, capsReads: () => capsReads,
+  return { ...api, scene, engine, pipelines, fxaaPasses, ssaoTextureSampleCalls, before, restored, image, capsReads: () => capsReads,
     maxSamples: value => { maximum = value; }, runtime: new api.SceneAppearanceRuntime(scene) };
 }
 const config = patch => normalizeSceneAppearanceConfig({ bloomEnabled: true, ...patch });

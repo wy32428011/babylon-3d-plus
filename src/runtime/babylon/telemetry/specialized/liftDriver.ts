@@ -1,23 +1,34 @@
-import type { Scene } from '@babylonjs/core';
 import { Quaternion, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
-import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
+import type { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import {
   clampNumber,
-  filterTopLevelMotionNodes,
-  getHorizontalModelAxis,  getModelAxis,
-  getModelTransformNodes,
-  getNodesProjectedBounds,
+  getHorizontalModelAxis,
+  getModelAxis,
   getNodesWorldBounds,
   moveNumberTowards,
   projectWorldBoundsOntoAxis,
-  worldDeltaToParentLocalDelta,
 } from '../../runtimeNodeGeometry';
-import { isPlainRecord, readStringArrayPath } from '../../runtimeValueUtils';
+import { isPlainRecord } from '../../runtimeValueUtils';
 import { readIntegerField, type DeviceTelemetrySnapshot } from '../../../mqtt/deviceTelemetry';
 import type { ModelRuntimeEntry } from '../../SceneRuntime';
 import { writeDeviceTelemetryMetadata } from './telemetryMetadata';
 import { clearLiftMotionFrame, getLiftMotionFrame, publishLiftMotionFrame } from '../liftMotionState';
-import { isConveyorRuntimeModel } from './specializedModelAssets';
+import {
+  SpecializedKinematicDriverBase,
+  applyUniformWorldOffsetFromBaselines,
+  clampLiftOffsetWithConstraint,
+  disposeCargoEntriesByAssetCode,
+  disposeCargoEntryByKey,
+  findConfiguredParametricMotionNodes,
+  findConveyorModelByEntityId,
+  findModelNodesExcludingSubtrees,
+  readDataDrivenNumber,
+  readDataDrivenStringArray,
+  readInspectorPositiveNumber,
+  reportDeviceFaultState,
+  reportDriverIssueOnce,
+  resolveLiftTravelConstraint,
+} from './kinematicDriverShared';
 import {
   CARGO_HANDOFF_SECONDS,
   createCargoHandoffState,
@@ -30,9 +41,6 @@ import {
   type LiftStationState,
   type LiftTravelAxisCache,
   RGV_CARGO_TRANSFER_SECONDS,
-  type SpecializedTelemetryDriverContext,
-  type SpecializedTelemetryHost,
-  type SpecializedTelemetrySharedState,
   type StackerLiftConstraint,
 } from './types';
 
@@ -63,26 +71,13 @@ type LiftMotionObservation = {
  * 来料先收进 step2、后收进 step1；送料侧 step2 先出，step1 先平移到 step2 再出。
  * 目标层不在绑定表内则不响应不移动（一次性 Console 提示）。货箱全程只平移不旋转。
  */
-export class LiftTelemetryDriver {
+export class LiftTelemetryDriver extends SpecializedKinematicDriverBase {
   /** 只读暴露实际驱动解析的运动节点，光照分类不另建名称猜测规则。 */
   getLightingMotionNodes(model: ModelRuntimeEntry): { moving: TransformNode[]; fixed: TransformNode[] } {
     return { moving: this.findLiftDeckNodes(model), fixed: [] };
   }
 
   private readonly motionObservations = new WeakMap<ModelRuntimeEntry, LiftMotionObservation>();
-  constructor(private readonly context: SpecializedTelemetryDriverContext) {}
-
-  private get scene(): Scene {
-    return this.context.scene;
-  }
-
-  private get state(): SpecializedTelemetrySharedState {
-    return this.context.state;
-  }
-
-  private get host(): SpecializedTelemetryHost {
-    return this.context.host;
-  }
 
   /** 对单台提升机应用载货台升降与交接的遥测驱动。 */
   applyToModel(model: ModelRuntimeEntry, snapshot: DeviceTelemetrySnapshot, deltaSeconds: number): void {
@@ -230,73 +225,36 @@ export class LiftTelemetryDriver {
 
   /** 将载货台升降偏移限制在物理行程内：整机框架与载货面基线投影得出（同 stacker，模型大小决定）；约束不可用时保持 [0, +∞) 现行为。 */
   private clampLiftOffset(model: ModelRuntimeEntry, offset: number): number {
-    let min = 0;
-    let max = Number.POSITIVE_INFINITY;
-    const constraint = this.getLiftConstraint(model);
-    if (constraint) {
-      const physicalMin = constraint.frameMin - constraint.movingMin;
-      const physicalMax = constraint.frameMax - constraint.movingMax;
-      if (physicalMin <= physicalMax) {
-        min = physicalMin;
-        max = physicalMax;
-      }
-    }
-    return clampNumber(offset, Math.min(min, max), Math.max(min, max));
+    return clampLiftOffsetWithConstraint(offset, this.getLiftConstraint(model));
   }
 
   /** 读取或创建升降行程约束：整机静态框架决定可升范围，载货台基线决定端点余量。 */
   private getLiftConstraint(model: ModelRuntimeEntry): StackerLiftConstraint | null {
     const state = model.liftTelemetry;
     const upAxis = getModelAxis(model.root, 'y');
-    if (state.liftConstraint && Vector3.Dot(state.liftConstraint.axis, upAxis) > 0.999) {
-      return state.liftConstraint;
-    }
-
-    const deckNodes = this.findLiftDeckNodes(model);
-    const deckSet = new Set(deckNodes);
-    const frameNodes = getModelTransformNodes(model, this.scene).filter((node) => {
-      if (node === model.root || node === model.contentRoot) return false;
-      if (deckSet.has(node)) return false;
-      return !deckNodes.some((deck) => node.isDescendantOf(deck));
-    });
-    const frameBounds = getNodesProjectedBounds(frameNodes, upAxis);
-    const movingBounds = getNodesProjectedBounds(deckNodes, upAxis);
-    if (!frameBounds || !movingBounds) return null;
-
-    state.liftConstraint = {
-      axis: upAxis.clone(),
-      frameMin: frameBounds.min,
-      frameMax: frameBounds.max,
-      movingMin: movingBounds.min,
-      movingMax: movingBounds.max,
-    };
-    return state.liftConstraint;
+    const constraint = resolveLiftTravelConstraint(
+      state.liftConstraint,
+      upAxis,
+      () => findModelNodesExcludingSubtrees(model, this.scene, this.findLiftDeckNodes(model)),
+      () => this.findLiftDeckNodes(model),
+    );
+    if (constraint) state.liftConstraint = constraint;
+    return constraint;
   }
 
   /** 把载货台升降偏移一次性写回载货台节点，其余结构保持不动。 */
   private applyLiftNodeMotionOffsets(model: ModelRuntimeEntry): void {
-    const state = model.liftTelemetry;
     const upAxis = getModelAxis(model.root, 'y');
-    const worldOffset = upAxis.scale(state.liftOffset);
-    for (const node of filterTopLevelMotionNodes(this.findLiftDeckNodes(model))) {
-      const baseline = this.getLiftNodeBaseline(model, node);
-      node.position = baseline.add(worldDeltaToParentLocalDelta(node, worldOffset));
-    }
-  }
-
-  /** 记录遥测动作前的节点基线位置。 */
-  private getLiftNodeBaseline(model: ModelRuntimeEntry, node: TransformNode): Vector3 {
-    const existing = model.liftTelemetry.nodeBaselines.get(node);
-    if (existing) return existing;
-
-    const baseline = node.position.clone();
-    model.liftTelemetry.nodeBaselines.set(node, baseline);
-    return baseline;
+    applyUniformWorldOffsetFromBaselines(
+      model.liftTelemetry.nodeBaselines,
+      this.findLiftDeckNodes(model),
+      upAxis.scale(model.liftTelemetry.liftOffset),
+    );
   }
 
   /** 查找载货台随动节点：模型脚本 dataDriven.motion.lift.nodes 声明，兼容参数化运行时克隆。 */
   private findLiftDeckNodes(model: ModelRuntimeEntry): TransformNode[] {
-    return this.findLiftConfiguredNodes(model, this.readLiftMotionNodeNames(model));
+    return findConfiguredParametricMotionNodes(model, this.scene, readDataDrivenStringArray(model, ['motion', 'lift', 'nodes']));
   }
 
   /**
@@ -304,33 +262,10 @@ export class LiftTelemetryDriver {
    * 未声明回退载货台随动节点全集。
    */
   private findLiftCargoDeckNodes(model: ModelRuntimeEntry): TransformNode[] {
-    const configuredNames = this.readLiftCargoNodeNames(model);
+    const configuredNames = readDataDrivenStringArray(model, ['cargo', 'nodes']);
     if (configuredNames.length === 0) return this.findLiftDeckNodes(model);
-    const nodes = this.findLiftConfiguredNodes(model, configuredNames);
+    const nodes = findConfiguredParametricMotionNodes(model, this.scene, configuredNames);
     return nodes.length > 0 ? nodes : this.findLiftDeckNodes(model);
-  }
-
-  /** 按声明节点名收集原始节点及其参数化运行时克隆（metadata.motionSourceNodeName 兼容链）。 */
-  private findLiftConfiguredNodes(model: ModelRuntimeEntry, names: string[]): TransformNode[] {
-    if (names.length === 0) return [];
-    const nameSet = new Set(names);
-    return getModelTransformNodes(model, this.scene).filter((node) => {
-      if (nameSet.has(String(node.name ?? ''))) return true;
-      const sourceNodeName = this.readParametricMotionSourceNodeName(node);
-      return sourceNodeName !== null && nameSet.has(sourceNodeName);
-    });
-  }
-
-  /** 读取参数化克隆继承的源运动节点名，普通场景节点不会进入该兼容链路。 */
-  private readParametricMotionSourceNodeName(node: TransformNode): string | null {
-    if (!isPlainRecord(node.metadata) || node.metadata.generatedByParametricRuntime !== true) return null;
-    const sourceNodeName = typeof node.metadata.motionSourceNodeName === 'string'
-      ? node.metadata.motionSourceNodeName
-      : typeof node.metadata.sourceNodeName === 'string'
-        ? node.metadata.sourceNodeName
-        : '';
-    const normalizedName = sourceNodeName.trim();
-    return normalizedName || null;
   }
 
   // ===== 双工位交接状态机 =====
@@ -772,11 +707,7 @@ export class LiftTelemetryDriver {
 
   /** 按实体 ID 找 conveyor 模型：命中非 conveyor 或实体不存在返回 null。 */
   private findConveyorModelByEntityId(entityId: string): ModelRuntimeEntry | null {
-    for (const entry of this.host.collectModels()) {
-      if (entry.entityId !== entityId) continue;
-      return isConveyorRuntimeModel(entry.model) ? entry.model : null;
-    }
-    return null;
+    return findConveyorModelByEntityId(this.host, entityId);
   }
 
   // ===== 货箱生命周期 =====
@@ -788,10 +719,7 @@ export class LiftTelemetryDriver {
 
   /** 按键销毁提升机运行时货箱，map 中不存在时幂等跳过。 */
   private disposeLiftCargoByKey(key: string): void {
-    const cargo = this.state.liftCargoMeshes.get(key);
-    if (!cargo) return;
-    this.host.disposeGeneratedCargo(cargo);
-    this.state.liftCargoMeshes.delete(key);
+    disposeCargoEntryByKey(this.state.liftCargoMeshes, key, (cargo) => this.host.disposeGeneratedCargo(cargo));
   }
 
   /** 其他设备凭同一 task 接管本货箱：清理引用该货箱的工位遥测引用后从表中取出（不销毁），实例交给接管方保持视觉连续。
@@ -817,11 +745,7 @@ export class LiftTelemetryDriver {
 
   /** 删除指定提升机实例生成的全部运行时货箱，不污染场景文档。 */
   disposeLiftCargoForAssetCode(assetCode: string): void {
-    for (const [key, cargo] of this.state.liftCargoMeshes.entries()) {
-      if (cargo.assetCode !== assetCode) continue;
-      this.host.disposeGeneratedCargo(cargo);
-      this.state.liftCargoMeshes.delete(key);
-    }
+    disposeCargoEntriesByAssetCode(this.state.liftCargoMeshes, assetCode, (cargo) => this.host.disposeGeneratedCargo(cargo));
   }
 
   /** 外部拉取就绪门控：仅当载货台到位、货在台上且非交接中才允许 pull 摘除，防止升降/交接中途摘货；
@@ -862,71 +786,18 @@ export class LiftTelemetryDriver {
 
   /** 对故障做一次性 Console 提示，避免每帧刷屏；info 类状态不进编辑器 Console。 */
   private reportLiftRuntimeState(snapshot: DeviceTelemetrySnapshot): void {
-    const deviceKey = `${snapshot.sourceId}:${snapshot.deviceType}:${snapshot.assetCode}`;
-    if (!snapshot.faulted) {
-      this.state.reportedFaults.delete(deviceKey);
-      return;
-    }
-
-    const faultMessage = snapshot.message || `errorCode=${readIntegerField(snapshot.fields, 'errorCode') ?? 0}`;
-    if (this.state.reportedFaults.get(deviceKey) === faultMessage) return;
-
-    this.state.reportedFaults.set(deviceKey, faultMessage);
-    this.host.pushLog(`提升机 ${snapshot.assetCode} 故障/急停：${faultMessage}`);
+    reportDeviceFaultState(this.state.reportedFaults, (msg) => this.host.pushLog(msg), snapshot, '提升机');
   }
 
   /** 提升机运行问题按稳定 key 只写一次 Console。 */
   private reportLiftIssueOnce(key: string, message: string): void {
-    if (this.state.reportedMissingTargets.has(key)) return;
-    this.state.reportedMissingTargets.add(key);
-    this.host.pushLog(message);
-  }
-
-  /** 读取模型脚本 dataDriven.motion.lift.nodes 声明的载货台随动节点名。 */
-  private readLiftMotionNodeNames(model: ModelRuntimeEntry): string[] {
-    for (const dataDriven of model.externalScriptRuntime?.getDataDrivenConfigs() ?? []) {
-      const nodes = readStringArrayPath(dataDriven, ['motion', 'lift', 'nodes']);
-      if (nodes.length > 0) return nodes;
-    }
-    return [];
-  }
-
-  /** 读取模型脚本 dataDriven.cargo.nodes 声明的载货面节点名。 */
-  private readLiftCargoNodeNames(model: ModelRuntimeEntry): string[] {
-    for (const dataDriven of model.externalScriptRuntime?.getDataDrivenConfigs() ?? []) {
-      const nodes = readStringArrayPath(dataDriven, ['cargo', 'nodes']);
-      if (nodes.length > 0) return nodes;
-    }
-    return [];
+    reportDriverIssueOnce(this.state.reportedMissingTargets, (msg) => this.host.pushLog(msg), key, message);
   }
 
   /** 读取载货台升降速度（米/秒）：Inspector liftSpeed 参数优先，其次 dataDriven.motion.lift.speed，最后常量兜底（同 stacker 优先级）。 */
   private readLiftSpeed(model: ModelRuntimeEntry): number {
-    const inspectorSpeed = model.entitySnapshot?.components.modelAsset?.parameterValues?.liftSpeed;
-    if (typeof inspectorSpeed === 'number' && Number.isFinite(inspectorSpeed) && inspectorSpeed > 0) {
-      return inspectorSpeed;
-    }
-    return this.readLiftDataDrivenNumber(model, ['motion', 'lift', 'speed'])
+    return readInspectorPositiveNumber(model, 'liftSpeed')
+      ?? readDataDrivenNumber(model, ['motion', 'lift', 'speed'])
       ?? LIFT_DEFAULT_LIFT_SPEED_METERS_PER_SECOND;
-  }
-
-  /** 读取模型脚本 dataDriven 声明的数值配置。 */
-  private readLiftDataDrivenNumber(model: ModelRuntimeEntry, path: string[]): number | null {
-    for (const dataDriven of model.externalScriptRuntime?.getDataDrivenConfigs() ?? []) {
-      const value = this.readNumberPath(dataDriven, path);
-      if (value !== null) return value;
-    }
-    return null;
-  }
-
-  /** 按路径读取数值配置，供模型脚本 dataDriven 扩展字段使用。 */
-  private readNumberPath(source: unknown, path: string[]): number | null {
-    let current: unknown = source;
-    for (const key of path) {
-      if (!isPlainRecord(current)) return null;
-      current = current[key];
-    }
-
-    return typeof current === 'number' && Number.isFinite(current) ? current : null;
   }
 }

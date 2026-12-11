@@ -18,6 +18,7 @@ export type InspectionDetailViewProps = {
   isolated: boolean;
   status: 'idle' | 'loading' | 'ready' | 'error';
   error?: string;
+  actionError?: string;
   onSelectPart: (partKey: string | null) => void;
   onChangePercent: (percent: number) => void;
   onToggleIsolation: () => void;
@@ -39,6 +40,7 @@ export function InspectionDetailView({
   isolated,
   status,
   error,
+  actionError,
   onSelectPart,
   onChangePercent,
   onToggleIsolation,
@@ -51,15 +53,24 @@ export function InspectionDetailView({
   const hasSelection = selectedPartKey !== null;
   const selectedPart = parts.find((part) => part.partKey === selectedPartKey);
 
+  const headingText = deviceName && deviceName !== assetCode
+    ? deviceName
+    : assetCode
+      ? `设备拆解检视 · ${assetCode}`
+      : '设备拆解检视';
+  const versionLabel = modelVersion
+    ? (/^\d{16,}$/.test(modelVersion) ? `版本 ID：${modelVersion}` : `模型版本：${modelVersion}`)
+    : null;
+
   return (
-    <section className="inspection-detail" aria-label="设备高精度详情">
+    <section className="inspection-detail" aria-label="设备拆解检视（爆炸图）">
       <header className="inspection-detail__header">
         <div className="inspection-detail__identity">
-          <span className="inspection-detail__eyebrow">设备详情 / 零件爆炸图</span>
-          <h1>{deviceName || '设备详情'}</h1>
+          <span className="inspection-detail__eyebrow">设备拆解检视 / 爆炸图（高模）</span>
+          <h1>{headingText}</h1>
           <p>
             <span>资产编号：{assetCode || '—'}</span>
-            {modelVersion && <span>模型版本：{modelVersion}</span>}
+            {versionLabel && <span>{versionLabel}</span>}
           </p>
         </div>
         <button type="button" className="inspection-detail__close" onClick={onClose} aria-label="关闭设备详情">
@@ -114,7 +125,12 @@ export function InspectionDetailView({
             )}
             {status === 'error' && (
               <div className="inspection-detail__notice inspection-detail__notice--error" role="alert">
-                {error || '高精度模型加载失败。'}
+                {error || '爆炸图高模加载失败。'}
+              </div>
+            )}
+            {status !== 'error' && actionError && (
+              <div className="inspection-detail__notice inspection-detail__notice--error" role="alert">
+                {actionError}
               </div>
             )}
           </div>

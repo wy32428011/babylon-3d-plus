@@ -1,5 +1,11 @@
 import type { Block as DxfBlock, Entity as DxfEntity, ParsedDXF } from '@linkiez/dxf-renew';
-import type { CadReferenceBounds, CadReferenceLayerStat } from '../model/components';
+import type { CadReferenceLayerStat } from '../model/components';
+import {
+  CadSpatialClusterAccumulator,
+  createCenteredCadReferenceBounds,
+  createGlobalCadClusterAccumulator,
+  resolveCadReferenceLayoutBounds,
+} from './cadReferenceBounds';
 import {
   CAD_REFERENCE_GRID_Y_OFFSET_METERS,
   CAD_REFERENCE_MAX_ABSOLUTE_COORDINATE,
@@ -35,6 +41,7 @@ type RawGeometry = {
   polylineCount: number;
   pointCount: number;
   bounds: Bounds2D | null;
+  clusters: CadSpatialClusterAccumulator;
 };
 
 type PrototypeUse = {
@@ -76,15 +83,43 @@ export function convertParsedCadReferenceDxfInstanced(
   enforceSourceBudget([...rootGeometries, ...[...prototypesByBlock.values()].flat()], budget);
   const uses = collectPrototypeUses(parsed, blocksByName, prototypesByBlock);
   const drawingBounds = calculateDrawingBounds(rootGeometries, uses);
-  const center = {
-    x: (drawingBounds.minX + drawingBounds.maxX) / 2,
-    y: (drawingBounds.minY + drawingBounds.maxY) / 2,
-  };
+  const globalClusters = createGlobalCadClusterAccumulator();
+  for (const geometry of rootGeometries) {
+    for (const cluster of geometry.clusters.getClusters()) {
+      globalClusters.addBox(cluster.minX, cluster.minY, cluster.maxX, cluster.maxY, cluster.weight);
+    }
+  }
+  for (const use of uses) {
+    const prototypeClusters = use.prototype.clusters.getClusters();
+    for (const transform of use.transforms) {
+      for (const cluster of prototypeClusters) {
+        globalClusters.addTransformedCluster(cluster, transform);
+      }
+    }
+  }
+  const { center, contentBounds: originalContentBounds } = resolveCadReferenceLayoutBounds(
+    drawingBounds,
+    globalClusters.getClusters(),
+  );
   const layers = [
     ...rootGeometries.map((geometry) => packRootGeometry(geometry, center, unitInfo.unitScaleToMeters)),
     ...uses.map((use) => packInstancedGeometry(use, center, unitInfo.unitScaleToMeters)),
   ];
   const { layerStats, polylineCount, pointCount } = summarizeLayers(layers);
+  const bounds = createCenteredCadReferenceBounds(
+    drawingBounds,
+    center,
+    unitInfo.unitScaleToMeters,
+    CAD_REFERENCE_GRID_Y_OFFSET_METERS,
+  );
+  const contentBounds = originalContentBounds
+    ? createCenteredCadReferenceBounds(
+        originalContentBounds,
+        center,
+        unitInfo.unitScaleToMeters,
+        CAD_REFERENCE_GRID_Y_OFFSET_METERS,
+      )
+    : undefined;
 
   return {
     sourceUnitCode: unitInfo.sourceUnitCode,
@@ -92,7 +127,8 @@ export function convertParsedCadReferenceDxfInstanced(
     unitDetection: unitInfo.unitDetection,
     unitScaleToMeters: unitInfo.unitScaleToMeters,
     layerStats,
-    bounds: createBounds(drawingBounds, unitInfo.unitScaleToMeters),
+    bounds,
+    ...(contentBounds ? { contentBounds } : {}),
     polylineCount,
     pointCount,
     layers,
@@ -214,6 +250,7 @@ function collectDirectGeometry(
       polylineCount: 0,
       pointCount: 0,
       bounds: null,
+      clusters: new CadSpatialClusterAccumulator(),
     };
     let contributed = false;
     for (const points of convertDxfEntityToPolylines(entity, basePoint)) {
@@ -222,6 +259,7 @@ function collectDirectGeometry(
       geometry.polylinePointCounts.push(finitePoints.length);
       geometry.polylineCount += 1;
       geometry.pointCount += finitePoints.length;
+      geometry.clusters.addPolyline(finitePoints);
       contributed = true;
       for (const point of finitePoints) {
         geometry.coordinates.push(point.x, point.y);
@@ -394,17 +432,6 @@ function mergeBounds(left: Bounds2D | null, right: Bounds2D | null): Bounds2D | 
     minY: Math.min(left.minY, right.minY),
     maxX: Math.max(left.maxX, right.maxX),
     maxY: Math.max(left.maxY, right.maxY),
-  };
-}
-
-function createBounds(bounds: Bounds2D, scale: number): CadReferenceBounds {
-  const halfX = ((bounds.maxX - bounds.minX) * scale) / 2;
-  const halfZ = ((bounds.maxY - bounds.minY) * scale) / 2;
-  return {
-    min: { x: -halfX, y: CAD_REFERENCE_GRID_Y_OFFSET_METERS, z: -halfZ },
-    max: { x: halfX, y: CAD_REFERENCE_GRID_Y_OFFSET_METERS, z: halfZ },
-    size: { x: halfX * 2, y: 0, z: halfZ * 2 },
-    center: { x: 0, y: CAD_REFERENCE_GRID_Y_OFFSET_METERS, z: 0 },
   };
 }
 

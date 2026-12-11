@@ -38,7 +38,13 @@ export function PoiEffectInspector({ component, disabled = false }: PoiEffectIns
     if (component.visual?.targetEntityId === ENVIRONMENT_EFFECT_TARGET_ID && isEnvironmentBuildingEffectKind(nextKind) && next.visual) {
       next.visual.targetEntityId = ENVIRONMENT_EFFECT_TARGET_ID;
     }
-    if (component.configuration) next.configuration = { ...component.configuration, parameters: {} };
+    if (component.configuration) {
+      next.configuration = {
+        ...component.configuration,
+        parameters: {},
+        data: { ...component.configuration.data, mappings: [] },
+      };
+    }
     commitComponent(next, '切换特效类型');
   }
 

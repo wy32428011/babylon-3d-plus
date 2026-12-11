@@ -2,6 +2,13 @@ import { ModelEntranceRuntime } from '../ModelEntranceRuntime';
 import { normalizeSceneModelEntranceSettings, type SceneModelEntranceSettings } from '../../../editor/model/sceneModelEntrance';
 import { ENVIRONMENT_EFFECT_TARGET_ID } from '../../../editor/model/environmentBuildingEffect';
 import { AlarmManagerRuntime, type AlarmActivation } from '../AlarmManagerRuntime';
+import type {
+  DeviceFloatingBoardRuntime,
+  DeviceFloatingBoardScreenItem,
+  FloatingBoardRuntimeDevice,
+  PickedDeviceFloatingBoard,
+} from '../DeviceFloatingBoardRuntime';
+import type { SceneDocument } from '../../../editor/model/SceneDocument';
 import { ChartMarkerPresentation, getChartMarkerStyle, getChartMarkerText } from '../ChartMarkerPresentation';
 import { Texture } from '@babylonjs/core/Materials/Textures/texture.js';
 import { Quaternion } from '@babylonjs/core/Maths/math.vector.js';
@@ -9,8 +16,25 @@ import { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import { EditorClickEventBindingRuntime } from '../EditorClickEventBindingRuntime';
 import { PoiEffectRuntime } from '../effects/PoiEffectRuntime';
-import { getPaintingLineRigDeclaration } from '../../../editor/model/paintingLineRig';
-import { getPaintingLineMapDeclaration } from '../../../editor/model/paintingLineMap';
+import type { getPaintingLineRigDeclaration } from '../../../editor/model/paintingLineRig';
+import type { getPaintingLineMapDeclaration } from '../../../editor/model/paintingLineMap';
+
+type PaintingLineDeclarationReaders = {
+  rig: typeof getPaintingLineRigDeclaration;
+  map: typeof getPaintingLineMapDeclaration;
+};
+let paintingLineDeclarationReaders: PaintingLineDeclarationReaders | null = null;
+let paintingLineDeclarationPromise: Promise<PaintingLineDeclarationReaders> | null = null;
+
+function loadPaintingLineDeclarations(): Promise<PaintingLineDeclarationReaders> {
+  return paintingLineDeclarationPromise ??= Promise.all([
+    import('../../../editor/model/paintingLineRig.ts'),
+    import('../../../editor/model/paintingLineMap.ts'),
+  ]).then(([rig, map]) => {
+    paintingLineDeclarationReaders = { rig: rig.getPaintingLineRigDeclaration, map: map.getPaintingLineMapDeclaration };
+    return paintingLineDeclarationReaders;
+  });
+}
 import type { EffectRuntimeTarget } from '../../../editor/model/effectConfiguration';
 import { describeGeneratedEffectTarget } from '../GeneratedEffectTargets';
 import type { SceneRuntimeContext } from './SceneRuntimeContext';
@@ -33,7 +57,7 @@ import { awaitLightingTaskStep } from '../lightingBakeTask';
 /** 此领域仅能访问明确列出的协作能力，资源与缓存由所属 Controller 持有。 */
 type Dependencies = {
   readonly telemetry: Pick<SceneTelemetryController, 'telemetryPreviewActive' | 'setModelEntranceHidden'>;
-  readonly outputs: Pick<GeneratedModelOutputController, 'generatedOutputOwners' | 'setModelEntranceOutputsHidden'>;
+  readonly outputs: Pick<GeneratedModelOutputController, 'generatedOutputOwners' | 'setModelEntranceOutputsHidden' | 'spawnedDeviceModels' | 'spawnedDeviceRevealPending'>;
   readonly fetch: Pick<SceneLocatorFetchController, 'locatorFetchRuntimes' | 'setModelEntranceHidden'>;
   readonly environment: Pick<EnvironmentAndSkyboxController, 'environmentRuntime' | 'lightingRuntime'>;
   readonly document: Pick<SceneDocumentController, 'syncedEntities' | 'isEntityVisible'>;
@@ -43,7 +67,7 @@ type Dependencies = {
   readonly cad: Pick<SceneCadReferenceController, 'setModelEntranceHidden'>;
   readonly variants: Pick<ParameterVariantHostPool, 'modelArrayParameterVariants'>;
   readonly readiness: Pick<SceneTriangleAndReadinessController, 'loadDiagnostics'>;
-  readonly bounds: Pick<SceneWorldBoundsController, 'getEntityWorldBounds'>;
+  readonly bounds: Pick<SceneWorldBoundsController, 'getEntityWorldBounds' | 'getModelWorldBounds'>;
 };
 
 
@@ -53,13 +77,19 @@ export class ScenePoiAndEffectsController {
 
   public readonly chartMarkerPresentation = new ChartMarkerPresentation();
   public alarmRuntime!: AlarmManagerRuntime;
+  public deviceFloatingBoardRuntime: DeviceFloatingBoardRuntime | null = null;
   public modelEntranceRuntime!: ModelEntranceRuntime;
+  private deviceFloatingBoardLoadPromise: Promise<void> | null = null;
+  private pendingDeviceFloatingBoardDocument: SceneDocument | null = null;
+  private pendingDeviceFloatingBoardOverlayKeys: ReadonlySet<string> = new Set();
+  private deviceFloatingBoardEntranceHidden = false;
   public modelEntranceVisible = true;
   public modelEntranceIncludesEnvironment = false;
   get onAlarmActivated(): ((event: AlarmActivation) => void) | undefined { return this.context.onAlarmActivated; }
   set onAlarmActivated(callback: ((event: AlarmActivation) => void) | undefined) { this.context.onAlarmActivated = callback; }
   isAlarmActive(managerId: string, targetId: string): boolean { return this.alarmRuntime.isActive(managerId, targetId); }
   public readonly alarmManagerIds = new Set<string>();
+  public readonly deviceFloatingBoardIds = new Set<string>();
   public readonly dataPlatformScreenTextures = new Map<string, { url: string; texture: Texture }>();
   public clickEventBindingRuntime!: EditorClickEventBindingRuntime;
   public readonly effectPoseNodes = new Map<string, TransformNode>();
@@ -108,12 +138,18 @@ export class ScenePoiAndEffectsController {
     this.onAlarmActivated = undefined;
     runSceneRuntimeCleanup(this.context, '点击事件标记', () => this.clickEventBindingRuntime?.dispose());
     runSceneRuntimeCleanup(this.context, '报警运行时', () => this.alarmRuntime?.dispose());
+    runSceneRuntimeCleanup(this.context, '设备跟随立标运行时', () => this.deviceFloatingBoardRuntime?.dispose());
+    this.deviceFloatingBoardRuntime = null;
+    this.deviceFloatingBoardLoadPromise = null;
+    this.pendingDeviceFloatingBoardDocument = null;
+    this.pendingDeviceFloatingBoardOverlayKeys = new Set();
     const textures = [...this.dataPlatformScreenTextures];
     this.dataPlatformScreenTextures.clear();
     for (const [entityId, entry] of textures) {
       runSceneRuntimeCleanup(this.context, `大屏纹理 ${entityId}`, () => entry.texture.dispose());
     }
     this.alarmManagerIds.clear();
+    this.deviceFloatingBoardIds.clear();
   }
 
   /** 运行态目录按绑定器节流读取；普通编辑实体仍由绑定器从文档解析。 */
@@ -260,6 +296,8 @@ export class ScenePoiAndEffectsController {
     this.dependencies.telemetry.setModelEntranceHidden(hidden);
     this.poiEffectRuntime?.setModelEntranceHidden(hidden);
     this.alarmRuntime?.setModelEntranceHidden(hidden);
+    this.deviceFloatingBoardEntranceHidden = hidden;
+    this.deviceFloatingBoardRuntime?.setModelEntranceHidden(hidden);
     this.dependencies.fetch.setModelEntranceHidden(hidden);
     this.dependencies.presentation.setModelEntranceHidden(hidden);
     this.dependencies.locators.setModelEntranceHidden(hidden);
@@ -343,12 +381,21 @@ export class ScenePoiAndEffectsController {
       return this.dependencies.presentation.meshes.get(id) ?? model?.root ?? null;
     }, () => !this.updatesStopped && this.dependencies.telemetry.telemetryPreviewActive && !this.openingCameraOwned, false, {
       getRuntimeTargets: () => this.getRuntimeEffectTargets(),
-      resolvePaintingLineRig: id => getPaintingLineRigDeclaration(
-        this.dependencies.document.syncedEntities.get(id)?.components.modelAsset,
-      ),
+      resolvePaintingLineRig: id => {
+        const source = this.dependencies.document.syncedEntities.get(id)?.components.modelAsset;
+        if (!paintingLineDeclarationReaders) {
+          void loadPaintingLineDeclarations();
+          return null;
+        }
+        return paintingLineDeclarationReaders.rig(source);
+      },
       resolvePaintingLineMap: id => {
         const root = this.dependencies.assets.models.get(id)?.root;
-        const declaration = getPaintingLineMapDeclaration(
+        if (!paintingLineDeclarationReaders) {
+          void loadPaintingLineDeclarations();
+          return null;
+        }
+        const declaration = paintingLineDeclarationReaders.map(
           this.dependencies.document.syncedEntities.get(id)?.components.modelAsset,
         );
         return root && declaration ? { root, declaration } : null;
@@ -362,17 +409,144 @@ export class ScenePoiAndEffectsController {
     this.clickEventBindingRuntime = new EditorClickEventBindingRuntime(this.context.scene);
   }
 
+  private getReadyAlarmModel(id: string) {
+    const model = this.dependencies.assets.models.get(id);
+    if (!model || !model.assetHandle || model.externalScriptStarting || !model.stackerTelemetryReady) return null;
+    return model;
+  }
+
   /** 按原构造顺序连接此领域的资源与回调。 */
   initializeAlarmRuntime(): void {
     if (this.updatesStopped || this.alarmRuntime) return;
     this.alarmRuntime = new AlarmManagerRuntime(this.context.scene, {
-      node: id => this.updatesStopped ? null : this.dependencies.presentation.meshes.get(id) ?? this.dependencies.assets.models.get(id)?.root ?? null,
+      isTargetLoading: id => {
+        if (this.updatesStopped) return false;
+        const model = this.dependencies.assets.models.get(id);
+        return Boolean(model && (!model.assetHandle || model.externalScriptStarting || !model.stackerTelemetryReady));
+      },
+      node: id => {
+        if (this.updatesStopped) return null;
+        if (this.dependencies.assets.models.has(id)) return this.getReadyAlarmModel(id)?.root ?? null;
+        return this.dependencies.presentation.meshes.get(id) ?? null;
+      },
       getRenderMeshOverrides: id => this.dependencies.environment.lightingRuntime.getRenderMeshOverrides(id),
-      meshes: id => this.updatesStopped ? [] : this.dependencies.assets.models.get(id)?.meshes ?? (this.dependencies.presentation.meshes.has(id) ? [this.dependencies.presentation.meshes.get(id)!] : []),
-      bounds: id => this.updatesStopped ? null : this.dependencies.bounds.getEntityWorldBounds(id), visible: id => !this.updatesStopped && this.dependencies.document.isEntityVisible(id),
+      meshes: id => {
+        if (this.updatesStopped) return [];
+        if (this.dependencies.assets.models.has(id)) return this.getReadyAlarmModel(id)?.meshes ?? [];
+        const primitive = this.dependencies.presentation.meshes.get(id);
+        return primitive ? [primitive] : [];
+      },
+      bounds: id => this.updatesStopped ? null : this.dependencies.bounds.getEntityWorldBounds(id),
+      visible: id => !this.updatesStopped && this.dependencies.document.isEntityVisible(id),
       activate: event => { if (!this.updatesStopped) this.onAlarmActivated?.call(this.context.callbackReceiver, event); },
       report: message => { if (!this.updatesStopped) Reflect.apply(this.context.pushLog, this.context.callbackReceiver, [message]); },
     });
+  }
+
+  /** 仅当场景存在设备跟随立标规则时按需懒加载运行时，避免无规则场景增加首屏静态包与纹理开销。 */
+  syncDeviceFloatingBoards(document: SceneDocument): void {
+    if (this.updatesStopped || this.disposed) return;
+    this.pendingDeviceFloatingBoardDocument = document;
+    const hasRules = document.entityIds.some((id) => Boolean(document.entities[id]?.components.deviceFloatingBoard));
+    if (this.deviceFloatingBoardRuntime) {
+      this.deviceFloatingBoardRuntime.sync(document);
+      return;
+    }
+    if (!hasRules || this.deviceFloatingBoardLoadPromise) return;
+    this.deviceFloatingBoardLoadPromise = import('../DeviceFloatingBoardRuntime')
+      .then(({ DeviceFloatingBoardRuntime: RuntimeCtor }) => {
+        if (this.updatesStopped || this.disposed || this.deviceFloatingBoardRuntime) return;
+        const runtime = new RuntimeCtor(this.context.scene, this.createDeviceFloatingBoardHost());
+        runtime.setModelEntranceHidden(this.deviceFloatingBoardEntranceHidden);
+        runtime.setOverlayManagedTargetKeys(this.pendingDeviceFloatingBoardOverlayKeys);
+        if (this.pendingDeviceFloatingBoardDocument) {
+          runtime.sync(this.pendingDeviceFloatingBoardDocument);
+        }
+        this.deviceFloatingBoardRuntime = runtime;
+      })
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        Reflect.apply(this.context.pushLog, this.context.callbackReceiver, [`设备跟随立标运行时加载失败：${message}`]);
+      })
+      .finally(() => {
+        this.deviceFloatingBoardLoadPromise = null;
+      });
+  }
+
+  updateDeviceFloatingBoards(nowMs: number, readOnlyReplay = false): void {
+    if (this.updatesStopped || this.disposed) return;
+    this.deviceFloatingBoardRuntime?.update(nowMs, readOnlyReplay);
+  }
+
+  resetDeviceFloatingBoards(): void {
+    this.pendingDeviceFloatingBoardOverlayKeys = new Set();
+    this.deviceFloatingBoardRuntime?.reset();
+  }
+
+  getDeviceFloatingBoardScreenItems(): readonly DeviceFloatingBoardScreenItem[] {
+    return this.deviceFloatingBoardRuntime?.getActiveScreenBoardItems() ?? [];
+  }
+
+  setDeviceFloatingBoardOverlayManagedKeys(keys: ReadonlySet<string>): void {
+    this.pendingDeviceFloatingBoardOverlayKeys = new Set(keys);
+    this.deviceFloatingBoardRuntime?.setOverlayManagedTargetKeys(keys);
+  }
+
+  resolvePickedDeviceFloatingBoard(
+    mesh: AbstractMesh | null | undefined,
+    thinInstanceIndex: number,
+  ): PickedDeviceFloatingBoard | null {
+    return this.deviceFloatingBoardRuntime?.resolvePickedBoard(mesh, thinInstanceIndex) ?? null;
+  }
+
+  private createDeviceFloatingBoardHost() {
+    return {
+      isRuleVisible: (ruleId: string) => !this.updatesStopped && this.dependencies.document.isEntityVisible(ruleId),
+      listDevices: () => {
+        if (this.updatesStopped) return [];
+        const devices: FloatingBoardRuntimeDevice[] = [];
+        const collect = (
+          targetId: string,
+          origin: 'scene' | 'generated',
+          spawnerCode: string,
+          model: typeof this.dependencies.assets.models extends Map<string, infer T> ? T : never,
+          entity: ReturnType<typeof this.dependencies.document.syncedEntities.get> | null | undefined,
+          visible: boolean,
+        ) => {
+          if (!model.assetHandle || model.externalScriptStarting || !model.stackerTelemetryReady || model.root.isDisposed()) return;
+          const binding = entity?.components.telemetryBinding;
+          const asset = entity?.components.modelAsset;
+          const deviceType = (binding?.deviceType || asset?.dataDrivenConfig?.device.devType || asset?.deviceType || '').trim().toLowerCase();
+          if (!deviceType && !asset) return;
+          const assetCode = (binding?.assetCode || asset?.assetCode || model.assetCode || (origin === 'scene' ? entity?.name || targetId : '')).trim();
+          const deviceNo = (asset?.inspection?.device?.deviceNo || assetCode).trim();
+          if (!assetCode && !deviceNo) return;
+          devices.push({
+            targetId,
+            origin,
+            assetCode: assetCode || deviceNo,
+            deviceNo: deviceNo || assetCode,
+            deviceType,
+            sourceId: (binding?.sourceId || '').trim(),
+            spawnerCode,
+            modelAsset: asset ?? null,
+            root: model.root,
+            meshCount: model.meshes.length,
+            visible,
+            measureWorldBounds: () => this.dependencies.bounds.getModelWorldBounds(model),
+          });
+        };
+        for (const [entityId, model] of this.dependencies.assets.models.entries()) {
+          collect(entityId, 'scene', '', model, this.dependencies.document.syncedEntities.get(entityId) ?? model.entitySnapshot, this.dependencies.document.isEntityVisible(entityId) && model.root.isEnabled());
+        }
+        for (const [spawnKey, model] of this.dependencies.outputs.spawnedDeviceModels.entries()) {
+          if (this.dependencies.outputs.spawnedDeviceRevealPending.has(spawnKey)) continue;
+          const sep = spawnKey.indexOf('\u0000');
+          collect(model.entitySnapshot?.id ?? `spawned:${spawnKey}`, 'generated', sep >= 0 ? spawnKey.slice(0, sep) : '', model, model.entitySnapshot, model.root.isEnabled());
+        }
+        return devices;
+      },
+    };
   }
 
 }

@@ -12,6 +12,8 @@ import {
   type SyncedDataPlatformChart,
 } from './dataPlatformChartStore.js';
 import { requestDataPlatformJson } from './dataPlatformTransfer.js';
+import { isPlainRecord as isPlainObject } from './ipcSharedUtils.ts';
+import { broadcastSyncProgressToWindows } from './dataPlatformModelCommon.ts';
 
 const CHART_QUERY_PAGE_SIZE = 100;
 const CHART_QUERY_TIMEOUT_MS = 20_000;
@@ -334,9 +336,11 @@ function isDataPlatformChartSyncTerminalPhase(phase: DataPlatformChartSyncPhase)
 function updateChartSyncProgress(progress: DataPlatformChartSyncProgress): void {
   if (chartSyncShuttingDown) return;
   latestChartSyncProgress = { ...progress };
-  for (const window of BrowserWindow.getAllWindows()) {
-    if (!window.isDestroyed()) window.webContents.send('data-platform:chartSyncProgress', progress);
-  }
+  broadcastSyncProgressToWindows(
+    () => BrowserWindow.getAllWindows(),
+    'data-platform:chartSyncProgress',
+    progress,
+  );
 }
 
 function readPageMetrics(value: unknown): { recordCount: number; total: number } | null {
@@ -353,10 +357,6 @@ function readNonNegativeSafeInteger(value: unknown): number | null {
     value = Number(normalized);
   }
   return Number.isSafeInteger(value) && (value as number) >= 0 ? value as number : null;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function toErrorMessage(error: unknown): string {

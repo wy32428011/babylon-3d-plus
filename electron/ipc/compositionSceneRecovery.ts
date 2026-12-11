@@ -5,8 +5,9 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { collectSceneResourceReferences } from '../shared/sceneResourceTraversal.ts';
 import type { CompositionLibraryEntry, CompositionInstance } from '../shared/compositionTypes.js';
-import { compositionHash, compositionRoot, materializeComposition, readCompositionIndex, resolveLegacyCompositionMemberOriginModels } from './compositionPackage.js';
+import { compositionHash, compositionRoot, loadCompositionRevisionPackage, materializeComposition, readCompositionIndex, resolveLegacyCompositionMemberOriginModels } from './compositionPackage.js';
 import { extractCompositionArchive, readCompositionResponse } from './compositionRemote.js';
 import { normalizeDataPlatformSourceUrl } from './dataPlatformEnvironmentContract.js';
 import { decodeAssetUrl, encodeAssetUrl } from './assetRegistry.js';
@@ -80,6 +81,159 @@ async function resolveVersion(source: Reference, sharedRoot: string, projectRoot
   return {...ref,packagePath,sourceKey};
 }
 
+async function copyCompositionDirectorySafely(sourceDir: string, destinationDir: string, signal: AbortSignal): Promise<void> {
+  const pending: Array<{ source: string; destination: string }> = [{ source: sourceDir, destination: destinationDir }];
+  let filesCopied = 0;
+  while (pending.length > 0) {
+    signal.throwIfAborted();
+    const current = pending.pop()!;
+    await fs.mkdir(current.destination, { recursive: true });
+    const entries = await fs.readdir(current.source, { withFileTypes: true });
+    for (const entry of entries) {
+      signal.throwIfAborted();
+      const source = path.join(current.source, entry.name);
+      const destination = path.join(current.destination, entry.name);
+      const stat = await fs.lstat(source);
+      if (stat.isSymbolicLink()) throw new Error('组合包包含符号链接或 Junction。');
+      if (stat.isDirectory()) {
+        pending.push({ source, destination });
+      } else if (stat.isFile()) {
+        if (++filesCopied > 100_000) throw new Error('组合包文件数量超过恢复上限。');
+        await fs.copyFile(source, destination);
+      } else {
+        throw new Error('组合包包含不受支持的特殊文件。');
+      }
+    }
+  }
+}
+
+async function recoverGeneratorComposition(
+  libraryId: string,
+  revision: string,
+  target: Json,
+  sharedRoot: string,
+  projectRoot: string | null,
+  baseUrl: string,
+  signal: AbortSignal,
+): Promise<CompositionLibraryEntry> {
+  signal.throwIfAborted();
+  try {
+    return await loadCompositionRevisionPackage([sharedRoot], libraryId, revision, [sharedRoot, ...(projectRoot ? [projectRoot] : [])]);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!message.startsWith('组合包不存在：')) throw error;
+  }
+
+  if (projectRoot) {
+    let projectEntry: CompositionLibraryEntry | null = null;
+    try {
+      projectEntry = await loadCompositionRevisionPackage([projectRoot], libraryId, revision, [projectRoot, sharedRoot]);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!message.startsWith('组合包不存在：')) throw error;
+    }
+    if (projectEntry) {
+      const targetPackagePath = path.join(compositionRoot(sharedRoot), libraryId, revision);
+      if (!inside(compositionRoot(sharedRoot), targetPackagePath)) {
+        throw new Error('组合恢复目标目录越界。');
+      }
+      const staging = path.join(compositionRoot(sharedRoot), `.recover-gen-${randomUUID()}`);
+      try {
+        await copyCompositionDirectorySafely(projectEntry.packagePath, staging, signal);
+        const { definition: _definition, ...metadata } = {
+          ...projectEntry,
+          packagePath: targetPackagePath,
+          thumbnailUrl: projectEntry.thumbnailUrl
+            ? encodeAssetUrl(path.join(targetPackagePath, 'thumbnail.png'))
+            : undefined,
+        };
+        await fs.writeFile(path.join(staging, 'entry.json'), JSON.stringify(metadata), 'utf8');
+        await materializeComposition({ ...projectEntry, packagePath: staging }, { libraryRoot: sharedRoot });
+        await fs.mkdir(path.dirname(targetPackagePath), { recursive: true });
+        try {
+          await fs.rename(staging, targetPackagePath);
+        } catch (error) {
+          if (!['EEXIST', 'ENOTEMPTY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+        }
+        return await materializeComposition({ ...projectEntry, packagePath: targetPackagePath }, { libraryRoot: sharedRoot });
+      } finally {
+        await fs.rm(staging, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+  }
+
+  const base = baseUrl ? normalizeDataPlatformSourceUrl(baseUrl) : '';
+  const sourceKey = base ? createHash('sha256').update(base).digest('hex') : undefined;
+  const catalog = await readCompositionIndex(sharedRoot);
+  const known = catalog.find((item) => item.id === libraryId && item.resourceId && (!sourceKey || item.sourceKey === sourceKey));
+  const rawResourceId = typeof target.resourceId === 'string' && target.resourceId.trim()
+    ? target.resourceId.trim()
+    : known?.resourceId;
+  if (!base || !rawResourceId || !/^[1-9]\d{0,19}$/.test(rawResourceId) || !/^[A-Za-z0-9-]{1,100}$/.test(revision)) {
+    throw new Error('组合资源缺失且尚未同步中台。');
+  }
+  const resolvedLibraryId = catalog.find((item) => item.resourceId === rawResourceId && item.sourceKey === sourceKey)?.id
+    ?? (known ? known.id : libraryId);
+  const endpoint = `${base}/api/v1/env-models/compositions/${rawResourceId}/versions/${revision}`;
+  const remote = await responseData<Remote>(await fetch(endpoint, { signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]) }));
+  const expectedSha = typeof target.contentSha256 === 'string' && /^[a-f0-9]{64}$/.test(target.contentSha256)
+    ? target.contentSha256
+    : null;
+  if (!/^[a-f0-9]{64}$/.test(remote.manifestSha256) || !/^[a-f0-9]{64}$/.test(remote.packageSha256)
+    || (expectedSha && remote.manifestSha256 !== expectedSha)) {
+    throw new Error('组合版本内容摘要不一致。');
+  }
+  const packagePath = path.join(compositionRoot(sharedRoot), resolvedLibraryId, revision);
+  if (!inside(compositionRoot(sharedRoot), packagePath)) throw new Error('组合恢复目标目录越界。');
+  const entry = {
+    id: resolvedLibraryId,
+    name: remote.name,
+    revision,
+    memberCount: remote.memberCount,
+    packagePath,
+    updatedAt: remote.updatedAt,
+    contentSha256: remote.manifestSha256,
+    resourceId: rawResourceId,
+    resourceType: 'ENV_MODEL' as const,
+    remoteRevision: revision,
+    sourceKey,
+    syncStatus: 'synced' as const,
+  } as CompositionLibraryEntry;
+  const staging = path.join(compositionRoot(sharedRoot), `.recover-${randomUUID()}`);
+  const temporary = `${staging}.zip`;
+  try {
+    await fs.mkdir(staging, { recursive: true });
+    const downloaded = await fetch(`${endpoint}/package`, { signal: AbortSignal.any([signal, AbortSignal.timeout(30 * 60_000)]) });
+    if (!downloaded.ok || !downloaded.body) throw new Error('下载固定组合版本失败。');
+    let bytes = 0;
+    await pipeline(
+      Readable.fromWeb(downloaded.body as never),
+      new Transform({
+        transform(chunk: Buffer, _enc, cb) {
+          bytes += chunk.length;
+          cb(bytes > 8 * 1024 ** 3 ? new Error('组合包超过大小限制。') : null, chunk);
+        },
+      }),
+      createWriteStream(temporary),
+    );
+    if (await compositionHash(temporary) !== remote.packageSha256) throw new Error('组合包摘要校验失败。');
+    await extractCompositionArchive(temporary, staging);
+    await materializeComposition({ ...entry, packagePath: staging });
+    await fs.mkdir(path.dirname(packagePath), { recursive: true });
+    try {
+      await fs.rename(staging, packagePath);
+    } catch (error) {
+      if (!['EEXIST', 'ENOTEMPTY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+    }
+    const materialized = await materializeComposition(entry);
+    await fs.writeFile(path.join(packagePath, 'entry.json'), JSON.stringify(entry), 'utf8');
+    return materialized;
+  } finally {
+    await fs.rm(temporary, { force: true });
+    await fs.rm(staging, { recursive: true, force: true });
+  }
+}
+
 /** 固定版本恢复同时覆盖组合根和解除组合后的成员，实例变换与业务参数保持不变。 */
 export async function recoverSceneCompositions(scene:unknown,sharedRoot:string,projectRoot:string|null,baseUrl:string,signal:AbortSignal){
   const issues:Array<{resourceKind:'other';resourceId?:string;message:string}>=[];
@@ -125,6 +279,56 @@ export async function recoverSceneCompositions(scene:unknown,sharedRoot:string,p
         currentSnapshot.compositionResource={schemaVersion:1,resourceType:'ENV_MODEL',libraryId:target.libraryId,resourceId:target.resourceId,revision:target.revision,sourceKey:target.sourceKey,packagePath:target.packagePath};
       }
     }catch(error){signal.throwIfAborted();issues.push({resourceKind:'other',resourceId:source.resourceId,message:'组合“'+String(root.name)+'”：'+(error instanceof Error?error.message:String(error))});}
+  }
+  const generatorResolved = new Map<string, Promise<CompositionLibraryEntry>>();
+  for (const generatorRef of collectSceneResourceReferences(result, 'tolerant').generatorCompositions) {
+    const key = `${generatorRef.libraryId}:${generatorRef.revision}`;
+    try {
+      signal.throwIfAborted();
+      if (!generatorResolved.has(key)) {
+        generatorResolved.set(
+          key,
+          recoverGeneratorComposition(
+            generatorRef.libraryId,
+            generatorRef.revision,
+            generatorRef.target,
+            sharedRoot,
+            projectRoot,
+            baseUrl,
+            signal,
+          ),
+        );
+      }
+      const recovered = await generatorResolved.get(key)!;
+      signal.throwIfAborted();
+      if (recovered.id !== generatorRef.libraryId) {
+        generatorRef.target.libraryId = recovered.id;
+      }
+      if (typeof generatorRef.target.thumbnailUrl === 'string' && recovered.thumbnailUrl) {
+        let shouldUpdateThumbnail = false;
+        try {
+          const decodedThumb = decodeAssetUrl(generatorRef.target.thumbnailUrl);
+          const stat = await fs.lstat(decodedThumb).catch(() => null);
+          if (!stat || !stat.isFile() || (!inside(sharedRoot, decodedThumb) && (!projectRoot || !inside(projectRoot, decodedThumb)))) {
+            shouldUpdateThumbnail = true;
+          }
+        } catch {
+          shouldUpdateThumbnail = true;
+        }
+        if (shouldUpdateThumbnail) {
+          generatorRef.target.thumbnailUrl = recovered.thumbnailUrl;
+        }
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      const displayName = typeof generatorRef.target.displayName === 'string' && generatorRef.target.displayName.trim()
+        ? generatorRef.target.displayName.trim()
+        : generatorRef.libraryId;
+      issues.push({
+        resourceKind: 'other',
+        message: `模型生成器组合“${displayName}”：${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
   }
   const originBackfills = await resolveLegacyCompositionMemberOriginModels(result, { sharedResourcesRoot: sharedRoot, projectRoot });
   for (const { entityId, originModel } of originBackfills) {

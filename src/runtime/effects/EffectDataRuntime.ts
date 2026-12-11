@@ -29,6 +29,20 @@ export function configureEffectDataTransport(context: EffectDataTransportContext
   transportRevision++;
 }
 
+/** 供设备跟随立标等运行时复用当前受信任的 Electron IPC / 浏览器同源取数通道。 */
+export function executeEffectDataTransport(
+  request: EffectDataRequest,
+  signal: AbortSignal,
+  overrideTransport?: EffectDataTransport,
+): Promise<unknown> {
+  const transport = overrideTransport ?? transportContext.transport ?? browserTransport;
+  return transport(request, signal);
+}
+
+export function getEffectDataTransportRevision(): number {
+  return transportRevision;
+}
+
 function safeBaseUrl(value: string): URL {
   const url = new URL(value);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('特效服务地址必须是无凭据和查询参数的 HTTP(S) 地址。');
@@ -73,7 +87,7 @@ async function browserTransport(request: EffectDataRequest, signal: AbortSignal)
   const envelope = parseJson(content, '特效数据响应');
   if (!response.ok) {
     const code = object(envelope)?.code;
-    if (typeof code !== 'string' || !/^(?:DATA_FLOW_MQTT_DATA_|DATA_SOURCE_)[A-Z_]+$/.test(code)) throw new Error(`特效数据服务返回 HTTP ${response.status}。`);
+    if (typeof code !== 'string' || !/^(?:DATA_FLOW_MQTT_(?:DATA|QUERY)_|DATA_SOURCE_)[A-Z_]+$/.test(code)) throw new Error(`特效数据服务返回 HTTP ${response.status}。`);
     return { success: false, code };
   }
   return envelope;

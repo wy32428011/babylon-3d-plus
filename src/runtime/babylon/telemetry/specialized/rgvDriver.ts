@@ -1,28 +1,36 @@
-import type { Scene } from '@babylonjs/core';
 import { Quaternion, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
-import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
+import type { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import {
   clampNumber,
-  filterTopLevelMotionNodes,
   findModelNodes,
   findModelNodesByName,
   getHorizontalModelAxis,
-  getModelTransformNodes,
-  getNodesProjectedBounds,
   getNodesWorldBounds,
   moveVectorTowards,
-  projectPointOntoAxis,
   projectWorldBoundsOntoAxis,
-  worldDeltaToParentLocalDelta,
 } from '../../runtimeNodeGeometry';
-import { isPlainRecord, readStringArrayPath, sanitizeBabylonName } from '../../runtimeValueUtils';
+import { sanitizeBabylonName } from '../../runtimeValueUtils';
 import { readIntegerField, readStringField, type DeviceTelemetrySnapshot } from '../../../mqtt/deviceTelemetry';
 import type { ModelRuntimeEntry } from '../../SceneRuntime';
 import { writeDeviceTelemetryMetadata } from './telemetryMetadata';
 import { publishRgvMotionFrame } from '../rgvMotionState';
-import { isConveyorRuntimeModel } from './specializedModelAssets';
 import {
-  createCargoHandoffState,
+  SpecializedKinematicDriverBase,
+  applyUniformWorldOffsetFromBaselines,
+  constrainPointToTrack,
+  disposeCargoEntriesByAssetCode,
+  disposeCargoEntryByKey,
+  finalizeAdoptedCargoEntry,
+  findConveyorModelByEntityId,
+  findModelNodesExcludingSubtrees,
+  getOrCreateGeneratedCargoEntry,
+  readDataDrivenNumber,
+  readDataDrivenStringArray,
+  reportDeviceFaultState,
+  reportDriverIssueOnce,
+  resolveTrackTravelConstraint,
+} from './kinematicDriverShared';
+import {
   createCargoSpawnWorldRotation,
   normalizeCargoTask,
   resolveCargoHandoffPose,
@@ -33,9 +41,6 @@ import {
   RGV_CARGO_TRANSFER_SECONDS,
   RGV_DEFAULT_TRAVEL_SPEED_METERS_PER_SECOND,
   RGV_FALLBACK_FIXED_NODE_PATTERN,
-  type SpecializedTelemetryDriverContext,
-  type SpecializedTelemetryHost,
-  type SpecializedTelemetrySharedState,
 } from './types';
 
 /** 列候选仲裁偏好：取货对齐持有该 task 货物的 conveyor，放货对齐正在等待该 task 的 conveyor。 */
@@ -53,7 +58,7 @@ type RgvMotionState = { initialized: boolean; deviceIdentity: string | null; fro
  * 同列允许绑定多台 conveyor：取货对齐持有该 task 货物的一台，放货交付给正在等待该 task 的一台
  * （conveyor task 订阅/广播状态仲裁，起转锁列即尝试交付，停转边沿兜底）；无等待方时保持停转销毁语义。
  */
-export class RgvTelemetryDriver {
+export class RgvTelemetryDriver extends SpecializedKinematicDriverBase {
   /** 只读暴露实际驱动解析的运动节点，光照分类不另建名称猜测规则。 */
   getLightingMotionNodes(model: ModelRuntimeEntry): { moving: TransformNode[]; fixed: TransformNode[] } {
     return { moving: this.findRgvTravelNodes(model, false), fixed: this.findRgvFixedNodes(model) };
@@ -61,19 +66,6 @@ export class RgvTelemetryDriver {
 
   // resetRgvTelemetryState 原地清理状态但替换位置基准，以该基准作为会话边界。
   private readonly motionStates = new WeakMap<Vector3, RgvMotionState>();
-  constructor(private readonly context: SpecializedTelemetryDriverContext) {}
-
-  private get scene(): Scene {
-    return this.context.scene;
-  }
-
-  private get state(): SpecializedTelemetrySharedState {
-    return this.context.state;
-  }
-
-  private get host(): SpecializedTelemetryHost {
-    return this.context.host;
-  }
 
   /** 对单台 RGV 应用车体行走和前后工位货箱交接的遥测驱动。 */
   applyToModel(model: ModelRuntimeEntry, snapshot: DeviceTelemetrySnapshot, deltaSeconds: number): void {
@@ -248,85 +240,42 @@ export class RgvTelemetryDriver {
 
   /** 读取模型脚本 dataDriven.cargo.frontNodes/backNodes 中声明的该侧载货台面节点名。 */
   private readRgvCargoNodeNames(model: ModelRuntimeEntry, side: RgvForkSide): string[] {
-    const key = side === 'front' ? 'frontNodes' : 'backNodes';
-    for (const dataDriven of model.externalScriptRuntime?.getDataDrivenConfigs() ?? []) {
-      const nodes = readStringArrayPath(dataDriven, ['cargo', key]);
-      if (nodes.length > 0) return nodes;
-    }
-    return [];
+    return readDataDrivenStringArray(model, ['cargo', side === 'front' ? 'frontNodes' : 'backNodes']);
   }
 
   /** 将行走虚拟位置限制在固定轨道范围内，避免列绑定实体把机体推出轨道端点。 */
   private constrainRgvTravelPosition(model: ModelRuntimeEntry, position: Vector3, travelAxis: Vector3): Vector3 {
-    const state = model.rgvTelemetry;
-    const projectedPosition = projectPointOntoAxis(state.rootBasePosition, travelAxis, position);
-    const constraint = this.getRgvTravelConstraint(model, travelAxis);
-    if (!constraint) return projectedPosition;
-
-    const requestedDelta = Vector3.Dot(projectedPosition.subtract(state.rootBasePosition), constraint.axis);
-    const minDelta = constraint.trackMin - constraint.movingMin;
-    const maxDelta = constraint.trackMax - constraint.movingMax;
-    const clampedDelta = minDelta <= maxDelta
-      ? clampNumber(requestedDelta, minDelta, maxDelta)
-      : (constraint.trackMin + constraint.trackMax - constraint.movingMin - constraint.movingMax) / 2;
-
-    return state.rootBasePosition.add(constraint.axis.scale(clampedDelta));
+    return constrainPointToTrack(
+      model.rgvTelemetry.rootBasePosition,
+      position,
+      travelAxis,
+      this.getRgvTravelConstraint(model, travelAxis),
+    );
   }
 
   /** 读取或创建 RGV 轨道约束：固定轨道决定可行范围，车体基线决定端点余量。 */
   private getRgvTravelConstraint(model: ModelRuntimeEntry, travelAxis: Vector3): RgvTravelConstraint | null {
     const state = model.rgvTelemetry;
-    if (state.travelConstraint && Vector3.Dot(state.travelConstraint.axis, travelAxis) > 0.999) {
-      return state.travelConstraint;
-    }
-
-    const fixedBounds = getNodesProjectedBounds(this.findRgvFixedNodes(model), travelAxis);
-    const movingBounds = getNodesProjectedBounds(this.findRgvTravelNodes(model), travelAxis);
-    if (!fixedBounds || !movingBounds) return null;
-
-    state.travelConstraint = {
-      axis: travelAxis.clone(),
-      trackMin: fixedBounds.min,
-      trackMax: fixedBounds.max,
-      movingMin: movingBounds.min,
-      movingMax: movingBounds.max,
-    };
-    return state.travelConstraint;
+    const constraint = resolveTrackTravelConstraint(
+      state.travelConstraint,
+      travelAxis,
+      () => this.findRgvFixedNodes(model),
+      () => this.findRgvTravelNodes(model),
+    );
+    if (constraint) state.travelConstraint = constraint;
+    return constraint;
   }
 
   /** 把车体行走偏移一次性写回车体节点，固定轨道节点保持不动。 */
   private applyRgvNodeMotionOffsets(model: ModelRuntimeEntry): void {
     const state = model.rgvTelemetry;
     const travelWorldOffset = (state.rootPosition ?? state.rootBasePosition).subtract(state.rootBasePosition);
-    const offsets = new Map<TransformNode, Vector3>();
-    for (const node of filterTopLevelMotionNodes(this.findRgvTravelNodes(model))) {
-      offsets.set(node, travelWorldOffset);
-    }
-    this.offsetRgvNodesFromBaselineByWorldOffsets(model, offsets);
-  }
-
-  /** 按世界位移写回节点位置，兼容模型内容根节点的单位缩放、旋转和父级层级。 */
-  private offsetRgvNodesFromBaselineByWorldOffsets(model: ModelRuntimeEntry, offsets: Map<TransformNode, Vector3>): void {
-    for (const [node, worldOffset] of offsets) {
-      const baseline = this.getRgvNodeBaseline(model, node);
-      const localOffset = worldDeltaToParentLocalDelta(node, worldOffset);
-      node.position = baseline.add(localOffset);
-    }
-  }
-
-  /** 记录遥测动作前的节点基线位置。 */
-  private getRgvNodeBaseline(model: ModelRuntimeEntry, node: TransformNode): Vector3 {
-    const existing = model.rgvTelemetry.nodeBaselines.get(node);
-    if (existing) return existing;
-
-    const baseline = node.position.clone();
-    model.rgvTelemetry.nodeBaselines.set(node, baseline);
-    return baseline;
+    applyUniformWorldOffsetFromBaselines(state.nodeBaselines, this.findRgvTravelNodes(model), travelWorldOffset);
   }
 
   /** 查找固定轨道节点（导轨/盖板）：优先模型脚本 dataDriven.fixedNodes 声明，缺失回退 A37~A46 命名匹配。 */
   private findRgvFixedNodes(model: ModelRuntimeEntry): TransformNode[] {
-    const configuredNames = this.readRgvFixedNodeNames(model);
+    const configuredNames = readDataDrivenStringArray(model, ['fixedNodes']);
     const configuredNodes = configuredNames.length > 0 ? findModelNodesByName(model, this.scene, configuredNames) : [];
     if (configuredNodes.length > 0) return configuredNodes;
     return findModelNodes(model, this.scene, RGV_FALLBACK_FIXED_NODE_PATTERN);
@@ -341,21 +290,7 @@ export class RgvTelemetryDriver {
         `RGV ${model.assetCode} 未识别到固定轨道节点（A37~A46），整车参与行走且不做轨道约束。`,
       );
     }
-    const fixedSet = new Set(fixedNodes);
-    return getModelTransformNodes(model, this.scene).filter((node) => {
-      if (node === model.root || node === model.contentRoot) return false;
-      if (fixedSet.has(node)) return false;
-      return !fixedNodes.some((fixed) => node.isDescendantOf(fixed) || fixed.isDescendantOf(node));
-    });
-  }
-
-  /** 读取模型脚本 dataDriven.fixedNodes 中声明的固定节点名。 */
-  private readRgvFixedNodeNames(model: ModelRuntimeEntry): string[] {
-    for (const dataDriven of model.externalScriptRuntime?.getDataDrivenConfigs() ?? []) {
-      const nodes = readStringArrayPath(dataDriven, ['fixedNodes']);
-      if (nodes.length > 0) return nodes;
-    }
-    return [];
+    return findModelNodesExcludingSubtrees(model, this.scene, fixedNodes, true);
   }
 
   // ===== 货箱状态机 =====
@@ -809,11 +744,7 @@ export class RgvTelemetryDriver {
 
   /** 按实体 ID 找 conveyor 模型：命中非 conveyor 或实体不存在返回 null。 */
   private findConveyorModelByEntityId(entityId: string): ModelRuntimeEntry | null {
-    for (const entry of this.host.collectModels()) {
-      if (entry.entityId !== entityId) continue;
-      return isConveyorRuntimeModel(entry.model) ? entry.model : null;
-    }
-    return null;
+    return findConveyorModelByEntityId(this.host, entityId);
   }
 
   /** 行走对齐偏好：活跃侧 command 语义（1/3 取货对齐持货方，2 放货对齐等待方）+ 该侧 task；无 task 或无活动 command 不偏好。 */
@@ -851,36 +782,18 @@ export class RgvTelemetryDriver {
 
   /** 创建或复用某侧工位的 RGV 运行时货箱。 */
   getOrCreateRgvCargo(assetCode: string, side: RgvForkSide): RgvCargoRuntimeEntry {
-    const key = this.getRgvCargoKey(assetCode, side);
-    const existing = this.state.rgvCargoMeshes.get(key);
-    if (existing) return existing;
-
-    const root = new TransformNode(
+    return getOrCreateGeneratedCargoEntry(
+      this.state.rgvCargoMeshes,
+      this.getRgvCargoKey(assetCode, side),
       `rgv_cargo_root_${sanitizeBabylonName(assetCode)}_${side}`,
       this.scene,
-    );
-    const entry: RgvCargoRuntimeEntry = {
       assetCode,
-      containerCode: '',
-      task: '',
-      root,
-      outputOwner: null,
-      fallback: null,
-      generatorEntityId: null,
-      handoff: null,
-      axialLengthCache: null,
-      lockedWorldRotation: null,
-    };
-    this.state.rgvCargoMeshes.set(key, entry);
-    return entry;
+    );
   }
 
   /** 按键销毁 RGV 运行时货箱，map 中不存在时幂等跳过。 */
   private disposeRgvCargoByKey(key: string): void {
-    const cargo = this.state.rgvCargoMeshes.get(key);
-    if (!cargo) return;
-    this.host.disposeGeneratedCargo(cargo);
-    this.state.rgvCargoMeshes.delete(key);
+    disposeCargoEntryByKey(this.state.rgvCargoMeshes, key, (cargo) => this.host.disposeGeneratedCargo(cargo));
   }
 
   /** 其他设备凭同一 task 接管本货箱：清理引用该货箱的模型遥测引用后从表中取出（不销毁），实例交给接管方保持视觉连续。 */
@@ -903,13 +816,15 @@ export class RgvTelemetryDriver {
     const cargoKey = this.getRgvCargoKey(model.assetCode, side);
     const adopted = this.context.adoptGlobalCargoByTask(task, cargoKey);
     if (adopted) {
-      const placeholder = this.state.rgvCargoMeshes.get(cargoKey);
-      if (placeholder && placeholder !== adopted) this.disposeRgvCargoByKey(cargoKey);
-      adopted.assetCode = model.assetCode;
-      adopted.task = task;
-      adopted.containerCode = containerCode || adopted.containerCode;
-      adopted.handoff = createCargoHandoffState(adopted);
-      this.state.rgvCargoMeshes.set(cargoKey, adopted);
+      finalizeAdoptedCargoEntry(
+        this.state.rgvCargoMeshes,
+        cargoKey,
+        model.assetCode,
+        task,
+        containerCode,
+        adopted,
+        (placeholder) => this.host.disposeGeneratedCargo(placeholder),
+      );
       return;
     }
     const cargo = this.state.rgvCargoMeshes.get(cargoKey);
@@ -920,11 +835,7 @@ export class RgvTelemetryDriver {
 
   /** 删除指定 RGV 实例生成的全部运行时货箱，不污染场景文档。 */
   disposeRgvCargoForAssetCode(assetCode: string): void {
-    for (const [key, cargo] of this.state.rgvCargoMeshes.entries()) {
-      if (cargo.assetCode !== assetCode) continue;
-      this.host.disposeGeneratedCargo(cargo);
-      this.state.rgvCargoMeshes.delete(key);
-    }
+    disposeCargoEntriesByAssetCode(this.state.rgvCargoMeshes, assetCode, (cargo) => this.host.disposeGeneratedCargo(cargo));
   }
 
   /** 清空某侧工位的全部货箱状态，保留 lastCommand/lastMovementZ 边沿检测基线。 */
@@ -950,43 +861,16 @@ export class RgvTelemetryDriver {
 
   /** 对故障做一次性 Console 提示，避免每帧刷屏；info 类状态不进编辑器 Console。 */
   private reportRgvRuntimeState(snapshot: DeviceTelemetrySnapshot): void {
-    const deviceKey = `${snapshot.sourceId}:${snapshot.deviceType}:${snapshot.assetCode}`;
-    if (!snapshot.faulted) {
-      this.state.reportedFaults.delete(deviceKey);
-      return;
-    }
-
-    const faultMessage = snapshot.message || `errorCode=${readIntegerField(snapshot.fields, 'errorCode') ?? 0}`;
-    if (this.state.reportedFaults.get(deviceKey) === faultMessage) return;
-
-    this.state.reportedFaults.set(deviceKey, faultMessage);
-    this.host.pushLog(`RGV ${snapshot.assetCode} 故障/急停：${faultMessage}`);
+    reportDeviceFaultState(this.state.reportedFaults, (msg) => this.host.pushLog(msg), snapshot, 'RGV');
   }
 
   /** RGV 运行问题按稳定 key 只写一次 Console。 */
   private reportRgvIssueOnce(key: string, message: string): void {
-    if (this.state.reportedMissingTargets.has(key)) return;
-    this.state.reportedMissingTargets.add(key);
-    this.host.pushLog(message);
+    reportDriverIssueOnce(this.state.reportedMissingTargets, (msg) => this.host.pushLog(msg), key, message);
   }
 
   /** 读取模型脚本 dataDriven 声明的数值配置。 */
   private readRgvDataDrivenNumber(model: ModelRuntimeEntry, path: string[]): number | null {
-    for (const dataDriven of model.externalScriptRuntime?.getDataDrivenConfigs() ?? []) {
-      const value = this.readNumberPath(dataDriven, path);
-      if (value !== null) return value;
-    }
-    return null;
-  }
-
-  /** 按路径读取数值配置，供模型脚本 dataDriven 扩展字段使用。 */
-  private readNumberPath(source: unknown, path: string[]): number | null {
-    let current: unknown = source;
-    for (const key of path) {
-      if (!isPlainRecord(current)) return null;
-      current = current[key];
-    }
-
-    return typeof current === 'number' && Number.isFinite(current) ? current : null;
+    return readDataDrivenNumber(model, path);
   }
 }

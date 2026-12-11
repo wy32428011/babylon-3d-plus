@@ -16,6 +16,12 @@ import {
   downloadRemoteFile,
   requestDataPlatformJson,
 } from './dataPlatformTransfer.js';
+import {
+  isNodeError,
+  isPlainObject,
+  runWithConcurrency,
+  toErrorMessage,
+} from './ipcSharedUtils.ts';
 
 const IMAGE_QUERY_PATH = 'api/v1/bigscreen-icons/query';
 const IMAGE_QUERY_PAGE_SIZE = 200;
@@ -616,26 +622,6 @@ function verifyImageFile(filePath: string, contentType: string): string | null {
   }
 }
 
-async function runWithConcurrency<T>(
-  values: T[],
-  concurrency: number,
-  worker: (value: T) => Promise<void>,
-): Promise<void> {
-  let nextIndex = 0;
-  const runners: Promise<void>[] = [];
-  const limitedConcurrency = Math.max(1, concurrency);
-  for (let i = 0; i < Math.min(limitedConcurrency, values.length); i += 1) {
-    runners.push((async () => {
-      while (nextIndex < values.length) {
-        const currentIndex = nextIndex;
-        nextIndex += 1;
-        await worker(values[currentIndex]);
-      }
-    })());
-  }
-  await Promise.all(runners);
-}
-
 function normalizeRequiredId(value: unknown, index: number): string {
   if (typeof value === 'string') {
     const normalized = value.trim();
@@ -654,16 +640,4 @@ function normalizeOptionalString(value: unknown): string | null {
 function normalizeNonNegativeInteger(value: unknown, fallback: number): number {
   const normalized = typeof value === 'number' && Number.isFinite(value) ? value : Number.NaN;
   return Number.isFinite(normalized) && normalized >= 0 ? Math.trunc(normalized) : fallback;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && Object.getPrototypeOf(value) === Object.prototype;
-}
-
-function isNodeError(error: unknown): error is NodeJS.ErrnoException {
-  return error instanceof Error && 'code' in error;
-}
-
-function toErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

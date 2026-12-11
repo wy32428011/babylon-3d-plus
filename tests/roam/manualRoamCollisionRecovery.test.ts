@@ -17,6 +17,7 @@ import {
   resolveCapsuleAabbDepenetration,
 } from '../../src/runtime/roam/manualRoamCollisionRecovery.ts';
 import type { ManualRoamCollisionBounds } from '../../src/runtime/roam/manualRoamCollisionBounds.ts';
+import { UniformSpatialHashGrid2D } from '../../src/runtime/roam/manualRoamSpatialHashGrid.ts';
 
 const server = await createServer({
   appType: 'custom',
@@ -437,6 +438,116 @@ test('站在平台边缘时常规贴地不会将人物硬瞬移穿进平台内�
     assert.ok(collider.position.z < -0.1, '向后退回平台时不应被卡住');
   } finally {
     runtime.dispose();
+    scene.dispose();
+    engine.dispose();
+    restoreGlobals();
+  }
+});
+
+test('千级廉价碰撞网格下空间哈希邻域剪枝、动态移位阻挡、脱困等价与观察者释放均闭环', async (t) => {
+  const restoreGlobals = installTestDomGlobals();
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const camera = new ArcRotateCamera('cam', 0, 1, 10, Vector3.Zero(), scene);
+  MeshBuilder.CreateGround('warehouse-floor', { width: 140, height: 140, subdivisions: 2 }, scene);
+
+  // 构建 1,200 个远近分布的廉价箱体网格（避开原点 [0, 0] 出生走廊）
+  const rackMeshes = [];
+  for (let row = -17; row <= 17; row += 1) {
+    for (let col = -17; col <= 17; col += 1) {
+      if (rackMeshes.length >= 1200) break;
+      const x = row * 3.5;
+      const z = col * 3.5;
+      if (Math.abs(x) < 4 && Math.abs(z) < 4) continue;
+      const box = MeshBuilder.CreateBox(`rack-${row}-${col}`, { width: 1.2, height: 2.5, depth: 1.2 }, scene);
+      box.position.set(x, 1.25, z);
+      box.computeWorldMatrix(true);
+      rackMeshes.push(box);
+    }
+  }
+  // 动态移动阻挡箱：初始位于远处 z=58，运行中平移至人物正前方 z=0.8
+  const movingBarrier = MeshBuilder.CreateBox('moving-barrier', { width: 4, height: 2.5, depth: 0.4 }, scene);
+  movingBarrier.position.set(0, 1.25, 58);
+  movingBarrier.computeWorldMatrix(true);
+
+  t.mock.method(SceneLoader, 'LoadAssetContainerAsync', async () => createStaticAvatarContainer(scene));
+  t.mock.method(engine, 'getDeltaTime', () => 1000 / 60);
+
+  // 同步校验千级 AABB 代理盒下，空间哈希 queryBoundsAt 与全量扫描脱困结果逐字段 100% 等价
+  const aabbPool: ManualRoamCollisionBounds[] = [];
+  const aabbGrid = new UniformSpatialHashGrid2D<ManualRoamCollisionBounds>({ cellSizeMeters: 4 });
+  for (let index = 0; index < 1000; index += 1) {
+    const gx = ((index % 40) - 20) * 3;
+    const gz = (Math.floor(index / 40) - 12) * 3;
+    const bound: ManualRoamCollisionBounds = {
+      id: `proxy-${index}`,
+      minimum: { x: gx - 0.8, y: 0, z: gz - 0.8 },
+      maximum: { x: gx + 0.8, y: 2.2, z: gz + 0.8 },
+    };
+    aabbPool.push(bound);
+    aabbGrid.upsert(bound, bound.minimum.x, bound.minimum.y, bound.minimum.z, bound.maximum.x, bound.maximum.y, bound.maximum.z);
+  }
+  const scratch: ManualRoamCollisionBounds[] = [];
+  for (const probe of [
+    { x: 0.2, y: 0, z: 0.1 },
+    { x: 6.3, y: 0, z: -3.2 },
+    { x: -12.1, y: 0.1, z: 8.9 },
+  ]) {
+    const brute = resolveCapsuleAabbDepenetration({
+      position: probe,
+      capsuleRadius: 0.28,
+      capsuleHeight: 1.65,
+      bounds: aabbPool,
+    });
+    const indexed = resolveCapsuleAabbDepenetration({
+      position: probe,
+      capsuleRadius: 0.28,
+      capsuleHeight: 1.65,
+      bounds: aabbPool,
+      queryBoundsAt: (p, r) => aabbGrid.queryAabbXZ(p.x - r, p.z - r, p.x + r, p.z + r, scratch),
+    });
+    assert.deepEqual(indexed, brute);
+  }
+
+  const runtime = new ManualRoamRuntime({
+    scene,
+    engine,
+    camera,
+    canvas: new EventTarget() as unknown as HTMLCanvasElement,
+    preloadAvatar: false,
+    resolveSpawnPose: () => ({ position: { x: 0, y: 0, z: 0 }, yaw: 0 }),
+    setOrbitControlsEnabled: () => {},
+  });
+
+  try {
+    runtime.setEnabled(true);
+    scene.render();
+    const collider = scene.getMeshByName('__manual_roam_character_collider__');
+    assert.ok(collider);
+    assert.equal(runtime.getSnapshot().grounded, true);
+    const surroundingCount = collider.surroundingMeshes?.length ?? 0;
+    assert.ok(
+      surroundingCount > 0 && surroundingCount < 160,
+      `1200 个廉价网格应被空间哈希剪枝至邻域子集，实际 surroundingMeshes=${surroundingCount}`,
+    );
+
+    // 远端箱体平移至人物正前方 z=0.8 并刷新世界矩阵：空间哈希应增量迁桶并立即拦截前进
+    movingBarrier.position.set(0, 1.25, 0.8);
+    movingBarrier.computeWorldMatrix(true);
+    runtime.setVirtualMovement(0, 1);
+    for (let tick = 0; tick < 30; tick += 1) scene.render();
+    assert.ok(
+      collider.position.z < 0.72,
+      `动态移入的阻挡箱应实时迁移空间哈希桶并拦截人物，当前 z=${collider.position.z}`,
+    );
+  } finally {
+    runtime.dispose();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(
+      movingBarrier.onAfterWorldMatrixUpdateObservable.hasObservers(),
+      false,
+      'dispose 后不得残留世界矩阵变更观察者',
+    );
     scene.dispose();
     engine.dispose();
     restoreGlobals();

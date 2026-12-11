@@ -755,7 +755,7 @@ export const createProjectAssetsSlice: EditorSlice<
         logs: prependLog(state.logs, (map ? '导入AGV地图：' : '导入CAD参考图：') + displayName + '，' + formatCadReferenceUnitSummary(parseResult)
           + '，' + parseResult.polylineCount + ' 条折线，' + parseResult.pointCount + ' 个点' + (map ? '；' + summary : '')),
       }));
-      if (map && get().scene.selectedEntityId === entityId) get().requestSceneFocusForSelection([entityId]);
+      if (get().scene.selectedEntityId === entityId) get().requestSceneFocusForSelection([entityId]);
     } catch (error) {
       if (get().sceneSessionId !== sessionId) return;
       if (importedEntityId && cachedSource && getCadReferenceLoadStatus(importedEntityId)?.sourceUrl === cachedSource.url) {

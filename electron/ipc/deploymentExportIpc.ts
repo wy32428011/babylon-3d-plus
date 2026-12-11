@@ -1,10 +1,9 @@
 import { containsAsciiControlCharacters, replaceAsciiControlCharacters } from '../shared/asciiControlCharacters.ts';
 import { ZipArchive } from 'archiver';
 import {
-  app,
-  BrowserWindow,
   dialog,
   shell,
+  type BrowserWindow,
   type IpcMainInvokeEvent,
   type WebContents,
 } from 'electron';
@@ -12,7 +11,6 @@ import { editorIpc as ipcMain } from './trustedEditorIpc.js';
 import { randomUUID } from 'node:crypto';
 import { createWriteStream, promises as fs } from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import type {
   DeploymentExportCancelRequest,
   DeploymentExportFormat,
@@ -30,17 +28,23 @@ import {
   isPathInsideOrEqual,
   lstatIfExists,
   resolveDeploymentDestination,
-  scanSafeSourceRoot,
   throwIfDeploymentExportAborted,
-  toDeploymentPath,
   type DeploymentCopiedFile,
   type DeploymentCopyFile,
   type DeploymentCopyProgress,
 } from './deploymentExportFileSystem.js';
 import {
+  assertNoCopyPlanCollisions,
+  assertTrustedRendererSender,
+  createViewerTemplateCopyPlan,
+  resolveViewerTemplateRoot,
+} from './deploymentSharedIpc.ts';
+import { isPlainRecord as isPlainObject } from './ipcSharedUtils.ts';
+import {
   createAssetManifestContent,
   prepareDeploymentExport,
 } from './deploymentExportScene.js';
+import { writeGeneratedDeploymentCompositions } from './deploymentCompositions.ts';
 import { writePrecompiledDeploymentScripts } from './deploymentPrecompiledScripts.js';
 import { assertViewerCoreIntegrity, assertViewerTemplateSupportsScene, selectRuntimeTemplateFiles } from './viewerTemplateCapabilities.js';
 
@@ -184,7 +188,12 @@ async function runDeploymentExport(
 
     emitProgress('preflight', '正在检查 Viewer 模板…', 6);
     const templateRoot = resolveViewerTemplateRoot();
-    let templateFiles = await createTemplateCopyPlan(templateRoot, forbiddenOutputPaths, signal);
+    let templateFiles = await createViewerTemplateCopyPlan(
+      templateRoot,
+      forbiddenOutputPaths,
+      GENERATED_TEMPLATE_PATHS,
+      signal,
+    );
     await assertViewerCoreIntegrity(templateFiles, signal);
     const prepared = await prepareDeploymentExport(
       request.sceneContent,
@@ -195,7 +204,7 @@ async function runDeploymentExport(
       { validateOpeningViewer: content => assertViewerTemplateSupportsScene(content, templateFiles, signal) },
     );
     templateFiles = await selectRuntimeTemplateFiles(templateFiles, signal);
-    assertNoCopyPlanCollisions(templateFiles, prepared.assetFiles);
+    assertNoCopyPlanCollisions(templateFiles, prepared.assetFiles, '导出文件目标冲突');
     throwIfDeploymentExportAborted(signal);
 
     await fs.mkdir(destination.stagingPath, { recursive: false });
@@ -234,6 +243,7 @@ async function runDeploymentExport(
     );
 
     copiedAssets.push(...await writePrecompiledDeploymentScripts(destination.stagingPath, prepared.precompiledScripts, copiedAssets, signal));
+    copiedAssets.push(...await writeGeneratedDeploymentCompositions(destination.stagingPath, prepared.generatedCompositions, copiedAssets, signal));
     totalFiles = templateFiles.length + copiedAssets.length;
     totalBytes = sumFileBytes([...templateFiles, ...copiedAssets]);
     emitProgress('write-metadata', '正在生成场景、运行配置和资产清单…', 80, totalFiles, totalFiles, totalBytes, totalBytes);
@@ -302,33 +312,7 @@ async function runDeploymentExport(
 
 /** 校验 IPC sender 来自主窗口 main frame，并限制为当前开发或生产 renderer URL。 */
 function assertTrustedSender(event: IpcMainInvokeEvent): ValidatedSender {
-  const sender = event.sender;
-  const ownerWindow = BrowserWindow.fromWebContents(sender);
-  if (!ownerWindow || ownerWindow.isDestroyed() || sender.isDestroyed()) throw new Error('导出请求 sender 无效。');
-  if (!event.senderFrame || event.senderFrame !== sender.mainFrame) throw new Error('导出请求只能由主 frame 发起。');
-  if (!isAllowedRendererUrl(sender.getURL())) throw new Error('导出请求来自未授权的 renderer URL。');
-  return { sender, ownerWindow };
-}
-
-/** 判断 renderer URL 是否精确属于当前 Vite 入口或打包后的 dist/index.html。 */
-function isAllowedRendererUrl(rendererUrl: string): boolean {
-  try {
-    const url = new URL(rendererUrl);
-    url.hash = '';
-    url.search = '';
-    const devServerUrl = process.env.VITE_DEV_SERVER_URL;
-    if (devServerUrl) {
-      const allowedDevUrl = new URL(devServerUrl);
-      allowedDevUrl.hash = '';
-      allowedDevUrl.search = '';
-      return url.origin === allowedDevUrl.origin && url.pathname === allowedDevUrl.pathname;
-    }
-
-    const packagedRendererUrl = pathToFileURL(path.join(app.getAppPath(), 'dist', 'index.html'));
-    return url.href === packagedRendererUrl.href;
-  } catch {
-    return false;
-  }
+  return assertTrustedRendererSender(event, '导出请求');
 }
 
 /** 为 webContents 绑定一次销毁清理，窗口关闭时立即取消任务并清除 reveal 记录。 */
@@ -445,43 +429,6 @@ function createSafeExportFileName(name: string): string {
   if (!safeName) safeName = 'scene';
   if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(safeName)) safeName = `_${safeName}`;
   return safeName;
-}
-
-/** 按开发态和安装态约定解析只读 Viewer 模板目录。 */
-function resolveViewerTemplateRoot(): string {
-  return app.isPackaged
-    ? path.join(process.resourcesPath, 'export-viewer')
-    : path.join(app.getAppPath(), 'dist-viewer-template');
-}
-
-/** 安全扫描 Viewer 模板并排除由主进程重新生成的配置文件。 */
-async function createTemplateCopyPlan(
-  templateRoot: string,
-  forbiddenOutputPaths: string[],
-  signal: AbortSignal,
-): Promise<DeploymentCopyFile[]> {
-  const templateFiles = await scanSafeSourceRoot(templateRoot, null, forbiddenOutputPaths, signal);
-  const plans: DeploymentCopyFile[] = [];
-
-  for (const file of templateFiles) {
-    const relativePath = toDeploymentPath(file.relativePath);
-    if (GENERATED_TEMPLATE_PATHS.has(relativePath)) continue;
-    if (relativePath === 'project/assets' || relativePath.startsWith('project/assets/')) {
-      throw new Error('Viewer 模板不能预置 project/assets 文件。');
-    }
-    plans.push({ ...file, destinationRelativePath: relativePath, kind: 'asset' });
-  }
-  return plans;
-}
-
-/** 在创建 staging 前检查模板与场景资产的目标路径不会碰撞。 */
-function assertNoCopyPlanCollisions(templateFiles: DeploymentCopyFile[], assetFiles: DeploymentCopyFile[]): void {
-  const destinations = new Set<string>();
-  for (const file of [...templateFiles, ...assetFiles]) {
-    const key = toDeploymentPath(file.destinationRelativePath).toLowerCase();
-    if (destinations.has(key)) throw new Error(`导出文件目标冲突：${file.destinationRelativePath}`);
-    destinations.add(key);
-  }
 }
 
 /** 写入主进程生成的 runtime、scene、manifest 与部署 README。 */
@@ -718,9 +665,4 @@ function calculatePublishedByteCount(
 /** 记录清理失败但不覆盖原始导出异常。 */
 function logCleanupFailure(error: unknown): void {
   console.warn('[deployment-export] 任务临时路径清理失败。', error);
-}
-
-/** 将未知值收窄为普通对象。 */
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

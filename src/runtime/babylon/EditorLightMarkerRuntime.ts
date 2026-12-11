@@ -311,11 +311,18 @@ export class EditorLightMarkerRuntime {
     entry.visualRoot.computeWorldMatrix(true);
   }
 
-  /** 根据相机投影和渲染高度把目标像素尺寸换算为世界尺度。 */
+  /** 根据相机投影和 CSS 逻辑渲染高度把目标像素尺寸换算为世界尺度。 */
   private calculateWorldScale(camera: Camera, worldPosition: Vector3): number {
     const engine = this.scene.getEngine();
     const renderHeight = Math.max(MIN_RENDER_HEIGHT_PIXELS, engine.getRenderHeight(true));
     const renderWidth = Math.max(1, engine.getRenderWidth(true));
+    const rawHardwareScalingLevel = typeof engine.getHardwareScalingLevel === 'function'
+      ? engine.getHardwareScalingLevel()
+      : 1;
+    const hardwareScalingLevel = Number.isFinite(rawHardwareScalingLevel) && rawHardwareScalingLevel > 0
+      ? rawHardwareScalingLevel
+      : 1;
+    const cssRenderHeight = Math.max(MIN_RENDER_HEIGHT_PIXELS, renderHeight * hardwareScalingLevel);
     let visibleWorldHeight: number | null = null;
 
     if (
@@ -335,7 +342,7 @@ export class EditorLightMarkerRuntime {
         : projectedSpan;
     }
 
-    const worldScale = visibleWorldHeight * LIGHT_MARKER_TARGET_PIXELS / renderHeight;
+    const worldScale = visibleWorldHeight * LIGHT_MARKER_TARGET_PIXELS / cssRenderHeight;
     return Math.min(
       LIGHT_MARKER_MAX_WORLD_SCALE,
       Math.max(LIGHT_MARKER_MIN_WORLD_SCALE, Number.isFinite(worldScale) ? worldScale : 1),

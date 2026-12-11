@@ -188,6 +188,7 @@ export function useSceneAssetDropHandler({
     }
 
     if (builtInAsset.kind === 'alarm-manager') { useEditorStore.getState().createAlarmManager(placementPosition); return; }
+    if (builtInAsset.kind === 'device-floating-board') { useEditorStore.getState().createDeviceFloatingBoard(placementPosition); return; }
     if (builtInAsset.kind === 'chart-marker') {
       createChartMarker(placementPosition);
       return;

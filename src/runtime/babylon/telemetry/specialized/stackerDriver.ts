@@ -1,13 +1,11 @@
-import type { Scene } from '@babylonjs/core';
 import { Vector3 } from '@babylonjs/core/Maths/math.vector.js';
-import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
+import type { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import {
   resolveLocatorBoxIndex,
   resolveLocatorCellSupportWorldPosition,
   resolveStackerStorageTargetOffsets,
 } from '../stackerStorageLocation';
 import {
-  clampNumber,
   filterTopLevelMotionNodes,
   findModelNodes,
   findModelNodesByName,
@@ -18,12 +16,10 @@ import {
   getNodeWorldPosePreservingMirror,
   moveNumberTowards,
   moveVectorTowards,
-  projectPointOntoAxis,
   projectWorldBoundsOntoAxis,
   uniqueTransformNodes,
-  worldDeltaToParentLocalDelta,
 } from '../../runtimeNodeGeometry';
-import { isPlainRecord, readStringArrayPath, sanitizeBabylonName } from '../../runtimeValueUtils';
+import { readStringArrayPath, sanitizeBabylonName } from '../../runtimeValueUtils';
 import { readStackerMotionAxis, readStackerTravelAxis } from './specializedModelAssets';
 import {
   readIntegerField,
@@ -35,7 +31,25 @@ import type { LocatorRuntimeEntry, ModelRuntimeEntry } from '../../SceneRuntime'
 import { publishStackerMotionFrame } from '../stackerMotionState';
 import { writeDeviceTelemetryMetadata } from './telemetryMetadata';
 import {
-  createCargoHandoffState,
+  SpecializedKinematicDriverBase,
+  addWorldOffsetToMap,
+  applyWorldOffsetsFromBaselines,
+  clampLiftOffsetWithConstraint,
+  constrainPointToTrack,
+  disposeCargoEntriesByAssetCode,
+  disposeCargoEntryByKey,
+  finalizeAdoptedCargoEntry,
+  getOrCreateGeneratedCargoEntry,
+  getWarehouseLocatorSupportPosition,
+  readDataDrivenMotionFallbackPattern,
+  readDataDrivenNumber,
+  readDataDrivenStringArray,
+  readInspectorPositiveNumber,
+  reportDeviceFaultState,
+  resolveLiftTravelConstraint,
+  resolveTrackTravelConstraint,
+} from './kinematicDriverShared';
+import {
   createCargoSpawnWorldRotation,
   createRetainedSlotCargoKey,
   takeRetainedSlotCargo,
@@ -43,9 +57,6 @@ import {
   normalizeCargoTask,
   resolveCargoHandoffPose,
   type SlotPlaceTarget,
-  type SpecializedTelemetryDriverContext,
-  type SpecializedTelemetryHost,
-  type SpecializedTelemetrySharedState,
   type StackerCargoRuntimeEntry,
   type StackerForkNodeGroups,
   type StackerForkOffsetParts,
@@ -67,25 +78,11 @@ import {
   STACKER_CARGO_PRESENT_SIGNAL_BIT,
 } from './types';
 
-export class StackerTelemetryDriver {
+export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
   /** 只读暴露实际驱动解析的运动节点，光照分类不另建名称猜测规则。 */
   getLightingMotionNodes(model: ModelRuntimeEntry): { moving: TransformNode[]; fixed: TransformNode[] } {
     const forks = this.findStackerForkNodeGroups(model);
     return { moving: [...new Set([...this.findStackerTravelNodes(model), ...this.findStackerLiftNodes(model), ...forks.frontNodes, ...forks.backNodes])], fixed: this.findStackerFixedNodes(model) };
-  }
-
-  constructor(private readonly context: SpecializedTelemetryDriverContext) {}
-
-  private get scene(): Scene {
-    return this.context.scene;
-  }
-
-  private get state(): SpecializedTelemetrySharedState {
-    return this.context.state;
-  }
-
-  private get host(): SpecializedTelemetryHost {
-    return this.context.host;
   }
 
   /** 对单台 stacker 应用根节点、载货台和前后叉的遥测驱动；移动目标优先取 to_x/to_y/to_z 目标货格，缺省回退 front_x/front_y/front_z 当前库位。 */
@@ -427,9 +424,7 @@ export class StackerTelemetryDriver {
 
   /** 使用 locator 盒体底面作为生成模型原点，保证模型落在定位框内部而不是悬在中心高度。 */
   private getWarehouseLocatorSupportPosition(locator: LocatorRuntimeEntry): Vector3 {
-    const supportPosition = resolveLocatorCellSupportWorldPosition(locator, 0);
-    const position = locator.root.getAbsolutePosition();
-    return new Vector3(position.x, supportPosition?.y ?? position.y, position.z);
+    return getWarehouseLocatorSupportPosition(locator);
   }
 
   /** 按货叉初始世界锚点把 Locator 绝对坐标换算成运行时偏移；升降目标叠加货物竖直间隙，叉顶面定位到支撑位 + 间隙，整机（含载货）在移动定位时整体偏移。 */
@@ -1429,10 +1424,7 @@ export class StackerTelemetryDriver {
 
   /** 按键销毁堆垛机运行时货物，map 中不存在时幂等跳过。 */
   private disposeStackerCargoByKey(key: string): void {
-    const cargo = this.state.stackerCargoMeshes.get(key);
-    if (!cargo) return;
-    this.disposeStackerCargo(cargo);
-    this.state.stackerCargoMeshes.delete(key);
+    disposeCargoEntryByKey(this.state.stackerCargoMeshes, key, (cargo) => this.disposeStackerCargo(cargo));
   }
 
   /**
@@ -1495,51 +1487,31 @@ export class StackerTelemetryDriver {
     side: StackerForkSide,
     adopted: GeneratedCargoRuntimeEntry,
   ): void {
-    const cargoKey = this.getStackerCargoKey(model.assetCode, side);
-    const task = normalizeCargoTask(readIntegerField(snapshot.fields, `${side}_task`));
-    const containerCode = readStringField(snapshot.fields, `${side}_containerCode`)?.trim() ?? '';
-    const placeholder = this.state.stackerCargoMeshes.get(cargoKey);
-    if (placeholder && placeholder !== adopted) this.disposeStackerCargoByKey(cargoKey);
-    adopted.assetCode = model.assetCode;
-    adopted.task = task;
-    adopted.containerCode = containerCode || adopted.containerCode;
-    adopted.handoff = createCargoHandoffState(adopted);
-    this.state.stackerCargoMeshes.set(cargoKey, adopted);
+    finalizeAdoptedCargoEntry(
+      this.state.stackerCargoMeshes,
+      this.getStackerCargoKey(model.assetCode, side),
+      model.assetCode,
+      normalizeCargoTask(readIntegerField(snapshot.fields, `${side}_task`)),
+      readStringField(snapshot.fields, `${side}_containerCode`)?.trim() ?? '',
+      adopted,
+      (placeholder) => this.disposeStackerCargo(placeholder),
+    );
   }
 
   /** 创建或复用某侧货叉的堆垛机运行时货物。 */
   getOrCreateStackerCargo(assetCode: string, side: StackerForkSide): StackerCargoRuntimeEntry {
-    const key = this.getStackerCargoKey(assetCode, side);
-    const existing = this.state.stackerCargoMeshes.get(key);
-    if (existing) return existing;
-
-    const root = new TransformNode(
+    return getOrCreateGeneratedCargoEntry(
+      this.state.stackerCargoMeshes,
+      this.getStackerCargoKey(assetCode, side),
       `stacker_cargo_root_${sanitizeBabylonName(assetCode)}_${side}`,
       this.scene,
-    );
-    const entry: StackerCargoRuntimeEntry = {
       assetCode,
-      containerCode: '',
-      task: '',
-      root,
-      outputOwner: null,
-      fallback: null,
-      generatorEntityId: null,
-      handoff: null,
-      axialLengthCache: null,
-      lockedWorldRotation: null,
-    };
-    this.state.stackerCargoMeshes.set(key, entry);
-    return entry;
+    );
   }
 
   /** 删除指定 Stacker 实例生成的运行时货物，不污染场景文档。 */
   disposeStackerCargoForAssetCode(assetCode: string): void {
-    for (const [key, cargo] of this.state.stackerCargoMeshes.entries()) {
-      if (cargo.assetCode !== assetCode) continue;
-      this.disposeStackerCargo(cargo);
-      this.state.stackerCargoMeshes.delete(key);
-    }
+    disposeCargoEntriesByAssetCode(this.state.stackerCargoMeshes, assetCode, (cargo) => this.disposeStackerCargo(cargo));
   }
 
   /** 释放单个堆垛机运行时货物的模板、回退 Box 和支撑点根节点。 */
@@ -1631,17 +1603,7 @@ export class StackerTelemetryDriver {
         `Stacker ${snapshot.assetCode} 状态：mode=${mode ?? '未知'}，front=${frontCommand ?? '未知'}，back=${backCommand ?? '未知'}${snapshot.message ? `，${snapshot.message}` : ''}`,
       );
     }
-
-    if (!snapshot.faulted) {
-      this.state.reportedFaults.delete(deviceKey);
-      return;
-    }
-
-    const faultMessage = snapshot.message || `errorCode=${readIntegerField(snapshot.fields, 'errorCode') ?? 0}`;
-    if (this.state.reportedFaults.get(deviceKey) === faultMessage) return;
-
-    this.state.reportedFaults.set(deviceKey, faultMessage);
-    this.host.pushLog(`Stacker ${snapshot.assetCode} 故障/急停：${faultMessage}`);
+    reportDeviceFaultState(this.state.reportedFaults, (msg) => this.host.pushLog(msg), snapshot, 'Stacker');
   }
 
   /** 将行走、升降和货叉伸缩合成为每个节点的一次性世界偏移，避免重叠节点被后续动作覆盖。 */
@@ -1661,11 +1623,11 @@ export class StackerTelemetryDriver {
     } = this.findStackerForkNodeGroups(model);
     const offsets = new Map<TransformNode, Vector3>();
 
-    this.addStackerWorldOffset(offsets, filterTopLevelMotionNodes(this.findStackerTravelNodes(model)), travelWorldOffset);
-    this.addStackerWorldOffset(offsets, filterTopLevelMotionNodes(this.findStackerLiftNodes(model)), liftWorldOffset);
+    addWorldOffsetToMap(offsets, filterTopLevelMotionNodes(this.findStackerTravelNodes(model)), travelWorldOffset);
+    addWorldOffsetToMap(offsets, filterTopLevelMotionNodes(this.findStackerLiftNodes(model)), liftWorldOffset);
     this.addStackerForkStageOffsets(offsets, frontStageOneNodes, frontStageTwoNodes, forkAxis, frontOffset);
     this.addStackerForkStageOffsets(offsets, backStageOneNodes, backStageTwoNodes, forkAxis, backOffset);
-    this.offsetNodesFromBaselineByWorldOffsets(model, offsets);
+    applyWorldOffsetsFromBaselines(state.nodeBaselines, offsets);
   }
 
   /** 将单侧货叉总偏移拆到一段/二段节点；没有二段节点时保持旧模型整体伸缩行为。 */
@@ -1677,12 +1639,12 @@ export class StackerTelemetryDriver {
     offset: StackerForkOffsetParts,
   ): void {
     if (stageTwoNodes.length === 0) {
-      this.addStackerWorldOffset(offsets, filterTopLevelMotionNodes(stageOneNodes), forkAxis.scale(offset.totalOffset));
+      addWorldOffsetToMap(offsets, filterTopLevelMotionNodes(stageOneNodes), forkAxis.scale(offset.totalOffset));
       return;
     }
 
-    this.addStackerWorldOffset(offsets, filterTopLevelMotionNodes(stageOneNodes), forkAxis.scale(offset.stageOneOffset));
-    this.addStackerWorldOffset(offsets, filterTopLevelMotionNodes(stageTwoNodes), forkAxis.scale(offset.totalOffset));
+    addWorldOffsetToMap(offsets, filterTopLevelMotionNodes(stageOneNodes), forkAxis.scale(offset.stageOneOffset));
+    addWorldOffsetToMap(offsets, filterTopLevelMotionNodes(stageTwoNodes), forkAxis.scale(offset.totalOffset));
   }
 
   /** 查找随水平行走机构移动的节点；优先使用模型脚本 dataDriven 声明，缺失时回退当前 Stacker GLB 名称。 */
@@ -1728,40 +1690,25 @@ export class StackerTelemetryDriver {
 
   /** 将行走虚拟位置限制在固定轨道范围内，避免目标位或编码器值把机体推出轨道端点。 */
   private constrainStackerTravelPosition(model: ModelRuntimeEntry, position: Vector3, travelAxis: Vector3): Vector3 {
-    const state = model.stackerTelemetry;
-    const projectedPosition = projectPointOntoAxis(state.rootBasePosition, travelAxis, position);
-    const constraint = this.getStackerTravelConstraint(model, travelAxis);
-    if (!constraint) return projectedPosition;
-
-    const requestedDelta = Vector3.Dot(projectedPosition.subtract(state.rootBasePosition), constraint.axis);
-    const minDelta = constraint.trackMin - constraint.movingMin;
-    const maxDelta = constraint.trackMax - constraint.movingMax;
-    const clampedDelta = minDelta <= maxDelta
-      ? clampNumber(requestedDelta, minDelta, maxDelta)
-      : (constraint.trackMin + constraint.trackMax - constraint.movingMin - constraint.movingMax) / 2;
-
-    return state.rootBasePosition.add(constraint.axis.scale(clampedDelta));
+    return constrainPointToTrack(
+      model.stackerTelemetry.rootBasePosition,
+      position,
+      travelAxis,
+      this.getStackerTravelConstraint(model, travelAxis),
+    );
   }
 
   /** 读取或创建 Stacker 轨道约束，固定轨道决定可行范围，行走机构基线决定端点余量。 */
   private getStackerTravelConstraint(model: ModelRuntimeEntry, travelAxis: Vector3): StackerTravelConstraint | null {
     const state = model.stackerTelemetry;
-    if (state.travelConstraint && Vector3.Dot(state.travelConstraint.axis, travelAxis) > 0.999) {
-      return state.travelConstraint;
-    }
-
-    const fixedBounds = getNodesProjectedBounds(this.findStackerFixedNodes(model), travelAxis);
-    const movingBounds = getNodesProjectedBounds(this.findStackerTravelNodes(model), travelAxis);
-    if (!fixedBounds || !movingBounds) return null;
-
-    state.travelConstraint = {
-      axis: travelAxis.clone(),
-      trackMin: fixedBounds.min,
-      trackMax: fixedBounds.max,
-      movingMin: movingBounds.min,
-      movingMax: movingBounds.max,
-    };
-    return state.travelConstraint;
+    const constraint = resolveTrackTravelConstraint(
+      state.travelConstraint,
+      travelAxis,
+      () => this.findStackerFixedNodes(model),
+      () => this.findStackerTravelNodes(model),
+    );
+    if (constraint) state.travelConstraint = constraint;
+    return constraint;
   }
 
   /** 查找载货台和货叉节点，升降时这两类部件需要一起动；优先使用模型脚本 dataDriven 声明。 */
@@ -1779,40 +1726,23 @@ export class StackerTelemetryDriver {
 
   /** 将载货台升降偏移限制在配置行程与物理行程的交集内：配置读 dataDriven.motion.lift.limits，物理行程由整机框架与载货台基线投影得出；两者都不可用时保持 [0, +∞) 现行为。 */
   private clampStackerLiftOffset(model: ModelRuntimeEntry, offset: number): number {
-    let min = this.readStackerDataDrivenNumber(model, ['motion', 'lift', 'limits', 'min']) ?? 0;
-    let max = this.readStackerDataDrivenNumber(model, ['motion', 'lift', 'limits', 'max']) ?? Number.POSITIVE_INFINITY;
-    const constraint = this.getStackerLiftConstraint(model);
-    if (constraint) {
-      const physicalMin = constraint.frameMin - constraint.movingMin;
-      const physicalMax = constraint.frameMax - constraint.movingMax;
-      if (physicalMin <= physicalMax) {
-        min = Math.max(min, physicalMin);
-        max = Math.min(max, physicalMax);
-      }
-    }
-    return clampNumber(offset, Math.min(min, max), Math.max(min, max));
+    const minLimit = this.readStackerDataDrivenNumber(model, ['motion', 'lift', 'limits', 'min']) ?? 0;
+    const maxLimit = this.readStackerDataDrivenNumber(model, ['motion', 'lift', 'limits', 'max']) ?? Number.POSITIVE_INFINITY;
+    return clampLiftOffsetWithConstraint(offset, this.getStackerLiftConstraint(model), minLimit, maxLimit, true);
   }
 
   /** 读取或创建 Stacker 升降行程约束：整机移动框架（含立柱/顶部）决定可升范围，载货台与货叉基线决定端点余量。 */
   private getStackerLiftConstraint(model: ModelRuntimeEntry): StackerLiftConstraint | null {
     const state = model.stackerTelemetry;
     const upAxis = getModelAxis(model.root, 'y');
-    if (state.liftConstraint && Vector3.Dot(state.liftConstraint.axis, upAxis) > 0.999) {
-      return state.liftConstraint;
-    }
-
-    const frameBounds = getNodesProjectedBounds(this.findStackerTravelNodes(model), upAxis);
-    const movingBounds = getNodesProjectedBounds(this.findStackerLiftNodes(model), upAxis);
-    if (!frameBounds || !movingBounds) return null;
-
-    state.liftConstraint = {
-      axis: upAxis.clone(),
-      frameMin: frameBounds.min,
-      frameMax: frameBounds.max,
-      movingMin: movingBounds.min,
-      movingMax: movingBounds.max,
-    };
-    return state.liftConstraint;
+    const constraint = resolveLiftTravelConstraint(
+      state.liftConstraint,
+      upAxis,
+      () => this.findStackerTravelNodes(model),
+      () => this.findStackerLiftNodes(model),
+    );
+    if (constraint) state.liftConstraint = constraint;
+    return constraint;
   }
 
   /** 查找 stacker 载货台节点。 */
@@ -1896,93 +1826,28 @@ export class StackerTelemetryDriver {
 
   /** 读取模型脚本 dataDriven.motion.<key>.nodes 中声明的节点名。 */
   private readStackerMotionNodeNames(model: ModelRuntimeEntry, motionKey: string): string[] {
-    for (const dataDriven of model.externalScriptRuntime?.getDataDrivenConfigs() ?? []) {
-      const nodes = readStringArrayPath(dataDriven, ['motion', motionKey, 'nodes']);
-      if (nodes.length > 0) return nodes;
-    }
-
-    return [];
+    return readDataDrivenStringArray(model, ['motion', motionKey, 'nodes']);
   }
 
   /** 读取模型脚本声明的兜底节点正则；配置缺失或编译失败时回退硬编码正则。 */
   private readStackerMotionFallbackPattern(model: ModelRuntimeEntry, motionKey: string, fallback: RegExp): RegExp {
-    for (const dataDriven of model.externalScriptRuntime?.getDataDrivenConfigs() ?? []) {
-      const motion = isPlainRecord(dataDriven) && isPlainRecord(dataDriven.motion) ? dataDriven.motion : {};
-      const config = isPlainRecord(motion[motionKey]) ? motion[motionKey] : {};
-      const patternText = typeof config.fallbackPattern === 'string' ? config.fallbackPattern.trim() : '';
-      if (!patternText) continue;
-      try {
-        return new RegExp(patternText, 'i');
-      } catch {
-        return fallback;
-      }
-    }
-
-    return fallback;
+    return readDataDrivenMotionFallbackPattern(model, motionKey, fallback);
   }
 
   /** 读取模型脚本 dataDriven.fixedNodes 中声明的固定节点名。 */
   private readStackerFixedNodeNames(model: ModelRuntimeEntry): string[] {
-    for (const dataDriven of model.externalScriptRuntime?.getDataDrivenConfigs() ?? []) {
-      const nodes = readStringArrayPath(dataDriven, ['fixedNodes']);
-      if (nodes.length > 0) return nodes;
-    }
-
-    return STACKER_FALLBACK_FIXED_NODE_NAMES;
+    const nodes = readDataDrivenStringArray(model, ['fixedNodes']);
+    return nodes.length > 0 ? nodes : STACKER_FALLBACK_FIXED_NODE_NAMES;
   }
 
   /** 读取模型脚本 dataDriven 配置中的数值字段。 */
   private readStackerDataDrivenNumber(model: ModelRuntimeEntry, path: string[]): number | null {
-    for (const dataDriven of model.externalScriptRuntime?.getDataDrivenConfigs() ?? []) {
-      const value = this.readNumberPath(dataDriven, path);
-      if (value !== null) return value;
-    }
-
-    return null;
-  }
-
-  /** 按路径读取数值配置，供模型脚本 dataDriven 扩展字段使用。 */
-  private readNumberPath(source: unknown, path: string[]): number | null {
-    let current: unknown = source;
-    for (const key of path) {
-      if (!isPlainRecord(current)) return null;
-      current = current[key];
-    }
-
-    return typeof current === 'number' && Number.isFinite(current) ? current : null;
-  }
-
-  /** 累加一组节点的世界位移，后续统一转换到各自父级本地坐标。 */
-  private addStackerWorldOffset(offsets: Map<TransformNode, Vector3>, nodes: TransformNode[], worldOffset: Vector3): void {
-    for (const node of nodes) {
-      const existing = offsets.get(node) ?? Vector3.Zero();
-      offsets.set(node, existing.add(worldOffset));
-    }
-  }
-
-  /** 按世界位移写回节点位置，兼容模型内容根节点的毫米缩放、旋转和父级层级。 */
-  private offsetNodesFromBaselineByWorldOffsets(model: ModelRuntimeEntry, offsets: Map<TransformNode, Vector3>): void {
-    for (const [node, worldOffset] of offsets) {
-      const baseline = this.getTelemetryNodeBaseline(model, node);
-      const localOffset = worldDeltaToParentLocalDelta(node, worldOffset);
-      node.position = baseline.add(localOffset);
-    }
-  }
-
-  /** 记录遥测动作前的节点基线位置。 */
-  private getTelemetryNodeBaseline(model: ModelRuntimeEntry, node: TransformNode): Vector3 {
-    const existing = model.stackerTelemetry.nodeBaselines.get(node);
-    if (existing) return existing;
-
-    const baseline = node.position.clone();
-    model.stackerTelemetry.nodeBaselines.set(node, baseline);
-    return baseline;
+    return readDataDrivenNumber(model, path);
   }
 
   /** 读取 Inspector 模型参数中的速度配置（米/秒）；未设置或非正数时返回 null，由 dataDriven/常量兜底。 */
   private readStackerInspectorSpeed(model: ModelRuntimeEntry, key: string): number | null {
-    const value = model.entitySnapshot?.components.modelAsset?.parameterValues?.[key];
-    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+    return readInspectorPositiveNumber(model, key);
   }
 
   /**

@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import packageInfo from '../package.json' with { type: 'json' };
+import { version as packageVersion } from '../package.json';
 import { UnsavedSceneDialog } from './editor/ui/UnsavedSceneDialog';
 import { AppUpdateDialog } from './editor/ui/AppUpdateDialog';
 import {
@@ -50,7 +50,7 @@ export default function App() {
   const deepLinkOpeningRef = useRef(false);
   const returningHomeRef = useRef(false);
   const [appUpdateState, setAppUpdateState] = useState<AppUpdateState>(() =>
-    createInitialAppUpdateState(import.meta.env.VITE_APP_VERSION || packageInfo.version, Boolean(window.editorApi?.checkForAppUpdate)),
+    createInitialAppUpdateState(import.meta.env.VITE_APP_VERSION || packageVersion, Boolean(window.editorApi?.checkForAppUpdate)),
   );
   const [isUpdateDialogOpen, setUpdateDialogOpen] = useState(false);
   const [isInstallingUpdate, setInstallingUpdate] = useState(false);

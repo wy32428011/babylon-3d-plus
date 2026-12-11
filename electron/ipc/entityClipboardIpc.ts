@@ -15,6 +15,7 @@ import {
   type WriteEntityClipboardResult,
 } from '../shared/entityClipboardTransfer.js';
 import { collectSceneResourceReferences } from '../shared/sceneResourceTraversal.js';
+import { readCompositionRevisionMetadata } from './compositionPackage.js';
 import { authorizeAssetFile, decodeAssetUrl, encodeAssetUrl, normalizeFilePath } from './assetRegistry.js';
 import { getCurrentDataPlatformBinding } from './dataPlatformBindingStore.js';
 import { normalizeDataPlatformSourceUrl } from './dataPlatformEnvironmentContract.js';
@@ -758,6 +759,46 @@ export async function prepareCrossSceneClipboardForTarget(
     entry.entities = entry.entities.map((entity) => recoveredEnvelope.scene.entities[String(entity.id)] ?? entity);
   }
 
+  const compositionRoots = [
+    context.sharedResourcesRoot,
+    context.projectRoot,
+    context.workspaceRoot ? path.join(context.workspaceRoot, 'SharedResources') : null,
+  ];
+  for (const entry of cloned.entries) {
+    for (const entity of entry.entities) {
+      const entityName = typeof entity.name === 'string' && entity.name.trim()
+        ? entity.name.trim()
+        : String(entity.id);
+      const refs = collectSceneResourceReferences({ entities: { [String(entity.id)]: entity } }, 'tolerant');
+      for (const compRef of refs.generatorCompositions) {
+        const metadata = await readCompositionRevisionMetadata(
+          compositionRoots,
+          compRef.libraryId,
+          compRef.revision,
+        ).catch(() => null);
+        if (metadata) {
+          if (typeof compRef.target.thumbnailUrl === 'string') {
+            const thumbPath = path.join(metadata.packagePath, 'thumbnail.png');
+            const thumbFile = await resolveSafeRealFile(thumbPath);
+            if (thumbFile) {
+              context.authorizeFile(thumbFile);
+              compRef.target.thumbnailUrl = encodeAssetUrl(thumbFile);
+            }
+          }
+        } else {
+          const displayName = typeof compRef.target.displayName === 'string' && compRef.target.displayName.trim()
+            ? compRef.target.displayName.trim()
+            : compRef.libraryId;
+          missingResources.push({
+            entityName,
+            sourcePath: `Assets/Compositions/${compRef.libraryId}/${compRef.revision}`,
+            reason: `当前工作区组合库缺少生成器引用的组合「${displayName}」（版本 ${compRef.revision}），请先同步组合库或重新选择生成目标。`,
+          });
+        }
+      }
+    }
+  }
+
   let hasExternalProjectReference = false;
   for (const resolvedFile of recovery.resolvedFiles) {
     if (!isSafeClipboardAssetExtension(resolvedFile)) {
@@ -836,9 +877,9 @@ export function registerEntityClipboardIpc(): void {
         dataPlatformProjectId: binding?.metadata.projectId ?? validated.sourceContext.dataPlatformProjectId,
       },
     };
-    const buffer = serializeEntityClipboardPayload(enriched);
-    clipboard.writeBuffer(ENTITY_CLIPBOARD_FORMAT, buffer);
-    return { ok: true, byteLength: buffer.byteLength };
+    const bytes = serializeEntityClipboardPayload(enriched);
+    clipboard.writeBuffer(ENTITY_CLIPBOARD_FORMAT, Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+    return { ok: true, byteLength: bytes.byteLength };
   });
 
   editorIpc.handle('clipboard:hasEntities', (): boolean => {

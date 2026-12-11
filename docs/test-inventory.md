@@ -4,10 +4,10 @@
 
 ## 统计与证据边界
 
-- 候选文件总数：1025；测试/runner/smoke 候选：900；fixture/helper/治理工具：125。
-- npm 测试/smoke 入口：162；有静态入口的候选：734；无静态 npm 入口：166（已登记定向命令与条件）；未分类：0。
+- 候选文件总数：1037；测试/runner/smoke 候选：911；fixture/helper/治理工具：126。
+- npm 测试/smoke 入口：166；有静态入口的候选：745；无静态 npm 入口：166（已登记定向命令与条件）；未分类：0。
 - P4 逐文件复核原始 301 项，分类注册表保留源码摘要、用途、执行命令、前置与证据行；完整性/摘要/证据漂移即失败。登记表示已识别如何运行，不等于运行成功。新增无静态入口的候选必须补分类。
-- CI 静态可达候选：171。这些数字不是测试执行数、断言数或通过数，不能宣称全仓单测已覆盖。
+- CI 静态可达候选：177。这些数字不是测试执行数、断言数或通过数，不能宣称全仓单测已覆盖。
 - 范围为 tests/ 的全部文件及 scripts/ 中 含 test/smoke 分隔词或 run-*integration 命名的文件（排除清单生成器）；其他目录/自定义命名测试不在自动发现范围。
 - 解析 package.json 名称含 test/smoke 的入口（排除 test:inventory 工具）、npm run 递归、node/electron 的显式文件与 * / ** glob。构建/打包只记录前置，不运行。动态编译与 Electron runner 使用已核对的限定适配；其他动态调用保守标记待复核。
 - CI 只读取 workflow 单行 run；可达表示配置选中，不代表远端执行成功。平台为源码线索，未标 Windows 的文件也未证明跨平台。
@@ -349,6 +349,7 @@
 | tests/digitalTwin/liftMotionArrowPackages.integration.mjs | Electron 候选；包含文件/源码断言候选 | smoke:lift-motion-arrows、test:integration、test:lift-motion-arrows:integration、test:smoke | 未证明跨平台 | Electron 二进制；前置 npm run build；前置 npm run build:electron；引用 dist-electron；核对 build:electron 前置；引用 dist-viewer-template；核对 build:viewer 前置 | 否 / 未确认 |
 | tests/digitalTwin/lightingOptimizationSettings.test.ts | Node 测试候选；node-contract/effects | test、test:ci、test:contracts、test:contracts:effects、test:digital-twin、test:digital-twin:unit、test:lighting-optimization | 未证明跨平台 | Node 原生 transform-types；安装锁定依赖，独立Node进程；宿主Python相关契约需可用Python，不代表Blender/WebGL实测。；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/digitalTwin/modelClickFocusParity.test.ts | NullEngine；包含文件/源码断言候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types | .github/workflows/ci.yml: windows-latest |
+| tests/digitalTwin/modelGeneratorCompositionPublish.test.ts | 包含文件/源码断言候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离 | .github/workflows/ci.yml: windows-latest |
 | tests/digitalTwin/modelLibraryDeviceTypeFilter.test.ts | Node 测试候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types | .github/workflows/ci.yml: windows-latest |
 | tests/digitalTwin/modelSelectionControls.test.ts | Node 测试候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types | .github/workflows/ci.yml: windows-latest |
 | tests/digitalTwin/openingPackageFiles.test.ts | 包含文件/源码断言候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离 | .github/workflows/ci.yml: windows-latest |
@@ -460,6 +461,7 @@
 | tests/editor/dataPlatformScreenScene.test.ts | Node 测试候选；node-contract/effects | test:contracts、test:contracts:effects | 未证明跨平台 | P4 SSR helper一次预构建本文件全部真实入口模块图，共享Store/依赖单例；Babylon维持本项目外置原生Node单例，无watcher/transport/HMR，保留t.after/after/finally清理与原断言/阈值；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/editor/dataPlatformViewportScreen.test.ts | Node 测试候选；node-contract/effects | test:contracts、test:contracts:effects | 未证明跨平台 | P4 SSR helper一次预构建本文件全部真实入口模块图，共享Store/依赖单例；Babylon维持本项目外置原生Node单例，无watcher/transport/HMR，保留t.after/after/finally清理与原断言/阈值；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/editor/deferredEnvironmentReadiness.test.ts | 包含文件/源码断言候选；node-contract/resources | test:contracts、test:contracts:resources | 未证明跨平台 | 前置 npm run build:electron；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
+| tests/editor/deviceFloatingBoard.test.mjs | Node 测试候选 | test:device-floating-board | 未证明跨平台 | 含全局状态/环境变量；保留独立进程；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/editor/digitalTwinEffect.integration.test.mjs | Node 测试候选；node-contract/effects | test:contracts、test:contracts:effects | 未证明跨平台 | Vite 构建或 SSR；保留源码模块图、临时目录与 teardown；包含模块 hook、全局状态或环境变量；禁止合并为共享测试进程；含全局状态/环境变量；保留独立进程；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/editor/digitalTwinEffect.test.mjs | 包含文件/源码断言候选；node-contract/effects | test:contracts、test:contracts:effects | 未证明跨平台 | 包含模块 hook、全局状态或环境变量；禁止合并为共享测试进程；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过；模块加载 hook；保留进程隔离 | 否 / 未确认 |
 | tests/editor/editorPerformanceRunEntry.test.mjs | Node 测试候选；node-contract/observability | test:contracts、test:contracts:observability | 未证明跨平台 | P4 SSR helper一次预构建本文件全部真实入口模块图，共享Store/依赖单例；Babylon维持本项目外置原生Node单例，无watcher/transport/HMR，保留t.after/after/finally清理与原断言/阈值；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
@@ -481,7 +483,7 @@
 | tests/editor/hierarchyStateButtonStyles.test.ts | 包含文件/源码断言候选；node-contract/editor | test:contracts、test:contracts:editor | 未证明跨平台 | 包含模块 hook、全局状态或环境变量；禁止合并为共享测试进程；含全局状态/环境变量；保留独立进程；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/editor/inspectionBinding.test.mjs | Node 测试候选 | test:inspection | 未证明跨平台 | Node 原生 strip-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/editor/inspectionBindingUi.browser.test.mjs | browser / WebGL 候选；包含文件/源码断言候选 | test:inspection:ui | 未证明跨平台 | 含全局状态/环境变量；保留独立进程；含服务/端口；复核端口与关闭流程 | 否 / 未确认 |
-| tests/editor/inspectionCrossRepository.test.mjs | Node 测试候选 | test:inspection:bridge | 未证明跨平台 | 含全局状态/环境变量；保留独立进程 | 否 / 未确认 |
+| tests/editor/inspectionCrossRepository.test.mjs | 包含文件/源码断言候选 | test:inspection:bridge | 未证明跨平台 | 含全局状态/环境变量；保留独立进程 | 否 / 未确认 |
 | tests/editor/lazyEditorDialog.test.mjs | 包含文件/源码断言候选 | test:optimization-p1 | 未证明跨平台 | Node 原生 transform-types；含服务/端口；复核端口与关闭流程；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/editor/ledTelemetryInspector.integration.test.mjs | 包含文件/源码断言候选 | test:led-telemetry | 未证明跨平台 | 含全局状态/环境变量；保留独立进程 | 否 / 未确认 |
 | tests/editor/liftMotionArrows.integration.test.mjs | Node 测试候选 | test、test:ci、test:lift-motion-arrows | 未证明跨平台 | Node 原生 strip-types；含全局状态/环境变量；保留独立进程；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
@@ -636,6 +638,7 @@
 | tests/roam/proceduralAvatarAnimation.test.ts | Node 测试候选 | test:manual-roam | 未证明跨平台 | Node 原生 strip-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/agvMapRuntime.test.ts | NullEngine | test:agv-spawner | 未证明跨平台 | Node 原生 strip-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/alarmReferenceEffects.test.mjs | NullEngine；包含文件/源码断言候选；node-contract/effects | test:contracts、test:contracts:effects | 未证明跨平台 | NullEngine 仅验证 CPU/几何/状态契约，不证明 GPU 像素或 FPS；包含模块 hook、全局状态或环境变量；禁止合并为共享测试进程；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过；模块加载 hook；保留进程隔离 | 否 / 未确认 |
+| tests/runtime/antiAliasingPipeline.test.ts | NullEngine；包含文件/源码断言候选 | test、test:ci、test:viewport-antialiasing | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/runtime/autoPatrolInspectionRecordStore.test.ts | Node 测试候选；node-contract/editor | test:contracts、test:contracts:editor | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/runtime/autoPatrolInspectionReplayController.test.ts | Node 测试候选；node-contract/editor | test:contracts、test:contracts:editor | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/runtime/autoPatrolRuntimeIntegration.test.ts | Node 测试候选；node-contract/editor | test:contracts、test:contracts:editor | 未证明跨平台 | P4 SSR helper一次预构建本文件全部真实入口模块图，共享Store/依赖单例；Babylon维持本项目外置原生Node单例，无watcher/transport/HMR，保留t.after/after/finally清理与原断言/阈值；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过；截图超时case自己在first await前持有50ms ref timer，并由context.after清理；真实产品10ms timeout/unref与原50ms队列保护保持，不能依赖其他测试或watcher维持事件循环 | 否 / 未确认 |
@@ -645,14 +648,19 @@
 | tests/runtime/canonicalEnvironmentLighting.test.mjs | NullEngine；包含文件/源码断言候选 | test:lighting-unified、test:scene-theme | 未证明跨平台 | Node 原生 strip-types；Node 原生 transform-types；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/canonicalLightingRuntime.test.ts | NullEngine | test:lighting-unified | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/compareExtremeScenePerformance.test.mjs | 包含文件/源码断言候选；node-contract/observability | test:contracts、test:contracts:observability | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立 Node 进程；使用隔离夹具，无需真实 GPU | 否 / 未确认 |
+| tests/runtime/compositionCargoCache.test.ts | Node 测试候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types；含全局状态/环境变量；保留独立进程 | .github/workflows/ci.yml: windows-latest |
 | tests/runtime/controlledEnvironmentTransforms.test.ts | NullEngine | test:optimization-p2 | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/conveyorArrowEffect.test.mjs | NullEngine；包含文件/源码断言候选；node-contract/motion | test:contracts、test:contracts:motion | 未证明跨平台 | NullEngine 仅验证 CPU/几何/状态契约，不证明 GPU 像素或 FPS；包含模块 hook、全局状态或环境变量；禁止合并为共享测试进程；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过；模块加载 hook；保留进程隔离 | 否 / 未确认 |
 | tests/runtime/conveyorSurfaceArrowRenderer.test.mjs | NullEngine；包含文件/源码断言候选；node-contract/motion | test:contracts、test:contracts:motion | 未证明跨平台 | NullEngine 仅验证 CPU/几何/状态契约，不证明 GPU 像素或 FPS；包含模块 hook、全局状态或环境变量；禁止合并为共享测试进程；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过；模块加载 hook；保留进程隔离 | 否 / 未确认 |
 | tests/runtime/conveyorSurfaceArrowSystem.test.mjs | Node 测试候选；node-contract/motion | test:contracts、test:contracts:motion | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/runtime/dataPlatformScreenOverlayPerformance.test.mjs | NullEngine；包含文件/源码断言候选 | test:optimization-p2 | 未证明跨平台 | Node 原生 transform-types；含全局状态/环境变量；保留独立进程；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/detachedModelMaterialClone.test.ts | NullEngine | test:babylon-optimization | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
+| tests/runtime/deviceBoardDataRuntime.test.mjs | Node 测试候选 | test:device-floating-board | 未证明跨平台 | 该 node 命令 --test-concurrency=1 | 否 / 未确认 |
+| tests/runtime/deviceBoardScreenBridge.test.mjs | Node 测试候选 | test:device-floating-board | 未证明跨平台 | 该 node 命令 --test-concurrency=1 | 否 / 未确认 |
+| tests/runtime/deviceFloatingBoardRuntime.test.mjs | NullEngine | test:device-floating-board | 未证明跨平台 | 该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/digitalTwinEffectsRuntime.test.mjs | NullEngine；包含文件/源码断言候选；node-contract/effects | test:contracts、test:contracts:effects | 未证明跨平台 | NullEngine 仅验证 CPU/几何/状态契约，不证明 GPU 像素或 FPS；包含模块 hook、全局状态或环境变量；禁止合并为共享测试进程；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过；模块加载 hook；保留进程隔离 | 否 / 未确认 |
 | tests/runtime/editorAutoPatrolScreenScale.test.mjs | NullEngine；node-contract/effects | test:contracts、test:contracts:effects | 未证明跨平台 | NullEngine 仅验证 CPU/几何/状态契约，不证明 GPU 像素或 FPS；P4 SSR helper一次预构建本文件全部真实入口模块图，共享Store/依赖单例；Babylon维持本项目外置原生Node单例，无watcher/transport/HMR，保留t.after/after/finally清理与原断言/阈值；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
+| tests/runtime/editorHighDpiViewport.test.mjs | NullEngine；包含文件/源码断言候选 | test、test:ci、test:viewport-antialiasing | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/runtime/effectBindingRuntime.integration.test.mjs | NullEngine；包含文件/源码断言候选；node-contract/effects | test:contracts、test:contracts:effects | 未证明跨平台 | NullEngine 仅验证 CPU/几何/状态契约，不证明 GPU 像素或 FPS；包含模块 hook、全局状态或环境变量；禁止合并为共享测试进程；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过；模块加载 hook；保留进程隔离 | 否 / 未确认 |
 | tests/runtime/effectDataRuntime.test.ts | Node 测试候选；node-contract/effects | test:contracts、test:contracts:effects | 未证明跨平台 | 含服务/端口；复核端口与关闭流程；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过；本地临时端口可用；结束后关闭本次 server | 否 / 未确认 |
 | tests/runtime/environmentAssetContainerCache.test.ts | NullEngine | test、test:ci、test:digital-twin、test:digital-twin:unit、test:scene-loading | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
@@ -712,7 +720,8 @@
 | tests/runtime/lightingSourceCaching.test.ts | NullEngine | test:optimization-p2 | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/lightingStartupSnapshotRace.test.mjs | NullEngine；包含文件/源码断言候选 | test:lighting-bake | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/lightingTextureFailure.test.ts | Node 测试候选；node-contract/effects | test:contracts、test:contracts:effects、test:lighting-optimization | 未证明跨平台 | Node 原生 transform-types；安装锁定依赖；模拟合同不代表真实WebGL或引擎验收。；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
-| tests/runtime/localDecoderConfiguration.test.mjs | Node 测试候选 | test:local-decoders | 未证明跨平台 | Node 原生 transform-types；含全局状态/环境变量；保留独立进程；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
+| tests/runtime/localDecoderConfiguration.test.mjs | 包含文件/源码断言候选 | test:local-decoders | 未证明跨平台 | Node 原生 transform-types；含全局状态/环境变量；保留独立进程；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
+| tests/runtime/localDracoFileProtocol.integration.mjs | NullEngine；Electron 候选；包含文件/源码断言候选 | test:integration、test:local-decoders:electron | 含 Windows 路径/命令，需 Windows 复核 | 含全局状态/环境变量；保留独立进程 | 否 / 未确认 |
 | tests/runtime/localKtx2Workers.webgl.mjs | browser / WebGL 候选；包含文件/源码断言候选 | test:local-decoders:webgl | 未证明跨平台 | 含服务/端口；复核端口与关闭流程 | 否 / 未确认 |
 | tests/runtime/localLightShadows.test.ts | NullEngine | test:light-editor、test:lighting-bake | 未证明跨平台 | Node 原生 strip-types；Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/locatorColumnLabelRotation.test.mjs | NullEngine；包含文件/源码断言候选 | test:scene-loading | 未证明跨平台 | Node 原生 transform-types；含全局状态/环境变量；保留独立进程；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
@@ -769,6 +778,7 @@
 | tests/runtime/phase2BakeTransportMemory.test.mjs | 包含文件/源码断言候选 | test:optimization-phase2 | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/phase2BloomMsaa.test.mjs | 包含文件/源码断言候选 | test:optimization-phase2 | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/phase2CachedImages.test.mjs | 包含文件/源码断言候选 | test:optimization-phase2 | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
+| tests/runtime/phase2DracoTierB.test.mjs | NullEngine；包含文件/源码断言候选 | test、test:ci、test:model-optimization-tiering | 未证明跨平台 | 该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/runtime/phase2EntranceLightingOverride.test.mjs | NullEngine；包含文件/源码断言候选 | test:optimization-phase2 | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/phase2EntranceLightingThinCarrier.test.mjs | NullEngine；包含文件/源码断言候选 | test:optimization-phase2 | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/phase2FreezeAudit.test.mjs | Node 测试候选 | test:optimization-phase2 | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
@@ -805,6 +815,7 @@
 | tests/runtime/phase2QualityCodecCompatibility.test.mjs | 包含文件/源码断言候选 | test:optimization-phase2 | 未证明跨平台 | Node 原生 transform-types；含全局状态/环境变量；保留独立进程；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/phase2QualityContracts.test.mjs | Node 测试候选 | test:optimization-phase2 | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/phase2ShadowCacheAudit.test.mjs | 包含文件/源码断言候选 | test:optimization-phase2 | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
+| tests/runtime/phase2TextureTiering.test.mjs | 包含文件/源码断言候选 | test、test:ci、test:model-optimization-tiering | 未证明跨平台 | 该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/runtime/prismaticOpeningMath.test.ts | Node 测试候选；node-contract/opening | test:contracts、test:contracts:opening | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/runtime/referenceOpeningTimeline.test.ts | Node 测试候选；node-contract/opening | test:contracts、test:contracts:opening | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/runtime/referencePainterTimeline.test.mjs | Node 测试候选；node-contract/editor | test:contracts、test:contracts:editor | 未证明跨平台 | 包含模块 hook、全局状态或环境变量；禁止合并为共享测试进程；含全局状态/环境变量；保留独立进程；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
@@ -950,6 +961,7 @@
 | tests/fixtures/composition.harness.tsx | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 含全局状态/环境变量；保留独立进程 | 否 / 未确认 |
 | tests/fixtures/conveyorArrowEffects.harness.tsx | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 含全局状态/环境变量；保留独立进程 | 否 / 未确认 |
 | tests/fixtures/conveyorSurfaceArrows.harness.tsx | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 含全局状态/环境变量；保留独立进程 | 否 / 未确认 |
+| tests/fixtures/digitalTwinBridgeContractVectors.json | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 未静态确认；保留当前运行方式 | 否 / 未确认 |
 | tests/fixtures/digitalTwinEffects.harness.tsx | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 含全局状态/环境变量；保留独立进程 | 否 / 未确认 |
 | tests/fixtures/digitalTwinEffectsGallery.harness.ts | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 未静态确认；保留当前运行方式 | 否 / 未确认 |
 | tests/fixtures/digitalTwinInteraction.v1.json | fixture / harness | 辅助/治理文件，不计执行覆盖 | 未证明跨平台 | 未静态确认；保留当前运行方式 | 否 / 未确认 |

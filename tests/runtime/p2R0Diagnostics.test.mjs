@@ -87,3 +87,123 @@ test('实际 Viewer 指标 JSX 对缺失 CPU/Draw 不调用 toFixed 或渲染空
     assert.doesNotMatch(renderToStaticMarkup(context.result), /不可用|NaN|undefined/);
   }
 });
+
+test('PlayerApp 已将 FPS、性能诊断与开场进度高频状态隔离至独立 memo 子组件', () => {
+  const file = new URL('../../src/player/PlayerApp.tsx', import.meta.url);
+  const source = readFileSync(file, 'utf8');
+  const ast = ts.createSourceFile(file.pathname, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const playerAppFn = ast.statements.find(
+    node => ts.isFunctionDeclaration(node) && node.name?.text === 'PlayerApp',
+  );
+  assert.ok(playerAppFn, '应保留 PlayerApp 根组件导出');
+  const rootBody = playerAppFn.getText(ast);
+  assert.doesNotMatch(rootBody, /useState<number \| null>\(null\)/, 'playerFps 状态不应挂在 PlayerApp 顶层');
+  assert.doesNotMatch(rootBody, /useState<PlayerPerformanceSample \| null>\(null\)/, 'performanceSnapshot 不应挂在 PlayerApp 顶层');
+  assert.doesNotMatch(rootBody, /useState<OpeningSnapshot \| null>\(null\)/, 'openingSnapshot 不应挂在 PlayerApp 顶层');
+  assert.match(source, /export const PlayerStatusFpsIndicator = memo\(/);
+  assert.match(source, /export const PlayerPerformanceDiagnosticsOverlay = memo\(/);
+  assert.match(source, /export const PlayerOpeningOverlayHost = memo\(/);
+
+  // 直接转译并验证真实 createExternalValueStore 的同值去重、变更通知与完整退订
+  const helperFile = new URL('../../src/player/playerBootstrapHelpers.ts', import.meta.url);
+  const helperSource = readFileSync(helperFile, 'utf8');
+  const helperAst = ts.createSourceFile(helperFile.pathname, helperSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const storeFn = helperAst.statements.find(
+    node => ts.isFunctionDeclaration(node) && node.name?.text === 'createExternalValueStore',
+  );
+  assert.ok(storeFn, 'playerBootstrapHelpers 应导出 createExternalValueStore');
+  const storeCode = ts.transpileModule(
+    `${storeFn.getText(helperAst).replace(/^export /, '')}\ncreateExternalValueStore;`,
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } },
+  ).outputText;
+  const createStore = runInNewContext(storeCode, {});
+  const store = createStore(null);
+  let notifications = 0;
+  const unsubscribe = store.subscribe(() => { notifications += 1; });
+  store.set(null);
+  assert.equal(notifications, 0);
+  store.set({ phase: 'playing', progress: 0.25 });
+  assert.equal(notifications, 1);
+  assert.deepEqual(store.getSnapshot(), { phase: 'playing', progress: 0.25 });
+  unsubscribe();
+  store.set({ phase: 'playing', progress: 0.5 });
+  assert.equal(notifications, 1);
+});
+
+test('SceneViewPanel 已剥离顶层高频性能快照，scenePerformanceHudStore 阻断隐藏态空转重绘', () => {
+  const panelFile = new URL('../../src/editor/panels/SceneViewPanel.tsx', import.meta.url);
+  const panelSource = readFileSync(panelFile, 'utf8');
+  assert.doesNotMatch(panelSource, /useState<ScenePerformanceSnapshot \| null>\(null\)/, 'SceneViewPanel 顶层不得再持有 1Hz performanceSnapshot state');
+  assert.doesNotMatch(panelSource, /useState<EditorPerformanceRunSnapshot \| null>\(null\)/, 'SceneViewPanel 顶层不得再持有 performanceRunSnapshot state');
+  assert.match(panelSource, /useState\(createScenePerformanceHudStore\)/);
+
+  const storeFile = new URL('../../src/editor/panels/scene-view/scenePerformanceHudStore.ts', import.meta.url);
+  const storeModule = { exports: {} };
+  runInNewContext(
+    ts.transpileModule(readFileSync(storeFile, 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText,
+    { exports: storeModule.exports, module: storeModule, require: createRequire(storeFile) },
+  );
+  const hudFile = new URL('../../src/editor/panels/scene-view/ScenePerformanceHud.tsx', import.meta.url);
+  const hudModule = { exports: {} };
+  runInNewContext(
+    ts.transpileModule(readFileSync(hudFile, 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+    }).outputText,
+    { exports: hudModule.exports, module: hudModule, require: createRequire(hudFile) },
+  );
+
+  const store = storeModule.exports.createScenePerformanceHudStore();
+  let emitCount = 0;
+  const unsub = store.subscribe(() => { emitCount += 1; });
+  const firstSample = sample(12);
+  store.setPerformanceSnapshot(firstSample);
+  store.setPerformanceSnapshot(firstSample);
+  assert.equal(emitCount, 1, '同引用快照不得重复广播');
+
+  const stoppedRun = { phase: 'stopped', sampleCount: 7, telemetry };
+  store.setPerformanceRunSnapshot(stoppedRun);
+  const stoppedOnlyBefore = store.getStoppedReportOnlySnapshot();
+  assert.equal(stoppedOnlyBefore.performanceSnapshot, null);
+  assert.equal(stoppedOnlyBefore.performanceRunSnapshot, stoppedRun);
+
+  // 后台继续 1Hz 刷新 performanceSnapshot 时，已停止报告专用快照必须保持恒等引用避免空转重绘
+  store.setPerformanceSnapshot(sample(15));
+  assert.equal(store.getStoppedReportOnlySnapshot(), stoppedOnlyBefore);
+
+  const commonProps = {
+    store,
+    isPerformanceHudExpanded: false,
+    isPerformanceRun: false,
+    setPerformanceRunHudExpanded: () => {},
+    setPerformanceHudExpanded: () => {},
+    handleCopyPerformanceRunReport: async () => {},
+    handleCopyPerformanceReport: async () => {},
+  };
+  // HUD 关闭且存在已停止报告时：只渲染复制报告按钮，不渲染 FPS 摘要
+  const stoppedHtml = renderToStaticMarkup(React.createElement(hudModule.exports.ScenePerformanceHud, {
+    ...commonProps,
+    performanceHudVisible: false,
+  }));
+  assert.match(stoppedHtml, /复制上次性能运行报告（7 个样本）/);
+  assert.doesNotMatch(stoppedHtml, /FPS/);
+
+  // HUD 打开时：从外部 store 正常渲染 FPS 与 DC
+  const visibleHtml = renderToStaticMarkup(React.createElement(hudModule.exports.ScenePerformanceHud, {
+    ...commonProps,
+    performanceHudVisible: true,
+  }));
+  assert.match(visibleHtml, /10 FPS/);
+  assert.match(visibleHtml, /15 DC/);
+
+  // 清除停止报告后且 HUD 关闭：完全不渲染内容
+  store.reset();
+  store.setPerformanceSnapshot(sample(20));
+  const hiddenHtml = renderToStaticMarkup(React.createElement(hudModule.exports.ScenePerformanceHud, {
+    ...commonProps,
+    performanceHudVisible: false,
+  }));
+  assert.equal(hiddenHtml, '');
+  unsub();
+});

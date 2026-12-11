@@ -95,6 +95,7 @@ for (const channel of ['scene:load', 'scene:loadFile']) {
           assert.equal(content, '{"scene":"opening"}'); assert.equal(path, 'scene.scene.json');
           await boundary('lighting'); return { content: '{"scene":"prepared"}', files: ['lighting.bin'] };
         },
+        backfillLegacyCompositionOriginsOnSceneLoad: async (content: string) => content,
         getCurrentProjectRoot: () => null, isAuthorizedAssetFile: () => false,
         authorizeAssetFile: () => effects.push('lighting-authorize'),
         authorizeSceneFile: () => effects.push('authorize'),
@@ -169,6 +170,7 @@ test('各异步打开边界关闭会话后，真实发布归属拒绝迟到 toke
         readUtf8File: async () => { await boundary('read'); return '{}'; },
         prepareOpeningSceneContent: async () => { await boundary('opening'); return '{}'; },
         prepareLightingSceneContent: async () => { await boundary('lighting'); return { content: '{}', files: ['lighting.bin'] }; },
+        backfillLegacyCompositionOriginsOnSceneLoad: async (content: string) => content,
         getCurrentProjectRoot: () => null, isAuthorizedAssetFile: () => false,
         authorizeAssetFile: () => effects.push('lighting-authorize'),
         authorizeSceneFile: () => effects.push('scene-authorize'),
@@ -219,6 +221,10 @@ for (const channel of ['scene:load', 'scene:loadFile']) {
         assert.equal(content, '{"scene":"opening"}'); effects.push('lighting');
         return { content: '{"scene":"prepared"}', files: ['lighting.bin'] };
       },
+      backfillLegacyCompositionOriginsOnSceneLoad: async (content: string) => {
+        assert.equal(content, '{"scene":"prepared"}'); effects.push('backfill');
+        return content;
+      },
       getCurrentProjectRoot: () => null, isAuthorizedAssetFile: () => false,
       authorizeAssetFile: (file: string) => { assert.equal(file, 'lighting.bin'); effects.push('lighting-authorize'); },
       authorizeSceneFile: () => effects.push('scene-authorize'),
@@ -234,7 +240,7 @@ for (const channel of ['scene:load', 'scene:loadFile']) {
     context.prepareSceneResourceContent = fn(0, 'prepareSceneResourceContent', context);
     const result = await handler(0, channel, context)({}, { filePath: 'scene.scene.json' });
     assert.deepEqual({ ...result }, { canceled: false, filePath: 'scene.scene.json', content: '{"scene":"prepared"}', sceneOpenToken: 42 });
-    assert.deepEqual(effects, ['opening', 'lighting', 'lighting-authorize', 'scene-authorize', 'model-authorize', 'recent', 'staged']);
+    assert.deepEqual(effects, ['opening', 'lighting', 'lighting-authorize', 'backfill', 'scene-authorize', 'model-authorize', 'recent', 'staged']);
   });
 }
 

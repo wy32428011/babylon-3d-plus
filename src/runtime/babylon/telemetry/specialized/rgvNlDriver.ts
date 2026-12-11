@@ -1,6 +1,5 @@
-import type { Scene } from '@babylonjs/core';
 import { Vector3 } from '@babylonjs/core/Maths/math.vector.js';
-import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
+import type { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import {
   findModelNodesByName,
   getHorizontalModelAxis,
@@ -15,15 +14,18 @@ import type { LocatorRuntimeEntry, ModelRuntimeEntry } from '../../SceneRuntime'
 import { resolveLocatorCellSupportWorldPosition } from '../stackerStorageLocation';
 import { writeDeviceTelemetryMetadata } from './telemetryMetadata';
 import {
+  SpecializedKinematicDriverBase,
+  disposeCargoEntriesByAssetCode,
+  getOrCreateGeneratedCargoEntry,
+  reportDeviceFaultState,
+} from './kinematicDriverShared';
+import {
   createCargoHandoffState,
   createCargoSpawnWorldRotation,
   normalizeCargoTask,
   resolveCargoHandoffPose,
   type RgvNlCargoRuntimeEntry,
   type RgvNlModelTelemetryState,
-  type SpecializedTelemetryDriverContext,
-  type SpecializedTelemetryHost,
-  type SpecializedTelemetrySharedState,
 } from './types';
 
 const ENDPOINT_EPSILON = 1e-4;
@@ -108,22 +110,8 @@ export function isRgvNlRuntimeModel(model: ModelRuntimeEntry): boolean {
   return readRgvNlConfig(model) !== null;
 }
 
-export class RgvNlTelemetryDriver {
+export class RgvNlTelemetryDriver extends SpecializedKinematicDriverBase {
   private readonly geometries = new WeakMap<RgvNlModelTelemetryState, RgvNlGeometry>();
-
-  constructor(private readonly context: SpecializedTelemetryDriverContext) {}
-
-  private get scene(): Scene {
-    return this.context.scene;
-  }
-
-  private get state(): SpecializedTelemetrySharedState {
-    return this.context.state;
-  }
-
-  private get host(): SpecializedTelemetryHost {
-    return this.context.host;
-  }
 
   applyToModel(model: ModelRuntimeEntry, snapshot: DeviceTelemetrySnapshot, deltaSeconds: number): void {
     const config = readRgvNlConfig(model);
@@ -242,24 +230,13 @@ export class RgvNlTelemetryDriver {
   }
 
   getOrCreateRgvNlCargo(assetCode: string): RgvNlCargoRuntimeEntry {
-    const key = this.getCargoKey(assetCode);
-    const existing = this.state.rgvNlCargoMeshes.get(key);
-    if (existing) return existing;
-    const root = new TransformNode(`rgv_nl_cargo_root_${sanitizeBabylonName(assetCode)}`, this.scene);
-    const cargo: RgvNlCargoRuntimeEntry = {
+    return getOrCreateGeneratedCargoEntry(
+      this.state.rgvNlCargoMeshes,
+      this.getCargoKey(assetCode),
+      `rgv_nl_cargo_root_${sanitizeBabylonName(assetCode)}`,
+      this.scene,
       assetCode,
-      containerCode: '',
-      task: '',
-      root,
-      outputOwner: null,
-      fallback: null,
-      generatorEntityId: null,
-      handoff: null,
-      axialLengthCache: null,
-      lockedWorldRotation: null,
-    };
-    this.state.rgvNlCargoMeshes.set(key, cargo);
-    return cargo;
+    );
   }
 
   detachClaimedCargoByKey(key: string): RgvNlCargoRuntimeEntry | null {
@@ -277,11 +254,7 @@ export class RgvNlTelemetryDriver {
   }
 
   disposeRgvNlCargoForAssetCode(assetCode: string): void {
-    for (const [key, cargo] of this.state.rgvNlCargoMeshes.entries()) {
-      if (cargo.assetCode !== assetCode) continue;
-      this.host.disposeGeneratedCargo(cargo);
-      this.state.rgvNlCargoMeshes.delete(key);
-    }
+    disposeCargoEntriesByAssetCode(this.state.rgvNlCargoMeshes, assetCode, (cargo) => this.host.disposeGeneratedCargo(cargo));
   }
 
   private getCargoKey(assetCode: string): string {
@@ -433,14 +406,6 @@ export class RgvNlTelemetryDriver {
   }
 
   private reportRuntimeState(snapshot: DeviceTelemetrySnapshot): void {
-    const deviceKey = `${snapshot.sourceId}:${snapshot.deviceType}:${snapshot.assetCode}`;
-    if (!snapshot.faulted) {
-      this.state.reportedFaults.delete(deviceKey);
-      return;
-    }
-    const faultMessage = snapshot.message || `errorCode=${readIntegerField(snapshot.fields, 'errorCode') ?? 0}`;
-    if (this.state.reportedFaults.get(deviceKey) === faultMessage) return;
-    this.state.reportedFaults.set(deviceKey, faultMessage);
-    this.host.pushLog(`RGV_NL ${snapshot.assetCode} 故障/急停：${faultMessage}`);
+    reportDeviceFaultState(this.state.reportedFaults, (msg) => this.host.pushLog(msg), snapshot, 'RGV_NL');
   }
 }

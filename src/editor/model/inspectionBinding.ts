@@ -146,16 +146,19 @@ export function normalizeInspectionBinding(value: unknown): InspectionBinding {
     if (nodePaths.has(nodePath)) throw new Error(`零件节点路径重复：${nodePath}`);
     partKeys.add(partKey);
     nodePaths.add(nodePath);
-    const axis = vector(item.axis, `零件 ${partKey} 的世界方向`);
-    if (axis.x === 0 && axis.y === 0 && axis.z === 0) throw new Error(`零件 ${partKey} 的世界方向不能为零。`);
-    if (typeof item.distanceMeters !== 'number' || !Number.isFinite(item.distanceMeters) || item.distanceMeters < 0) {
+    if (typeof item.fixed !== 'boolean') throw new Error(`零件 ${partKey} 的 fixed 必须是布尔值。`);
+    const axis = item.axis === undefined && item.fixed
+      ? { x: 0, y: 1, z: 0 }
+      : vector(item.axis, `零件 ${partKey} 的世界方向`);
+    if (!item.fixed && axis.x === 0 && axis.y === 0 && axis.z === 0) throw new Error(`零件 ${partKey} 的世界方向不能为零。`);
+    const distanceMeters = item.distanceMeters === undefined && item.fixed ? 0 : item.distanceMeters;
+    if (typeof distanceMeters !== 'number' || !Number.isFinite(distanceMeters) || distanceMeters < 0) {
       throw new Error(`零件 ${partKey} 的距离必须是非负有限数。`);
     }
-    if (typeof item.fixed !== 'boolean') throw new Error(`零件 ${partKey} 的 fixed 必须是布尔值。`);
     return {
       partKey, name: text(item.name, `parts[${index}].name`, 256), nodePath,
       ...(item.parentPartKey === undefined ? {} : { parentPartKey: text(item.parentPartKey, 'parentPartKey', 256) }),
-      axis, distanceMeters: item.distanceMeters, fixed: item.fixed,
+      axis, distanceMeters, fixed: item.fixed,
     };
   });
   const byKey = new Map(parts.map((part) => [part.partKey, part]));

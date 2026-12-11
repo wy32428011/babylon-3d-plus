@@ -20,12 +20,13 @@ const hooks = registerHooks({
   },
 });
 const { SceneEnvironmentEffects } = await import('../../src/runtime/babylon/effects/SceneEnvironmentEffects.ts');
+const { TargetModelEffects } = await import('../../src/runtime/babylon/effects/TargetModelEffects.ts');
 const { createDefaultPoiEffectComponent } = await import('../../src/editor/model/poiEffect.ts');
 const { createTechBlueNightTheme, SCENE_THEME_PRESETS } = await import('../../src/editor/model/sceneTheme.ts');
 const { SceneLightRigRuntime } = await import('../../src/runtime/babylon/SceneLightRigRuntime.ts');
 const { getSceneLightingConfig } = await import('../../electron/shared/sceneLightingConfig.ts');
 hooks.deregister();
-const { NullEngine, Scene, ArcRotateCamera, Vector3, MeshBuilder, HemisphericLight, Color3 } = await import('@babylonjs/core');
+const { NullEngine, Scene, ArcRotateCamera, Vector3, MeshBuilder, HemisphericLight, Color3, StandardMaterial, TransformNode } = await import('@babylonjs/core');
 function setup(t) {
   const engine = new NullEngine(); const scene = new Scene(engine);
   const camera = new ArcRotateCamera('camera', 1, 1, 20, Vector3.Zero(), scene);
@@ -186,4 +187,42 @@ test('显式雾覆盖五套主题，释放后恢复每套最新雾配置且完�
   }
   effects.setAppearanceFog(null); effects.tick(.1);
   assert.deepEqual({ mode: scene.fogMode, color: scene.fogColor.asArray(), start: scene.fogStart, end: scene.fogEnd, density: scene.fogDensity }, baseline);
+});
+
+test('TargetModelEffects 在 local 坐标系零缩放奇异矩阵下不产生 NaN 平面且同帧复用缓存一致', t => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const target = new TransformNode('target', scene);
+  const mesh = MeshBuilder.CreateBox('body', {}, scene);
+  mesh.parent = target;
+  mesh.material = new StandardMaterial('source-material', scene);
+  const runtime = new TargetModelEffects(scene, id => id === 'target' ? target : null);
+  t.after(() => { runtime.dispose(); scene.dispose(); engine.dispose(); });
+  const readUniforms = () => {
+    const values = new Map();
+    const updateFloat4 = mesh.material._uniformBuffer.updateFloat4;
+    mesh.material._uniformBuffer.updateFloat4 = (name, ...value) => values.set(name, value);
+    try { mesh.material._callbackPluginEventHardBindForSubMesh({ subMesh: mesh.subMeshes[0] }); }
+    finally { mesh.material._uniformBuffer.updateFloat4 = updateFloat4; }
+    return values;
+  };
+  const fx = {
+    ...createDefaultPoiEffectComponent('model-scan'),
+    enabled: true,
+    visual: { ...createDefaultPoiEffectComponent('model-scan').visual, targetEntityId: 'target', axis: 'y' },
+    configuration: { parameters: { coordinateSpace: 'local', axis: 'y' } },
+  };
+  target.scaling.set(0, 0, 0);
+  runtime.sync('scan', fx, true);
+  const planeZero = readUniforms().get('dtEffectPlane');
+  assert.ok(planeZero.every(Number.isFinite), '奇异世界矩阵不得向着色器写入 NaN/Infinity');
+  assert.deepEqual(planeZero, [0, 1, 0, 0]);
+
+  target.scaling.set(1, 2, 1);
+  target.position.set(0, 4, 0);
+  runtime.tick(0.016);
+  const localPlane = readUniforms().get('dtEffectPlane');
+  assert.ok(localPlane.every(Number.isFinite));
+  assert.ok(Math.abs(localPlane[1] - 0.5) < 1e-6 && Math.abs(localPlane[3] + 2) < 1e-6);
+  assert.deepEqual(readUniforms().get('dtEffectPlane'), localPlane);
 });

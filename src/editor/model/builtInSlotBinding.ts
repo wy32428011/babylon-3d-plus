@@ -3,6 +3,10 @@ import type { ModelParameterValues } from './modelParameters';
 import type { Entity } from './Entity';
 import type { SceneDocument } from './SceneDocument';
 import type { LocatorComponent } from './components';
+import {
+  getSceneBuiltInSlotsByHostId,
+  getSceneLayerChangePlatformByHostId,
+} from './sceneDerivedIndex';
 
 /** 内置货格列拓展方向（宿主模型局部轴）。 */
 export type BuiltInSlotColumnDirection = '+x' | '-x';
@@ -264,27 +268,12 @@ export function patchLayerChangePlatformDimensions(scene: SceneDocument, hostEnt
 
 /** 查找绑定到指定宿主的全部内置货格实体（不含换层站台），按排索引升序（排索引相同则保持场景顺序）。 */
 export function findBuiltInSlotEntities(scene: SceneDocument, hostEntityId: string): Entity[] {
-  const matched: Entity[] = [];
-  for (const entityId of scene.entityIds) {
-    const entity = scene.entities[entityId];
-    const binding = entity?.components.locator?.builtInBinding;
-    if (binding?.hostEntityId !== hostEntityId) continue;
-    if (binding.kind === 'layerChangePlatform') continue;
-    matched.push(entity);
-  }
-  return matched.sort((left, right) => (
-    (left.components.locator?.builtInBinding?.rowIndex ?? 0) - (right.components.locator?.builtInBinding?.rowIndex ?? 0)
-  ));
+  return [...(getSceneBuiltInSlotsByHostId(scene).get(hostEntityId) ?? [])];
 }
 
 /** 查找绑定到指定宿主的换层站台实体（每台宿主最多一个）。 */
 export function findLayerChangePlatformEntity(scene: SceneDocument, hostEntityId: string): Entity | null {
-  for (const entityId of scene.entityIds) {
-    const entity = scene.entities[entityId];
-    const binding = entity?.components.locator?.builtInBinding;
-    if (binding?.hostEntityId === hostEntityId && binding.kind === 'layerChangePlatform') return entity;
-  }
-  return null;
+  return getSceneLayerChangePlatformByHostId(scene).get(hostEntityId) ?? null;
 }
 
 /** 查找绑定到指定宿主的内置货格实体 ID（取排索引最小的一排）。 */

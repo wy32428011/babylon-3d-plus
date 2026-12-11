@@ -72,7 +72,7 @@ export const DIGITAL_TWIN_EFFECT_DEFINITIONS = [
   { kind: 'data-bars', name: '三维数据柱', category: '空间数据', description: '每个采样点对应一根数据柱，按数值比例显示高度，宽度控制柱体尺寸。', fields: [...data, 'height', 'width', 'labels'] },
   { kind: 'camera-frustum', name: '监控视锥 / 覆盖扇形', category: '空间数据', description: '安装高度控制锥顶，范围半宽控制矩形覆盖面；朝局部 +Z，覆盖纵向为半宽的 0.5–2 倍，使用 Transform 旋转朝向。', fields: ['radius', 'height', 'width', 'opacity'] },
   { kind: 'floor-expand', name: '楼层展开', category: '结构展示', description: '根据实际子部件的高度展开；模型必须已有可区分的楼层结构。', fields: [...target, 'amount', 'progress'] },
-  { kind: 'explode', name: '零件爆炸图', category: '结构展示', description: '沿中心向外展开原有子部件；整体单网格不能凭空拆分零件。', fields: [...target, 'amount', 'progress'] },
+  { kind: 'explode', name: '模型散开（轻量爆炸）', category: '结构展示', description: '沿中心平滑散开模型已有子部件（仅适用于静止或绝对坐标驱动的轻量演示；高精度设备拆解检视请使用独立爆炸图高模）。', fields: [...target, 'amount', 'progress'] },
   { kind: 'clip-section', name: '剖切 / 切片显示', category: '结构展示', description: '沿指定轴剖切，进度控制切面位置；不自动生成剖切封口。', fields: [...target, 'axis', 'progress'] },
   { kind: 'roof-fade', name: '屋顶隐藏 / 遮挡淡出', category: '结构展示', description: '优先识别命名屋顶部件，否则按最高子网格选择；可直接绑定屋顶实体。', fields: [...target, 'opacity'] },
   { kind: 'target-follow', name: '目标跟随', category: '镜头与环境', description: '仅运行预览 / Viewer 中自动跟随绑定目标；隐藏或禁用后恢复镜头。', fields: [...target, 'radius', 'height'] },

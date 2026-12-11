@@ -1,3 +1,12 @@
+import {
+  DECIMAL_POSITIVE_PATTERN,
+  isPlainArray,
+  isPlainObject,
+  isValidIsoDateTime,
+  normalizeRequiredString as requireTrimmedString,
+  normalizeSha256 as requireSha256,
+} from './dataPlatformSidecarIndexCore.ts';
+
 export type DataPlatformSkyboxRecord = {
   id: string;
   displayName: string;
@@ -26,10 +35,7 @@ type BoundedDecimalOptions = {
 };
 
 export const MAX_SKYBOX_FILE_BYTES = 512 * 1024 * 1024;
-const LOWERCASE_SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const POSITIVE_DECIMAL_PATTERN = /^[1-9]\d*$/;
-const IDENTIFIER_PATTERN = /^[1-9]\d{0,63}$/;
-const UPDATED_AT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:(?:Z)|[+-](\d{2}):(\d{2}))?$/;
 
 export function parseBoundedDecimalString(value: unknown, options: BoundedDecimalOptions): number {
   if (typeof value !== 'string') {
@@ -60,7 +66,7 @@ export function parseBoundedDecimalString(value: unknown, options: BoundedDecima
 export function normalizePositiveIdentifier(value: unknown, label = '标识符'): string {
   if (typeof value === 'string') {
     const normalized = value.trim();
-    if (IDENTIFIER_PATTERN.test(normalized)) return normalized;
+    if (DECIMAL_POSITIVE_PATTERN.test(normalized)) return normalized;
   }
   throw new Error(`${label}必须是最多 64 位的正十进制字符串。`);
 }
@@ -174,11 +180,7 @@ function normalizeDecimalBound(value: DecimalBound, label: string): bigint {
 }
 
 function normalizeRequiredString(value: unknown, label: string): string {
-  if (typeof value === 'string') {
-    const normalized = value.trim();
-    if (normalized) return normalized;
-  }
-  throw new Error(`${label}不能为空。`);
+  return requireTrimmedString(value, `${label}不能为空。`);
 }
 
 function normalizeOptionalNonEmptyString(value: unknown): string | null {
@@ -195,11 +197,7 @@ function normalizeFileFormat(value: unknown, label: string): 'hdr' | 'exr' {
 }
 
 function normalizeSha256(value: unknown, label: string): string {
-  if (typeof value === 'string') {
-    const normalized = value.trim();
-    if (LOWERCASE_SHA256_PATTERN.test(normalized)) return normalized;
-  }
-  throw new Error(`${label}必须是 64 位小写十六进制字符串。`);
+  return requireSha256(value, `${label}必须是 64 位小写十六进制字符串。`);
 }
 
 function normalizePositiveRevision(value: unknown, label: string): string {
@@ -213,50 +211,13 @@ function normalizePositiveRevision(value: unknown, label: string): string {
 function normalizeUpdatedAt(value: unknown, label: string): string | null {
   if (value === null) return null;
   if (typeof value !== 'string') throw new Error(`${label}必须是有效日期时间字符串或 null。`);
-
   const normalized = value.trim();
-  const match = UPDATED_AT_PATTERN.exec(normalized);
-  if (!match) throw new Error(`${label}必须是有效日期时间字符串或 null。`);
-
-  const [, yearText, monthText, dayText, hourText, minuteText, secondText, offsetHourText, offsetMinuteText] = match;
-  const year = Number(yearText);
-  const month = Number(monthText);
-  const day = Number(dayText);
-  const hour = Number(hourText);
-  const minute = Number(minuteText);
-  const second = Number(secondText);
-  const offsetHour = offsetHourText === undefined ? 0 : Number(offsetHourText);
-  const offsetMinute = offsetMinuteText === undefined ? 0 : Number(offsetMinuteText);
-
-  const invalidDate = month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month);
-  const invalidTime = hour > 23 || minute > 59 || second > 59;
-  const invalidOffset = offsetHour > 14 || offsetMinute > 59 || (offsetHour === 14 && offsetMinute !== 0);
-  if (invalidDate || invalidTime || invalidOffset) {
+  if (!isValidIsoDateTime(normalized, false)) {
     throw new Error(`${label}必须是有效日期时间字符串或 null。`);
   }
-
   return normalized;
-}
-
-function daysInMonth(year: number, month: number): number {
-  if (month === 2) {
-    const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
-    return leapYear ? 29 : 28;
-  }
-  return [4, 6, 9, 11].includes(month) ? 30 : 31;
 }
 
 function readOwnField(value: Record<string, unknown>, key: string): unknown {
   return Object.hasOwn(value, key) ? value[key] : undefined;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object'
-    && value !== null
-    && !Array.isArray(value)
-    && Object.getPrototypeOf(value) === Object.prototype;
-}
-
-function isPlainArray(value: unknown): value is unknown[] {
-  return Array.isArray(value) && Object.getPrototypeOf(value) === Array.prototype;
 }

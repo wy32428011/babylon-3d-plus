@@ -12,7 +12,7 @@ import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import { Scene } from '@babylonjs/core/scene.js';
 import type { AnimationGroup, Observer, Node } from '@babylonjs/core';
 import type { Entity } from '../../../editor/model/Entity';
-import type { AgvMapComponent, ChartMarkerComponent, DataPlatformScreenComponent, LocatorStorageDepth, ModelAssetComponent, ModelGeneratorComponent, ModelGeneratorTarget, TransformComponent } from '../../../editor/model/components';
+import type { AgvMapComponent, CadReferenceBounds, ChartMarkerComponent, DataPlatformScreenComponent, LocatorStorageDepth, ModelAssetComponent, ModelGeneratorComponent, ModelGeneratorTarget, TransformComponent } from '../../../editor/model/components';
 import type { AgvMapDefinition, AgvRouteHighlightConfig } from '../../../editor/model/agvMap';
 import type { Vector3Data } from '../../../editor/model/math';
 import type { TelemetryBindingComponent } from '../../../editor/model/telemetryBinding';
@@ -135,6 +135,8 @@ export type ModelRuntimeEntry = {
   sourceUrl: string;
   /** 生成输出没有持久实体快照，保留其实际解析后的来源供场景规则读取。 */
   resolvedModelAsset?: ModelAssetComponent;
+  /** 动态设备派生所选中的模板实体 id，供拾取后读取类型与参数上下文。 */
+  spawnedTemplateEntityId?: string;
   assetRevision: string | null;
   assetSignature: string;
   entitySnapshot: Entity | null;
@@ -383,6 +385,8 @@ export type CadReferenceRuntimeEntry = {
   drawingRoot?: TransformNode;
   surfaces?: Mesh[];
   layerColors?: Map<string, string>;
+  /** 存在极端离群图元时由解析器提供的主体图纸居中包围盒（局部米空间），供聚焦与世界包围盒读取。 */
+  contentBounds?: CadReferenceBounds;
   lineMeshes: LinesMesh[];
   highlighted: boolean;
   loadToken: number;
@@ -568,11 +572,14 @@ export function readGeneratedUnitClickTarget(mesh: AbstractMesh): GeneratedUnitC
   if (spawnerEntityId) {
     const spawnedEntityId = typeof metadata.spawnedEntityId === 'string' ? metadata.spawnedEntityId : '';
     if (!spawnedEntityId) return null;
+    const spawnedTemplateEntityId = typeof metadata.spawnedTemplateEntityId === 'string' && metadata.spawnedTemplateEntityId.trim()
+      ? metadata.spawnedTemplateEntityId.trim() : undefined;
     return {
       bindingEntityId: spawnerEntityId,
       assetCode: typeof metadata.spawnedAssetCode === 'string' ? metadata.spawnedAssetCode : '',
       highlightEntityId: spawnedEntityId,
       unitKind: 'spawned-device',
+      ...(spawnedTemplateEntityId ? { templateEntityId: spawnedTemplateEntityId } : {}),
     };
   }
 

@@ -53,6 +53,7 @@ function cloneEntityComponents(entity: Entity): Entity['components'] {
       ? { modelArrayInstance: { ...entity.components.modelArrayInstance } }
       : {}),
     ...(entity.components.alarmManager ? { alarmManager: cloneJsonValue(entity.components.alarmManager) } : {}),
+    ...(entity.components.deviceFloatingBoard ? { deviceFloatingBoard: cloneJsonValue(entity.components.deviceFloatingBoard) } : {}),
     ...(entity.components.modelGenerator ? { modelGenerator: cloneModelGeneratorComponent(entity.components.modelGenerator) } : {}),
     ...(entity.components.deviceSpawner ? { deviceSpawner: cloneJsonValue(entity.components.deviceSpawner) } : {}),
     ...(entity.components.agvMap ? { agvMap: cloneJsonValue(entity.components.agvMap) } : {}),
@@ -434,6 +435,7 @@ function collectEntityScreenProjectIds(entity: Entity): string[] {
   push(alarm?.theme?.projectId);
   push(alarm?.markerScreen?.projectId);
   push(alarm?.warehouseTheme?.projectId);
+  push(entity.components.deviceFloatingBoard?.screen?.projectId);
   return projectIds;
 }
 

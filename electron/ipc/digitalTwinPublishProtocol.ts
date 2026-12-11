@@ -1,3 +1,5 @@
+import { collectSceneResourceReferences } from '../shared/sceneResourceTraversal.ts';
+
 const RESOURCE_SEGMENT_PATTERN = /(?:^|\/)(model|env|combo)-(\d{1,64})(?:-|\/|$)/i;
 const RESOURCE_REFERENCE_KEYS = new Set([
   'sourcePath',
@@ -26,6 +28,18 @@ export type DigitalTwinResourceIds = {
   comboModelIds: string[];
 };
 
+export type GeneratorCompositionProtocolInfo = {
+  resourceId?: string;
+  contentSha256?: string;
+};
+
+export type CollectDigitalTwinResourceIdsOptions = {
+  resolveGeneratorComposition?: (
+    libraryId: string,
+    revision: string,
+  ) => GeneratorCompositionProtocolInfo | null | undefined;
+};
+
 /** 从本地资源路径或 editor-asset URL 提取稳定的“资源类型 + 业务 ID”。 */
 export function parseDataPlatformResourceKey(value: string): DigitalTwinResourceKey | null {
   if (typeof value !== 'string' || !value.trim()) return null;
@@ -50,18 +64,27 @@ export function parseDataPlatformResourceKey(value: string): DigitalTwinResource
 }
 
 /** 扫描一个或多个场景文件，收集发布接口所需的三类共享资源 ID。 */
-export function collectDigitalTwinResourceIds(sceneContents: readonly string[]): DigitalTwinResourceIds {
+export function collectDigitalTwinResourceIds(
+  sceneContents: readonly string[],
+  options: CollectDigitalTwinResourceIdsOptions = {},
+): DigitalTwinResourceIds {
   const compositionVersions = new Map<string, { id: string; revision: string; contentSha256: string }>();
   const modelVersions = new Map<string, DigitalTwinModelVersion & { sourceKey: string; contentSha256: string }>();
   const modelIds = new Set<string>();
   const envModelIds = new Set<string>();
   const comboModelIds = new Set<string>();
 
-  const visit = (value: unknown, fieldName: string | null = null, owner?: Record<string, unknown>, ownerField?: string | null): void => {
+  const getEntityLabel = (value: Record<string, unknown>): string | undefined => {
+    if (typeof value.id !== 'string' || !value.id.trim() || !isPlainObject(value.components)) return undefined;
+    const name = typeof value.name === 'string' && value.name.trim() ? value.name.trim() : '';
+    return name && name !== value.id.trim() ? `${name} (${value.id.trim()})` : value.id.trim();
+  };
+
+  const visit = (value: unknown, fieldName: string | null = null, owner?: Record<string, unknown>, ownerField?: string | null, entityLabel?: string): void => {
     if (fieldName === 'inspection' && owner && (ownerField === 'modelAsset' || ownerField === 'avatar'
       || 'sourcePath' in owner || 'sourceUrl' in owner)) {
       if (!isPlainObject(value) || value.schemaVersion !== 1 || !isPlainObject(value.model)
-        || !isPlainObject(value.model.dataPlatformModel)) throw new Error('巡检高模固定版本绑定无效。');
+        || !isPlainObject(value.model.dataPlatformModel)) throw new Error('爆炸图高模固定版本绑定无效。');
       const model = value.model;
       const identity = model.dataPlatformModel as Record<string, unknown>;
       const modelId = identity.resourceId;
@@ -72,16 +95,16 @@ export function collectDigitalTwinResourceIds(sceneContents: readonly string[]):
         || typeof versionId !== 'string' || !/^[1-9]\d{0,63}$/.test(versionId)
         || typeof sourceKey !== 'string' || !/^[a-f0-9]{64}$/.test(sourceKey)
         || typeof contentSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(contentSha256)) {
-        throw new Error('巡检高模固定版本身份或内容摘要无效。');
+        throw new Error('爆炸图高模固定版本身份或内容摘要无效。');
       }
       const device = value.device;
       if (!isPlainObject(device) || ['namespace', 'deviceType', 'deviceNo'].some(
         field => typeof device[field] !== 'string' || !(device[field] as string).trim(),
-      )) throw new Error('巡检高模缺少完整的设备映射，不能发布。');
+      )) throw new Error(entityLabel ? `实体 ${entityLabel} 的爆炸图高模缺少完整的设备映射，不能发布。` : '爆炸图高模缺少完整的设备映射，不能发布。');
       const key = `${modelId}:${versionId}`;
       const previous = modelVersions.get(key);
       if (previous && (previous.sourceKey !== sourceKey || previous.contentSha256 !== contentSha256)) {
-        throw new Error('同一巡检高模版本的来源或内容摘要不一致。');
+        throw new Error('同一爆炸图高模版本的来源或内容摘要不一致。');
       }
       modelVersions.set(key, { modelId, versionId, sourceKey, contentSha256 });
       // 高模不是普通模型的最新版本，其路径不得参与 modelIds 收集。
@@ -97,7 +120,7 @@ export function collectDigitalTwinResourceIds(sceneContents: readonly string[]):
       return;
     }
     if (Array.isArray(value)) {
-      for (const item of value) visit(item, fieldName, owner, ownerField);
+      for (const item of value) visit(item, fieldName, owner, ownerField, entityLabel);
       return;
     }
     if (isPlainObject(value)) {
@@ -114,7 +137,8 @@ export function collectDigitalTwinResourceIds(sceneContents: readonly string[]):
         if (!/^[1-9]\d{0,63}$/.test(resourceId)) throw new Error('场景中的数据中台环境模型 ID 无效。');
         envModelIds.add(resourceId);
       }
-      for (const [childKey, child] of Object.entries(value)) visit(child, childKey, value, fieldName);
+      const nextEntityLabel = getEntityLabel(value) ?? entityLabel;
+      for (const [childKey, child] of Object.entries(value)) visit(child, childKey, value, fieldName, nextEntityLabel);
     }
   };
 
@@ -127,6 +151,35 @@ export function collectDigitalTwinResourceIds(sceneContents: readonly string[]):
       throw new Error('工程场景文件不是有效 JSON。');
     }
     visit(parsed, null);
+    if (isPlainObject(parsed) && isPlainObject(parsed.scene)) {
+      for (const reference of collectSceneResourceReferences(parsed.scene, 'tolerant').generatorCompositions) {
+        const resolved = options.resolveGeneratorComposition?.(reference.libraryId, reference.revision);
+        const rawResourceId = typeof reference.target.resourceId === 'string' && reference.target.resourceId.trim()
+          ? reference.target.resourceId.trim()
+          : typeof resolved?.resourceId === 'string' && resolved.resourceId.trim()
+            ? resolved.resourceId.trim()
+            : '';
+        // 兼容未同步中台的纯本地旧组合生成目标；已同步中台时并入既有 compositionVersions 契约。
+        if (!rawResourceId) continue;
+        if (!/^[1-9]\d{0,19}$/.test(rawResourceId) || !/^[A-Za-z0-9-]{1,100}$/.test(reference.revision)) {
+          throw new Error('组合尚未同步中台，请先同步组合库后发布。');
+        }
+        const contentSha256 = typeof reference.target.contentSha256 === 'string' && reference.target.contentSha256.trim()
+          ? reference.target.contentSha256.trim()
+          : typeof resolved?.contentSha256 === 'string' && resolved.contentSha256.trim()
+            ? resolved.contentSha256.trim()
+            : '';
+        if (!/^[a-f0-9]{64}$/.test(contentSha256)) {
+          throw new Error('组合缺少固定版本内容摘要，请重新保存组合。');
+        }
+        const key = `${rawResourceId}:${reference.revision}`;
+        const previous = compositionVersions.get(key);
+        if (previous && previous.contentSha256 !== contentSha256) {
+          throw new Error('同一组合版本的内容摘要不一致。');
+        }
+        compositionVersions.set(key, { id: rawResourceId, revision: reference.revision, contentSha256 });
+      }
+    }
   }
 
   const sortIds = (values: Set<string>): string[] => [...values].sort(compareDecimalStrings);
@@ -148,7 +201,7 @@ export function assertSnapshotModelVersions(
   if (!requested.length) return;
   const inspect = (value: unknown): string[] => {
     if (!isPlainObject(value) || value.modelVersionsSupported !== true || !Array.isArray(value.resources)) {
-      throw new Error('数据中台不支持巡检高模固定版本快照，请升级中台。');
+      throw new Error('数据中台不支持爆炸图高模固定版本快照，请升级中台。');
     }
     const versions = value.resources.filter((item: unknown) => isPlainObject(item) && item.kind === 'modelVersion');
     const expected = new Set(requested.map(item => `${item.modelId}:${item.versionId}`));

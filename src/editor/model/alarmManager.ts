@@ -35,9 +35,9 @@ export type AlarmManagerComponent = {
   targets: AlarmTarget[];
 };
 
-/** 场景雾、昼夜和镜头跟随不能作为设备局部外观。 */
+/** 场景雾、昼夜、镜头跟随及结构展开特效不能作为设备局部外观。 */
 export function isAlarmAppearanceEffectKind(value: unknown): value is PoiEffectKind {
-  return isPoiEffectKind(value) && !['environment-fog', 'day-night', 'target-follow'].includes(value);
+  return isPoiEffectKind(value) && !['environment-fog', 'day-night', 'target-follow', 'explode', 'floor-expand'].includes(value);
 }
 
 export const ALARM_MAX_TARGETS = 64;
@@ -251,10 +251,12 @@ export function resolveAlarmTrigger(c: AlarmManagerComponent, entity: Entity, sn
   const binding = entity.components.telemetryBinding;
   if (binding?.enabled === false || !snapshot) return null;
   const stale = now - snapshot.receivedAt > (binding?.staleAfterMs ?? 10000);
-  const customMatch = matchesCustomValue(c.customProperty ? readAlarmProperty(snapshot.fields, c.customProperty) : undefined, c.customValue);
+  const isCustomPropertyMode = c.listenProperty === 'CUSTOM PROPERTY';
+  const customMatch = isCustomPropertyMode
+    && matchesCustomValue(c.customProperty ? readAlarmProperty(snapshot.fields, c.customProperty) : undefined, c.customValue);
   const warehouse = scalar(snapshot.fields.warehouseAlarm);
-  if ((!stale || c.listenProperty === 'CUSTOM PROPERTY') && c.warehouseAlarm && (warehouse === 'true' || warehouse === '1' || customMatch)) return 'warehouse';
-  if (c.listenProperty === 'CUSTOM PROPERTY') {
+  if ((!stale || isCustomPropertyMode) && c.warehouseAlarm && (warehouse === 'true' || warehouse === '1' || customMatch)) return 'warehouse';
+  if (isCustomPropertyMode) {
     return customMatch ? 'fire' : null;
   }
   const raw = scalar(snapshot.fields.runningState ?? snapshot.fields.running_state ?? snapshot.fields.state ?? snapshot.fields.status);
