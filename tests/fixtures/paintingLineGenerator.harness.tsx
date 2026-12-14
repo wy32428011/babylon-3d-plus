@@ -36,9 +36,18 @@ const mapAsset = {
   metaExtensions: { paintingLineMap: mapMetadata.paintingLineMap },
 };
 Object.assign(window, {
+  paintingLineApiCalls: [] as Array<{ type: string; request: unknown }>,
   editorApi: {
     listProjectAssets: async () => ({ projectRoot: 'C:/fixture', assets: [carrierAsset, mapAsset], skyboxes: [], orphanedSkyboxes: [] }),
     listSyncedImages: async () => [],
+    parsePaintingLineMap: async (request: unknown) => {
+      (window as unknown as { paintingLineApiCalls: Array<{ type: string; request: unknown }> }).paintingLineApiCalls.push({ type: 'parse', request });
+      return { asset: mapAsset, declaration: mapMetadata.paintingLineMap, refreshed: false, warnings: [] };
+    },
+    exportPaintingLineMap: async (request: unknown) => {
+      (window as unknown as { paintingLineApiCalls: Array<{ type: string; request: unknown }> }).paintingLineApiCalls.push({ type: 'export', request });
+      return { canceled: false, filePath: 'C:/fixture/exported-meta.json' };
+    },
   },
 });
 const sceneDocument = createEmptySceneDocument('涂装线产生器真实渲染验收');

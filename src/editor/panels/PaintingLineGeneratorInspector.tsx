@@ -1,5 +1,5 @@
 import { useEffect, useState, useSyncExternalStore, type DragEvent } from 'react';
-import { decodeModelAssetDragPayload, MODEL_ASSET_DRAG_MIME_TYPE, type AssetEntry } from '../assets/AssetDatabase';
+import { decodeModelAssetDragPayload, MODEL_ASSET_DRAG_MIME_TYPE } from '../assets/AssetDatabase';
 import {
   createDefaultPaintingLineGeneratorConfig,
   isPaintingLineCarrierEntity,
@@ -14,7 +14,6 @@ import { useEditorStore } from '../store/editorStore';
 import { getPaintingLineRigDeclaration } from '../model/paintingLineRig';
 import { getPaintingLineMapDeclaration, isPaintingLineMapEntity, resolvePaintingLineTrackPoints } from '../model/paintingLineMap';
 import { paintingLineSimulationSession } from '../../runtime/paintingLineSimulationSession';
-import type { PaintingLineMapParseRequest } from '../../../electron/shared/paintingLineMapContract';
 
 type Props = {
   component: PaintingLineGeneratorConfig;
@@ -27,24 +26,14 @@ const ROUTE_LABELS: Record<Exclude<PaintingLineRouteKind, 'model'>, string> = {
   oval: '闭合环线示例',
 };
 
-const MODEL_ROUTE: PaintingLineMapParseRequest['route'] = {
-  start: 'DC3',
-  end: 'ST22',
-  branches: { DC3: 'FB', DC4: 'FB', DC5: 'FS' },
-};
-
 export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
   const [dropActive, setDropActive] = useState(false);
-  const [parsingMap, setParsingMap] = useState(false);
-  const [exportingMap, setExportingMap] = useState(false);
-  const [parseReport, setParseReport] = useState<string[]>([]);
   const selectedEntityId = useEditorStore(state => state.scene.selectedEntityId);
   const entities = useEditorStore(state => state.scene.entities);
   const scene = useEditorStore(state => state.scene);
   const sceneSessionId = useEditorStore(state => state.sceneSessionId);
   const runtimeMode = useEditorStore(state => state.runtimeMode);
   const importCarrier = useEditorStore(state => state.importPaintingLineCarrier);
-  const refreshModelInstancesFromAssets = useEditorStore(state => state.refreshModelInstancesFromAssets);
   const updateComponent = useEditorStore(state => state.updateSelectedPaintingLineGenerator);
   const pushLog = useEditorStore(state => state.pushLog);
   const config = sanitizePaintingLineGeneratorConfig(component);
@@ -85,7 +74,6 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
 
   useEffect(() => {
     setDropActive(false);
-    setParseReport([]);
     if (runtimeMode !== 'edit' || disabled) paintingLineSimulationSession.stop(generatorId);
     return () => { paintingLineSimulationSession.stop(generatorId); };
   }, [generatorId, sceneSessionId, runtimeMode, disabled]);
@@ -148,53 +136,6 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
     }
   }
 
-  async function parseMap(): Promise<void> {
-    if (disabled || parsingMap || !mapAsset?.sourcePath) return;
-    const packagePath = mapAsset.sourcePath.replace(/[\\/][^\\/]*$/, '');
-    paintingLineSimulationSession.stop(generatorId);
-    setParsingMap(true);
-    setParseReport([]);
-    try {
-      const result = await window.editorApi.parsePaintingLineMap({ packagePath, route: MODEL_ROUTE });
-      refreshModelInstancesFromAssets([result.asset as AssetEntry]);
-      setParseReport([
-        result.refreshed
-          ? `已更新 ${result.declaration.segments.length} 个业务线段及主路线。`
-          : 'GLB 哈希与当前声明一致，无需写入。',
-        ...result.warnings,
-      ]);
-      pushLog(result.refreshed ? '涂装线轨道解析完成，模型包与场景地图已刷新。' : '涂装线轨道声明已是最新。');
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setParseReport([`解析失败：${message}`]);
-      pushLog(`涂装线轨道解析失败：${message}`);
-    } finally {
-      setParsingMap(false);
-    }
-  }
-
-  async function exportMap(): Promise<void> {
-    if (disabled || exportingMap || !mapAsset?.sourcePath || mapDeclaration?.version !== 2) return;
-    const packagePath = mapAsset.sourcePath.replace(/[\\/][^\\/]*$/, '');
-    setExportingMap(true);
-    try {
-      const result = await window.editorApi.exportPaintingLineMap({
-        packagePath,
-        expectedSourceGlbSha256: mapDeclaration.sourceGlbSha256,
-      });
-      if (!result.canceled && result.filePath) {
-        setParseReport([`已导出完整模型包元数据：${result.filePath}`]);
-        pushLog(`涂装线 meta.json 已导出：${result.filePath}`);
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setParseReport([`导出失败：${message}`]);
-      pushLog(`涂装线 meta.json 导出失败：${message}`);
-    } finally {
-      setExportingMap(false);
-    }
-  }
-
   function startSimulation(): void {
     if (disabled || runtimeMode !== 'edit' || !config.targetEntityId || bindingError || mapError) return;
     paintingLineSimulationSession.start(sceneSessionId, generatorId);
@@ -246,20 +187,7 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
               </p>)}
             </div>}
           </>}
-          <div className="model-generator-inline-actions">
-            <button type="button" disabled={disabled || parsingMap || exportingMap || !mapAsset?.sourcePath} onClick={() => void parseMap()}>
-              {parsingMap ? '正在后台解析…' : '重新解析轨道'}
-            </button>
-            <button type="button" disabled={disabled || parsingMap || exportingMap || mapDeclaration.version !== 2}
-              title="导出包含 paintingLineMap 的完整 meta.json，供人工上传中台"
-              onClick={() => void exportMap()}>
-              {exportingMap ? '正在导出…' : '导出 meta.json'}
-            </button>
-          </div>
-          <p className="muted">GLB 修改后由用户确认解析；主路线为 DC3 → ST22，DC3/DC4 选择 FB，DC5 选择 FS。不会在打开旧场景时自动写盘。</p>
-          {parseReport.length > 0 && <div role="status" aria-live="polite">
-            {parseReport.map((message, index) => <p className={index === 0 ? 'muted' : 'digital-twin-effect-error'} key={message}>{message}</p>)}
-          </div>}
+          <p className="muted">主路线为 DC3 → ST22，DC3/DC4 选择 FB，DC5 选择 FS。轨道解析与元数据导出请选中线体后操作。</p>
         </>}
         {mapError && <p className="digital-twin-effect-error" role="status">{mapError}</p>}
       </> : <>

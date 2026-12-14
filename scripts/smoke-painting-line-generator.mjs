@@ -78,6 +78,8 @@ try {
   }, asset);
   await page.waitForFunction(() => window.paintingLineHarness.ready(), null, { timeout: 120000 });
   assert.equal(await page.getByLabel('涂装线被驱动模型').inputValue(), await page.evaluate(() => window.paintingLineHarness.carrierId()));
+  assert.equal(await page.getByRole('button', { name: '重新解析轨道', exact: true }).count(), 0);
+  assert.equal(await page.getByRole('button', { name: '导出 meta.json', exact: true }).count(), 0);
   await page.getByLabel('模拟速度 (m/s)').fill('0');
 
   async function startPreview() {
@@ -145,6 +147,27 @@ try {
   });
   await page.waitForFunction(id => window.paintingLineHarness.scene()?.getTransformNodeByName(`${id}_modelRoot`)
     ?.getChildMeshes().some(mesh => mesh.getTotalVertices() > 0), overlayMapId, { timeout: 120000 });
+  await page.getByRole('button', { name: '重新解析轨道', exact: true }).click();
+  await page.getByText('GLB 哈希与当前声明一致，无需写入。', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '导出 meta.json', exact: true }).click();
+  await page.getByText('已导出完整模型包元数据：C:/fixture/exported-meta.json', { exact: true }).waitFor();
+  const mapActions = await page.evaluate(() => window.paintingLineApiCalls);
+  assert.deepEqual(mapActions.map(call => call.type), ['parse', 'export']);
+  assert.equal(mapActions[0].request.route.start, 'DC3');
+  assert.equal(mapActions[1].request.expectedSourceGlbSha256,
+    await page.evaluate(() => window.paintingLineHarness.mapAsset.metaExtensions.paintingLineMap.sourceGlbSha256));
+  await page.evaluate(id => {
+    const harness = window.paintingLineHarness;
+    harness.selectGenerator();
+    const config = harness.currentConfig();
+    harness.store.getState().updateSelectedPaintingLineGenerator({
+      ...config,
+      route: { ...config.route, kind: 'model', mapEntityId: id, trackId: 'main' },
+    }, '绑定覆盖层测试线体');
+  }, overlayMapId);
+  assert.equal(await page.getByRole('button', { name: '重新解析轨道', exact: true }).count(), 0);
+  assert.equal(await page.getByRole('button', { name: '导出 meta.json', exact: true }).count(), 0);
+  await page.evaluate(id => window.paintingLineHarness.store.getState().selectEntity(id), overlayMapId);
   await page.evaluate(id => window.paintingLineHarness.createSourceTrackFixture(id, 'ST126_ST172'), overlayMapId);
   await page.waitForFunction(id => window.paintingLineHarness.scene()
     ?.getMeshByName(`${id}_ST17_paintingLineDevice`)?.isEnabled(), overlayMapId);

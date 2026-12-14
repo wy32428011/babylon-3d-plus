@@ -788,9 +788,11 @@ export function InspectorPanel(props: InspectorPanelProps) {
         <>
           <Suspense fallback={null}>
             <PaintingLineMapInspector
+              key={selectedEntity.id}
               entityId={selectedEntity.id}
               modelAsset={modelAsset}
               selectedDeviceId={selectedPaintingLineDeviceId}
+              disabled={isLocked}
               onSelectDevice={selectPaintingLineDevice}
             />
           </Suspense>

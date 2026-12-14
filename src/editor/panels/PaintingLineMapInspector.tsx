@@ -1,21 +1,116 @@
-import { useEffect, useSyncExternalStore } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import { EngineStore } from '@babylonjs/core/Engines/engineStore.js';
+import type { AssetEntry } from '../assets/AssetDatabase';
 import type { ModelAssetComponent } from '../model/components';
 import { getPaintingLineMapDeclaration } from '../model/paintingLineMap';
 import { analyzePaintingLineBusiness } from '../model/paintingLineBusiness';
 import { useEditorStore } from '../store/editorStore';
 import { ensureEditorPaintingLineOverlay } from './scene-view/EditorPaintingLineOverlay';
 import { paintingLineOverlayStore } from '../model/paintingLineOverlay';
-import { decodePaintingLinePath } from '../../../electron/shared/paintingLineMapContract';
+import { decodePaintingLinePath, type PaintingLineMapParseRequest } from '../../../electron/shared/paintingLineMapContract';
+import { paintingLineSimulationSession } from '../../runtime/paintingLineSimulationSession';
 
 type Props = {
   entityId: string;
   modelAsset: ModelAssetComponent;
   selectedDeviceId: string | null;
+  disabled: boolean;
   onSelectDevice: (deviceId: string | null) => void;
 };
 
-export function PaintingLineMapInspector({ entityId, modelAsset, selectedDeviceId, onSelectDevice }: Props) {
+const MODEL_ROUTE: PaintingLineMapParseRequest['route'] = {
+  start: 'DC3',
+  end: 'ST22',
+  branches: { DC3: 'FB', DC4: 'FB', DC5: 'FS' },
+};
+
+function PaintingLineTrackDataInspector({ entityId, modelAsset, disabled }: Pick<Props, 'entityId' | 'modelAsset' | 'disabled'>) {
+  const [parsingMap, setParsingMap] = useState(false);
+  const [exportingMap, setExportingMap] = useState(false);
+  const [parseReport, setParseReport] = useState<string[]>([]);
+  const refreshModelInstancesFromAssets = useEditorStore(state => state.refreshModelInstancesFromAssets);
+  const pushLog = useEditorStore(state => state.pushLog);
+  const declaration = getPaintingLineMapDeclaration(modelAsset);
+
+  function stopMapSimulations(): void {
+    const scene = useEditorStore.getState().scene;
+    for (const id of scene.entityIds) {
+      if (scene.entities[id]?.components.paintingLineGenerator?.route.mapEntityId === entityId) {
+        paintingLineSimulationSession.stop(id);
+      }
+    }
+  }
+
+  async function parseMap(): Promise<void> {
+    if (disabled || parsingMap || !modelAsset.sourcePath) return;
+    const packagePath = modelAsset.sourcePath.replace(/[\\/][^\\/]*$/, '');
+    stopMapSimulations();
+    setParsingMap(true);
+    setParseReport([]);
+    try {
+      const result = await window.editorApi.parsePaintingLineMap({ packagePath, route: MODEL_ROUTE });
+      refreshModelInstancesFromAssets([result.asset as AssetEntry]);
+      setParseReport([
+        result.refreshed
+          ? `已更新 ${result.declaration.segments.length} 个业务线段及主路线。`
+          : 'GLB 哈希与当前声明一致，无需写入。',
+        ...result.warnings,
+      ]);
+      pushLog(result.refreshed ? '涂装线轨道解析完成，模型包与场景地图已刷新。' : '涂装线轨道声明已是最新。');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setParseReport([`解析失败：${message}`]);
+      pushLog(`涂装线轨道解析失败：${message}`);
+    } finally {
+      setParsingMap(false);
+    }
+  }
+
+  async function exportMap(): Promise<void> {
+    if (disabled || exportingMap || !modelAsset.sourcePath || declaration?.version !== 2) return;
+    const packagePath = modelAsset.sourcePath.replace(/[\\/][^\\/]*$/, '');
+    setExportingMap(true);
+    try {
+      const result = await window.editorApi.exportPaintingLineMap({
+        packagePath,
+        expectedSourceGlbSha256: declaration.sourceGlbSha256,
+      });
+      if (!result.canceled && result.filePath) {
+        setParseReport([`已导出完整模型包元数据：${result.filePath}`]);
+        pushLog(`涂装线 meta.json 已导出：${result.filePath}`);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setParseReport([`导出失败：${message}`]);
+      pushLog(`涂装线 meta.json 导出失败：${message}`);
+    } finally {
+      setExportingMap(false);
+    }
+  }
+
+  return <fieldset className="transform-fieldset">
+    <legend>轨道数据</legend>
+    <p className="muted">{declaration?.version === 2
+      ? `业务图：${declaration.segments.length} 段；GLB 哈希：${declaration.sourceGlbSha256.slice(0, 12)}…`
+      : '当前为旧版轨道声明，可重新解析升级为 v2 业务图。'}</p>
+    <div className="model-generator-inline-actions">
+      <button type="button" disabled={disabled || parsingMap || exportingMap || !modelAsset.sourcePath} onClick={() => void parseMap()}>
+        {parsingMap ? '正在后台解析…' : '重新解析轨道'}
+      </button>
+      <button type="button" disabled={disabled || parsingMap || exportingMap || !modelAsset.sourcePath || declaration?.version !== 2}
+        title="导出包含 paintingLineMap 的完整 meta.json，供人工上传中台"
+        onClick={() => void exportMap()}>
+        {exportingMap ? '正在导出…' : '导出 meta.json'}
+      </button>
+    </div>
+    <p className="muted">GLB 修改后由用户确认解析；主路线为 DC3 → ST22，DC3/DC4 选择 FB，DC5 选择 FS。不会在打开旧场景时自动写盘。</p>
+    {parseReport.length > 0 && <div role="status" aria-live="polite">
+      {parseReport.map((message, index) => <p className={index === 0 ? 'muted' : 'digital-twin-effect-error'} key={message}>{message}</p>)}
+    </div>}
+  </fieldset>;
+}
+
+export function PaintingLineMapInspector({ entityId, modelAsset, selectedDeviceId, disabled, onSelectDevice }: Props) {
   const declaration = getPaintingLineMapDeclaration(modelAsset);
   const overlay = useSyncExternalStore(
     paintingLineOverlayStore.subscribe,
@@ -27,7 +122,11 @@ export function PaintingLineMapInspector({ entityId, modelAsset, selectedDeviceI
     const scene = EngineStore.Instances.flatMap(engine => engine.scenes).find(candidate => candidate.activeCamera);
     if (scene) ensureEditorPaintingLineOverlay(scene, useEditorStore.getState().sceneSessionId);
   });
-  if (!declaration || declaration.version !== 2) return null;
+
+  if (!declaration) return null;
+  if (declaration.version !== 2) {
+    return <PaintingLineTrackDataInspector entityId={entityId} modelAsset={modelAsset} disabled={disabled} />;
+  }
   const analysis = analyzePaintingLineBusiness(declaration);
   const stoppers = analysis.devices.filter(device => device.kind === 'stopper');
   const switches = analysis.devices.filter(device => device.kind === 'switch');
@@ -45,6 +144,7 @@ export function PaintingLineMapInspector({ entityId, modelAsset, selectedDeviceI
     : [];
 
   return <>
+  <PaintingLineTrackDataInspector entityId={entityId} modelAsset={modelAsset} disabled={disabled} />
   <fieldset className="transform-fieldset">
     <legend>线体设备（ST/DC）</legend>
     <p className="muted">选中线体时显示 ST/DC 标记：{stoppers.length} 个停止器、{switches.length} 个道岔。方向由关联线段的端点匹配确定。</p>
