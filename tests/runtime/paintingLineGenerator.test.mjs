@@ -5,6 +5,7 @@ import test from 'node:test';
 import ts from 'typescript';
 import { NullEngine } from '@babylonjs/core/Engines/nullEngine.js';
 import { Scene } from '@babylonjs/core/scene.js';
+import { FreeCamera } from '@babylonjs/core/Cameras/freeCamera.js';
 import { SceneLoader } from '@babylonjs/core/Loading/sceneLoader.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import { MeshBuilder } from '@babylonjs/core/Meshes/meshBuilder.js';
@@ -305,6 +306,70 @@ test('线体 ST/DC 标记可拾取、选择、隐藏并完整释放', () => {
   assert.equal(scene.meshes.length, 0);
   scene.dispose();
   engine.dispose();
+});
+
+test('线体旋转、平移和缩放时控制点 label 保持对应世界位置', () => {
+  const previousOffscreenCanvas = globalThis.OffscreenCanvas;
+  globalThis.OffscreenCanvas = class {
+    constructor(width, height) {
+      this.width = width;
+      this.height = height;
+      this.context = {
+        clearRect() {}, fillRect() {}, strokeRect() {}, fillText() {},
+      };
+    }
+    getContext() { return this.context; }
+  };
+  let engine;
+  let scene;
+  try {
+    engine = new NullEngine();
+    scene = new Scene(engine);
+    new FreeCamera('camera', new Vector3(0, 5, -30), scene);
+    const mapRoot = new TransformNode('map_root', scene);
+    const runtime = new PaintingLineDeviceMarkerRuntime(scene, true);
+    runtime.setDocument({
+      entityIds: ['map'],
+      entities: {
+        map: { id: 'map', visible: true, components: { modelAsset: { metaExtensions: { paintingLineMap: mapMetadata.paintingLineMap } } } },
+      },
+    });
+    const resolveMap = id => id === 'map' ? { root: mapRoot, declaration: mapMetadata.paintingLineMap } : null;
+    runtime.tick(resolveMap);
+    const pin = scene.getMeshByName('map_ST17_paintingLineDevice');
+    const label = scene.getMeshByName('map_ST17_paintingLineDeviceLabel');
+    assert.ok(pin);
+    assert.ok(label);
+    const assertLabelPosition = () => {
+      runtime.tick(resolveMap);
+      scene.render();
+      mapRoot.computeWorldMatrix(true);
+      const expected = Vector3.TransformCoordinates(
+        new Vector3(pin.position.x, pin.position.y + 0.5, pin.position.z),
+        mapRoot.getWorldMatrix(),
+      );
+      assert.ok(Vector3.Distance(label.absolutePosition, expected) < 0.0001,
+        `label=${label.absolutePosition.asArray()} expected=${expected.asArray()}`);
+      assert.ok(Vector3.Distance(label.scaling, mapRoot.absoluteScaling) < 0.0001);
+    };
+    assertLabelPosition();
+    mapRoot.rotation.y = Math.PI / 2;
+    mapRoot.position.set(3, 1, -2);
+    mapRoot.scaling.set(1.5, 2, 0.75);
+    assertLabelPosition();
+    runtime.setHidden(true);
+    assert.equal(label.isEnabled(), false);
+    runtime.setHidden(false);
+    assert.equal(label.isEnabled(), true);
+    runtime.dispose();
+    assert.equal(label.isDisposed(), true);
+    assert.equal(scene.meshes.length, 0);
+  } finally {
+    scene?.dispose();
+    engine?.dispose();
+    if (previousOffscreenCanvas === undefined) delete globalThis.OffscreenCanvas;
+    else globalThis.OffscreenCanvas = previousOffscreenCanvas;
+  }
 });
 
 test('线体控制点可跨选区持久显示，全部路径可独立加粗高亮', () => {

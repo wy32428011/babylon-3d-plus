@@ -174,6 +174,43 @@ try {
   await page.getByLabel('线体ST/DC设备').selectOption('ST17');
   await page.waitForFunction(id => window.paintingLineHarness.scene()
     ?.getMeshByName(`${id}_ST17_paintingLineDevice`)?.scaling.x > 1, overlayMapId);
+  const beforeLabelRotation = await page.evaluate(id => {
+    const scene = window.paintingLineHarness.scene();
+    const root = scene?.getTransformNodeByName(`${id}_modelRoot`);
+    const pin = scene?.getMeshByName(`${id}_ST17_paintingLineDevice`);
+    const label = scene?.getMeshByName(`${id}_ST17_paintingLineDeviceLabel`);
+    const before = { pin: pin?.absolutePosition.asArray(), label: label?.absolutePosition.asArray(), rotationY: root?.rotation.y };
+    root.rotation.y += Math.PI / 2;
+    return before;
+  }, overlayMapId);
+  await page.waitForFunction(id => {
+    const scene = window.paintingLineHarness.scene();
+    const root = scene?.getTransformNodeByName(`${id}_modelRoot`);
+    const pin = scene?.getMeshByName(`${id}_ST17_paintingLineDevice`);
+    const label = scene?.getMeshByName(`${id}_ST17_paintingLineDeviceLabel`);
+    if (!root || !pin || !label) return false;
+    root.computeWorldMatrix(true);
+    const matrix = root.getWorldMatrix().m;
+    const x = pin.position.x, y = pin.position.y + 0.5, z = pin.position.z;
+    const expected = [
+      matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12],
+      matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13],
+      matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14],
+    ];
+    return Math.hypot(...label.absolutePosition.asArray().map((value, index) => value - expected[index])) < 0.001;
+  }, overlayMapId);
+  const afterLabelRotation = await page.evaluate(id => {
+    const scene = window.paintingLineHarness.scene();
+    return {
+      pin: scene?.getMeshByName(`${id}_ST17_paintingLineDevice`)?.absolutePosition.asArray(),
+      label: scene?.getMeshByName(`${id}_ST17_paintingLineDeviceLabel`)?.absolutePosition.asArray(),
+    };
+  }, overlayMapId);
+  assert.notDeepEqual(afterLabelRotation.pin, beforeLabelRotation.pin);
+  assert.notDeepEqual(afterLabelRotation.label, beforeLabelRotation.label);
+  await page.evaluate(({ id, rotationY }) => {
+    window.paintingLineHarness.scene().getTransformNodeByName(`${id}_modelRoot`).rotation.y = rotationY;
+  }, { id: overlayMapId, rotationY: beforeLabelRotation.rotationY });
   await page.getByLabel('持久显示 ST/DC 控制点（取消选中后保留）').check();
   await page.getByLabel('持久显示 ST/DC 控制点（取消选中后保留）').uncheck();
   await page.waitForFunction(id => !window.paintingLineHarness.scene()

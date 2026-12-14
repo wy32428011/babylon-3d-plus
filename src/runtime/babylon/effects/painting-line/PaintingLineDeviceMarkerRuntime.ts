@@ -28,6 +28,7 @@ type Candidate = {
 type Entry = {
   root: TransformNode;
   pins: Map<string, Mesh>;
+  labels: Array<{ mesh: Mesh; localPosition: Vector3 }>;
   paths: Map<string, Mesh>;
   pathMaterial: StandardMaterial | null;
   selectedPathMaterial: StandardMaterial | null;
@@ -72,7 +73,10 @@ export class PaintingLineDeviceMarkerRuntime {
 
   tick(resolveMap: (id: string) => PaintingLineDeviceMap | null): void {
     if (this.hidden) {
-      for (const entry of this.entries.values()) entry.root.setEnabled(false);
+      for (const entry of this.entries.values()) {
+        entry.root.setEnabled(false);
+        for (const label of entry.labels) label.mesh.setEnabled(false);
+      }
       return;
     }
     for (const [id, candidate] of this.candidates) {
@@ -90,10 +94,13 @@ export class PaintingLineDeviceMarkerRuntime {
         && existing.markersVisible === candidate.markersVisible
         && existing.pathsVisible === candidate.pathsVisible) {
         existing.root.setEnabled(true);
+        this.syncLabels(existing);
         continue;
       }
       if (existing) this.disposeEntry(existing);
-      this.entries.set(id, this.createEntry(id, resolved.root, resolved.declaration));
+      const entry = this.createEntry(id, resolved.root, resolved.declaration);
+      this.entries.set(id, entry);
+      this.syncLabels(entry);
       this.setSelected(this.selection);
     }
   }
@@ -140,6 +147,7 @@ export class PaintingLineDeviceMarkerRuntime {
     this.hidden = hidden;
     for (const [id, entry] of this.entries) {
       entry.root.setEnabled(!hidden && this.candidates.get(id)?.visible === true);
+      this.syncLabels(entry);
       entry.sourceHighlight.isEnabled = !hidden;
     }
   }
@@ -171,6 +179,7 @@ export class PaintingLineDeviceMarkerRuntime {
     const materials: StandardMaterial[] = [];
     const textures: DynamicTexture[] = [];
     const pins = new Map<string, Mesh>();
+    const labels: Entry['labels'] = [];
     const candidate = this.candidates.get(entityId);
     const markersVisible = candidate?.markersVisible ?? true;
     const pathsVisible = candidate?.pathsVisible ?? false;
@@ -205,8 +214,10 @@ export class PaintingLineDeviceMarkerRuntime {
         stem.renderingGroupId = 2;
         if (this.labels) {
           const label = this.createLabel(entityId, device, textures, materials);
-          label.parent = root;
-          label.position.set(device.position.x, device.position.y + 1.2, device.position.z);
+          labels.push({
+            mesh: label,
+            localPosition: new Vector3(device.position.x, device.position.y + 1.2, device.position.z),
+          });
         }
       }
     }
@@ -242,9 +253,21 @@ export class PaintingLineDeviceMarkerRuntime {
     const sourceHighlight = createSceneSelectionHighlightLayer(this.scene, `${entityId}_paintingLineSourceSelection`);
     sourceHighlight.isEnabled = !this.hidden;
     return {
-      root, pins, paths, pathMaterial, selectedPathMaterial, sourceHighlight, pathCount,
+      root, pins, labels, paths, pathMaterial, selectedPathMaterial, sourceHighlight, pathCount,
       markersVisible, pathsVisible, materials, textures, declaration, mapRoot,
     };
+  }
+
+  private syncLabels(entry: Entry): void {
+    entry.mapRoot.computeWorldMatrix(true);
+    const worldMatrix = entry.mapRoot.getWorldMatrix();
+    const worldScaling = entry.mapRoot.absoluteScaling;
+    const enabled = entry.root.isEnabled();
+    for (const label of entry.labels) {
+      Vector3.TransformCoordinatesToRef(label.localPosition, worldMatrix, label.mesh.position);
+      label.mesh.scaling.copyFrom(worldScaling);
+      label.mesh.setEnabled(enabled);
+    }
   }
 
   private createMaterial(name: string, color: string): StandardMaterial {
@@ -301,6 +324,7 @@ export class PaintingLineDeviceMarkerRuntime {
   private disposeEntry(entry: Entry): void {
     entry.sourceHighlight.dispose();
     entry.root.dispose(false, false);
+    for (const label of entry.labels) label.mesh.dispose();
     for (const material of entry.materials) material.dispose();
     for (const texture of entry.textures) texture.dispose();
   }

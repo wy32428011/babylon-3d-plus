@@ -771,7 +771,7 @@
 | tests/runtime/openingPlaybackVisibility.test.mjs | Node 测试候选；node-contract/opening | test:contracts、test:contracts:opening | 未证明跨平台 | Vite 构建或 SSR；保留源码模块图、临时目录与 teardown；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/runtime/openingReferenceRoutes.test.mjs | Node 测试候选；node-contract/opening | test:contracts、test:contracts:opening | 未证明跨平台 | 包含模块 hook、全局状态或环境变量；禁止合并为共享测试进程；含全局状态/环境变量；保留独立进程；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/runtime/p2R0Diagnostics.test.mjs | 包含文件/源码断言候选 | test:optimization-p2-r0 | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
-| tests/runtime/paintingLineGenerator.test.mjs | NullEngine；包含文件/源码断言候选 | test:painting-line | 未证明跨平台 | 模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
+| tests/runtime/paintingLineGenerator.test.mjs | NullEngine；包含文件/源码断言候选 | test:painting-line | 未证明跨平台 | 含全局状态/环境变量；保留独立进程；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/performanceMqttReplay.test.mjs | Node 测试候选；node-contract/motion | test:contracts、test:contracts:motion | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/runtime/phase2AdaptiveResolution.test.ts | Node 测试候选 | test:optimization-phase2 | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/phase2AssetRevisions.test.mjs | NullEngine | test:optimization-phase2 | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
