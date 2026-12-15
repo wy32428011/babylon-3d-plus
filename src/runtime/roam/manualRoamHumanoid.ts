@@ -14,10 +14,8 @@ export type ManualRoamRigBinding={
   footReferenceUp?:ReadonlyMap<string,Vector3>;
 };
 const endpoint:Record<string,string>={Hips:'Spine',Spine:'Spine1',Spine1:'Spine2',Spine2:'Neck',Neck:'Head'};
-const limbEndpoint:Record<string,string>={};
 for(const side of ['Left','Right'])for(const [part,child] of Object.entries({Shoulder:'Arm',Arm:'ForeArm',ForeArm:'Hand',UpLeg:'Leg',Leg:'Foot',Foot:'ToeBase'})){
   endpoint[side+part]=side+child;
-  if(part==='Arm'||part==='ForeArm'||part==='Foot')limbEndpoint[side+part]=side+child;
 }
 
 export function humanoidLegLength(nodes:ReadonlyMap<string,TransformNode>):number {
@@ -92,6 +90,115 @@ export function identifyRuntimeHumanoid(container:AssetContainer):ManualRoamRigB
   return {joints,automatic:true,facingYaw:0,warnings:[],legLength:length,metadataSource:cached?'embedded':'detected',footReferenceUp};
 }
 
+function rotateInWorld(node:TransformNode,rotation:Quaternion):void {
+  const world=node.computeWorldMatrix(true),delta=Matrix.Compose(Vector3.One(),rotation,Vector3.Zero());
+  const rotated=world.multiply(delta);
+  // 平移不参与参考旋转，局部位置、比例继续由原人物拥有。
+  const parentInverse=node.parent?Matrix.Invert((node.parent as TransformNode).computeWorldMatrix(true)):Matrix.Identity();
+  const q=Quaternion.Identity();rotated.multiply(parentInverse).decompose(undefined,q);
+  node.rotationQuaternion=q.normalize();node.rotation.setAll(0);node.computeWorldMatrix(true);
+}
+
+function collectFingerChains(hand:TransformNode,linked:ReadonlySet<TransformNode>):TransformNode[][] {
+  const roots=hand.getChildren().filter((child):child is TransformNode=>linked.has(child as TransformNode)&&Vector3.Distance(position(child as TransformNode),position(hand))>1e-4);
+  return roots.map(root=>{
+    const chain:TransformNode[]=[root];
+    let current=root;
+    while(chain.length<5){
+      const children=current.getChildren().filter((child):child is TransformNode=>linked.has(child as TransformNode)&&Vector3.Distance(position(child as TransformNode),position(current))>1e-4);
+      if(children.length!==1)break;
+      chain.push(children[0]);current=children[0];
+    }
+    return chain;
+  });
+}
+
+function calibrateHandAndFingers(foreArm:TransformNode,hand:TransformNode,desiredForeDir:Vector3,targetForward:Vector3,linked:ReadonlySet<TransformNode>):void {
+  const chains=collectFingerChains(hand,linked);
+  if(chains.length<2)return;
+  let thumbIndex=chains.findIndex(chain=>/thumb/i.test(chain[0].name));
+  if(thumbIndex<0&&chains.length>=3){
+    const handPos=position(hand);
+    let nearest=0,minDist=Infinity;
+    chains.forEach((chain,index)=>{const dist=Vector3.Distance(position(chain[0]),handPos);if(dist<minDist){minDist=dist;nearest=index;}});
+    thumbIndex=nearest;
+  }
+  const thumbChain=thumbIndex>=0?chains[thumbIndex]:null;
+  const mcpChains=chains.filter((_,index)=>index!==thumbIndex);
+  if(mcpChains.length<2)return;
+  const middleChain=mcpChains.find(chain=>/middle/i.test(chain[0].name));
+  const palmTarget=middleChain?position(middleChain[0]):mcpChains.reduce((sum,chain)=>sum.add(position(chain[0])),Vector3.Zero()).scale(1/mcpChains.length);
+  const handDir=palmTarget.subtract(position(hand));
+  if(handDir.lengthSquared()>1e-8){
+    handDir.normalize();
+    if(Vector3.Dot(handDir,desiredForeDir)>0.15)rotateInWorld(hand,Quaternion.FromUnitVectorsToRef(handDir,desiredForeDir,new Quaternion()));
+  }
+  let indexChain=mcpChains.find(chain=>/index/i.test(chain[0].name));
+  let pinkyChain=mcpChains.find(chain=>/pinky|little/i.test(chain[0].name));
+  if((!indexChain||!pinkyChain)&&thumbChain){
+    const thumbPos=position(thumbChain[0]);
+    const sorted=[...mcpChains].sort((a,b)=>Vector3.Distance(position(a[0]),thumbPos)-Vector3.Distance(position(b[0]),thumbPos));
+    indexChain??=sorted[0];pinkyChain??=sorted.at(-1);
+  }
+  if(indexChain&&pinkyChain&&indexChain!==pinkyChain){
+    const radialRaw=position(indexChain[0]).subtract(position(pinkyChain[0]));
+    const radialActual=radialRaw.subtract(desiredForeDir.scale(Vector3.Dot(radialRaw,desiredForeDir)));
+    const radialDesired=targetForward.subtract(desiredForeDir.scale(Vector3.Dot(targetForward,desiredForeDir)));
+    if(radialActual.lengthSquared()>1e-8&&radialDesired.lengthSquared()>1e-8){
+      radialActual.normalize();radialDesired.normalize();
+      if(Vector3.Dot(radialActual,radialDesired)>-0.85){
+        const fullTwist=Quaternion.FromUnitVectorsToRef(radialActual,radialDesired,new Quaternion());
+        // 前臂与手腕协同分担旋前角，使参考T姿态掌心自然朝下且前臂蒙皮不拧麻花。
+        rotateInWorld(foreArm,Quaternion.Slerp(Quaternion.Identity(),fullTwist,0.65));
+        rotateInWorld(hand,Quaternion.Slerp(Quaternion.Identity(),fullTwist,0.35));
+      }
+    }
+  }
+  // 共享动作包不含手指轨道；将建模大张的未驱动手指收拢为自然放松微曲姿态。
+  const orderedFingers=[...mcpChains].sort((a,b)=>Vector3.Dot(position(b[0]),targetForward)-Vector3.Dot(position(a[0]),targetForward));
+  orderedFingers.forEach((chain,index)=>{
+    const ratio=orderedFingers.length>1?index/(orderedFingers.length-1):0.5;
+    if(chain.length>=2){
+      const seg=position(chain[1]).subtract(position(chain[0])).normalize();
+      const segHoriz=new Vector3(seg.x,0,seg.z),axisHoriz=new Vector3(desiredForeDir.x,0,desiredForeDir.z);
+      if(segHoriz.lengthSquared()>1e-6&&axisHoriz.lengthSquared()>1e-6){
+        segHoriz.normalize();axisHoriz.normalize();
+        const adduction=Quaternion.FromUnitVectorsToRef(segHoriz,axisHoriz,new Quaternion());
+        rotateInWorld(chain[0],Quaternion.Slerp(Quaternion.Identity(),adduction,0.88));
+      }
+    }
+    const targets=[(26+ratio*12)*Math.PI/180,(42+ratio*14)*Math.PI/180,(22+ratio*10)*Math.PI/180];
+    for(let k=0;k<Math.min(3,chain.length-1);k++){
+      const seg=position(chain[k+1]).subtract(position(chain[k])).normalize();
+      const refDir=k===0?desiredForeDir:position(chain[k]).subtract(position(chain[k-1])).normalize();
+      const existing=seg.y<refDir.y?Math.acos(Math.max(-1,Math.min(1,Vector3.Dot(refDir,seg)))):0;
+      const addAngle=Math.max(0,targets[k]-existing);
+      const psi=Math.acos(Math.max(-1,Math.min(1,Vector3.Dot(seg,Vector3.Down()))));
+      if(addAngle>1e-3&&psi>0.05){
+        const toDown=Quaternion.FromUnitVectorsToRef(seg,Vector3.Down(),new Quaternion());
+        rotateInWorld(chain[k],Quaternion.Slerp(Quaternion.Identity(),toDown,Math.min(0.92,addAngle/psi)));
+      }
+    }
+  });
+  if(thumbChain&&thumbChain.length>=2){
+    const seg0=position(thumbChain[1]).subtract(position(thumbChain[0])).normalize();
+    const thumbRelaxDir=desiredForeDir.scale(0.68).add(targetForward.scale(0.32)).add(Vector3.Down().scale(0.66)).normalize();
+    if(Vector3.Dot(seg0,thumbRelaxDir)<0.98){
+      const relax=Quaternion.FromUnitVectorsToRef(seg0,thumbRelaxDir,new Quaternion());
+      rotateInWorld(thumbChain[0],Quaternion.Slerp(Quaternion.Identity(),relax,0.68));
+    }
+    const inward=Vector3.Down().scale(0.68).subtract(targetForward.scale(0.73)).normalize();
+    for(let k=1;k<Math.min(3,thumbChain.length-1);k++){
+      const seg=position(thumbChain[k+1]).subtract(position(thumbChain[k])).normalize();
+      const psi=Math.acos(Math.max(-1,Math.min(1,Vector3.Dot(seg,inward))));
+      if(psi>0.08){
+        const toInward=Quaternion.FromUnitVectorsToRef(seg,inward,new Quaternion());
+        rotateInWorld(thumbChain[k],Quaternion.Slerp(Quaternion.Identity(),toInward,Math.min(0.65,(20*Math.PI/180)/psi)));
+      }
+    }
+  }
+}
+
 /** 校准动画参考姿态只改变骨骼rest，真实inverse bind和网格权重保持原样。 */
 export function prepareHumanoidReference(container:AssetContainer,binding:ManualRoamRigBinding,source:ReadonlyMap<string,TransformNode>):ManualRoamRigBinding {
   const targetYaw=facing(binding.joints),sourceYaw=facing(source),yaw=targetYaw-sourceYaw;
@@ -101,20 +208,33 @@ export function prepareHumanoidReference(container:AssetContainer,binding:Manual
   // 出生点/漫游朝向由外层节点拥有，不能在自动朝向补偿中抵消它。
   const assetYaw=Math.atan2(assetForward.x,assetForward.z);
   const alignment=Matrix.RotationY(yaw);
-  // 躯干、头颈、锁骨和腿部保持原始站立姿态，避免把生理曲率与自然站距误矫正为仰头、挺胸、撅臀或并腿；只将手臂校准到源T姿态并恢复鞋底水平。
-  for(const [name,child] of Object.entries(limbEndpoint)) {
-    const node=binding.joints.get(name)!,tip=binding.joints.get(child)!;
-    const footUp=binding.footReferenceUp?.get(name);
+  const linked=new Set(container.skeletons.flatMap(skeleton=>skeleton.bones.map(bone=>bone.getTransformNode()).filter((node):node is TransformNode=>Boolean(node))));
+  // 躯干、头颈、锁骨和腿部保持原始站立姿态，避免把生理曲率与自然站距误矫正为仰头、挺胸、撅臀或并腿；校准上肢、手掌与鞋底参考。
+  for(const side of ['Left','Right'] as const){
+    const arm=binding.joints.get(side+'Arm')!,foreArm=binding.joints.get(side+'ForeArm')!,hand=binding.joints.get(side+'Hand')!;
+    const origArmDir=position(foreArm).subtract(position(arm)).normalize();
+    const origForeDir=position(hand).subtract(position(foreArm)).normalize();
+    const hadElbowBend=Vector3.Cross(origArmDir,origForeDir).length()>0.14;
+    const desiredArmDir=Vector3.TransformNormal(position(source.get(side+'ForeArm')!).subtract(position(source.get(side+'Arm')!)),alignment).normalize();
+    rotateInWorld(arm,Quaternion.FromUnitVectorsToRef(origArmDir,desiredArmDir,new Quaternion()));
+    if(hadElbowBend){
+      const curForeDir=position(hand).subtract(position(foreArm)).normalize();
+      const curHinge=Vector3.Cross(desiredArmDir,curForeDir),desiredHinge=Vector3.Cross(desiredArmDir,targetForward);
+      if(curHinge.lengthSquared()>1e-4&&desiredHinge.lengthSquared()>1e-4){
+        rotateInWorld(arm,Quaternion.FromUnitVectorsToRef(curHinge.normalize(),desiredHinge.normalize(),new Quaternion()));
+      }
+    }
+    const curForeDir=position(hand).subtract(position(foreArm)).normalize();
+    const desiredForeDir=Vector3.TransformNormal(position(source.get(side+'Hand')!).subtract(position(source.get(side+'ForeArm')!)),alignment).normalize();
+    rotateInWorld(foreArm,Quaternion.FromUnitVectorsToRef(curForeDir,desiredForeDir,new Quaternion()));
+    calibrateHandAndFingers(foreArm,hand,desiredForeDir,targetForward,linked);
+
+    const footName=side+'Foot',foot=binding.joints.get(footName)!;
+    const footUp=binding.footReferenceUp?.get(footName);
     // 脚踝到脚趾常常斜向下，不代表鞋底法线；直立参考只恢复原鞋底水平，不能套用源人物的脚骨轴。
-    const actual=footUp?Vector3.TransformNormal(footUp,node.computeWorldMatrix(true)).normalize():position(tip).subtract(position(node)).normalize();
-    const desired=footUp?Vector3.Up():Vector3.TransformNormal(position(source.get(child)!).subtract(position(source.get(name)!)),alignment).normalize();
-    const rotation=Quaternion.FromUnitVectorsToRef(actual,desired,new Quaternion());
-    const world=node.computeWorldMatrix(true),delta=Matrix.Compose(Vector3.One(),rotation,Vector3.Zero());
-    const rotated=world.multiply(delta);
-    // 平移不参与参考旋转，局部位置、比例继续由原人物拥有。
-    const parentInverse=node.parent?Matrix.Invert((node.parent as TransformNode).computeWorldMatrix(true)):Matrix.Identity();
-    const q=Quaternion.Identity();rotated.multiply(parentInverse).decompose(undefined,q);
-    node.rotationQuaternion=q.normalize();node.rotation.setAll(0);node.computeWorldMatrix(true);
+    const actualFoot=footUp?Vector3.TransformNormal(footUp,foot.computeWorldMatrix(true)).normalize():position(binding.joints.get(side+'ToeBase')!).subtract(position(foot)).normalize();
+    const desiredFoot=footUp?Vector3.Up():Vector3.TransformNormal(position(source.get(side+'ToeBase')!).subtract(position(source.get(footName)!)),alignment).normalize();
+    rotateInWorld(foot,Quaternion.FromUnitVectorsToRef(actualFoot,desiredFoot,new Quaternion()));
   }
   for(const skeleton of container.skeletons)for(const bone of skeleton.bones){const node=bone.getTransformNode()!;bone.setRestMatrix(Matrix.Compose(node.scaling,node.rotationQuaternion??Quaternion.FromEulerVector(node.rotation),node.position));}
   return {...binding,facingYaw:sourceYaw-assetYaw,referenceYaw:yaw};
@@ -139,14 +259,115 @@ export function sampleHumanoidFootReference(source:ReadonlyMap<string,TransformN
   return new Map([...worlds].filter(([name])=>name==='Hips'||name.endsWith('UpLeg')||name.endsWith('Leg')||name.endsWith('Foot')||name.endsWith('ToeBase')));
 }
 
+function buildLocomotionTargetReference(
+  target:ReadonlyMap<string,TransformNode>,
+  targetWorld:ReadonlyMap<string,Matrix>,
+  source:ReadonlyMap<string,TransformNode>,
+  clipName:string,
+  yaw:number,
+  highHipPivot:boolean,
+):Map<string,Matrix> {
+  const adjusted=new Map(targetWorld);
+  const forward=new Vector3(Math.sin(yaw),0,Math.cos(yaw));
+  const right=Vector3.Cross(Vector3.Up(),forward).normalize();
+  const forwardGait=/^(Walk|Run)(Forward|Backward)$/.test(clipName);
+  const runGait=/^Run/.test(clipName);
+  const rotateMatrix=(base:Matrix,delta:Quaternion)=>base.multiply(Matrix.Compose(Vector3.One(),delta,Vector3.Zero()));
+  const pitchRot=(deg:number)=>{
+    const rad=deg*Math.PI/180;
+    return Quaternion.FromUnitVectorsToRef(Vector3.Up(),Vector3.Up().scale(Math.cos(rad)).add(forward.scale(Math.sin(rad))),new Quaternion());
+  };
+  const tgtHipsPos=position(target.get('Hips')!);
+
+  // 消除目标站姿小腿初始微屈膝偏角；高髋枢轴模型（骨盆与髋关节近等高）基于Idle矢状零点同步微调大小腿横向平行度与跑步后展角，防止高抬腿掀开分体衣摆并消除支撑蹲姿。
+  for(const side of ['Left','Right'] as const){
+    const upLegName=side+'UpLeg',legName=side+'Leg',footName=side+'Foot';
+    const hipPos=position(target.get(upLegName)!),kneePos=position(target.get(legName)!),footPos=position(target.get(footName)!);
+    const thighDir=kneePos.subtract(hipPos).normalize(),shinDir=footPos.subtract(kneePos).normalize();
+    const qStraight=Vector3.Dot(thighDir,shinDir)<1-1e-6
+      ? Quaternion.FromUnitVectorsToRef(shinDir,thighDir,new Quaternion())
+      : Quaternion.Identity();
+    if(highHipPivot){
+      const outSign=Math.sign(Vector3.Dot(hipPos.subtract(tgtHipsPos),right))||(side==='Left'?-1:1);
+      const unpinchRad=1.2*Math.PI/180;
+      const qOut=Quaternion.FromUnitVectorsToRef(
+        Vector3.Down(),
+        Vector3.Down().scale(Math.cos(unpinchRad)).add(right.scale(outSign*Math.sin(unpinchRad))),
+        new Quaternion(),
+      );
+      const qBack=forwardGait&&runGait?pitchRot(4.2):Quaternion.Identity();
+      const legDelta=qOut.multiply(qBack);
+      adjusted.set(upLegName,rotateMatrix(targetWorld.get(upLegName)!,legDelta));
+      adjusted.set(legName,rotateMatrix(targetWorld.get(legName)!,qStraight.multiply(legDelta)));
+    }else if(Vector3.Dot(thighDir,shinDir)<1-1e-6){
+      adjusted.set(legName,rotateMatrix(targetWorld.get(legName)!,qStraight));
+    }
+  }
+
+  // 宽肩写实人物在前后步态适度内收上臂消除侧向架肘；跑步增加轻微前臂屈肘预紧避免后摆松垮垂臂与前摆平端。
+  if(forwardGait){
+    const srcShoulderSpan=Vector3.Distance(position(source.get('LeftArm')!),position(source.get('RightArm')!));
+    const srcTorso=Math.max(0.1,position(source.get('Neck')!).y-position(source.get('Hips')!).y);
+    const tgtShoulderSpan=Vector3.Distance(position(target.get('LeftArm')!),position(target.get('RightArm')!));
+    const tgtTorso=Math.max(0.1,position(target.get('Neck')!).y-position(target.get('Hips')!).y);
+    const wideRatio=Math.max(0,(tgtShoulderSpan/tgtTorso)/(srcShoulderSpan/srcTorso)-0.92);
+    const armTuck=Math.min(5.5,2.2+wideRatio*16)*Math.PI/180;
+    const elbowTighten=runGait?8*Math.PI/180:0;
+    for(const side of ['Left','Right'] as const){
+      const sign=side==='Left'?-1:1;
+      const armOut=right.scale(sign);
+      const preTuck=armOut.scale(Math.cos(armTuck)).add(Vector3.Down().scale(Math.sin(armTuck)));
+      const armTuckDelta=Quaternion.FromUnitVectorsToRef(armOut,preTuck,new Quaternion());
+      adjusted.set(side+'Arm',rotateMatrix(targetWorld.get(side+'Arm')!,armTuckDelta));
+      if(elbowTighten>0){
+        const flexedDir=armOut.scale(Math.cos(elbowTighten)).add(forward.scale(Math.sin(elbowTighten)));
+        const elbowDelta=Quaternion.FromUnitVectorsToRef(armOut,flexedDir,new Quaternion());
+        adjusted.set(side+'ForeArm',rotateMatrix(targetWorld.get(side+'ForeArm')!,elbowDelta));
+      }
+    }
+  }
+
+  // 异构脊柱（下腰短、胸段长）跑步时：骨盆与腰胸同向平顺微前倾，既使前衣摆严密贴合裤腰零裂口，又消除下腰反弓凹陷与上胸僵直。
+  if(runGait){
+    const srcHipsY=position(source.get('Hips')!).y,srcNeckY=position(source.get('Neck')!).y,srcSp2Y=position(source.get('Spine2')!).y;
+    const tgtNeckY=position(target.get('Neck')!).y,tgtSp2Y=position(target.get('Spine2')!).y;
+    const srcLowerShare=(srcSp2Y-srcHipsY)/Math.max(0.1,srcNeckY-srcHipsY);
+    const tgtLowerShare=(tgtSp2Y-tgtHipsPos.y)/Math.max(0.1,tgtNeckY-tgtHipsPos.y);
+    const imbalance=Math.max(0,Math.min(0.45,srcLowerShare-tgtLowerShare));
+    if(imbalance>0.05){
+      const scale=imbalance/0.35;
+      adjusted.set('Hips',rotateMatrix(targetWorld.get('Hips')!,pitchRot(3.8*scale)));
+      adjusted.set('Spine',rotateMatrix(targetWorld.get('Spine')!,pitchRot(3.4*scale)));
+      adjusted.set('Spine1',rotateMatrix(targetWorld.get('Spine1')!,pitchRot(3.4*scale)));
+      adjusted.set('Spine2',rotateMatrix(targetWorld.get('Spine2')!,pitchRot(4.4*scale)));
+      adjusted.set('Neck',rotateMatrix(targetWorld.get('Neck')!,pitchRot(-3.0*scale)));
+      adjusted.set('Head',rotateMatrix(targetWorld.get('Head')!,pitchRot(-1.5*scale)));
+    }
+  }
+  return adjusted;
+}
+
 /** 在加载时烘焙世界姿态，再按目标真实父链求局部旋转；额外辅助骨不要求伪造源层级。 */
 export function retargetHumanoidGroup(original:AnimationGroup,source:ReadonlyMap<string,TransformNode>,binding:ManualRoamRigBinding,name:string,footReference?:ReadonlyMap<string,Matrix>):AnimationGroup {
   const scene=original.getScene(),target=binding.joints;
   const sourcePose=new Map([...source].map(([semantic,node])=>[semantic,pose(node)]));
   const sourceWorld=new Map([...source].map(([semantic,node])=>[semantic,node.computeWorldMatrix(true).clone()]));
   const targetWorld=new Map([...target].map(([semantic,node])=>[semantic,node.computeWorldMatrix(true).clone()]));
+  const targetYaw=facing(target);
   const alignment=Matrix.RotationY(binding.referenceYaw??-binding.facingYaw);
-  const corrections=new Map([...target].map(([semantic])=>[semantic,targetWorld.get(semantic)!.multiply(Matrix.Invert((footReference?.get(semantic)??sourceWorld.get(semantic)!).multiply(alignment)))]));
+  const locomotionPose=original.name!=='Idle'&&!original.name.startsWith('Turn');
+  const isRunClip=/^Run/.test(original.name);
+  const hipJointOffset=position(target.get('Hips')!).y-(position(target.get('LeftUpLeg')!).y+position(target.get('RightUpLeg')!).y)/2;
+  const highHipPivot=hipJointOffset<binding.legLength*0.04;
+  // 高髋枢轴骨骼在跑步时对大小腿世界摆角同步温和收敛，保持大小腿伸展与触地闭环不变，避免腰线高枢轴大幅摆腿撕开分体衣裤或掏空臀沟。
+  const legSwingScale=isRunClip&&highHipPivot?0.84:1;
+  const effectiveTargetWorld=locomotionPose?buildLocomotionTargetReference(target,targetWorld,source,original.name,targetYaw,highHipPivot):targetWorld;
+  const resolveSourceRef=(semantic:string):Matrix=>{
+    if(locomotionPose&&!highHipPivot&&(semantic.endsWith('UpLeg')||semantic.endsWith('Leg')))return sourceWorld.get(semantic)!;
+    return footReference?.get(semantic)??sourceWorld.get(semantic)!;
+  };
+  const sourceAlignedInv=new Map([...target].map(([semantic])=>[semantic,Matrix.Invert(resolveSourceRef(semantic).multiply(alignment))]));
+  const corrections=new Map([...target].map(([semantic])=>[semantic,effectiveTargetWorld.get(semantic)!.multiply(sourceAlignedInv.get(semantic)!)]));
   const sourceHipsReference=(footReference?.get('Hips')??sourceWorld.get('Hips')!).getTranslation();
   const byNode=new Map([...source].map(([semantic,node])=>[node,semantic]));
   const rotations=new Map(original.targetedAnimations.filter(track=>track.animation.targetProperty==='rotationQuaternion').map(track=>[byNode.get(track.target)!,track.animation]));
@@ -181,7 +402,17 @@ export function retargetHumanoidGroup(original:AnimationGroup,source:ReadonlyMap
         const parent=node.parent as TransformNode|null,parentWorld=parent?resolve(parent):Matrix.IdentityReadOnly,rest=poses.get(node)!;
         const semantic=semanticByTarget.get(node);
         if(!semantic){const world=matrix(rest).multiply(parentWorld);animatedTarget.set(node,world);return world;}
-        const desired=corrections.get(semantic)!.multiply(animatedSource.get(semantic)!).multiply(alignment);
+        let desired:Matrix;
+        if(legSwingScale<0.999&&(semantic.endsWith('UpLeg')||semantic.endsWith('Leg'))){
+          const worldDeltaMat=sourceAlignedInv.get(semantic)!.multiply(animatedSource.get(semantic)!).multiply(alignment);
+          const deltaQuat=Quaternion.Identity();
+          worldDeltaMat.decompose(undefined,deltaQuat);deltaQuat.normalize();
+          if(deltaQuat.w<0)deltaQuat.scaleInPlace(-1);
+          const scaledDelta=Quaternion.Slerp(Quaternion.Identity(),deltaQuat,legSwingScale).normalize();
+          desired=effectiveTargetWorld.get(semantic)!.multiply(Matrix.Compose(Vector3.One(),scaledDelta,Vector3.Zero()));
+        }else{
+          desired=corrections.get(semantic)!.multiply(animatedSource.get(semantic)!).multiply(alignment);
+        }
         const rotation=Quaternion.Identity();desired.multiply(Matrix.Invert(parentWorld)).decompose(undefined,rotation);rotation.normalize();
         if(!rotation.asArray().every(Number.isFinite))throw new Error(`动作重定向产生无效旋转：${semantic}`);
         const previous=keys.get(semantic)!.at(-1)?.value;if(previous&&Quaternion.Dot(previous,rotation)<0)rotation.scaleInPlace(-1);
@@ -189,7 +420,9 @@ export function retargetHumanoidGroup(original:AnimationGroup,source:ReadonlyMap
         let translation=rest.position;
         if(semantic==='Hips'){
           const rawDelta=animatedSource.get('Hips')!.getTranslation().subtract(sourceHipsReference);
-          const worldDelta=Vector3.TransformNormal(new Vector3(rawDelta.x*legRatio,rawDelta.y*legRatio,0),alignment);
+          // 长腿异构人物在跑步中适度收敛向下静态压低量以舒展支撑腿消除半蹲，同时保证支撑期足部IK全程可达锁地。
+          const yScale=locomotionPose?(rawDelta.y<0?(isRunClip?Math.min(legRatio,0.42):Math.min(legRatio,1+(legRatio-1)*0.35)):(isRunClip?Math.min(legRatio,0.85):legRatio)):legRatio;
+          const worldDelta=Vector3.TransformNormal(new Vector3(rawDelta.x*legRatio,rawDelta.y*yScale,0),alignment);
           translation=hipsBase.add(Vector3.TransformNormal(worldDelta,Matrix.Invert(parentWorld)));hipKeys.push({frame,value:translation});
         }
         const world=Matrix.Compose(rest.scaling,rotation,translation).multiply(parentWorld);animatedTarget.set(node,world);return world;
