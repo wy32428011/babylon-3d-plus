@@ -131,7 +131,7 @@ test('场景线体主路线可选择、保存并在成组复制时重映射', ()
   assert.equal(declaration.sourceNode, 'EQ_04_CarryTrack');
   assert.equal(declaration.referenceLayer, 'lower');
   assert.equal(declaration.version, 2);
-  assert.equal(declaration.segments.length, 158);
+  assert.equal(declaration.segments.length, 257);
   assert.equal(declaration.tracks[0].segmentIds.length, 13);
   assert.ok(declaration.segments.some(segment => segment.kind === 'junction'));
   assert.equal(declaration.segments.find(segment => segment.id === 'DC5FS_ST20').branch, 'FS');

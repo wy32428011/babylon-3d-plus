@@ -30,7 +30,7 @@ const carrierAsset = {
   metaExtensions: { paintingLineRig: carrierMetadata.paintingLineRig },
 };
 const mapAsset = {
-  id: 'painting-line-map', name: '涂装线拆分段01.glb', displayName: '涂装线线体',
+  id: 'painting-line-map', name: 'ZYF_EQ_TZJFX(4).glb', displayName: '涂装线线体',
   path: mapPath, sourceUrl: mapSourceUrl, kind: 'model' as const, libraryKind: 'model' as const,
   lengthUnit: 'meter' as const, unitScaleToMeters: 1,
   metaExtensions: { paintingLineMap: mapMetadata.paintingLineMap },

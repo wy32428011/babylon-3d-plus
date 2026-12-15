@@ -12,7 +12,7 @@ const output = path.resolve('output/playwright/painting-line-generator');
 await mkdir(output, { recursive: true });
 const modelPath = 'Assets/Models/Model-2126240832634290178-涂装线小车/ZYF_EQ_TZXC.glb';
 const modelBytes = await readFile(path.resolve('SharedResources', modelPath));
-const mapPath = 'Assets/Models/Model-2129821371589033986-涂装线线体/涂装线拆分段01.glb';
+const mapPath = 'Assets/Models/Model-2129821372579033986-涂装线线体/ZYF_EQ_TZJFX(4).glb';
 const mapAbsolutePath = path.resolve('SharedResources', mapPath);
 const server = await createServer({ server: { host: '127.0.0.1', port: 0, strictPort: false, hmr: false } });
 server.middlewares.use('/__painting_line_map_asset__', (_request, response) => {
@@ -219,13 +219,13 @@ try {
   await page.getByLabel(/显示高亮路径线段/).check();
   await page.waitForFunction(id => {
     const scene = window.paintingLineHarness.scene();
-    return scene?.meshes.filter(mesh => typeof mesh.metadata?.paintingLineSegmentId === 'string').length === 158
+    return scene?.meshes.filter(mesh => typeof mesh.metadata?.paintingLineSegmentId === 'string').length === 257
       && scene.getMeshByName(`${id}_ST17_paintingLineDevice`)?.isEnabled();
   }, overlayMapId);
   await page.evaluate(() => window.paintingLineHarness.selectGenerator());
   await page.waitForFunction(id => {
     const scene = window.paintingLineHarness.scene();
-    return scene?.meshes.filter(mesh => typeof mesh.metadata?.paintingLineSegmentId === 'string' && mesh.isEnabled()).length === 158
+    return scene?.meshes.filter(mesh => typeof mesh.metadata?.paintingLineSegmentId === 'string' && mesh.isEnabled()).length === 257
       && scene.getMeshByName(`${id}_ST17_paintingLineDevice`)?.isEnabled();
   }, overlayMapId);
   measurements.overlays = await page.evaluate(id => ({
@@ -235,6 +235,15 @@ try {
       ?.meshes.filter(mesh => typeof mesh.metadata?.paintingLineSegmentId === 'string' && mesh.isEnabled()).length,
   }), overlayMapId);
   await page.screenshot({ path: path.join(output, 'overlays.png') });
+  await page.evaluate(id => {
+    const scene = window.paintingLineHarness.scene();
+    const center = scene?.getMeshByName('ST126_ST172')?.getBoundingInfo().boundingBox.centerWorld;
+    const camera = scene?.activeCamera;
+    if (center && camera) {
+      camera.setTarget(center);
+      camera.radius = 15;
+    }
+  }, overlayMapId);
   const segmentPoint = await page.evaluate(id => window.paintingLineHarness.segmentScreenPoint(id, 'ST126_ST172'), overlayMapId);
   await page.mouse.click(segmentPoint.x, segmentPoint.y);
   await page.waitForFunction(id => {
@@ -248,8 +257,8 @@ try {
       && path?.material?.emissiveColor?.r === 1
       && path.material.emissiveColor.g > 0.94
       && path.material.emissiveColor.b === 0
-      && path.renderingGroupId === 1
-      && label?.renderingGroupId === 2
+      && path.renderingGroupId === 0
+      && label?.renderingGroupId === 0
       && sourceHighlight?.shouldRender();
   }, overlayMapId);
   assert.equal(await page.getByLabel('线体路径线段').inputValue(), 'ST126_ST172');
@@ -351,7 +360,7 @@ try {
       segmentFocus: measurements.segmentFocus, deviceFocus: measurements.deviceFocus, errors,
     }, null, 2));
     await page.evaluate(() => window.paintingLineHarness.dispose());
-    console.log('PASS: 涂装线控制点持久显示、158 段路径、线段点击高亮与右侧属性联动。');
+    console.log('PASS: 涂装线控制点持久显示、257 段路径、线段点击高亮与右侧属性联动。');
   }
 } catch (error) {
   if (page) await page.screenshot({ path: path.join(output, 'failure.png') });

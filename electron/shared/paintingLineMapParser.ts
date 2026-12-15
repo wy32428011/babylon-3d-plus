@@ -160,7 +160,14 @@ function distance(left: Vec3, right: Vec3): number {
   return Math.hypot(left[0] - right[0], left[1] - right[1], left[2] - right[2]);
 }
 
-function boundaryLoops(primitives: GltfPrimitive[], positions: Map<number, number[][]>, indices: Map<number, number[][]>, layerTolerance: number): BoundaryLoop[] {
+function boundaryLoops(
+  primitives: GltfPrimitive[],
+  positions: Map<number, number[][]>,
+  indices: Map<number, number[][]>,
+  layerTolerance: number,
+  layerAxis: 1 | 2 = 2,
+): BoundaryLoop[] {
+  const planeAxes = layerAxis === 2 ? [0, 1] : [0, 2];
   const allPositions = primitives.flatMap(primitive => {
     const positionIndex = primitive.attributes?.POSITION;
     assertCondition(positionIndex !== undefined, '轨道 primitive 缺少 POSITION。');
@@ -169,9 +176,13 @@ function boundaryLoops(primitives: GltfPrimitive[], positions: Map<number, numbe
     return values as Vec3[];
   });
   assertCondition(allPositions.length >= 4, '轨道网格没有足够顶点。');
-  const minimumZ = Math.min(...allPositions.map(point => point[2]));
-  const maximumZ = Math.max(...allPositions.map(point => point[2]));
-  const tolerance = Math.max(layerTolerance, (maximumZ - minimumZ) * 1e-5);
+  let minimumLayer = Infinity;
+  let maximumLayer = -Infinity;
+  for (const point of allPositions) {
+    minimumLayer = Math.min(minimumLayer, point[layerAxis]);
+    maximumLayer = Math.max(maximumLayer, point[layerAxis]);
+  }
+  const tolerance = Math.max(layerTolerance, (maximumLayer - minimumLayer) * 1e-5);
   const vertices: Vec3[] = [];
   const vertexByKey = new Map<string, number>();
   const boundary = new Map<string, { a: number; b: number; count: number }>();
@@ -181,7 +192,7 @@ function boundaryLoops(primitives: GltfPrimitive[], positions: Map<number, numbe
     const positionValues = positions.get(positionIndex)!;
     const remap = new Map<number, number>();
     positionValues.forEach((point, index) => {
-      if (Math.abs(point[2] - minimumZ) > tolerance) return;
+      if (Math.abs(point[layerAxis] - minimumLayer) > tolerance) return;
       const key = point.map(value => value.toFixed(8)).join(',');
       let target = vertexByKey.get(key);
       if (target === undefined) {
@@ -229,12 +240,18 @@ function boundaryLoops(primitives: GltfPrimitive[], positions: Map<number, numbe
       points.push(vertices[current]);
       const candidates = (adjacency.get(current) ?? []).filter(entry => !visitedEdges.has(entry.edge) && entry.to !== previous);
       if (candidates.length === 0) break;
-      const incoming = previous < 0 ? null : [vertices[current][0] - vertices[previous][0], vertices[current][1] - vertices[previous][1]];
+      const incoming = previous < 0 ? null : [
+        vertices[current][planeAxes[0]] - vertices[previous][planeAxes[0]],
+        vertices[current][planeAxes[1]] - vertices[previous][planeAxes[1]],
+      ];
       let best: { candidate: { to: number; edge: string }; score: number } | null = null;
       for (const candidate of candidates) {
         if (!incoming) continue;
         const target = vertices[candidate.to];
-        const outgoing = [target[0] - vertices[current][0], target[1] - vertices[current][1]];
+        const outgoing = [
+          target[planeAxes[0]] - vertices[current][planeAxes[0]],
+          target[planeAxes[1]] - vertices[current][planeAxes[1]],
+        ];
         const score = (incoming[0] * outgoing[0] + incoming[1] * outgoing[1])
           / ((Math.hypot(...incoming) * Math.hypot(...outgoing)) || 1);
         if (!best || score > best.score) best = { candidate, score };
@@ -382,8 +399,21 @@ function extractCenterline(
   normalization: Vec3,
   unitScale: number,
 ): PaintingLineMapPoint[] {
-  const exactLoops = boundaryLoops(primitives, positions, indices, 1e-7);
-  const detectedLoops = exactLoops.length === 2 ? exactLoops : boundaryLoops(primitives, positions, indices, 0.00002);
+  let exactLoops: BoundaryLoop[] = [];
+  let detectedLoops: BoundaryLoop[] = [];
+  let detectedPerimeter = -Infinity;
+  for (const layerAxis of [2, 1] as const) {
+    const exact = boundaryLoops(primitives, positions, indices, 1e-7, layerAxis);
+    const detected = exact.length === 2
+      ? exact
+      : boundaryLoops(primitives, positions, indices, 0.00002, layerAxis);
+    if (detected.length < 2) continue;
+    const perimeter = detected[0].perimeter + detected[1].perimeter;
+    if (perimeter <= detectedPerimeter) continue;
+    exactLoops = exact;
+    detectedLoops = detected;
+    detectedPerimeter = perimeter;
+  }
   assertCondition(detectedLoops.length >= 2, `轨道下层应包含两条可配对的钢轨轮廓，实际识别到 ${detectedLoops.length} 条。`);
   const worldLoops = detectedLoops.map(loop => ({
     perimeter: loop.perimeter,
