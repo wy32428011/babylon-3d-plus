@@ -17,6 +17,7 @@ import type { EditorSlice } from './editorStoreTypes';
 export const createSelectionAndViewportSlice: EditorSlice<
   "hierarchySelectionIds" |
   "selectedSpawnedDeviceId" |
+  "selectedPaintingLineDeviceId" |
   "sceneFocusRequest" |
   "projectAssetFocusRequest" |
   "revealHierarchyEntityRequest" |
@@ -60,6 +61,7 @@ export const createSelectionAndViewportSlice: EditorSlice<
   "requestSelectedGroupTransform" |
   "consumeGroupInspectorTransformRequest" |
   "selectEntity" |
+  "selectPaintingLineDevice" |
   "selectSpawnedDevice" |
   "selectHierarchyEntities" |
   "requestSceneFocusForSelection" |
@@ -71,6 +73,7 @@ export const createSelectionAndViewportSlice: EditorSlice<
 > = (set, get) => ({
   hierarchySelectionIds: [],
   selectedSpawnedDeviceId: null,
+  selectedPaintingLineDeviceId: null,
   sceneFocusRequest: null,
   projectAssetFocusRequest: null,
   revealHierarchyEntityRequest: null,
@@ -489,6 +492,13 @@ export const createSelectionAndViewportSlice: EditorSlice<
       ? { groupInspectorTransformRequest: null }
       : state);
   },
+  selectPaintingLineDevice: (deviceId) => {
+    set(state => ({
+      selectedPaintingLineDeviceId: state.scene.selectedEntityId && deviceId && /^(?:(?:ST|DC)\d+|segment:.+)$/.test(deviceId)
+        ? deviceId
+        : null,
+    }));
+  },
   selectEntity: (entityId) => {
     set((state) => {
       const selectedEntityId = entityId && state.scene.entities[entityId] ? entityId : null;
@@ -503,6 +513,7 @@ export const createSelectionAndViewportSlice: EditorSlice<
         selectedSpawnedDeviceId: null,
         selectedModelMeasurement: null,
         selectedAutoPatrolWaypointId: null,
+        selectedPaintingLineDeviceId: null,
         ...resolveSelectionTransformMode(state, scene, hierarchySelectionIds),
       };
     });
@@ -519,6 +530,7 @@ export const createSelectionAndViewportSlice: EditorSlice<
         selectedSpawnedDeviceId,
         selectedModelMeasurement: null,
         selectedAutoPatrolWaypointId: null,
+        selectedPaintingLineDeviceId: null,
       };
     });
   },
@@ -539,6 +551,7 @@ export const createSelectionAndViewportSlice: EditorSlice<
         selectedSpawnedDeviceId: null,
         selectedModelMeasurement: null,
         selectedAutoPatrolWaypointId: null,
+        selectedPaintingLineDeviceId: null,
         ...resolveSelectionTransformMode(state, scene, hierarchySelectionIds),
       };
     });

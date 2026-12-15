@@ -1,3 +1,4 @@
+import { parseDataPlatformJson } from '../../../electron/shared/dataPlatformJson.ts';
 import type {
   HistoryCoverageRequest,
   HistoryCoverageResponse,
@@ -62,7 +63,7 @@ export class TwinHistoryReadApi implements HistoryReadApi {
     const buffer = await this.#readBounded(response);
     let parsed: unknown;
     try {
-      parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer));
+      parsed = parseDataPlatformJson(new TextDecoder('utf-8', { fatal: true }).decode(buffer));
     } catch {
       if (!response.ok) throw new HistoryReadServiceError(response.status, null);
       throw new Error('历史查询响应 JSON 格式无效。');

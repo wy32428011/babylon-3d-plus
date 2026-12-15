@@ -4,7 +4,6 @@ import { useShallow } from 'zustand/react/shallow';
 import { CompositionInspector } from '../composition/CompositionControls';
 import { AlarmManagerInspector } from './AlarmManagerInspector';
 import { ChartMarkerInspector } from './ChartMarkerInspector';
-
 const DeviceFloatingBoardInspector = lazy(async () => {
   const mod = await import('./DeviceFloatingBoardInspector');
   return { default: mod.DeviceFloatingBoardInspector };
@@ -29,6 +28,8 @@ import { AgvSpawnerInspector } from './AgvSpawnerInspector';
 import { ClickEventBindingInspector } from './ClickEventBindingInspector';
 import { LocatorInspector } from './LocatorInspector';
 import { PoiEffectInspector } from './PoiEffectInspector';
+const PaintingLineGeneratorInspector = lazy(() => import('./PaintingLineGeneratorInspector')
+  .then(module => ({ default: module.PaintingLineGeneratorInspector })));
 import { ModelParametersInspector } from './ModelParametersInspector';
 import { InspectionBindingInspector } from './InspectionBindingInspector';
 import { TelemetryBindingInspector, CargoGeneratorInspector } from './TelemetryBindingInspector';
@@ -38,6 +39,9 @@ import { AutoPatrolInspector } from './AutoPatrolInspector';
 import { ManualRoamAvatarInspector } from './ManualRoamAvatarInspector';
 import { SpawnedDeviceInspector } from './SpawnedDeviceInspector';
 import { spawnedDeviceInspectorStore } from '../../runtime/mqtt/spawnedDeviceInspectorStore';
+
+const PaintingLineMapInspector = lazy(() => import('./PaintingLineMapInspector')
+  .then(module => ({ default: module.PaintingLineMapInspector })));
 
 type TransformField = 'position' | 'rotation' | 'scale';
 const axes: Array<keyof Vector3Data> = ['x', 'y', 'z'];
@@ -158,6 +162,8 @@ function selectInspectorActions(state: ReturnType<typeof useEditorStore.getState
     updateSelectedTelemetryBinding: state.updateSelectedTelemetryBinding,
     restoreSelectedTelemetryBindingDefault: state.restoreSelectedTelemetryBindingDefault,
     requestRevealHierarchyEntity: state.requestRevealHierarchyEntity,
+    selectedPaintingLineDeviceId: state.selectedPaintingLineDeviceId,
+    selectPaintingLineDevice: state.selectPaintingLineDevice,
   };
 }
 
@@ -208,6 +214,8 @@ export function InspectorPanel(props: InspectorPanelProps) {
     updateSelectedTelemetryBinding,
     restoreSelectedTelemetryBindingDefault,
     requestRevealHierarchyEntity,
+    selectedPaintingLineDeviceId,
+    selectPaintingLineDevice,
   } = useEditorStore(useShallow(selectInspectorActions));
   const [nameDraft, setNameDraft] = useState('');
 
@@ -397,6 +405,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
   const modelGenerator = selectedEntity.components.modelGenerator;
   const deviceSpawner = selectedEntity.components.deviceSpawner;
   const agvMap = selectedEntity.components.agvMap;
+  const paintingLineGenerator = selectedEntity.components.paintingLineGenerator;
   const clickEventBinding = selectedEntity.components.clickEventBinding;
   const deviceFloatingBoard = selectedEntity.components.deviceFloatingBoard;
   const poiEffect = selectedEntity.components.poiEffect;
@@ -409,7 +418,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
     fixedNodes: devicePartDeclaration.fixedNodes,
   } : null;
   const isCompactModelInspector = Boolean(
-    modelAsset || devicePart || meshRenderer || skybox || modelGenerator || deviceSpawner || agvMap || clickEventBinding || deviceFloatingBoard || poiEffect || autoPatrol || manualRoamSpawn || locator,
+    modelAsset || devicePart || meshRenderer || skybox || modelGenerator || deviceSpawner || agvMap || paintingLineGenerator || clickEventBinding || deviceFloatingBoard || poiEffect || autoPatrol || manualRoamSpawn || locator,
   );
   const isGeneratorEntity = Boolean(modelGenerator || deviceSpawner);
   const isBuiltInBound = Boolean(locator?.builtInBinding);
@@ -422,9 +431,9 @@ export function InspectorPanel(props: InspectorPanelProps) {
 
   return (
     <section className={isCompactModelInspector ? 'panel inspector-panel inspector-panel-compact-model' : 'panel inspector-panel'}>
-      <h2>{modelGenerator ? '模型生成器' : agvMap ? 'AGV产生器' : deviceSpawner ? '设备产生器' : clickEventBinding ? '点击事件绑定' : deviceFloatingBoard ? '设备跟随立标' : poiEffect ? 'EFF 特效' : autoPatrol ? '自动巡检' : manualRoamSpawn ? '手动漫游' : 'Inspector'}</h2>
+      <h2>{modelGenerator ? '模型生成器' : agvMap ? 'AGV产生器' : paintingLineGenerator ? '涂装线产生器' : deviceSpawner ? '设备产生器' : clickEventBinding ? '点击事件绑定' : deviceFloatingBoard ? '设备跟随立标' : poiEffect ? 'EFF 特效' : autoPatrol ? '自动巡检' : manualRoamSpawn ? '手动漫游' : 'Inspector'}</h2>
       <label className="inspector-row">
-        <span>{selectedEntity.components.alarmManager || deviceFloatingBoard ? 'POI名称' : poiEffect ? '特效名称' : modelGenerator || clickEventBinding || autoPatrol || selectedEntity.components.chartMarker ? 'POI名称' : '名称'}</span>
+        <span>{selectedEntity.components.alarmManager || paintingLineGenerator || deviceFloatingBoard ? 'POI名称' : poiEffect ? '特效名称' : modelGenerator || clickEventBinding || autoPatrol || selectedEntity.components.chartMarker ? 'POI名称' : '名称'}</span>
         <input
           type="text"
           disabled={isLocked}
@@ -506,6 +515,11 @@ export function InspectorPanel(props: InspectorPanelProps) {
       ) : null}
       {!isGeneratorEntity && clickEventBinding ? (
         <ClickEventBindingInspector component={clickEventBinding} disabled={isLocked} />
+      ) : null}
+      {paintingLineGenerator ? (
+        <Suspense fallback={null}>
+          <PaintingLineGeneratorInspector component={paintingLineGenerator} disabled={isLocked} />
+        </Suspense>
       ) : null}
       {poiEffect ? (
         <PoiEffectInspector component={poiEffect} disabled={isLocked} />
@@ -772,6 +786,16 @@ export function InspectorPanel(props: InspectorPanelProps) {
       ) : null}
       {modelAsset ? (
         <>
+          <Suspense fallback={null}>
+            <PaintingLineMapInspector
+              key={selectedEntity.id}
+              entityId={selectedEntity.id}
+              modelAsset={modelAsset}
+              selectedDeviceId={selectedPaintingLineDeviceId}
+              disabled={isLocked}
+              onSelectDevice={selectPaintingLineDevice}
+            />
+          </Suspense>
           <fieldset className="transform-fieldset">
             <legend>Model Asset</legend>
             <label className="inspector-row">

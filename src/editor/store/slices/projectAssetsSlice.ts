@@ -1,4 +1,6 @@
 import { createModelTypeIdentityFromAsset } from '../../../../electron/shared/modelTypeIdentity';
+import type { AssetEntry } from '../../assets/AssetDatabase';
+import type { Vector3Data } from '../../model/math';
 import { executeCommand } from '../../commands/CommandHistory';
 import { createEntityCommand, importAgvCadMapCommand, updateSceneDocumentCommand, updateSceneEnvironmentCommand } from '../../commands/entityCommands';
 import { createId } from '../../../shared/ids';
@@ -6,7 +8,14 @@ import { AGV_MAP_SCALE_DEFAULT } from '../../model/agvMap';
 import { createDefaultSceneEnvironmentTransform, createCadReferenceEntity, createModelEntity, createSkyboxComponent, getSceneSkyboxSettings, sanitizeSceneEnvironment, sanitizeSceneSkybox } from '../../model/SceneDocument';
 import { createIdleEnvironmentRuntimeSnapshot, hasManagedEnvironmentCacheReference, resolveEnvironmentRuntimeSettings, type EnvironmentApplyRequest } from '../../model/environmentRuntime';
 import { normalizeModelParameterConfig } from '../../model/modelParameters';
+import { createModelGeneratorTargetFromAsset } from '../../model/modelGenerator';
+import { getPaintingLineRigDeclaration } from '../../model/paintingLineRig';
 import { createModelLengthUnitInfo, type ModelLengthUnitInfo } from '../../model/sceneUnits';
+import {
+  isPaintingLineCarrierEntity,
+  isPaintingLineCarrierSource,
+  validatePaintingLineTargetBinding,
+} from '../../model/paintingLineGenerator';
 import { deserializeScene } from '../../project/SceneSerializer';
 import { CAD_REFERENCE_LARGE_FILE_THRESHOLD_BYTES, createCadReferenceComponentMetadata, rememberCadReferenceParseResult, consumeCadReferenceParseResult } from '../../cad/cadReferenceCore';
 import { formatCadReferenceUnitSummary } from '../../cad/cadUnits';
@@ -24,6 +33,34 @@ import type { EditorSlice } from './editorStoreTypes';
 let activeCadImport: { id: string; controller: AbortController } | null = null;
 
 const cadRuntimeLoads = new Map<string, CadReferenceLoadStatus>();
+
+function createImportedModelEntity(asset: AssetEntry, placementPosition?: Vector3Data) {
+  if (asset.kind !== 'model') return null;
+  const displayName = asset.displayName?.trim() || asset.name.replace(/\.(gltf|glb)$/i, '');
+  const unitInfo: ModelLengthUnitInfo = createModelLengthUnitInfo(asset.lengthUnit);
+  const entity = createModelEntity(
+    asset.path,
+    asset.sourceUrl,
+    displayName,
+    unitInfo,
+    sanitizeVector3(placementPosition),
+    normalizeModelParameterConfig(asset.parameterConfig) ?? undefined,
+    asset.scriptAssets,
+    asset.parameterScriptMetadata,
+    asset.animationScriptMetadata,
+    asset.defaultAssetCode,
+    asset.assetRevision,
+    asset.dataDrivenConfig,
+    asset.builtInSlotBindingConfig,
+    asset.layerChangePlatformBindingConfig,
+    asset.runtimeCapabilities,
+    asset.deviceType,
+    asset.metaExtensions,
+  );
+  const modelIdentity = createModelTypeIdentityFromAsset(asset);
+  if (modelIdentity && entity.components.modelAsset) entity.components.modelAsset.dataPlatformModel = modelIdentity;
+  return entity;
+}
 
 /** 资源导入、环境应用及 CAD 加载会话。 */
 export const createProjectAssetsSlice: EditorSlice<
@@ -51,6 +88,7 @@ export const createProjectAssetsSlice: EditorSlice<
   "updateSelectedSkybox" |
   "setEnvironmentActiveVariant" |
   "importModelAsset" |
+  "importPaintingLineCarrier" |
   "refreshModelInstancesFromAssets" |
   "reportCadReferenceRuntimeLoad" |
   "cancelCadImport" |
@@ -459,31 +497,8 @@ export const createProjectAssetsSlice: EditorSlice<
     );
   },
   importModelAsset: (asset, placementPosition) => {
-    if (asset.kind !== 'model') return;
-
-    const displayName = asset.displayName?.trim() || asset.name.replace(/\.(gltf|glb)$/i, '');
-    const unitInfo: ModelLengthUnitInfo = createModelLengthUnitInfo(asset.lengthUnit);
-    const entity = createModelEntity(
-      asset.path,
-      asset.sourceUrl,
-      displayName,
-      unitInfo,
-      sanitizeVector3(placementPosition),
-      normalizeModelParameterConfig(asset.parameterConfig) ?? undefined,
-      asset.scriptAssets,
-      asset.parameterScriptMetadata,
-      asset.animationScriptMetadata,
-      asset.defaultAssetCode,
-      asset.assetRevision,
-      asset.dataDrivenConfig,
-      asset.builtInSlotBindingConfig,
-      asset.layerChangePlatformBindingConfig,
-      asset.runtimeCapabilities,
-      asset.deviceType,
-      asset.metaExtensions,
-    );
-    const modelIdentity = createModelTypeIdentityFromAsset(asset);
-    if (modelIdentity && entity.components.modelAsset) entity.components.modelAsset.dataPlatformModel = modelIdentity;
+    const entity = createImportedModelEntity(asset, placementPosition);
+    if (!entity) return;
     const command = createEntityCommand(entity);
 
     set((state) => {
@@ -497,6 +512,83 @@ export const createProjectAssetsSlice: EditorSlice<
         logs: prependLog(state.logs, `导入模型：${asset.name}`),
       };
     });
+  },
+  importPaintingLineCarrier: (generatorId, asset, placementPosition) => {
+    if (asset.kind !== 'model' || asset.libraryKind !== 'model' || !isPaintingLineCarrierSource(asset)) return false;
+    const defaultTarget = createModelGeneratorTargetFromAsset(asset);
+    const rig = getPaintingLineRigDeclaration(defaultTarget?.modelAsset);
+    let accepted = false;
+    const createdEntity = createImportedModelEntity(asset, placementPosition);
+    if (!createdEntity || !defaultTarget || !rig) return false;
+
+    set((state) => {
+      if (isRuntimePreviewState(state)) return guardRuntimePreviewMutation(state, '绑定涂装线小车');
+      const generator = state.scene.entities[generatorId];
+      const paintingLineGenerator = generator?.components.paintingLineGenerator;
+      if (!generator || !paintingLineGenerator || !isRuntimeEntityEditable(state.scene, generator)) return state;
+
+      const available = state.scene.entityIds.filter(id => {
+        const entity = state.scene.entities[id];
+        return isPaintingLineCarrierEntity(entity)
+          && !validatePaintingLineTargetBinding(state.scene, generatorId, id);
+      });
+      const currentTargetId = paintingLineGenerator.targetEntityId;
+      const configWithTemplate = {
+        ...paintingLineGenerator,
+        defaultTarget,
+        route: paintingLineGenerator.defaultTarget
+          ? paintingLineGenerator.route
+          : { ...paintingLineGenerator.route, heightMeters: rig.defaultAxleHeightMeters },
+      };
+      const currentTargetValid = currentTargetId
+        && !validatePaintingLineTargetBinding(state.scene, generatorId, currentTargetId);
+      const targetEntityId = currentTargetValid
+        ? currentTargetId
+        : available.length === 1 ? available[0] : available.length === 0 ? createdEntity.id : null;
+      if (!targetEntityId) {
+        const nextConfig = configWithTemplate;
+        const command = updateSceneDocumentCommand('更新涂装线共享生成模板', scene => ({
+          ...scene,
+          entities: {
+            ...scene.entities,
+            [generatorId]: {
+              ...generator,
+              components: { ...generator.components, paintingLineGenerator: nextConfig },
+            },
+          },
+        }));
+        const result = executeCommand(state.scene, state.history, command);
+        accepted = true;
+        return {
+          ...result,
+          logs: prependLog(state.logs, '共享生成模板已更新；场景中有多个可用小车，请在“模拟实例”下拉框中明确选择。'),
+        };
+      }
+
+      const createTarget = targetEntityId === createdEntity.id;
+      const nextConfig = { ...configWithTemplate, targetEntityId };
+      const command = updateSceneDocumentCommand(createTarget ? '导入并绑定涂装线小车' : '绑定涂装线小车', scene => ({
+        ...scene,
+        entityIds: createTarget ? [...scene.entityIds, createdEntity.id] : scene.entityIds,
+        entities: {
+          ...scene.entities,
+          ...(createTarget ? { [createdEntity.id]: createdEntity } : {}),
+          [generatorId]: {
+            ...generator,
+            components: { ...generator.components, paintingLineGenerator: nextConfig },
+          },
+        },
+      }));
+      const result = executeCommand(state.scene, state.history, command);
+      accepted = true;
+      return {
+        ...result,
+        hierarchySelectionIds: [generatorId],
+        ...resolveSelectionTransformMode(state, result.scene, [generatorId]),
+        logs: prependLog(state.logs, `${command.label}：${asset.displayName || asset.name}`),
+      };
+    });
+    return accepted;
   },
   refreshModelInstancesFromAssets: (assets, options = {}) => {
     let refreshedCount = 0;

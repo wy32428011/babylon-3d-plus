@@ -654,6 +654,8 @@ interface Window {
     confirmSceneOpen: (request: { sceneOpenToken: number }) => Promise<boolean>;
     readTextFile: (request: ReadTextFileRequest) => Promise<ReadTextFileResult>;
     scanAssets: () => Promise<AssetEntry[]>;
+    parsePaintingLineMap: (request: import('../electron/shared/paintingLineMapContract').PaintingLineMapParseRequest) => Promise<import('../electron/shared/paintingLineMapContract').PaintingLineMapParseResult>;
+    exportPaintingLineMap: (request: import('../electron/shared/paintingLineMapContract').PaintingLineMapExportRequest) => Promise<import('../electron/shared/paintingLineMapContract').PaintingLineMapExportResult>;
     getRecentWorkspaces: () => Promise<RecentWorkspacesResult>;
     fetchEffectData?: (request: import('../electron/shared/effectDataContract').EffectDataRequest) => Promise<unknown>;
     cancelEffectData?: (requestId: string) => Promise<boolean>;

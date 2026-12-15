@@ -259,6 +259,7 @@ export type EditorState = {
   regionViewMessage: string | null;
   cameraResetRequest: CameraResetRequest | null;
   selectedAutoPatrolWaypointId: string | null;
+  selectedPaintingLineDeviceId: string | null;
   autoPatrolCameraRequest: AutoPatrolCameraRequest | null;
   autoPatrolPlaybackRequest: AutoPatrolPlaybackRequest | null;
   autoPatrolPlaybackSnapshot: AutoPatrolPlaybackSnapshot;
@@ -410,6 +411,7 @@ export type EditorState = {
   createModelGenerator: (placementPosition?: Vector3Data) => void;
   createDeviceSpawner: (placementPosition?: Vector3Data) => void;
   createAgvSpawner: (placementPosition?: Vector3Data) => void;
+  createPaintingLineGenerator: (placementPosition?: Vector3Data) => void;
   createAutoPatrol: (placementPosition?: Vector3Data) => void;
   createManualRoamSpawn: (placementPosition?: Vector3Data) => void;
   setManualRoamAvatar: (entityId: string, avatar: ManualRoamAvatar | null) => void;
@@ -424,6 +426,7 @@ export type EditorState = {
   createClickEventBinding: (placementPosition?: Vector3Data) => void;
   createFolder: () => void;
   importModelAsset: (asset: AssetEntry, placementPosition?: Vector3Data) => void;
+  importPaintingLineCarrier: (generatorId: string, asset: AssetEntry, placementPosition?: Vector3Data) => boolean;
   finishLatestSceneResources: (sceneSessionId: string, expectedScene: SceneDocument, error?: string, failed?: FailedSceneResources) => void;
   commitLatestSceneResources: (sceneSessionId: string, before: SceneDocument, after: SceneDocument, issues?: string[]) => boolean;
   finishSceneStartupResourcePreparation: (sceneSessionId: string) => void;
@@ -438,6 +441,7 @@ export type EditorState = {
   reportCadReferenceRuntimeLoad: (status: CadReferenceLoadStatus) => void;
   loadSceneAsset: (asset: AssetEntry) => Promise<void>;
   selectEntity: (entityId: string | null) => void;
+  selectPaintingLineDevice: (deviceId: string | null) => void;
   selectSpawnedDevice: (entityId: string | null) => void;
   selectHierarchyEntities: (entityIds: string[], primaryEntityId: string | null) => void;
   moveEntitiesToFolder: (entityIds: string[], folderId: string | null) => void;
@@ -472,6 +476,7 @@ export type EditorState = {
   updateSelectedModelGenerator: (component: ModelGeneratorComponent, label?: string) => void;
   updateSelectedDeviceSpawner: (component: DeviceSpawnerComponent, label?: string) => void;
   updateSelectedAgvMap: (component: AgvMapComponent, label?: string) => void;
+  updateSelectedPaintingLineGenerator: (component: import('../../model/paintingLineGenerator').PaintingLineGeneratorConfig, label?: string) => void;
   updateSelectedClickEventBinding: (component: ClickEventBindingComponent, label?: string) => void;
   updateSelectedPoiEffect: (component: PoiEffectComponent, label?: string) => void;
   updateSelectedAutoPatrol: (component: AutoPatrolComponent, label?: string) => void;

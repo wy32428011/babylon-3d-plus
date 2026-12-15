@@ -3,6 +3,7 @@ import type { AutoPatrolPlaybackSnapshot } from '../runtime/babylon/AutoPatrolPl
 import type { BabylonViewport } from '../runtime/babylon/createEngine';
 import type { HistoryTimeRange } from '../runtime/history/historyReplayContract';
 import { readUtf8ResponseText } from '../shared/text/strictUtf8';
+import { parseDataPlatformJson } from '../../electron/shared/dataPlatformJson.ts';
 import {
   parseDigitalTwinProjectRuntimeConfig,
   type DigitalTwinProjectRuntimeConfig,
@@ -63,7 +64,7 @@ export function getErrorMessage(error: unknown): string {
 export async function fetchJson(url: URL, signal: AbortSignal): Promise<unknown> {
   const response = await fetchRuntimeAsset(url.href, { cache: 'no-store', signal });
   if (!response.ok) throw new Error(`读取 ${url.pathname} 失败：HTTP ${response.status}。`);
-  return JSON.parse(await readUtf8ResponseText(response, `文件 ${url.pathname}`)) as unknown;
+  return parseDataPlatformJson(await readUtf8ResponseText(response, `文件 ${url.pathname}`));
 }
 
 /** 数字孪生部署每次启动都从数据中台读取项目级配置，因此回滚版本不会回滚运行配置。 */
@@ -85,9 +86,9 @@ export async function fetchDigitalTwinRuntimeConfig(
     signal,
   });
   if (!response.ok) throw new Error(`读取项目运行配置失败：HTTP ${response.status}。`);
-  const runtimeConfig = parseDigitalTwinProjectRuntimeConfig(JSON.parse(
+  const runtimeConfig = parseDigitalTwinProjectRuntimeConfig(parseDataPlatformJson(
     await readUtf8ResponseText(response, '项目运行配置响应'),
-  ) as unknown);
+  ));
   if (runtimeConfig.projectId !== config.digitalTwin.projectId) {
     throw new Error('项目运行配置与部署项目不匹配。');
   }

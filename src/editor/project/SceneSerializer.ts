@@ -67,6 +67,7 @@ import { ENTITY_NAME_MAX_LENGTH, MODEL_ARRAY_ITEM_COUNT_MAX } from '../model/mod
 import { LIGHT_WALL_MAX_POINTS, validateLightWallPoints } from '../model/lightWallFence';
 import type { LightWallFenceConfig } from '../model/components';
 import { isPoiEffectHexColor, isPoiEffectKind, sanitizePoiEffectComponent } from '../model/poiEffect';
+import { isPaintingLineCarrierSource, sanitizePaintingLineGeneratorConfig, type PaintingLineGeneratorConfig } from '../model/paintingLineGenerator';
 import { sanitizeAutoPatrolComponent } from '../model/autoPatrolInspection';
 import { normalizeModelParameterConfig, restoreModelParameterValues } from '../model/modelParameters';
 import { SCENE_LENGTH_UNIT, normalizeModelLengthUnitInfo, type SceneLengthUnit } from '../model/sceneUnits';
@@ -718,8 +719,17 @@ function normalizeComponents(value: unknown, entityId: string): EntityComponents
     normalized.light = normalizeLight(components.light);
   }
 
+  if ('paintingLineGenerator' in components && components.paintingLineGenerator !== undefined) {
+    normalized.paintingLineGenerator = normalizePaintingLineGenerator(components.paintingLineGenerator);
+  }
+
   if ('poiEffect' in components && components.poiEffect !== undefined) {
-    normalized.poiEffect = normalizePoiEffect(components.poiEffect);
+    const legacyEffect = assertPlainObject(components.poiEffect);
+    if (legacyEffect.effectKind === 'painting-line-generator') {
+      normalized.paintingLineGenerator ??= normalizePaintingLineGenerator(legacyEffect.paintingLine);
+    } else {
+      normalized.poiEffect = normalizePoiEffect(components.poiEffect);
+    }
   }
 
   if ('autoPatrol' in components && components.autoPatrol !== undefined) {
@@ -978,6 +988,54 @@ function normalizeDataPlatformScreen(value: unknown): DataPlatformScreenComponen
   const normalized = normalizeDataPlatformScreenComponent(value);
   if (!normalized) throwUnsupportedSceneFileError();
   return normalized;
+}
+
+function normalizePaintingLineGenerator(value: unknown): PaintingLineGeneratorConfig {
+  const config = assertPlainObject(value);
+  const route = assertPlainObject(config.route);
+  const drive = assertPlainObject(config.drive);
+  if (config.targetEntityId !== null && config.targetEntityId !== undefined
+    && typeof config.targetEntityId !== 'string') throwUnsupportedSceneFileError();
+  if (route.mapEntityId !== null && route.mapEntityId !== undefined && typeof route.mapEntityId !== 'string') {
+    throwUnsupportedSceneFileError();
+  }
+  if (route.trackId !== null && route.trackId !== undefined && typeof route.trackId !== 'string') {
+    throwUnsupportedSceneFileError();
+  }
+  if (typeof route.kind !== 'string' || typeof route.showPath !== 'boolean'
+    || typeof drive.mode !== 'string' || typeof drive.playback !== 'string') throwUnsupportedSceneFileError();
+  const direction = assertFiniteNumber(drive.direction);
+  if ((direction !== 1 && direction !== -1) || (config.rigVersion !== undefined && config.rigVersion !== 1)) {
+    throwUnsupportedSceneFileError();
+  }
+  const defaultTarget = config.defaultTarget === undefined || config.defaultTarget === null
+    ? null
+    : sanitizeModelGeneratorTarget(config.defaultTarget);
+  if (config.defaultTarget !== undefined && config.defaultTarget !== null
+    && (defaultTarget?.kind !== 'model' || !isPaintingLineCarrierSource(defaultTarget.modelAsset))) {
+    throwUnsupportedSceneFileError();
+  }
+  return sanitizePaintingLineGeneratorConfig({
+    defaultTarget,
+    targetEntityId: config.targetEntityId ?? null,
+    route: {
+      kind: route.kind,
+      mapEntityId: route.mapEntityId ?? null,
+      trackId: route.trackId ?? null,
+      heightMeters: assertFiniteNumber(route.heightMeters),
+      straightLengthMeters: assertFiniteNumber(route.straightLengthMeters),
+      radiusMeters: assertFiniteNumber(route.radiusMeters),
+      showPath: route.showPath,
+    },
+    drive: {
+      mode: drive.mode,
+      initialDistanceMeters: assertFiniteNumber(drive.initialDistanceMeters),
+      speedMetersPerSecond: assertFiniteNumber(drive.speedMetersPerSecond),
+      direction,
+      playback: drive.playback,
+    },
+    rigVersion: 1,
+  } as PaintingLineGeneratorConfig);
 }
 
 /** 严格读取 POI EFF 配置，再通过共享边界约束数值范围。 */
@@ -1532,6 +1590,7 @@ function hasRuntimeComponent(components: EntityComponents): boolean {
     components.modelGenerator ||
     components.deviceSpawner ||
     components.agvMap ||
+    components.paintingLineGenerator ||
     components.devicePartBinding ||
     components.poiEffect ||
     components.autoPatrol ||

@@ -236,7 +236,7 @@ const RECENT_WRITE_RETRY_DELAYS_MS = [20, 40, 60, 80, 120] as const;
 const TRANSIENT_WRITE_CODES = new Set(['EPERM', 'EACCES', 'EBUSY', 'EEXIST']);
 let recentWorkspaceWriteQueue: Promise<void> = Promise.resolve();
 
-async function writeJsonFileAtomically(filePath: string, content: string): Promise<void> {
+export async function writeJsonFileAtomically(filePath: string, content: string): Promise<void> {
   const normalizedPath = normalizeFilePath(filePath);
   const directory = path.dirname(normalizedPath);
   await fs.mkdir(directory, { recursive: true });

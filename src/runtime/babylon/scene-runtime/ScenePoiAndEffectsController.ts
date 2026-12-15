@@ -16,6 +16,25 @@ import { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import { EditorClickEventBindingRuntime } from '../EditorClickEventBindingRuntime';
 import { PoiEffectRuntime } from '../effects/PoiEffectRuntime';
+import type { getPaintingLineRigDeclaration } from '../../../editor/model/paintingLineRig';
+import type { getPaintingLineMapDeclaration } from '../../../editor/model/paintingLineMap';
+
+type PaintingLineDeclarationReaders = {
+  rig: typeof getPaintingLineRigDeclaration;
+  map: typeof getPaintingLineMapDeclaration;
+};
+let paintingLineDeclarationReaders: PaintingLineDeclarationReaders | null = null;
+let paintingLineDeclarationPromise: Promise<PaintingLineDeclarationReaders> | null = null;
+
+function loadPaintingLineDeclarations(): Promise<PaintingLineDeclarationReaders> {
+  return paintingLineDeclarationPromise ??= Promise.all([
+    import('../../../editor/model/paintingLineRig.ts'),
+    import('../../../editor/model/paintingLineMap.ts'),
+  ]).then(([rig, map]) => {
+    paintingLineDeclarationReaders = { rig: rig.getPaintingLineRigDeclaration, map: map.getPaintingLineMapDeclaration };
+    return paintingLineDeclarationReaders;
+  });
+}
 import type { EffectRuntimeTarget } from '../../../editor/model/effectConfiguration';
 import { describeGeneratedEffectTarget } from '../GeneratedEffectTargets';
 import type { SceneRuntimeContext } from './SceneRuntimeContext';
@@ -360,7 +379,28 @@ export class ScenePoiAndEffectsController {
         return node;
       }
       return this.dependencies.presentation.meshes.get(id) ?? model?.root ?? null;
-    }, () => !this.updatesStopped && this.dependencies.telemetry.telemetryPreviewActive && !this.openingCameraOwned, false, { getRuntimeTargets: () => this.getRuntimeEffectTargets() });
+    }, () => !this.updatesStopped && this.dependencies.telemetry.telemetryPreviewActive && !this.openingCameraOwned, false, {
+      getRuntimeTargets: () => this.getRuntimeEffectTargets(),
+      resolvePaintingLineRig: id => {
+        const source = this.dependencies.document.syncedEntities.get(id)?.components.modelAsset;
+        if (!paintingLineDeclarationReaders) {
+          void loadPaintingLineDeclarations();
+          return null;
+        }
+        return paintingLineDeclarationReaders.rig(source);
+      },
+      resolvePaintingLineMap: id => {
+        const root = this.dependencies.assets.models.get(id)?.root;
+        if (!paintingLineDeclarationReaders) {
+          void loadPaintingLineDeclarations();
+          return null;
+        }
+        const declaration = paintingLineDeclarationReaders.map(
+          this.dependencies.document.syncedEntities.get(id)?.components.modelAsset,
+        );
+        return root && declaration ? { root, declaration } : null;
+      },
+    });
   }
 
   /** 按原构造顺序连接此领域的资源与回调。 */

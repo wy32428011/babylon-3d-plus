@@ -193,7 +193,7 @@ test('读取场景拒绝自交、退化、超限、缺字段和非法坐标轮�
   }
 });
 
-test('缺省 lightWall 配置兼容默认矩形，P4 入场 66 种完整登记和 16 种旧效果配置与序列化保持', () => {
+test('缺省 lightWall 配置兼容默认矩形，POI 完整登记和 16 种旧效果配置与序列化保持', () => {
   addWall();
   const valid = JSON.parse(serializeScene(store.getState().scene));
   const id = store.getState().scene.selectedEntityId;

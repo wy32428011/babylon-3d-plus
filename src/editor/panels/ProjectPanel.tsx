@@ -179,6 +179,7 @@ export function ProjectPanel(props: ProjectPanelProps) {
   const createModelGenerator = useEditorStore((state) => state.createModelGenerator);
   const createDeviceSpawner = useEditorStore((state) => state.createDeviceSpawner);
   const createAgvSpawner = useEditorStore((state) => state.createAgvSpawner);
+  const createPaintingLineGenerator = useEditorStore((state) => state.createPaintingLineGenerator);
   const createAutoPatrol = useEditorStore((state) => state.createAutoPatrol);
   const createManualRoamSpawn = useEditorStore((state) => state.createManualRoamSpawn);
   const createPoiEffect = useEditorStore((state) => state.createPoiEffect);
@@ -1901,6 +1902,11 @@ export function ProjectPanel(props: ProjectPanelProps) {
 
       if (item.builtIn.kind === 'agv-spawner') {
         createAgvSpawner();
+        return;
+      }
+
+      if (item.builtIn.kind === 'painting-line-generator') {
+        createPaintingLineGenerator();
         return;
       }
 
