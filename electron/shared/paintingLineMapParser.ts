@@ -8,6 +8,7 @@ import {
   type PaintingLineMapSegment,
 } from './paintingLineMapContract.ts';
 import { resolvePaintingLineBusinessGeometry } from './paintingLineBusinessGeometry.ts';
+import { decodePaintingLineDracoMesh } from './paintingLineDracoDecoder.ts';
 
 type Vec3 = [number, number, number];
 type Mat4 = number[];
@@ -19,8 +20,20 @@ type GltfAccessor = {
   type: string;
   normalized?: boolean;
   sparse?: unknown;
+  min?: number[];
+  max?: number[];
 };
-type GltfPrimitive = { attributes?: { POSITION?: number }; indices?: number; mode?: number };
+type GltfPrimitive = {
+  attributes?: { POSITION?: number };
+  indices?: number;
+  mode?: number;
+  extensions?: {
+    KHR_draco_mesh_compression?: {
+      bufferView?: number;
+      attributes?: { POSITION?: number };
+    };
+  };
+};
 type GltfNode = {
   name?: string;
   mesh?: number;
@@ -99,7 +112,9 @@ function readComponent(view: DataView, offset: number, componentType: number, no
 
 function readAccessor(gltf: GltfDocument, binary: Uint8Array, index: number): number[][] {
   const accessor = gltf.accessors?.[index];
-  assertCondition(accessor && accessor.sparse === undefined && accessor.bufferView !== undefined, `GLB accessor ${index} 不支持稀疏或无 bufferView 数据。`);
+  assertCondition(accessor, `GLB accessor ${index} 不存在。`);
+  assertCondition(accessor.sparse === undefined, `GLB accessor ${index} 不支持稀疏数据。`);
+  assertCondition(accessor.bufferView !== undefined, `GLB accessor ${index} 缺少 bufferView，且未找到可用的 Draco 网格数据。`);
   const bufferView = gltf.bufferViews?.[accessor.bufferView];
   assertCondition(bufferView && (bufferView.buffer ?? 0) === 0, `GLB accessor ${index} 引用了无效 bufferView。`);
   const componentSize = COMPONENT_SIZES[accessor.componentType];
@@ -313,7 +328,12 @@ function orderAlongDominantAxis(candidates: Vec3[], proximityOrdered: Vec3[]): V
     if (delta > 0) forward += delta;
     else backward -= delta;
   }
-  if (Math.min(forward, backward) > 0.2) return proximityOrdered;
+  const steps = proximityOrdered.slice(1).map((point, index) => distance(point, proximityOrdered[index]));
+  const sortedSteps = [...steps].sort((left, right) => left - right);
+  const maximumStep = sortedSteps.at(-1) ?? 0;
+  const medianStep = sortedSteps[Math.floor(sortedSteps.length / 2)] ?? 0;
+  const hasDiscontinuousJump = maximumStep > Math.max(10, medianStep * 24);
+  if (Math.min(forward, backward) > 0.2 && !hasDiscontinuousJump) return proximityOrdered;
   const sorted = [...candidates].sort((left, right) => left[axis] - right[axis]);
   const groups: Vec3[][] = [];
   for (const point of sorted) {
@@ -321,9 +341,15 @@ function orderAlongDominantAxis(candidates: Vec3[], proximityOrdered: Vec3[]): V
     if (!group || Math.abs(point[axis] - group[group.length - 1][axis]) > 0.002) groups.push([point]);
     else group.push(point);
   }
-  return groups.map(group => [0, 1, 2].map(component => (
+  const ordered = groups.map(group => [0, 1, 2].map(component => (
     group.reduce((sum, point) => sum + point[component], 0) / group.length
   )) as Vec3);
+  // 只在大跳段回退到主轴排序时保留原始业务端点，避免组内平均把起终点拉离轨道。
+  if (hasDiscontinuousJump && ordered.length >= 2 && proximityOrdered.length >= 2) {
+    ordered[0] = proximityOrdered[0];
+    ordered[ordered.length - 1] = proximityOrdered[proximityOrdered.length - 1];
+  }
+  return ordered;
 }
 
 function perpendicularDistance(point: Vec3, start: Vec3, end: Vec3): number {
@@ -514,12 +540,12 @@ export function resolvePaintingLineSegmentRoute(
   return result.map(id => byId.get(id)!);
 }
 
-export function parsePaintingLineMap(
+export async function parsePaintingLineMap(
   bytes: Uint8Array,
   sourceGlbFile: string,
   route: PaintingLineMapRouteSelection,
   unitScaleToMeters = 1,
-): { declaration: PaintingLineMapDeclaration; warnings: string[] } {
+): Promise<{ declaration: PaintingLineMapDeclaration; warnings: string[] }> {
   assertCondition(Number.isFinite(unitScaleToMeters) && unitScaleToMeters > 0, '模型单位换算必须为正数。');
   const { gltf, binary } = parsePaintingLineGlb(bytes);
   const nodes = gltf.nodes ?? [];
@@ -544,19 +570,74 @@ export function parsePaintingLineMap(
     if (!indices.has(index)) indices.set(index, readAccessor(gltf, binary, index));
     return indices.get(index)!;
   };
+  const dracoPrimitives = new Map<GltfPrimitive, Promise<void>>();
+  const prepareDracoPrimitive = (primitive: GltfPrimitive): Promise<void> => {
+    const existing = dracoPrimitives.get(primitive);
+    if (existing) return existing;
+    const pending = (async () => {
+      const draco = primitive.extensions?.KHR_draco_mesh_compression;
+      const positionIndex = primitive.attributes?.POSITION;
+      const positionAccessor = positionIndex === undefined ? undefined : gltf.accessors?.[positionIndex];
+      assertCondition(draco && positionIndex !== undefined && positionAccessor, 'Draco 轨道缺少 POSITION accessor。');
+      assertCondition(positionAccessor.type === 'VEC3' && positionAccessor.componentType === 5126
+        && positionAccessor.sparse === undefined, `Draco POSITION accessor ${positionIndex} 类型无效。`);
+      assertCondition(primitive.indices !== undefined, '轨道解析要求显式三角索引。');
+      const indexAccessor = gltf.accessors?.[primitive.indices];
+      assertCondition(indexAccessor?.type === 'SCALAR' && indexAccessor.sparse === undefined
+        && [5121, 5123, 5125].includes(indexAccessor.componentType), 'Draco 轨道索引 accessor 类型无效。');
+      const bufferView = gltf.bufferViews?.[draco.bufferView ?? -1];
+      assertCondition(bufferView && (bufferView.buffer ?? 0) === 0
+        && Number.isSafeInteger(bufferView.byteOffset ?? 0) && (bufferView.byteOffset ?? 0) >= 0
+        && Number.isSafeInteger(bufferView.byteLength) && bufferView.byteLength > 0
+        && (bufferView.byteOffset ?? 0) + bufferView.byteLength <= binary.byteLength, 'Draco 轨道 bufferView 无效。');
+      const positionAttributeId = draco.attributes?.POSITION;
+      assertCondition(typeof positionAttributeId === 'number' && Number.isSafeInteger(positionAttributeId)
+        && positionAttributeId >= 0, 'Draco 轨道缺少 POSITION 属性 ID。');
+      const start = bufferView.byteOffset ?? 0;
+      const decoded = await decodePaintingLineDracoMesh(binary.subarray(start, start + bufferView.byteLength), positionAttributeId);
+      assertCondition(decoded.positions.length === positionAccessor.count * 3
+        && decoded.indices.length === indexAccessor.count, 'Draco 解码数量与 accessor 声明不一致。');
+      assertCondition(decoded.positions.every(Number.isFinite), 'Draco POSITION 包含非有限数值。');
+      assertCondition(decoded.indices.every(index => index < positionAccessor.count), 'Draco 三角索引超出 POSITION 范围。');
+      positions.set(positionIndex, Array.from({ length: positionAccessor.count }, (_, index) => [
+        decoded.positions[index * 3], decoded.positions[index * 3 + 1], decoded.positions[index * 3 + 2],
+      ]));
+      indices.set(primitive.indices, Array.from(decoded.indices, index => [index]));
+    })();
+    dracoPrimitives.set(primitive, pending);
+    return pending;
+  };
   const minimum: Vec3 = [Infinity, Infinity, Infinity];
   const maximum: Vec3 = [-Infinity, -Infinity, -Infinity];
+  const includePoint = (point: Vec3, matrix: Mat4) => {
+    const world = transform(point, matrix, unitScaleToMeters);
+    for (let axis = 0; axis < 3; axis += 1) {
+      minimum[axis] = Math.min(minimum[axis], world[axis]);
+      maximum[axis] = Math.max(maximum[axis], world[axis]);
+    }
+  };
+  const includeAccessorBounds = (accessor: GltfAccessor, matrix: Mat4) => {
+    assertCondition(accessor.min?.length === 3 && accessor.max?.length === 3
+      && [...accessor.min, ...accessor.max].every(Number.isFinite), 'Draco POSITION accessor 缺少有效 min/max。');
+    for (let corner = 0; corner < 8; corner += 1) {
+      includePoint([
+        corner & 1 ? accessor.max[0] : accessor.min[0],
+        corner & 2 ? accessor.max[1] : accessor.min[1],
+        corner & 4 ? accessor.max[2] : accessor.min[2],
+      ], matrix);
+    }
+  };
   for (const [nodeIndex, matrix] of matrices) {
     const node = nodes[nodeIndex];
     for (const primitive of gltf.meshes?.[node.mesh ?? -1]?.primitives ?? []) {
       const positionIndex = primitive.attributes?.POSITION;
       if (positionIndex === undefined) continue;
-      for (const point of getPositions(positionIndex)) {
-        const world = transform(point as Vec3, matrix, unitScaleToMeters);
-        for (let axis = 0; axis < 3; axis += 1) {
-          minimum[axis] = Math.min(minimum[axis], world[axis]);
-          maximum[axis] = Math.max(maximum[axis], world[axis]);
-        }
+      if (primitive.extensions?.KHR_draco_mesh_compression) {
+        const accessor = gltf.accessors?.[positionIndex];
+        assertCondition(accessor, `GLB accessor ${positionIndex} 不存在。`);
+        includeAccessorBounds(accessor, matrix);
+      } else {
+        for (const point of getPositions(positionIndex)) includePoint(point as Vec3, matrix);
       }
     }
   }
@@ -571,12 +652,15 @@ export function parsePaintingLineMap(
     assertCondition(sourceNode && matrix, 'EQ_04_CarryTrack 的直接子节点必须具有名称和场景变换。');
     const primitives = gltf.meshes?.[nodes[nodeIndex].mesh ?? -1]?.primitives;
     assertCondition(primitives && primitives.length > 0, `轨道节点 ${sourceNode} 缺少网格。`);
-    for (const primitive of primitives) {
-      if (primitive.attributes?.POSITION !== undefined) getPositions(primitive.attributes.POSITION);
-      if (primitive.indices !== undefined) getIndices(primitive.indices);
-    }
     let points: PaintingLineMapPoint[];
     try {
+      for (const primitive of primitives) {
+        if (primitive.extensions?.KHR_draco_mesh_compression) await prepareDracoPrimitive(primitive);
+        else {
+          if (primitive.attributes?.POSITION !== undefined) getPositions(primitive.attributes.POSITION);
+          if (primitive.indices !== undefined) getIndices(primitive.indices);
+        }
+      }
       points = extractCenterline(primitives, positions, indices, matrix, normalization, unitScaleToMeters);
     } catch (error) {
       throw new Error(`轨道节点 ${sourceNode}：${error instanceof Error ? error.message : String(error)}`, { cause: error });

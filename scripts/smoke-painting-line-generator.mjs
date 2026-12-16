@@ -12,7 +12,7 @@ const output = path.resolve('output/playwright/painting-line-generator');
 await mkdir(output, { recursive: true });
 const modelPath = 'Assets/Models/Model-2126240832634290178-涂装线小车/ZYF_EQ_TZXC.glb';
 const modelBytes = await readFile(path.resolve('SharedResources', modelPath));
-const mapPath = 'Assets/Models/Model-2129821372579033986-涂装线线体/ZYF_EQ_TZJFX(4).glb';
+const mapPath = 'Assets/Models/Model-2129821371589033986-涂装线线体/ZYF_EQ_TZJFX_Babylon_Draco_全高空人行道防坠网.glb';
 const mapAbsolutePath = path.resolve('SharedResources', mapPath);
 const server = await createServer({ server: { host: '127.0.0.1', port: 0, strictPort: false, hmr: false } });
 server.middlewares.use('/__painting_line_map_asset__', (_request, response) => {

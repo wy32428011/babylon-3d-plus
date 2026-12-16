@@ -48,7 +48,7 @@ app.whenReady().then(async () => {
     await mkdir(path.join(projectRoot, 'Assets', 'Models'), { recursive: true });
     const copiedPackageRoot = path.join(projectRoot, 'Assets', 'Models', packageName);
     await cp(path.resolve('SharedResources', 'Assets', 'Models', packageName), copiedPackageRoot, { recursive: true });
-    const mapPackageName = 'Model-2129821372579033986-涂装线线体';
+    const mapPackageName = 'Model-2129821371589033986-涂装线线体';
     const copiedMapPackageRoot = path.join(projectRoot, 'Assets', 'Models', mapPackageName);
     await cp(path.resolve('SharedResources', 'Assets', 'Models', mapPackageName), copiedMapPackageRoot, { recursive: true });
     const { scanModelPackage } = await import('../../dist-electron/ipc/modelPackageScanner.js');
@@ -97,7 +97,7 @@ app.whenReady().then(async () => {
     const model = source.scene.entities[targetId].components.modelAsset;
     model.sourcePath = absoluteModelPath;
     model.sourceUrl = 'editor-asset://local/' + encodeURIComponent(absoluteModelPath);
-    const absoluteMapPath = path.join(copiedMapPackageRoot, 'ZYF_EQ_TZJFX(4).glb');
+    const absoluteMapPath = path.join(copiedMapPackageRoot, 'ZYF_EQ_TZJFX_Babylon_Draco_全高空人行道防坠网.glb');
     const mapModel = source.scene.entities[mapId].components.modelAsset;
     mapModel.sourcePath = absoluteMapPath;
     mapModel.sourceUrl = 'editor-asset://local/' + encodeURIComponent(absoluteMapPath);

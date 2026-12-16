@@ -11,7 +11,7 @@ const input = workerData as {
 try {
   const before = await fs.stat(input.modelFilePath);
   const bytes = await fs.readFile(input.modelFilePath);
-  const result = parsePaintingLineMap(bytes, input.modelFilePath.split(/[\\/]/).pop() ?? '', input.route, input.unitScaleToMeters);
+  const result = await parsePaintingLineMap(bytes, input.modelFilePath.split(/[\\/]/).pop() ?? '', input.route, input.unitScaleToMeters);
   const after = await fs.stat(input.modelFilePath);
   if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ino !== after.ino) {
     throw new Error('解析期间 GLB 发生变化，请重新执行解析。');

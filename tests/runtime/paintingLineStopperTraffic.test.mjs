@@ -334,6 +334,24 @@ test('真实线体业务图沿 DC4 长点选择下一停止器所在分支', () 
   assert.equal(arrival.segmentIds.at(-1), 'ST17');
 });
 
+test('ST122 的十一辆小车使用单向弧线且不被队列截断', () => {
+  const graph = new PaintingLineTrafficGraph(paintingLineMap);
+  const route = graph.createArrivalRoute('ST122');
+  assert.deepEqual(route.segmentIds, ['ST121_ST122']);
+  assert.ok(route.track.lengthMeters > 40 && route.track.lengthMeters < 60);
+  const occupiedSkidNos = Array.from({ length: 11 }, (_, index) => String(1001 + index));
+  const controller = new PaintingLineStopperTrafficController(graph, {
+    createVehicle: () => {}, disposeVehicle: () => {},
+  }, { speedMetersPerSecond: 0.6, gapMeters: 0.5 });
+  controller.sync([{ assetCode: 'ST122', occupiedSkidNos }]);
+  assert.equal(controller.getVehicles().length, 11);
+  assert.deepEqual(controller.getVehicles().map(vehicle => vehicle.skidNo), occupiedSkidNos);
+  for (const vehicle of controller.getVehicles()) {
+    const sample = vehicle.route.track.sampleAtDistance(vehicle.distanceMeters);
+    assert.ok(Number.isFinite(sample.position.x) && Number.isFinite(sample.position.z));
+  }
+});
+
 test('真实 GLB 多车接收 MQTT 后独立装配、释放并清理', async t => {
   deviceTelemetryStore.clear();
   const engine = new NullEngine();

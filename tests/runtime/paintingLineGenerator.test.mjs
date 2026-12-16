@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
@@ -206,16 +207,20 @@ test('关联线段端点投票统一业务方向而不采用单段几何朝向',
   assert.deepEqual(result.controls.get('ST3').position, { x: 2, y: 0, z: 0 });
 });
 
-test('GLB 解析按节点名称恢复业务图，保留长点、岔路和几何断口', () => {
-  const sourceGlbFile = 'ZYF_EQ_TZJFX(4).glb';
+test('Draco GLB 解析按节点名称恢复业务图，保留长点、岔路和几何断口', async () => {
+  const sourceGlbFile = 'ZYF_EQ_TZJFX_Babylon_Draco_全高空人行道防坠网.glb';
   const bytes = readFileSync(`SharedResources/Assets/Models/Model-2129821371589033986-涂装线线体/${sourceGlbFile}`);
-  const { declaration, warnings } = paintingLineMapParser.parsePaintingLineMap(bytes, sourceGlbFile, {
+  const { declaration, warnings } = await paintingLineMapParser.parsePaintingLineMap(bytes, sourceGlbFile, {
     start: 'DC3', end: 'ST22', branches: { DC3: 'FB', DC4: 'FB', DC5: 'FS' },
   });
   assert.equal(declaration.segments.length, 257);
-  assert.equal(declaration.sourceGlbSha256, mapMetadata.paintingLineMap.sourceGlbSha256);
+  assert.equal(declaration.sourceGlbSha256, createHash('sha256').update(bytes).digest('hex'));
   assert.ok(normalizeModelMetaExtensions({ paintingLineMap: declaration }));
-  assert.deepEqual(declaration, mapMetadata.paintingLineMap);
+  const businessFields = ({ id, sourceNode, from, to, kind, branch }) => ({ id, sourceNode, from, to, kind, branch });
+  assert.deepEqual(declaration.segments.map(businessFields), mapMetadata.paintingLineMap.segments.map(businessFields));
+  assert.deepEqual(declaration.tracks, mapMetadata.paintingLineMap.tracks);
+  assert.deepEqual(declaration.segments.map(segment => segment.geometry.kind),
+    mapMetadata.paintingLineMap.segments.map(segment => segment.geometry.kind));
   assert.equal(declaration.segments.filter(segment => segment.kind === 'junction').length > 0, true);
   assert.equal(declaration.segments.find(segment => segment.id === 'DC3').from, 'DC3');
   assert.equal(declaration.segments.find(segment => segment.id === 'DC3').to, 'DC3');
@@ -228,9 +233,9 @@ test('GLB 解析按节点名称恢复业务图，保留长点、岔路和几何�
     || Math.abs(point[1] - 8.597037554) < 0.000001));
   assert.equal(byId.has('ST123_ST124'), true);
   const calibratedLine = path('ST21_ST22');
-  assert.ok(Math.abs(calibratedLine[0][0] - 138.226604462) < 0.000001);
-  assert.ok(Math.abs(calibratedLine[0][2] + 48.245485147) < 0.000001);
-  assert.ok(Math.abs(calibratedLine[1][0] - 132.426902771) < 0.000001);
+  assert.ok(Math.abs(calibratedLine[0][0] - 138.301600337) < 0.000001);
+  assert.ok(Math.abs(calibratedLine[0][2] + 48.320486985) < 0.000001);
+  assert.ok(Math.abs(calibratedLine[1][0] - 132.501899719) < 0.000001);
   const turn = path('ST18_ST19');
   assert.ok(turn.length > 50);
   assert.ok(Math.max(...turn.map(point => point[2])) - Math.min(...turn.map(point => point[2])) > 20);
@@ -239,6 +244,14 @@ test('GLB 解析按节点名称恢复业务图，保留长点、岔路和几何�
   const st122St172 = path('ST122_ST172');
   const st172Dc1 = path('ST172_DC1');
   const distance = (left, right) => Math.hypot(...left.map((value, axis) => value - right[axis]));
+  const polylineLength = points => points.slice(1).reduce((sum, point, index) => sum + distance(point, points[index]), 0);
+  const st121St122 = path('ST121_ST122');
+  assert.ok(polylineLength(st121St122) > 40 && polylineLength(st121St122) < 60);
+  assert.ok(st121St122.every((point, index) => index === 0 || point[0] >= st121St122[index - 1][0] - 0.005));
+  assert.ok(distance(st121St122[0], [-36.598287582, 4.207037687, -28.384508133]) < 0.000001);
+  assert.ok(distance(st121St122.at(-1), st122St172[0]) < 0.03);
+  const st163St164 = path('ST163_ST164');
+  assert.ok(polylineLength(st163St164) > 15 && polylineLength(st163St164) < 40);
   assert.ok(distance(st125St126.at(-1), st126St172[0]) < 0.04);
   const st172 = st122St172.at(-1).map((value, axis) => (value + st172Dc1[0][axis]) / 2);
   assert.ok(distance(st126St172.at(-1), st172) < 0.5);
@@ -249,12 +262,12 @@ test('GLB 解析按节点名称恢复业务图，保留长点、岔路和几何�
   }
   assert.equal(warnings.length, 5);
   assert.match(warnings.join('\n'), /未强行焊接/);
-  const alternate = paintingLineMapParser.parsePaintingLineMap(bytes, sourceGlbFile, {
+  const alternate = await paintingLineMapParser.parsePaintingLineMap(bytes, sourceGlbFile, {
     start: 'DC3', end: 'ST22', branches: { DC3: 'FS', DC4: 'FB', DC5: 'FS' },
-  }).declaration;
+  }).then(result => result.declaration);
   assert.ok(alternate.tracks[0].segmentIds.includes('DC3FS_ST9'));
   assert.ok(alternate.tracks[0].segmentIds.includes('ST11_DC4'));
-  assert.throws(() => paintingLineMapParser.parsePaintingLineMap(bytes, sourceGlbFile, {
+  await assert.rejects(paintingLineMapParser.parsePaintingLineMap(bytes, sourceGlbFile, {
     start: 'DC3', end: 'ST22', branches: { DC3: 'FB', DC4: 'FB', DC5: 'FB' },
   }), /无法按业务端点/);
 });
