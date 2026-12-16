@@ -471,6 +471,9 @@ export type ManualRoamSpawnComponent = { avatar?: ManualRoamAvatar };
 /** 点击事件绑定支持的事件类型；click-cell 命中货架虚拟货格单元格时触发，同一绑定中优先于 click。 */
 export type ClickEventBindingEventType = 'click' | 'click-cell';
 
+/** 生成器事件的作用对象；缺省保持普通货物、动态设备及涂装线小车的历史行为。 */
+export type ClickEventBindingGeneratedTarget = 'generated-unit' | 'painting-line-stopper';
+
 /** 点击命中后执行的效果类型，单个事件内同类效果只保留一条；show-chart 命中后通过 postMessage 通知宿主页面展示图表。 */
 export type ClickEventBindingEffect = 'highlight' | 'focus' | 'follow' | 'show-chart' | 'open-inspection-detail';
 
@@ -518,6 +521,8 @@ export type ClickEventBindingDeviceSlot = {
 export type ClickEventBindingEvent = {
   id: string;
   eventType: ClickEventBindingEventType;
+  /** 生成器事件的作用对象；缺省为 generated-unit，涂装线停止器使用 painting-line-stopper。 */
+  target?: ClickEventBindingGeneratedTarget;
   effects: ClickEventBindingEffect[];
   /** show-chart 效果参数：图表库中的图表引用；effects 不含 show-chart 时不保留。 */
   chart?: ClickEventBindingChartRef;

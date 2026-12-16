@@ -6,7 +6,7 @@ import { isPaintingLineMapEntity } from './paintingLineMap';
 import type { SceneDocument } from './SceneDocument';
 
 export type PaintingLineRouteKind = 'straight' | 's-curve' | 'oval' | 'model';
-export type PaintingLineDriveMode = 'demo' | 'external';
+export type PaintingLineDriveMode = 'demo' | 'external' | 'stopper';
 export type PaintingLinePlaybackMode = 'once' | 'loop' | 'ping-pong';
 
 export type PaintingLineGeneratorConfig = {
@@ -28,6 +28,8 @@ export type PaintingLineGeneratorConfig = {
     speedMetersPerSecond: number;
     direction: 1 | -1;
     playback: PaintingLinePlaybackMode;
+    /** 停止器模式下，相邻小车实测前后轮组外廓之间的额外间距。 */
+    vehicleGapMeters: number;
   };
   rigVersion: 1;
 };
@@ -56,6 +58,7 @@ export function createDefaultPaintingLineGeneratorConfig(
       speedMetersPerSecond: 0.6,
       direction: 1,
       playback: routeKind === 'oval' ? 'loop' : 'ping-pong',
+      vehicleGapMeters: 0.5,
     },
     rigVersion: 1,
   };
@@ -98,11 +101,12 @@ export function sanitizePaintingLineGeneratorConfig(
       showPath: value?.route?.showPath !== false,
     },
     drive: {
-      mode: value?.drive?.mode === 'external' ? 'external' : 'demo',
+      mode: value?.drive?.mode === 'external' || value?.drive?.mode === 'stopper' ? value.drive.mode : 'demo',
       initialDistanceMeters: clampFinite(value?.drive?.initialDistanceMeters, 0, 1000000, 0),
       speedMetersPerSecond: clampFinite(value?.drive?.speedMetersPerSecond, 0, 20, 0.6),
       direction: value?.drive?.direction === -1 ? -1 : 1,
       playback,
+      vehicleGapMeters: clampFinite(value?.drive?.vehicleGapMeters, 0, 20, 0.5),
     },
     rigVersion: 1,
   };

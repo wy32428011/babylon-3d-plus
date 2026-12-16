@@ -27,7 +27,7 @@ import { cloneModelGeneratorComponent, sanitizeModelGeneratorComponent } from '.
 import { inspectionConfigurationMatches, normalizeInspectionBinding } from '../../model/inspectionBinding';
 import { sanitizeDeviceSpawnerComponent } from '../../model/deviceSpawner';
 import { sanitizeAgvMapComponent } from '../../model/agvMap';
-import { cloneClickEventBindingComponent, sanitizeClickEventBindingComponent } from '../../model/clickEventBinding';
+import { cloneClickEventBindingComponent, sanitizeClickEventBindingComponent, createGeneratorClickEventBindingComponent } from '../../model/clickEventBinding';
 import { createDefaultTelemetryBinding, normalizeTelemetryBindingComponent, resolveModelTelemetryDataDrivenConfig } from '../../model/telemetryBinding';
 import { getDevicePartDeclaration } from '../../model/devicePartBinding';
 import { sanitizePoiEffectComponent } from '../../model/poiEffect';
@@ -1561,7 +1561,8 @@ export const createSceneDocumentSlice: EditorSlice<
     set((state) => {
       if (isRuntimePreviewState(state)) return guardRuntimePreviewMutation(state, label);
       const entity = getSelectedEntity(state);
-      const current = entity?.components.clickEventBinding;
+      const current = entity?.components.clickEventBinding
+        ?? (entity?.components.paintingLineGenerator ? createGeneratorClickEventBindingComponent() : undefined);
       if (!isRuntimeEntityEditable(state.scene, entity) || !current) return state;
 
       const normalized = sanitizeClickEventBindingComponent(component);
@@ -1569,7 +1570,9 @@ export const createSceneDocumentSlice: EditorSlice<
       const after = cloneClickEventBindingComponent(normalized);
       if (areJsonValuesEqual(before, after)) return state;
 
-      const command = updateClickEventBindingCommand(entity.id, before, after, label);
+      const command = updateClickEventBindingCommand(
+        entity.id, before, after, label, entity.components.clickEventBinding !== undefined,
+      );
       const result = executeCommand(state.scene, state.history, command);
       return { ...result, logs: prependLog(state.logs, command.label + ': ' + entity.name) };
     });

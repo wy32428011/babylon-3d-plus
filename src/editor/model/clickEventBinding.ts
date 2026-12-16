@@ -6,6 +6,7 @@ import { getSceneClickEventBindingEntities } from './sceneDerivedIndex';
 import { createId } from '../../shared/ids';
 import { getClickEventModelResourceKey, matchesClickEventModelIdentity, normalizeClickEventModelResourceKey } from '../../../electron/shared/clickEventModelIdentity';
 import { normalizeDataPlatformModelIdentity, type DataPlatformModelIdentity } from '../../../electron/shared/sceneModelUpdatePlan';
+import { stopperClickAdapter } from '../../runtime/babylon/effects/painting-line/paintingLineStopperClickRegistry';
 
 /** 点击事件绑定从项目资源库读取的最小资产快照，避免领域模型反向依赖带图片资源的 UI 资产模块。 */
 type ClickEventBindingSourceAsset = {
@@ -44,6 +45,7 @@ const CLICK_EVENT_BINDING_TEXT_MAX_LENGTH = 256;
 const CLICK_EVENT_BINDING_ID_MAX_LENGTH = 128;
 const DATA_PLATFORM_SCREEN_CHART_ID_PREFIX = 'data-platform-screen:';
 
+const PAINTING_LINE_STOPPER = 'painting-line-stopper';
 const CLICK_EVENT_BINDING_EVENT_TYPES: readonly ClickEventBindingEventType[] = ['click', 'click-cell'];
 const CLICK_EVENT_BINDING_EFFECTS: readonly ClickEventBindingEffect[] = ['highlight', 'focus', 'follow', 'show-chart', 'open-inspection-detail'];
 
@@ -90,7 +92,7 @@ export function createDefaultClickEventBindingComponent(): ClickEventBindingComp
 }
 
 /**
- * 创建生成器实体（模型生成器/设备产生器）默认的点击事件绑定。
+ * 创建生成器实体（模型生成器/设备产生器/涂装线产生器）默认的点击事件绑定。
  * 作用域是生成器产物本身，不需要设备类型槽位；事件留空表示尚未接管产物点击。
  */
 export function createGeneratorClickEventBindingComponent(): ClickEventBindingComponent {
@@ -176,6 +178,7 @@ function sanitizeClickEventBindingEvent(value: unknown): ClickEventBindingEvent 
   const eventType = CLICK_EVENT_BINDING_EVENT_TYPES.includes(value.eventType as ClickEventBindingEventType)
     ? value.eventType as ClickEventBindingEventType
     : 'click';
+  const stopper = value.target === PAINTING_LINE_STOPPER;
   const effects = Array.isArray(value.effects)
     ? CLICK_EVENT_BINDING_EFFECTS.filter((effect) => (value.effects as unknown[]).includes(effect))
     : [];
@@ -204,6 +207,7 @@ function sanitizeClickEventBindingEvent(value: unknown): ClickEventBindingEvent 
   return {
     id: sanitizeText(value.id, CLICK_EVENT_BINDING_ID_MAX_LENGTH) || createId('click_event'),
     eventType,
+    ...(stopper ? { target: PAINTING_LINE_STOPPER } : {}),
     effects,
     ...(chart ? { chart } : {}),
     ...(highlight ? { highlight } : {}),
@@ -351,55 +355,61 @@ export function resolveClickEventBindingClick(
 }
 
 /** 把一条点击事件配置展开为 trigger 决议，效果参数按需带上。 */
-function createClickEventTriggerResolution(
+export function createClickEventTriggerResolution(
   event: ClickEventBindingEvent,
   entityId: string,
   reportAssetCode?: string,
 ): ClickEventBindingTriggerResolution {
-  return {
-    kind: 'trigger',
-    entityId,
-    effects: event.effects,
-    ...(event.highlight?.excludeFixedTrack === true ? { highlightExcludeFixedTrack: true } : {}),
-    ...(event.chart ? { chartId: event.chart.id } : {}),
-    ...(event.chart?.projectId && event.chart.screenId
-      ? { screen: { projectId: event.chart.projectId, screenId: event.chart.screenId } }
-      : {}),
-    ...(reportAssetCode ? { reportAssetCode } : {}),
-  };
+  const resolution: ClickEventBindingTriggerResolution = { kind: 'trigger', entityId, effects: event.effects };
+  if (event.highlight?.excludeFixedTrack === true) resolution.highlightExcludeFixedTrack = true;
+  const chart = event.chart;
+  if (chart) {
+    resolution.chartId = chart.id;
+    if (chart.projectId && chart.screenId) {
+      resolution.screen = { projectId: chart.projectId, screenId: chart.screenId };
+    }
+  }
+  if (reportAssetCode) resolution.reportAssetCode = reportAssetCode;
+  return resolution;
 }
 
 /** 生成器产物（货箱或动态设备实例）的运行态点击命中；由 SceneRuntime 拾取提供。 */
 export type GeneratedUnitClickHit = {
-  /** 携带 clickEventBinding 的生成器实体：模型生成器或设备产生器。 */
+  /** 携带 clickEventBinding 的生成器实体：模型生成器、设备产生器或涂装线产生器。 */
   bindingEntityId: string;
-  /** 上报给宿主页面的资产编号：动态设备实例为自身编号，货箱为承运设备编号。 */
+  /** 上报给宿主页面的资产编号：动态设备实例、停止器为自身编号，货箱为承运设备编号。 */
   assetCode: string;
-  /** 高亮与聚焦目标：产物自身的运行态合成 id（货箱输出宿主或动态设备实例）。 */
+  /** 高亮与聚焦目标：产物或停止器的运行态合成 id。 */
   highlightEntityId: string;
-  /** 产物类别：模型生成器货箱 / 设备产生器动态实例。 */
-  unitKind: 'cargo' | 'spawned-device';
+  /** 产物类别：模型生成器货箱、设备产生器动态实例、涂装线小车或线体停止器。 */
+  unitKind: 'cargo' | 'spawned-device' | 'painting-line-stopper';
   /** 货箱箱号；匿名货缺失。 */
   containerCode?: string;
   /** 货箱点击瞬间的承运设备实体 id。 */
   hostEntityId?: string;
   /** 动态设备派生所选中的模板实体 id。 */
   templateEntityId?: string;
+  /** 涂装线停止器所属线体实体与业务节点 id。 */
+  mapEntityId?: string;
+  stopperId?: string;
 };
 
 /** 命中生成器产物时附着在决议上的产物身份与承运设备信息，供事件载荷与日志使用。 */
 export type ClickEventGeneratedUnitInfo = {
-  kind: 'cargo' | 'spawned-device';
+  kind: 'cargo' | 'spawned-device' | 'painting-line-stopper';
   /** 货箱箱号（匿名货缺失）。 */
   containerCode?: string;
-  /** 动态设备实例自身编号。 */
+  /** 动态设备实例或停止器自身编号。 */
   assetCode?: string;
-  /** 货箱点击瞬间的承运设备；动态设备实例无承运关系时缺失。 */
+  /** 货箱点击瞬间的承运设备；动态设备实例与停止器无承运关系时缺失。 */
   host?: { entityId: string; assetCode?: string; name?: string };
-  /** 设备产生器实体 id。 */
+  /** 设备/涂装线产生器实体 id。 */
   spawnerEntityId?: string;
   /** 动态设备派生所选中的模板实体 id。 */
   templateEntityId?: string;
+  /** 涂装线停止器所属线体及业务节点。 */
+  mapEntityId?: string;
+  stopperId?: string;
 };
 
 /**
@@ -410,9 +420,10 @@ export function resolveGeneratedUnitClick(
   scene: SceneDocument,
   hit: GeneratedUnitClickHit,
 ): ClickEventBindingClickResolution | null {
+  if (hit.stopperId) return stopperClickAdapter.s(scene, hit);
   const component = scene.entities[hit.bindingEntityId]?.components.clickEventBinding;
   if (!component) return null;
-  const matchedEvent = component.events.find((event) => event.eventType === 'click');
+  const matchedEvent = component.events.find((event) => event.eventType === 'click' && !event.target);
   if (!matchedEvent) return null;
   const assetCode = hit.assetCode.trim();
   const hostEntity = hit.hostEntityId ? scene.entities[hit.hostEntityId] : undefined;
@@ -452,7 +463,7 @@ export type ClickEventAssetClickedPayload = Partial<ModelDeviceContext> & {
   assetCode?: string;
   slot?: { row: number; column: number; layer: number };
   chartId?: string;
-  unit?: { kind: 'cargo' | 'spawned-device'; containerCode?: string; assetCode?: string };
+  unit?: { kind: 'cargo' | 'spawned-device' | 'painting-line-stopper'; containerCode?: string; assetCode?: string };
   host?: { entityId: string; assetCode?: string; name?: string };
 };
 
@@ -478,20 +489,15 @@ export function buildClickEventAssetClickedPayload(
     spawnerEntityId: generatedUnit.spawnerEntityId,
     templateEntityId: generatedUnit.templateEntityId,
   } : undefined);
-  return {
-    ...(context ?? {}),
-    ...(assetCode ? { assetCode } : {}),
-    ...(resolution.kind === 'trigger-cell' ? { slot: { ...resolution.cell } } : {}),
-    ...(resolution.chartId ? { chartId: resolution.chartId } : {}),
-    ...(generatedUnit
-      ? {
-        unit: {
-          kind: generatedUnit.kind,
-          ...(generatedUnit.containerCode ? { containerCode: generatedUnit.containerCode } : {}),
-          ...(generatedUnit.assetCode ? { assetCode: generatedUnit.assetCode } : {}),
-        },
-        ...(generatedUnit.host ? { host: { ...generatedUnit.host } } : {}),
-      }
-      : {}),
-  };
+  const payload: ClickEventAssetClickedPayload = { ...(context ?? {}) };
+  if (assetCode) payload.assetCode = assetCode;
+  if (resolution.kind === 'trigger-cell') payload.slot = { ...resolution.cell };
+  if (resolution.chartId) payload.chartId = resolution.chartId;
+  if (generatedUnit) {
+    payload.unit = { kind: generatedUnit.kind };
+    if (generatedUnit.containerCode) payload.unit.containerCode = generatedUnit.containerCode;
+    if (generatedUnit.assetCode) payload.unit.assetCode = generatedUnit.assetCode;
+    if (generatedUnit.host) payload.host = { ...generatedUnit.host };
+  }
+  return payload;
 }

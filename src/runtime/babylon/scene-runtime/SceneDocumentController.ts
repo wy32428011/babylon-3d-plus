@@ -896,12 +896,12 @@ export class SceneDocumentController {
   }
 
   /**
-   * 点击事件绑定是否按 POI 标记呈现：生成器实体（模型生成器/设备产生器）自带的绑定
+   * 点击事件绑定是否按 POI 标记呈现：生成器实体（模型生成器/设备产生器/涂装线产生器）自带的绑定
    * 作用域是它的产物，不生成全场匹配标记，也不参与标记的完整性与销毁管理。
    */
   public isClickEventBindingMarkerEntity(entity: Entity): boolean {
     if (!entity.components.clickEventBinding) return false;
-    return !entity.components.modelGenerator && !entity.components.deviceSpawner;
+    return !entity.components.modelGenerator && !entity.components.deviceSpawner && !entity.components.paintingLineGenerator;
   }
 
   /** 任意生成器实体配置了点击事件才需要做生成物拾取，否则普通点击可跳过这次全场景射线。 */
@@ -910,7 +910,7 @@ export class SceneDocumentController {
     if (!document) return false;
     for (const entityId of document.entityIds) {
       const components = document.entities[entityId]?.components;
-      if (!components?.modelGenerator && !components?.deviceSpawner) continue;
+      if (!components?.modelGenerator && !components?.deviceSpawner && !components?.paintingLineGenerator) continue;
       if (components.clickEventBinding?.events.some((event) => event.eventType === 'click')) return true;
     }
     return false;

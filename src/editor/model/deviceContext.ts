@@ -79,7 +79,7 @@ function instanceIdentity(model: ModelAssetComponent | undefined, assetCode: str
 
 /** 运行产物由拾取层提供自身/承运设备身份，绝不借用生成器模板的实例绑定。 */
 export type DeviceContextGeneratedHit = {
-  unitKind: 'cargo' | 'spawned-device';
+  unitKind: 'cargo' | 'spawned-device' | 'painting-line-stopper';
   assetCode: string;
   highlightEntityId: string;
   hostEntityId?: string;
@@ -111,7 +111,7 @@ export function buildDeviceContext(
   return {
     assetCode,
     entityId: safeEntityId,
-    ...modelDeviceTypeField(typeModel?.deviceType),
+    ...modelDeviceTypeField(generated?.unitKind === 'painting-line-stopper' ? 'stopper_tz' : typeModel?.deviceType),
     ...instanceIdentity(model, assetCode),
     ...cloneParameterValues(typeModel?.parameterValues),
   };

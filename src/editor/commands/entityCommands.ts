@@ -628,8 +628,9 @@ export function updateClickEventBindingCommand(
   before: ClickEventBindingComponent,
   after: ClickEventBindingComponent,
   label = '更新点击事件绑定',
+  requireExisting = true,
 ): Command {
-  return createComponentCommand(label, entityId, 'clickEventBinding', before, after);
+  return createComponentCommand(label, entityId, 'clickEventBinding', before, after, requireExisting);
 }
 
 /** 更新设备产生器完整配置，所有 Inspector 编辑都通过同一条可撤销命令提交。 */

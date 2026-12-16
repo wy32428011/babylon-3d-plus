@@ -1033,6 +1033,7 @@ function normalizePaintingLineGenerator(value: unknown): PaintingLineGeneratorCo
       speedMetersPerSecond: assertFiniteNumber(drive.speedMetersPerSecond),
       direction,
       playback: drive.playback,
+      vehicleGapMeters: drive.vehicleGapMeters === undefined ? 0.5 : assertFiniteNumber(drive.vehicleGapMeters),
     },
     rigVersion: 1,
   } as PaintingLineGeneratorConfig);

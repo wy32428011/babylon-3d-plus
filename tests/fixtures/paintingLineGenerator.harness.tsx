@@ -9,8 +9,10 @@ import { createEmptySceneDocument } from '../../src/editor/model/SceneDocument';
 import { serializeScene } from '../../src/editor/project/SceneSerializer';
 import { installDeploymentAssetManifest } from '../../src/runtime/assets/editorAssetUrl';
 import { createPaintingLinePolylineTrack, createPaintingLineTrack } from '../../src/runtime/babylon/effects/painting-line/paintingLineTrack';
-import { resolvePaintingLineTrackPoints } from '../../src/editor/model/paintingLineMap';
+import { getPaintingLineMapDeclaration, resolvePaintingLineTrackPoints } from '../../src/editor/model/paintingLineMap';
 import { decodePaintingLinePath } from '../../electron/shared/paintingLineMapContract';
+import { analyzePaintingLineBusiness } from '../../src/editor/model/paintingLineBusiness';
+import { deviceTelemetryStore, ingestDeviceTelemetryMessage } from '../../src/runtime/mqtt/deviceTelemetry';
 import carrierMetadata from '../../SharedResources/Assets/Models/Model-2126240832634290178-涂装线小车/meta.json';
 import mapMetadata from '../../SharedResources/Assets/Models/Model-2129821371589033986-涂装线线体/meta.json';
 import '../../src/styles/global.css';
@@ -117,6 +119,21 @@ function segmentScreenPoint(entityId: string, segmentId: string) {
   const rect = engine.getRenderingCanvas()!.getBoundingClientRect();
   return { x: rect.left + projected.x, y: rect.top + projected.y };
 }
+function stopperScreenPoint(entityId: string, stopperId: string) {
+  const targetScene = scene()!;
+  const device = analyzePaintingLineBusiness(getPaintingLineMapDeclaration(mapAsset)!).devices
+    .find(candidate => candidate.id === stopperId)!;
+  const root = targetScene.getTransformNodeByName(`${entityId}_modelRoot`)!;
+  const engine = targetScene.getEngine();
+  const projected = Vector3.Project(
+    new Vector3(device.position.x, device.position.y + 0.7, device.position.z),
+    root.getWorldMatrix(),
+    targetScene.getTransformMatrix(),
+    targetScene.activeCamera!.viewport.toGlobal(engine.getRenderWidth(), engine.getRenderHeight()),
+  );
+  const rect = engine.getRenderingCanvas()!.getBoundingClientRect();
+  return { x: rect.left + projected.x, y: rect.top + projected.y };
+}
 function camera() {
   const targetScene = scene();
   if (!targetScene) return;
@@ -136,6 +153,14 @@ function camera() {
   camera.alpha = -1.15;
   camera.beta = 1.05;
   camera.radius = kind === 'oval' ? 24 : 18;
+}
+
+function publishStopper(assetCode: string, occupiedSkidNos: string[], sequence: number) {
+  return ingestDeviceTelemetryMessage(
+    `dt/factory/logistics/stopper_tz/${assetCode}/twindatadriven/joint`,
+    JSON.stringify({ seq: sequence, data: [{ p: 'occupiedSkidNos', v: occupiedSkidNos }] }),
+    { receivedAt: sequence },
+  );
 }
 
 Object.assign(window, { paintingLineHarness: {
@@ -165,6 +190,7 @@ Object.assign(window, { paintingLineHarness: {
   },
   wheelCenters,
   segmentScreenPoint,
+  stopperScreenPoint,
   createSourceTrackFixture,
   routeError: () => {
     const config = currentConfig();
@@ -184,6 +210,8 @@ Object.assign(window, { paintingLineHarness: {
     useEditorStore.setState({ sceneResourcePolicy: 'preserve-snapshot' });
   },
   selectGenerator: () => useEditorStore.getState().selectEntity(currentGeneratorId()),
+  publishStopper,
+  clearTelemetry: () => deviceTelemetryStore.clear(),
   renderer: () => {
     const engine = scene()?.getEngine();
     return engine && 'getGlInfo' in engine ? engine.getGlInfo().renderer : 'unknown';

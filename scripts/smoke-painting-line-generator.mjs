@@ -68,6 +68,11 @@ try {
   assert.equal(await page.getByRole('heading', { name: 'EFF 特效', exact: true }).count(), 0);
   assert.equal(await page.getByText('特效类型', { exact: true }).count(), 0);
   assert.equal(await page.getByText('启用特效', { exact: true }).count(), 0);
+  const clickBinding = page.getByRole('group', { name: '点击事件绑定', exact: true });
+  await clickBinding.waitFor();
+  await clickBinding.locator('button[title="添加事件"]').click();
+  await page.getByLabel('事件 1 作用对象').selectOption('painting-line-stopper');
+  assert.equal(await page.getByLabel('事件 1 作用对象').inputValue(), 'painting-line-stopper');
   const slot = page.getByLabel('共享生成模板拖放槽');
   await slot.waitFor();
   const asset = await page.evaluate(() => window.paintingLineHarness.carrierAsset);
@@ -132,6 +137,7 @@ try {
   await page.evaluate(() => { window.paintingLineHarness.selectGenerator(); window.paintingLineHarness.camera(); });
   assert.equal(await page.getByLabel('涂装线内置路线').inputValue(), 'straight');
   assert.equal(await page.getByLabel('模拟速度 (m/s)').inputValue(), '0');
+  assert.equal(await page.getByLabel('事件 1 作用对象').inputValue(), 'painting-line-stopper');
   await verifyRoute('s-curve', 3.8);
   await verifyRoute('oval', 6);
 
@@ -174,6 +180,93 @@ try {
   await page.getByLabel('线体ST/DC设备').selectOption('ST17');
   await page.waitForFunction(id => window.paintingLineHarness.scene()
     ?.getMeshByName(`${id}_ST17_paintingLineDevice`)?.scaling.x > 1, overlayMapId);
+  const stopperPanel = page.locator('.telemetry-runtime-diagnostics').filter({ hasText: '停止器 MQTT' });
+  await stopperPanel.getByText('停止器 MQTT', { exact: true }).waitFor();
+  await stopperPanel.getByText(/等待 stopper_tz \/ ST17/).waitFor();
+  await page.evaluate(() => window.paintingLineHarness.publishStopper('ST17', ['SKID-1001', 'SKID-1002'], 1));
+  await stopperPanel.getByText('排队小车（队首 → 队尾）：SKID-1001 → SKID-1002', { exact: true }).waitFor();
+  assert.equal(await stopperPanel.getByText('topic：dt/factory/logistics/stopper_tz/ST17/twindatadriven/joint', { exact: true }).count(), 1);
+  await page.evaluate(() => window.paintingLineHarness.publishStopper('ST17', ['SKID-1002'], 2));
+  await stopperPanel.getByText('排队小车（队首 → 队尾）：SKID-1002', { exact: true }).waitFor();
+  const stopperFields = await stopperPanel.locator('.telemetry-runtime-fields').textContent();
+  assert.ok(stopperFields?.includes('SKID-1002'));
+  assert.equal(stopperFields?.includes('SKID-1001'), false);
+  measurements.stopperMqtt = {
+    topic: 'dt/factory/logistics/stopper_tz/ST17/twindatadriven/joint',
+    occupiedSkidNos: ['SKID-1002'], sidebar: true,
+  };
+  await page.screenshot({ path: path.join(output, 'stopper-mqtt-inspector.png') });
+  await page.evaluate(id => {
+    window.paintingLineHarness.scene().getTransformNodeByName(`${id}_modelRoot`).rotation.y = Math.PI / 2;
+  }, overlayMapId);
+  await startPreview();
+  await page.waitForFunction(id => {
+    const generatorId = window.paintingLineHarness.generatorId();
+    return window.paintingLineHarness.scene()?.getMeshByName(
+      `runtime_painting_line_stopper:${generatorId}:ST17_marker`,
+    )?.isEnabled();
+  }, overlayMapId);
+  await page.evaluate(() => {
+    const harness = window.paintingLineHarness;
+    const scene = harness.scene();
+    const marker = scene?.getMeshByName(
+      `runtime_painting_line_stopper:${harness.generatorId()}:ST17_marker`,
+    );
+    const camera = scene?.activeCamera;
+    if (marker && camera) {
+      camera.setTarget(marker.getBoundingInfo().boundingBox.centerWorld);
+      camera.radius = 8;
+    }
+  });
+  await page.waitForTimeout(200);
+  await page.evaluate(() => window.paintingLineHarness.publishStopper('ST17', ['SKID-1002'], 3));
+  const stopperPoint = await page.evaluate(id => window.paintingLineHarness.stopperScreenPoint(id, 'ST17'), overlayMapId);
+  await page.mouse.click(stopperPoint.x, stopperPoint.y);
+  await page.waitForFunction(id => {
+    const state = window.paintingLineHarness.store.getState();
+    return state.scene.selectedEntityId === id && state.selectedPaintingLineDeviceId === 'ST17';
+  }, overlayMapId);
+  await stopperPanel.getByText('排队小车（队首 → 队尾）：SKID-1002', { exact: true }).waitFor();
+  measurements.runtimeStopperClick = await page.evaluate(() => {
+    const harness = window.paintingLineHarness;
+    const marker = harness.scene()?.getMeshByName(
+      `runtime_painting_line_stopper:${harness.generatorId()}:ST17_marker`,
+    );
+    const label = harness.scene()?.getMeshByName(
+      `runtime_painting_line_stopper:${harness.generatorId()}:ST17_label`,
+    );
+    const editorLabel = harness.scene()?.getMeshByName(
+      `${harness.mapId()}_ST17_paintingLineDeviceLabel`,
+    );
+    const pick = harness.scene()?.getMeshByName(
+      `runtime_painting_line_stopper:${harness.generatorId()}:ST17_pick`,
+    );
+    return {
+      assetCode: marker?.metadata?.sourceAssetCode,
+      deviceId: marker?.metadata?.paintingLineStopperId,
+      renderingGroupId: marker?.renderingGroupId,
+      sidebar: harness.store.getState().selectedPaintingLineDeviceId,
+      positionError: label && editorLabel
+        ? Math.hypot(...label.absolutePosition.asArray().map((value, index) => value - editorLabel.absolutePosition.asArray()[index]))
+        : -1,
+      labelParent: label?.parent?.name ?? null,
+      labelSize: label ? [label.getBoundingInfo().boundingBox.extendSize.x * 2, label.getBoundingInfo().boundingBox.extendSize.y * 2] : null,
+      textureSize: label?.material?.emissiveTexture?.getSize(),
+      pickDisableDepthWrite: pick?.material?.disableDepthWrite,
+    };
+  });
+  assert.deepEqual(measurements.runtimeStopperClick, {
+    assetCode: 'ST17', deviceId: 'ST17', renderingGroupId: 0, sidebar: 'ST17',
+    positionError: 0, labelParent: null, labelSize: [1.8, 0.56],
+    textureSize: { width: 256, height: 80 }, pickDisableDepthWrite: true,
+  });
+  await page.screenshot({ path: path.join(output, 'runtime-stopper-click.png') });
+  await stopPreview();
+  await page.evaluate(id => {
+    const store = window.paintingLineHarness.store.getState();
+    store.selectEntity(id);
+    store.selectPaintingLineDevice('ST17');
+  }, overlayMapId);
   const beforeLabelRotation = await page.evaluate(id => {
     const scene = window.paintingLineHarness.scene();
     const root = scene?.getTransformNodeByName(`${id}_modelRoot`);
@@ -357,6 +450,7 @@ try {
     const renderer = await page.evaluate(() => window.paintingLineHarness.renderer());
     await writeFile(path.join(output, 'overlays-result.json'), JSON.stringify({
       ok: true, renderer, overlays: measurements.overlays, segmentSelection: measurements.segmentSelection,
+      runtimeStopperClick: measurements.runtimeStopperClick,
       segmentFocus: measurements.segmentFocus, deviceFocus: measurements.deviceFocus, errors,
     }, null, 2));
     await page.evaluate(() => window.paintingLineHarness.dispose());

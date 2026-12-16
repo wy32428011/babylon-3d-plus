@@ -1,4 +1,5 @@
 import { ModelEntranceRuntime } from '../ModelEntranceRuntime';
+import { stopperClickAdapter } from '../effects/painting-line/paintingLineStopperClickRegistry';
 import type { GeneratedUnitClickHit } from '../../../editor/model/clickEventBinding';
 import { Material } from '@babylonjs/core/Materials/material.js';
 import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial.js';
@@ -567,6 +568,8 @@ export function isChainConveyorModelAsset(modelAsset: ModelAssetComponent): bool
 export function readGeneratedUnitClickTarget(mesh: AbstractMesh): GeneratedUnitClickHit | null {
   const metadata = mesh.metadata as Record<string, unknown> | null | undefined;
   if (!metadata) return null;
+
+  if (metadata.paintingLineStopperId) return stopperClickAdapter.r(metadata);
 
   const spawnerEntityId = typeof metadata.spawnerEntityId === 'string' ? metadata.spawnerEntityId : '';
   if (spawnerEntityId) {

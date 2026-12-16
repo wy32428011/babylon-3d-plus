@@ -9,6 +9,11 @@ import { ensureEditorPaintingLineOverlay } from './scene-view/EditorPaintingLine
 import { paintingLineOverlayStore } from '../model/paintingLineOverlay';
 import { decodePaintingLinePath, type PaintingLineMapParseRequest } from '../../../electron/shared/paintingLineMapContract';
 import { paintingLineSimulationSession } from '../../runtime/paintingLineSimulationSession';
+import { deviceTelemetryStore } from '../../runtime/mqtt/deviceTelemetry';
+import {
+  findPaintingLineMapGenerators,
+  getLatestPaintingLineStopperSnapshot,
+} from '../model/paintingLineStopperTelemetry';
 
 type Props = {
   entityId: string;
@@ -110,6 +115,42 @@ function PaintingLineTrackDataInspector({ entityId, modelAsset, disabled }: Pick
   </fieldset>;
 }
 
+function PaintingLineStopperTelemetryInspector({ entityId, stopperId }: { entityId: string; stopperId: string }) {
+  const scene = useEditorStore(state => state.scene);
+  const generators = findPaintingLineMapGenerators(scene, entityId);
+  const snapshot = useSyncExternalStore(
+    deviceTelemetryStore.subscribe.bind(deviceTelemetryStore),
+    () => getLatestPaintingLineStopperSnapshot(stopperId),
+    () => null,
+  );
+  const occupiedSkidNos = snapshot?.fields.occupiedSkidNos;
+  const queue = Array.isArray(occupiedSkidNos) ? occupiedSkidNos.map(String).join(' → ') : '';
+  return <div className="telemetry-runtime-diagnostics">
+    <strong>停止器 MQTT</strong>
+    <p className="muted">接收产生器：{generators.length > 0
+      ? generators.map(generator => `${generator.name}${generator.mode === 'stopper' ? '' : '（未启用停止器模式）'}`).join('、')
+      : '当前线体未关联产生器'}</p>
+    {snapshot ? <>
+      <p className="muted">状态：{snapshot.faulted ? '故障' : '已接收'}；sourceId：{snapshot.sourceId}</p>
+      <p className="muted">deviceType：{snapshot.deviceType} / assetCode：{snapshot.assetCode}</p>
+      <p className="muted">最后接收：{formatTelemetryTimestamp(snapshot.receivedAt)}</p>
+      <p className="muted">topic：{snapshot.topic}</p>
+      <p className="muted">sequence：{snapshot.sequence ?? '—'} / sourceTimestamp：{formatTelemetryTimestamp(snapshot.sourceTimestamp)}</p>
+      <p className="muted">排队小车（队首 → 队尾）：{queue || '空'}</p>
+      <div className="telemetry-runtime-fields-wrap">
+        <span>标准化 fields</span>
+        <pre className="telemetry-runtime-fields">{JSON.stringify(snapshot.fields, null, 2)}</pre>
+      </div>
+      {snapshot.message && <p className="muted">设备 message：{snapshot.message}</p>}
+    </> : <p className="muted">等待 stopper_tz / {stopperId} 的 MQTT 消息。</p>}
+    <p className="muted">消息由涂装线产生器统一接收，此处只读显示最新快照。</p>
+  </div>;
+}
+
+function formatTelemetryTimestamp(value: number | null): string {
+  return value === null ? '—' : new Date(value).toLocaleString('zh-CN', { hour12: false });
+}
+
 export function PaintingLineMapInspector({ entityId, modelAsset, selectedDeviceId, disabled, onSelectDevice }: Props) {
   const declaration = getPaintingLineMapDeclaration(modelAsset);
   const overlay = useSyncExternalStore(
@@ -194,6 +235,7 @@ export function PaintingLineMapInspector({ entityId, modelAsset, selectedDeviceI
         <p className="digital-twin-effect-error">{issue.message}</p>
         <p className="muted">后续改模：{issue.modelChange}</p>
       </div>)}
+      {selected.kind === 'stopper' && <PaintingLineStopperTelemetryInspector entityId={entityId} stopperId={selected.id} />}
     </div> : <p className="muted">点击线体上的 ST/DC 标记，或从列表选择后查看属性。</p>}
     {analysis.issues.length > 0 && <p className="muted">待改模/预留记录共 {analysis.issues.length} 项；这些问题不会自动修正当前模型。</p>}
   </fieldset>

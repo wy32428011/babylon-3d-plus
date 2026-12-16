@@ -1306,6 +1306,7 @@ export function createPaintingLineGeneratorEntity(position: Vector3Data = vector
         scale: vector3(1, 1, 1),
       },
       paintingLineGenerator: createDefaultPaintingLineGeneratorConfig(),
+      clickEventBinding: createGeneratorClickEventBindingComponent(),
     },
   };
 }

@@ -597,39 +597,43 @@ export class ScenePickingAndSelectionController {
       this.localHighlightedEntityIds,
       this.externalHighlightedEntityIds,
     );
+    const addHighlight = (entityId: string, meshes: readonly AbstractMesh[]): void => {
+      const visible = meshes.filter(mesh => !mesh.isDisposed() && mesh.getTotalVertices() > 0);
+      if (visible.length > 0) {
+        selectedModelGroups.push(this.dependencies.environment.lightingRuntime.getSelectionMeshes(entityId, visible));
+      }
+    };
 
     for (const entityId of highlightedEntityIds) {
       const primitiveMesh = this.dependencies.presentation.meshes.get(entityId);
-      if (primitiveMesh && !primitiveMesh.isDisposed() && primitiveMesh.getTotalVertices() > 0) {
-        selectedModelGroups.push(this.dependencies.environment.lightingRuntime.getSelectionMeshes(entityId, [primitiveMesh]));
-      }
+      if (primitiveMesh) addHighlight(entityId, [primitiveMesh]);
 
       const model = this.dependencies.assets.models.get(entityId);
       if (model && !model.modelArrayBatch && model.highlighted) {
-        const meshes = model.meshes.filter((mesh) => !mesh.isDisposed() && !this.dependencies.telemetry.motionStaticBatchRuntime.isSuspended(mesh) && mesh.getTotalVertices() > 0);
+        const meshes = model.meshes.filter((mesh) => !this.dependencies.telemetry.motionStaticBatchRuntime.isSuspended(mesh));
         const highlightMeshes = this.clickHighlightExcludeTrackEntityIds.has(entityId)
           ? excludeFixedTrackMeshes(meshes, getFixedTrackNodes(model, this.context.scene))
           : meshes;
-        if (highlightMeshes.length > 0) selectedModelGroups.push(this.dependencies.environment.lightingRuntime.getSelectionMeshes(entityId, highlightMeshes));
+        addHighlight(entityId, highlightMeshes);
       }
 
       // 动态设备实例没有文档实体，选中状态不经 applyModelSelection 维护，按合成 id 直接命中。
       const spawnedModel = this.dependencies.document.resolveSpawnedDeviceModel(entityId);
       if (spawnedModel && !spawnedModel.modelArrayBatch) {
-        const meshes = spawnedModel.meshes.filter((mesh) => !mesh.isDisposed() && mesh.getTotalVertices() > 0);
+        const meshes = spawnedModel.meshes;
         const highlightMeshes = this.clickHighlightExcludeTrackEntityIds.has(entityId)
           ? excludeFixedTrackMeshes(meshes, getFixedTrackNodes(spawnedModel, this.context.scene))
           : meshes;
-        if (highlightMeshes.length > 0) selectedModelGroups.push(this.dependencies.environment.lightingRuntime.getSelectionMeshes(entityId, highlightMeshes));
+        addHighlight(entityId, highlightMeshes);
       }
 
-      // 生成货物的输出宿主同样是合成 id：点击事件的高亮目标是产物自身而非承运设备。
+      // 生成货物与线体停止器使用合成 id，高亮目标是运行实例自身。
       const generatedOwner = this.dependencies.outputs.generatedOutputOwners.get(entityId);
-      if (generatedOwner) {
-        const ownerMeshes = collectGeneratedOutputMeshes(generatedOwner.output)
-          .filter((mesh) => !mesh.isDisposed() && mesh.getTotalVertices() > 0);
-        if (ownerMeshes.length > 0) selectedModelGroups.push(this.dependencies.environment.lightingRuntime.getSelectionMeshes(entityId, ownerMeshes));
-      }
+      const stopperMesh = this.context.scene.getMeshByName(`${entityId}_marker`);
+      const generatedMeshes = generatedOwner
+        ? collectGeneratedOutputMeshes(generatedOwner.output)
+        : stopperMesh ? [stopperMesh] : [];
+      addHighlight(entityId, generatedMeshes);
 
       for (const motionBatch of this.dependencies.telemetry.motionStaticBatchRuntime.getBatchesForEntity(entityId)) {
         if (model && this.clickHighlightExcludeTrackEntityIds.has(entityId)) {
@@ -644,10 +648,7 @@ export class ScenePickingAndSelectionController {
         selected.add(entityId); selectedArrayEntityIdsByBatch.set(motionBatch, selected);
       }
       const telemetryProxy = this.dependencies.arrays.modelArrayTelemetryProxies.get(entityId);
-      if (telemetryProxy) {
-        const meshes = telemetryProxy.meshes.filter(mesh => !mesh.isDisposed() && mesh.getTotalVertices() > 0);
-        if (meshes.length) selectedModelGroups.push(this.dependencies.environment.lightingRuntime.getSelectionMeshes(entityId, meshes));
-      }
+      if (telemetryProxy) addHighlight(entityId, telemetryProxy.meshes);
       const batch = this.dependencies.arrays.resolveModelArrayBatchForEntityId(entityId);
       if (!batch) continue;
       // 烘焙代理已按逻辑实例拆分；直接选择它，未派生的批次继续使用原权威选择 mask。

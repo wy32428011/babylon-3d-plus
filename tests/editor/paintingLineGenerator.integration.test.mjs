@@ -117,13 +117,62 @@ test('POI 库登记、默认路线和完整配置支持保存重开', () => {
   assert.equal(initial.drive.speedMetersPerSecond, 0.6);
   const next = structuredClone(selectedComponent());
   next.route = { kind: 's-curve', heightMeters: 2.2, straightLengthMeters: 2, radiusMeters: 3, showPath: false };
-  next.drive = { mode: 'external', initialDistanceMeters: 1.4, speedMetersPerSecond: 0, direction: -1, playback: 'once' };
+  next.drive = { mode: 'external', initialDistanceMeters: 1.4, speedMetersPerSecond: 0, direction: -1, playback: 'once', vehicleGapMeters: 0.75 };
   store.getState().updateSelectedPaintingLineGenerator(next, '配置涂装线');
   const expected = { ...structuredClone(store.getState().scene.entities[id]), isFolder: false };
   const reopened = deserializeScene(serializeScene(store.getState().scene));
   assert.deepEqual(reopened.entities[id], expected);
   assert.equal(reopened.entities[id].components.paintingLineGenerator.drive.speedMetersPerSecond, 0);
   assert.equal(reopened.entities[id].components.paintingLineGenerator.drive.direction, -1);
+  assert.equal(reopened.entities[id].components.paintingLineGenerator.drive.vehicleGapMeters, 0.75);
+});
+
+test('停止器 MQTT 驱动和额外车距支持保存重开，旧配置使用默认车距', () => {
+  const id = addGenerator();
+  const legacy = structuredClone(selectedComponent());
+  delete legacy.drive.vehicleGapMeters;
+  store.getState().updateSelectedPaintingLineGenerator(legacy, '读取旧配置');
+  assert.equal(selectedComponent().drive.vehicleGapMeters, 0.5);
+  const next = structuredClone(selectedComponent());
+  next.drive.mode = 'stopper';
+  next.drive.vehicleGapMeters = 1.25;
+  store.getState().updateSelectedPaintingLineGenerator(next, '配置停止器驱动');
+  const reopened = deserializeScene(serializeScene(store.getState().scene));
+  assert.equal(reopened.entities[id].components.paintingLineGenerator.drive.mode, 'stopper');
+  assert.equal(reopened.entities[id].components.paintingLineGenerator.drive.vehicleGapMeters, 1.25);
+});
+
+test('停止器点击绑定支持保存重开，旧涂装线场景首次编辑时补配置', () => {
+  const id = addGenerator();
+  assert.deepEqual(store.getState().scene.entities[id].components.clickEventBinding, {
+    deviceSlots: [], events: [],
+  });
+  store.getState().updateSelectedClickEventBinding({
+    deviceSlots: [],
+    events: [{
+      id: 'stopper-click', eventType: 'click', target: 'painting-line-stopper',
+      effects: ['highlight', 'focus', 'show-chart'],
+      chart: { id: 'stopper-chart', name: '停止器大屏' },
+    }],
+  }, '配置停止器点击');
+  const reopened = deserializeScene(serializeScene(store.getState().scene));
+  const binding = reopened.entities[id].components.clickEventBinding;
+  assert.equal(binding.events[0].target, 'painting-line-stopper');
+  assert.deepEqual(binding.events[0].effects, ['highlight', 'focus', 'show-chart']);
+
+  const serialized = serializeScene(store.getState().scene);
+  const legacy = JSON.parse(serialized);
+  delete legacy.scene.entities[id].components.clickEventBinding;
+  const migrated = deserializeScene(JSON.stringify(legacy));
+  assert.equal(migrated.entities[id].components.clickEventBinding, undefined);
+  assert.equal(store.getState().loadSceneFromContent(JSON.stringify(legacy), '旧涂装线场景'), true);
+  store.getState().selectEntity(id);
+  store.getState().updateSelectedClickEventBinding({
+    deviceSlots: [],
+    events: [{ eventType: 'click', target: 'painting-line-stopper', effects: ['highlight'] }],
+  }, '补停止器绑定');
+  assert.equal(store.getState().scene.entities[id].components.clickEventBinding.events[0].target,
+    'painting-line-stopper');
 });
 
 test('场景线体主路线可选择、保存并在成组复制时重映射', () => {

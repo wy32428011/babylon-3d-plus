@@ -46,9 +46,18 @@ type Dependencies = {
 };
 
 
+function mergeMeshesWorldBounds(meshes: readonly AbstractMesh[]): RuntimeWorldBounds | null {
+  let merged: RuntimeWorldBounds | null = null;
+  for (const mesh of meshes) {
+    const bounds = getMeshWorldBounds(mesh);
+    if (bounds) merged = merged ? mergeWorldBounds(merged, bounds) : bounds;
+  }
+  return merged;
+}
+
 /** SceneWorldBoundsController 的资源、状态及取消/释放操作在同一领域内维护。 */
 export class SceneWorldBoundsController {
-  constructor(_context: SceneRuntimeContext, private readonly dependencies: Dependencies) {}
+  constructor(private readonly context: SceneRuntimeContext, private readonly dependencies: Dependencies) {}
 
 
   /**
@@ -240,6 +249,7 @@ export class SceneWorldBoundsController {
       || this.dependencies.environment.skyboxRuntime.hasEntity(entityId)
       || this.dependencies.locators.locators.has(entityId)
       || this.dependencies.presentation.lights.has(entityId)
+      || this.context.scene.getMeshByName(`${entityId}_marker`) !== null
       || this.dependencies.effects.poiEffectRuntime.has(entityId)
       || Boolean(this.dependencies.document.syncedEntities.get(entityId)?.components.autoPatrol);
   }
@@ -298,38 +308,22 @@ export class SceneWorldBoundsController {
       return createPointWorldBounds(new Vector3(position.x, position.y, position.z));
     }
 
-    const manualRoamSpawnMeshes = this.dependencies.patrol.manualRoamSpawnRuntime.getWorldBoundsMeshes(entityId);
-    if (manualRoamSpawnMeshes.length > 0) {
-      let mergedBounds: RuntimeWorldBounds | null = null;
-      for (const mesh of manualRoamSpawnMeshes) {
-        const bounds = getMeshWorldBounds(mesh);
-        if (!bounds) continue;
-        mergedBounds = mergedBounds ? mergeWorldBounds(mergedBounds, bounds) : bounds;
-      }
-      if (mergedBounds) return mergedBounds;
-    }
+    const manualRoamSpawnBounds = mergeMeshesWorldBounds(
+      this.dependencies.patrol.manualRoamSpawnRuntime.getWorldBoundsMeshes(entityId),
+    );
+    if (manualRoamSpawnBounds) return manualRoamSpawnBounds;
 
-    const clickEventBindingMeshes = this.dependencies.effects.clickEventBindingRuntime.getWorldBoundsMeshes(entityId);
-    if (clickEventBindingMeshes.length > 0) {
-      let mergedBounds: RuntimeWorldBounds | null = null;
-      for (const mesh of clickEventBindingMeshes) {
-        const bounds = getMeshWorldBounds(mesh);
-        if (!bounds) continue;
-        mergedBounds = mergedBounds ? mergeWorldBounds(mergedBounds, bounds) : bounds;
-      }
-      if (mergedBounds) return mergedBounds;
-    }
+    const clickEventBindingBounds = mergeMeshesWorldBounds(
+      this.dependencies.effects.clickEventBindingRuntime.getWorldBoundsMeshes(entityId),
+    );
+    if (clickEventBindingBounds) return clickEventBindingBounds;
 
-    const poiEffectMeshes = this.dependencies.effects.poiEffectRuntime.getWorldBoundsMeshes(entityId);
-    if (poiEffectMeshes.length > 0) {
-      let mergedBounds: RuntimeWorldBounds | null = null;
-      for (const mesh of poiEffectMeshes) {
-        const bounds = getMeshWorldBounds(mesh);
-        if (!bounds) continue;
-        mergedBounds = mergedBounds ? mergeWorldBounds(mergedBounds, bounds) : bounds;
-      }
-      if (mergedBounds) return mergedBounds;
-    }
+    const stopperMesh = this.context.scene.getMeshByName(`${entityId}_marker`);
+    const poiEffectBounds = mergeMeshesWorldBounds([
+      ...(stopperMesh ? [stopperMesh] : []),
+      ...this.dependencies.effects.poiEffectRuntime.getWorldBoundsMeshes(entityId),
+    ]);
+    if (poiEffectBounds) return poiEffectBounds;
 
     return null;
   }
