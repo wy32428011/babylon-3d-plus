@@ -194,7 +194,11 @@ export class ManualRoamFootIK {
           leg.lock = null; leg.plantOffsets = null;
         }
       }
-      leg.strideOffset = forward.scale(Vector3.Dot(ankle.subtract(center), forward) * (stride - 1));
+      const forwardAlong = Vector3.Dot(ankle.subtract(center), forward);
+      // 步幅略小于1时不对空中后蹬腾空脚施加反向拉近，防止双骨IK把舒展后蹬腿向臀下压弯。
+      leg.strideOffset = stride < 1 && frame.footContacts[side] < 0.15 && forwardAlong < 0
+        ? Vector3.Zero()
+        : forward.scale(forwardAlong * (stride - 1));
       this.prepareLeg(leg, frame.footContacts[side], walkingPose, frame.dt);
       this.steerFoot(leg, moving, frame.footContacts[side], frame);
       if (Math.abs(leg.yawOffset) > 1e-6) leg.solePoints = leg.sole.sample();
@@ -209,11 +213,13 @@ export class ManualRoamFootIK {
 
   /** 在地面探测前抵消承重鞋的水平转动，保留源动作的抬跟、脚尖外展和坡面贴合。 */
   private steerFoot(leg: Leg, moving: boolean, contact: number, frame: ManualRoamFootIKFrame): void {
-    const forward = project(footForward(leg), worldDirection(leg.foot, leg.soleUp));
+    const soleUpWorld = worldDirection(leg.foot, leg.soleUp);
+    const forward = project(footForward(leg), soleUpWorld);
     // 鞋头竖直时水平朝向没有定义，待方向可测时重新建立基准。
     const heading = Math.hypot(forward.x, forward.z) > 1e-5 ? Math.atan2(forward.x, forward.z) : null;
     const difference = heading !== null && leg.previousHeading !== null ? heading - leg.previousHeading : 0;
     leg.previousHeading = heading;
+    const flatness = Math.max(0, Math.min(1, (soleUpWorld.y - 0.35) / 0.5));
     if (moving && (leg.lock || leg.turnPivot) && contact > .35) {
       const yawDelta = Math.atan2(Math.sin(difference), Math.cos(difference));
       const nextYaw = leg.yawOffset - yawDelta;
@@ -229,13 +235,15 @@ export class ManualRoamFootIK {
     } else {
       leg.turnPivot = false;
       const remaining = moving && Number.isFinite(frame.movementYawRemaining) ? frame.movementYawRemaining! : 0;
-      const lead = Math.max(-MAX_SWING_LEAD, Math.min(MAX_SWING_LEAD, remaining));
+      // 后蹬腾空脚鞋底近竖直时绕世界Y轴旋转会退化为脚踝侧翻(Roll)，仅在脚掌趋于平放准备落脚时预对准行进方向。
+      const lead = Math.max(-MAX_SWING_LEAD, Math.min(MAX_SWING_LEAD, remaining)) * flatness;
       const step = SWING_YAW_RECOVERY * Math.min(.1, frame.dt);
       leg.yawOffset += Math.max(-step, Math.min(step, lead - leg.yawOffset));
     }
-    if (Math.abs(leg.yawOffset) > 1e-6) {
+    const appliedYaw = contact > .35 || leg.lock || leg.turnPivot ? leg.yawOffset : leg.yawOffset * flatness;
+    if (Math.abs(appliedYaw) > 1e-6) {
       // 两个世界水平向量确定纯yaw；aim在父级空间应用它，也适用于glTF镜像根。
-      aim(leg.foot, Vector3.Forward(), new Vector3(Math.sin(leg.yawOffset), 0, Math.cos(leg.yawOffset)));
+      aim(leg.foot, Vector3.Forward(), new Vector3(Math.sin(appliedYaw), 0, Math.cos(appliedYaw)));
     }
   }
 

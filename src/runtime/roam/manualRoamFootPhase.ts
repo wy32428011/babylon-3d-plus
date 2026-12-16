@@ -28,8 +28,8 @@ export function stepManualRoamFootPhase(previous: ManualRoamFootPhaseState, fram
   if (dt===0) return {...previous};
   const contact=Math.max(0,Math.min(1,frame.contact));
   const state={...previous,initialized:true};
-  // 源姿态已实际触地且接触曲线明确承重时立即建立支撑，短促跑步落地不能耗尽在过渡计时里。
-  if(contact>=.9&&frame.soleClearance<=.01&&frame.verticalSpeed<=.15)return support();
+  // 源姿态已实际触地且接触曲线明确承重时立即建立支撑，兼容异构长腿骨骼托举骨盆后的轻微FK高度差，避免短促跑步落地耗尽在过渡计时里。
+  if(contact>=.85&&frame.soleClearance<=.045&&frame.verticalSpeed<=.25)return support();
   const landing=contact>=.35 && frame.soleClearance<=.10 && frame.verticalSpeed<=.2;
   if (!previous.initialized && !frame.moving && contact>=.65 && frame.soleClearance<=.12) return support();
   if (state.phase==='Support') {
@@ -46,7 +46,7 @@ export function stepManualRoamFootPhase(previous: ManualRoamFootPhaseState, fram
     state.rotationWeight=Math.min(1,state.rotationWeight+dt/.12);
     state.plantWeight=0;
     // 着地姿态收敛后一次捕获水平支撑点，不能用渐变目标拖动整段支撑脚。
-    if (contact>=.65 && frame.soleClearance<=.03 && frame.verticalSpeed<=.15
+    if (contact>=.65 && frame.soleClearance<=.04 && frame.verticalSpeed<=.25
       && state.positionWeight>=1-1e-8 && state.rotationWeight>=1-1e-8) return support();
   } else if (state.phase==='ToeOff') {
     state.positionWeight=Math.max(0,state.positionWeight-dt/.08);

@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
-import { LoadAssetContainerAsync, NullEngine, Scene, Quaternion, Vector3, VertexBuffer, Matrix, TransformNode, Bone, Skeleton } from '@babylonjs/core';
+import { AssetContainer, Bone, LoadAssetContainerAsync, Matrix, Mesh, NullEngine, Quaternion, Scene, Skeleton, TransformNode, Vector3, VertexBuffer } from '@babylonjs/core';
 import { analyzeManualRoamHumanoid } from '../../electron/shared/manualRoamHumanoid.ts';
 import { ManualRoamAvatarAnimator } from '../../src/runtime/roam/ManualRoamAvatarAnimator.ts';
+import { ManualRoamFootIK } from '../../src/runtime/roam/ManualRoamFootIK.ts';
+import { measureManualRoamSole } from '../../src/runtime/roam/manualRoamSoleGeometry.ts';
 import { identifyRuntimeHumanoid, prepareHumanoidReference, retargetHumanoidGroup } from '../../src/runtime/roam/manualRoamHumanoid.ts';
 import { validateManualRoamRigNodes } from '../../src/runtime/roam/manualRoamAvatarRig.ts';
 import '@babylonjs/loaders/glTF/index.js';
@@ -282,5 +284,296 @@ for(const variant of ['A-pose','rotated-90','parent-yaw','helper-bone'] as const
       group.stop();
     }
     animator.dispose();avatar.dispose();
+  }finally{scene.dispose();engine.dispose();}
+});
+
+function buildHeterogeneousRealisticRig(scene:Scene):AssetContainer {
+  const container=new AssetContainer(scene),skeleton=new Skeleton('hetero-skin','hetero-skin',scene);
+  const root=new TransformNode('__root__',scene);
+  root.rotationQuaternion=Quaternion.Identity();
+  container.rootNodes.push(root);container.transformNodes.push(root);
+  const armature=new TransformNode('Realistic_Employee',scene);
+  armature.parent=root;armature.rotationQuaternion=Quaternion.Identity();container.transformNodes.push(armature);
+  const worldPos=new Map<string,Vector3>([
+    ['Root',new Vector3(0,0,0)],['pelvis',new Vector3(0,.949,-.005)],
+    ['spine_01',new Vector3(0,1.040,-.038)],['spine_02',new Vector3(0,1.110,-.029)],['spine_03',new Vector3(0,1.168,-.041)],
+    ['neck_01',new Vector3(0,1.513,.018)],['head',new Vector3(0,1.611,.056)],['head_end',new Vector3(0,1.76,.056)],
+  ]);
+  for(const [side,s] of [['l',-1],['r',1]] as const){
+    worldPos.set(`clavicle_${side}`,new Vector3(s*.023,1.436,.024));
+    worldPos.set(`upperarm_${side}`,new Vector3(s*.200,1.403,.018));
+    worldPos.set(`lowerarm_${side}`,new Vector3(s*.368,1.213,.013));
+    worldPos.set(`hand_${side}`,new Vector3(s*.499,1.083,.193));
+    // 五指扇形大张伸直且手腕偏折、掌心斜朝内下方（半立掌）
+    worldPos.set(`thumb_01_${side}`,new Vector3(s*.500,1.074,.241));
+    worldPos.set(`thumb_02_${side}`,new Vector3(s*.477,1.065,.264));
+    worldPos.set(`thumb_03_${side}`,new Vector3(s*.464,1.050,.298));
+    worldPos.set(`index_01_${side}`,new Vector3(s*.529,1.039,.296));
+    worldPos.set(`index_02_${side}`,new Vector3(s*.533,1.022,.319));
+    worldPos.set(`index_03_${side}`,new Vector3(s*.532,1.005,.337));
+    worldPos.set(`middle_01_${side}`,new Vector3(s*.547,1.027,.277));
+    worldPos.set(`middle_02_${side}`,new Vector3(s*.555,.999,.299));
+    worldPos.set(`middle_03_${side}`,new Vector3(s*.558,.975,.318));
+    worldPos.set(`ring_01_${side}`,new Vector3(s*.555,1.018,.258));
+    worldPos.set(`ring_02_${side}`,new Vector3(s*.566,.992,.274));
+    worldPos.set(`ring_03_${side}`,new Vector3(s*.570,.969,.288));
+    worldPos.set(`pinky_01_${side}`,new Vector3(s*.557,1.009,.237));
+    worldPos.set(`pinky_02_${side}`,new Vector3(s*.563,.988,.245));
+    worldPos.set(`pinky_03_${side}`,new Vector3(s*.565,.972,.251));
+    // 宽髋长腿、大小腿近1:1等长、初始微屈膝内收、脚骨斜向下
+    worldPos.set(`thigh_${side}`,new Vector3(s*.111,.941,-.016));
+    worldPos.set(`calf_${side}`,new Vector3(s*.111,.520,.019));
+    worldPos.set(`foot_${side}`,new Vector3(s*.102,.094,.005));
+    worldPos.set(`ball_${side}`,new Vector3(s*.105,.031,.129));
+  }
+  const tree:[string,string|null,string][]=[
+    ['Root',null,'pelvis'],['pelvis','Root','spine_01'],['spine_01','pelvis','spine_02'],['spine_02','spine_01','spine_03'],
+    ['spine_03','spine_02','neck_01'],['neck_01','spine_03','head'],['head','neck_01','head_end'],
+  ];
+  for(const side of ['l','r'] as const){
+    tree.push(
+      [`clavicle_${side}`,'spine_03',`upperarm_${side}`],[`upperarm_${side}`,`clavicle_${side}`,`lowerarm_${side}`],
+      [`lowerarm_${side}`,`upperarm_${side}`,`hand_${side}`],[`hand_${side}`,`lowerarm_${side}`,`middle_01_${side}`],
+      [`thumb_01_${side}`,`hand_${side}`,`thumb_02_${side}`],[`thumb_02_${side}`,`thumb_01_${side}`,`thumb_03_${side}`],[`thumb_03_${side}`,`thumb_02_${side}`,`thumb_03_${side}`],
+      [`index_01_${side}`,`hand_${side}`,`index_02_${side}`],[`index_02_${side}`,`index_01_${side}`,`index_03_${side}`],[`index_03_${side}`,`index_02_${side}`,`index_03_${side}`],
+      [`middle_01_${side}`,`hand_${side}`,`middle_02_${side}`],[`middle_02_${side}`,`middle_01_${side}`,`middle_03_${side}`],[`middle_03_${side}`,`middle_02_${side}`,`middle_03_${side}`],
+      [`ring_01_${side}`,`hand_${side}`,`ring_02_${side}`],[`ring_02_${side}`,`ring_01_${side}`,`ring_03_${side}`],[`ring_03_${side}`,`ring_02_${side}`,`ring_03_${side}`],
+      [`pinky_01_${side}`,`hand_${side}`,`pinky_02_${side}`],[`pinky_02_${side}`,`pinky_01_${side}`,`pinky_03_${side}`],[`pinky_03_${side}`,`pinky_02_${side}`,`pinky_03_${side}`],
+      [`thigh_${side}`,'pelvis',`calf_${side}`],[`calf_${side}`,`thigh_${side}`,`foot_${side}`],[`foot_${side}`,`calf_${side}`,`ball_${side}`],[`ball_${side}`,`foot_${side}`,`ball_${side}`],
+    );
+  }
+  const nodes=new Map<string,TransformNode>(),bones=new Map<string,Bone>();
+  for(const [name,parentName,aimChild] of tree){
+    const parentNode=parentName?nodes.get(parentName)!:armature;
+    const p=worldPos.get(name)!,tip=worldPos.get(aimChild)!;
+    // 异构局部轴：+Y沿骨段指向子关节（与源标准直立XYZ轴完全不同）
+    const dir=tip.subtract(p);
+    const yAxis=dir.lengthSquared()>1e-6?dir.normalize():Vector3.Up();
+    const ref=Math.abs(yAxis.z)<0.9?Vector3.Forward():Vector3.Right();
+    const xAxis=Vector3.Cross(yAxis,ref).normalize();
+    const zAxis=Vector3.Cross(xAxis,yAxis).normalize();
+    const worldRot=Quaternion.FromRotationMatrix(Matrix.FromXYZAxesToRef(xAxis,yAxis,zAxis,Matrix.Identity())).normalize();
+    const worldMat=Matrix.Compose(Vector3.One(),worldRot,p);
+    const parentInv=Matrix.Invert(parentNode.computeWorldMatrix(true));
+    const localMat=worldMat.multiply(parentInv);
+    const localScale=Vector3.One(),localRot=Quaternion.Identity(),localTrans=Vector3.Zero();
+    localMat.decompose(localScale,localRot,localTrans);
+    const node=new TransformNode(name,scene);
+    node.parent=parentNode;node.position.copyFrom(localTrans);node.rotationQuaternion=localRot.normalize();
+    node.computeWorldMatrix(true);
+    nodes.set(name,node);container.transformNodes.push(node);
+    const bone=new Bone(name,skeleton,parentName?bones.get(parentName):undefined,Matrix.Compose(Vector3.One(),node.rotationQuaternion,node.position));
+    bone.linkTransformNode(node);bones.set(name,bone);
+  }
+  const mesh=new Mesh('employee-body',scene);mesh.parent=armature;mesh.skeleton=skeleton;mesh.numBoneInfluencers=4;
+  const positions:number[]=[],indices:number[]=[],mIndices:number[]=[],mWeights:number[]=[];
+  const pushVertex=(pt:Vector3,boneIndex:number)=>{
+    const idx=positions.length/3;
+    positions.push(pt.x,pt.y,pt.z);
+    mIndices.push(boneIndex,0,0,0);mWeights.push(1,0,0,0);
+    return idx;
+  };
+  for(const [side,x] of [['l',-.102],['r',.102]] as const){
+    const footIdx=skeleton.bones.findIndex(b=>b.name===`foot_${side}`);
+    const ballIdx=skeleton.bones.findIndex(b=>b.name===`ball_${side}`);
+    const pts=[
+      pushVertex(new Vector3(x-.05,.001,-.05),footIdx),pushVertex(new Vector3(x+.05,.001,-.05),footIdx),
+      pushVertex(new Vector3(x-.05,.001,.08),footIdx),pushVertex(new Vector3(x+.05,.001,.08),footIdx),
+      pushVertex(new Vector3(x-.045,.001,.18),ballIdx),pushVertex(new Vector3(x+.045,.001,.18),ballIdx),
+    ];
+    indices.push(pts[0],pts[1],pts[2],pts[1],pts[3],pts[2],pts[2],pts[3],pts[4],pts[3],pts[5],pts[4]);
+  }
+  const headIdx=skeleton.bones.findIndex(b=>b.name==='head');
+  const h0=pushVertex(new Vector3(-.08,1.79,0),headIdx),h1=pushVertex(new Vector3(.08,1.79,0),headIdx),h2=pushVertex(new Vector3(0,1.70,.08),headIdx);
+  indices.push(h0,h1,h2);
+  mesh.setVerticesData(VertexBuffer.PositionKind,positions);
+  mesh.setVerticesData(VertexBuffer.MatricesIndicesKind,mIndices,false,4);
+  mesh.setVerticesData(VertexBuffer.MatricesWeightsKind,mWeights,false,4);
+  mesh.setIndices(indices);
+
+  // 跨材质分体衣裤接缝夹具：模拟上衣下摆（绑定pelvis/spine_01..02）与内缩裤腰+高髋大腿根（绑定thigh/pelvis）
+  const pelvisIdx=skeleton.bones.findIndex(b=>b.name==='pelvis');
+  const sp1Idx=skeleton.bones.findIndex(b=>b.name==='spine_01');
+  const sp2Idx=skeleton.bones.findIndex(b=>b.name==='spine_02');
+  const thighLIdx=skeleton.bones.findIndex(b=>b.name==='thigh_l');
+  const thighRIdx=skeleton.bones.findIndex(b=>b.name==='thigh_r');
+  const buildRingMesh=(ringName:string,rings:{y:number;rx:number;rz:number;weights:(x:number)=>[number,number,number,number,number,number,number,number]}[])=>{
+    const m=new Mesh(ringName,scene);m.parent=armature;m.skeleton=skeleton;m.numBoneInfluencers=4;
+    const rPos:number[]=[],rIdx:number[]=[],bIdx:number[]=[],bWts:number[]=[];
+    const sectors=16;
+    for(const ring of rings){
+      for(let s=0;s<sectors;s++){
+        const ang=s/sectors*Math.PI*2,x=Math.sin(ang)*ring.rx,z=Math.cos(ang)*ring.rz;
+        rPos.push(x,ring.y,z);
+        const [i0,i1,i2,i3,w0,w1,w2,w3]=ring.weights(x);
+        bIdx.push(i0,i1,i2,i3);bWts.push(w0,w1,w2,w3);
+      }
+    }
+    for(let s=0;s<sectors;s++){
+      const n=(s+1)%sectors;
+      rIdx.push(s,n,sectors+s,n,sectors+n,sectors+s);
+    }
+    m.setVerticesData(VertexBuffer.PositionKind,rPos);
+    m.setVerticesData(VertexBuffer.MatricesIndicesKind,bIdx,false,4);
+    m.setVerticesData(VertexBuffer.MatricesWeightsKind,bWts,false,4);
+    m.setIndices(rIdx);
+    return m;
+  };
+  const shirtMesh=buildRingMesh('employee-shirt',[
+    {y:.933,rx:.150,rz:.140,weights:()=>[pelvisIdx,sp1Idx,sp2Idx,0,.55,.38,.07,0]},
+    {y:1.05,rx:.154,rz:.144,weights:()=>[sp1Idx,sp2Idx,pelvisIdx,0,.55,.35,.10,0]},
+  ]);
+  const pantsMesh=buildRingMesh('employee-trousers',[
+    {y:.895,rx:.158,rz:.132,weights:x=>[x<0?thighLIdx:thighRIdx,pelvisIdx,0,0,.78,.22,0,0]},
+    {y:1.04,rx:.116,rz:.095,weights:()=>[pelvisIdx,sp1Idx,0,0,.85,.15,0,0]},
+  ]);
+
+  container.meshes.push(mesh,shirtMesh,pantsMesh);container.skeletons.push(skeleton);skeleton.prepare(true);
+  return container;
+}
+
+test('异构局部轴+深A预屈肘+扇形大张手指+长腿短腰骨骼在跑步与转向跑中保持自然姿态与支撑锁地',async t=>{
+  const engine=new NullEngine(),scene=new Scene(engine);
+  const load=async(path:string)=>LoadAssetContainerAsync(new Uint8Array(await readFile(path)),scene,{pluginExtension:'.glb',pluginOptions:{gltf:{animationStartMode:0,skipMaterials:true}}});
+  t.mock.method(globalThis,'fetch',async()=>new Response(await readFile('public/manual-roam/locomotion-v2.manifest.json','utf8')));
+  try{
+    const container=buildHeterogeneousRealisticRig(scene);
+    const visualRoot=new TransformNode('avatar-visual-root',scene);
+    container.rootNodes.forEach(n=>n.parent=visualRoot);
+    const rawFingerTips=['thumb_03_l','index_03_l','middle_03_l','ring_03_l','pinky_03_l'].map(name=>container.transformNodes.find(n=>n.name===name)!);
+    const fingerSpan=()=>{
+      rawFingerTips.forEach(n=>n.computeWorldMatrix(true));
+      let span=0;
+      for(let i=0;i<rawFingerTips.length;i++)for(let j=i+1;j<rawFingerTips.length;j++){
+        span=Math.max(span,Vector3.Distance(rawFingerTips[i].getAbsolutePosition(),rawFingerTips[j].getAbsolutePosition()));
+      }
+      return span;
+    };
+    const bindFingerSpan=fingerSpan();
+    assert.ok(bindFingerSpan>.12,`合成夹具初始应具备扇形大张五指：${bindFingerSpan.toFixed(3)}m`);
+
+    const animator=await ManualRoamAvatarAnimator.create(scene,container,{
+      sourceUrl:'hetero://motion',manifestUrl:'hetero://manifest',enableStrideWarp:true,
+      loadContainer:()=>load('public/manual-roam/locomotion-v2.glb'),
+    });
+    const binding=animator.getRigBinding();
+    assert.equal(binding.automatic,true);
+    const scale=1.65/1.79;
+    visualRoot.rotation.y=binding.facingYaw;
+    visualRoot.scaling.setAll(scale);
+    visualRoot.computeWorldMatrix(true);
+
+    const ik=new ManualRoamFootIK(container,{
+      probeGround:()=>({height:0,normal:Vector3.Up()}),maxCorrection:.28,maxSlopeDegrees:45,
+      joints:binding.joints,automatic:true,footReferenceUp:binding.footReferenceUp,
+    });
+    const leftFoot=binding.joints.get('LeftFoot')!;
+    const leftSole=measureManualRoamSole(container,leftFoot,'Left',.065,{joints:binding.joints,automatic:true});
+    const pos=(name:string)=>{const n=binding.joints.get(name)!;n.computeWorldMatrix(true);return n.getAbsolutePosition().clone();};
+    const angleDeg=(a:Vector3,b:Vector3)=>Math.acos(Math.max(-1,Math.min(1,Vector3.Dot(a.normalizeToNew(),b.normalizeToNew()))))*180/Math.PI;
+
+    const shirtMesh=container.meshes.find(m=>m.name==='employee-shirt') as Mesh;
+    const pantsMesh=container.meshes.find(m=>m.name==='employee-trousers') as Mesh;
+    const skeleton=container.skeletons[0];
+    const measureGarmentSeam=()=>{
+      skeleton.prepare(true);
+      const sData=shirtMesh.getPositionData(true)!,pData=pantsMesh.getPositionData(true)!;
+      const sWm=shirtMesh.computeWorldMatrix(true),pWm=pantsMesh.computeWorldMatrix(true);
+      const hipsWorld=pos('Hips');
+      let minVerticalOverlap=Infinity,minRadialCover=Infinity,maxThighAboveWaist=-Infinity;
+      for(let s=0;s<16;s++){
+        const hemPt=Vector3.TransformCoordinates(Vector3.FromArray(sData,s*3),sWm);
+        const thighTopPt=Vector3.TransformCoordinates(Vector3.FromArray(pData,s*3),pWm);
+        const waistTopPt=Vector3.TransformCoordinates(Vector3.FromArray(pData,(16+s)*3),pWm);
+        // 裤腰顶圈须始终高于上衣底摆（垂直正重叠无断层透光），上衣底摆外径须始终包覆内缩裤腰，且高抬大腿根始终位于裤腰顶圈之下不翻出衣摆
+        minVerticalOverlap=Math.min(minVerticalOverlap,waistTopPt.y-hemPt.y);
+        const hemR=Math.hypot(hemPt.x-hipsWorld.x,hemPt.z-hipsWorld.z);
+        const waistR=Math.hypot(waistTopPt.x-hipsWorld.x,waistTopPt.z-hipsWorld.z);
+        minRadialCover=Math.min(minRadialCover,hemR-waistR);
+        maxThighAboveWaist=Math.max(maxThighAboveWaist,thighTopPt.y-waistTopPt.y);
+      }
+      return {minVerticalOverlap,minRadialCover,maxThighAboveWaist};
+    };
+
+    animator.sampleIdle();
+    ik.update({dt:1/60,grounded:true,fly:false,footContacts:{left:1,right:1},speed:0});
+    const idleHipsY=pos('Hips').y;
+    const idleSp2RelZ=pos('Spine2').z-pos('Hips').z,idleNeckRelZ=pos('Neck').z-pos('Spine2').z;
+    const relaxedSpan=fingerSpan()/scale;
+    assert.ok(relaxedSpan<bindFingerSpan*.72,`未驱动手指应从扇形大张收拢为自然半握：${bindFingerSpan.toFixed(3)}m -> ${relaxedSpan.toFixed(3)}m`);
+
+    // 先验证行走周期衣摆与裤腰严密贴合无撕裂
+    for(let i=0;i<60;i++){
+      visualRoot.position.z+=1.6/60;
+      animator.update({deltaSeconds:1/60,velocityX:0,velocityZ:1.6,yaw:0,verticalVelocity:0,grounded:true,jumped:false,fly:false,sprint:false,walkSpeed:1.6,runSpeed:3.2,worldScale:scale});
+      scene.animate();
+      ik.update({dt:1/60,grounded:true,fly:false,speed:1.6,strideScale:animator.getStrideScale(),footContacts:animator.getFootContacts()});
+      const seam=measureGarmentSeam();
+      assert.ok(seam.minVerticalOverlap>=.012&&seam.minRadialCover>=.005&&seam.maxThighAboveWaist<=0,`行走周期分体衣摆须严密覆盖裤腰无裂口：overlap=${(seam.minVerticalOverlap*100).toFixed(2)}cm`);
+    }
+
+    for(let i=0;i<90;i++){
+      visualRoot.position.z+=3.2/60;
+      animator.update({deltaSeconds:1/60,velocityX:0,velocityZ:3.2,yaw:0,verticalVelocity:0,grounded:true,jumped:false,fly:false,sprint:true,walkSpeed:1.6,runSpeed:3.2,worldScale:scale});
+      scene.animate();
+      ik.update({dt:1/60,grounded:true,fly:false,speed:3.2,strideScale:animator.getStrideScale(),footContacts:animator.getFootContacts()});
+    }
+
+    let stanceFrames=0,lockedFrames=0,minAnkleSpan=Infinity,minHipsY=Infinity,maxStanceKnee=0,maxElbowWidth=0,minElbow=180,maxElbow=0,minKneeForward=Infinity;
+    let minRunOverlap=Infinity,minRunCover=Infinity,maxRunAboveWaist=-Infinity;
+    for(let i=0;i<90;i++){
+      visualRoot.position.z+=3.2/60;
+      animator.update({deltaSeconds:1/60,velocityX:0,velocityZ:3.2,yaw:0,verticalVelocity:0,grounded:true,jumped:false,fly:false,sprint:true,walkSpeed:1.6,runSpeed:3.2,worldScale:scale});
+      scene.animate();
+      const contacts=animator.getFootContacts();
+      ik.update({dt:1/60,grounded:true,fly:false,speed:3.2,strideScale:animator.getStrideScale(),footContacts:contacts});
+      const dbg=ik.getDebugState().left;
+      const seam=measureGarmentSeam();
+      minRunOverlap=Math.min(minRunOverlap,seam.minVerticalOverlap);
+      minRunCover=Math.min(minRunCover,seam.minRadialCover);
+      maxRunAboveWaist=Math.max(maxRunAboveWaist,seam.maxThighAboveWaist);
+      if(contacts.left>=.85){
+        stanceFrames++;
+        if(dbg.locked){
+          lockedFrames++;
+          const soleMinY=Math.min(...leftSole.sample().map(p=>Vector3.TransformCoordinates(p,leftFoot.computeWorldMatrix(true)).y));
+          assert.ok(Math.abs(soleMinY)<.005,`跑步锁地支撑帧鞋底应踩实地面而非浮空滑行：${soleMinY.toFixed(4)}m`);
+          minKneeForward=Math.min(minKneeForward,dbg.kneeForward);
+        }
+        minHipsY=Math.min(minHipsY,pos('Hips').y);
+        maxStanceKnee=Math.max(maxStanceKnee,angleDeg(pos('LeftLeg').subtract(pos('LeftUpLeg')),pos('LeftFoot').subtract(pos('LeftLeg'))));
+      }
+      minAnkleSpan=Math.min(minAnkleSpan,Math.abs(pos('RightFoot').x-pos('LeftFoot').x));
+      maxElbowWidth=Math.max(maxElbowWidth,Math.abs(pos('RightForeArm').x-pos('LeftForeArm').x));
+      const elbow=angleDeg(pos('LeftForeArm').subtract(pos('LeftArm')),pos('LeftHand').subtract(pos('LeftForeArm')));
+      minElbow=Math.min(minElbow,elbow);maxElbow=Math.max(maxElbow,elbow);
+      assert.ok(pos('Spine2').z-pos('Hips').z>idleSp2RelZ+.015&&pos('Neck').z-pos('Spine2').z>idleNeckRelZ+.04,'跑步躯干骨盆与腰胸段应顺滑协同微前倾，消除反弓凹腰与上胸僵直');
+    }
+    assert.ok(stanceFrames>0&&lockedFrames/stanceFrames>=.75,`跑步支撑相须稳定锁地：${lockedFrames}/${stanceFrames}`);
+    assert.ok(minAnkleSpan>=.10,`双踝须保持平行步轨防止剪刀腿擦碰：${(minAnkleSpan*100).toFixed(1)}cm`);
+    assert.ok(idleHipsY-minHipsY<=.045&&maxStanceKnee<=36,`跑步骨盆与支撑膝须舒展挺拔无半蹲撅臀：drop=${((idleHipsY-minHipsY)*100).toFixed(1)}cm, knee=${maxStanceKnee.toFixed(1)}°`);
+    assert.ok(minRunOverlap>=.012&&minRunCover>=.005&&maxRunAboveWaist<=0,`跑步全周期分体上衣下摆与裤腰须严密贴合零透光裂口：overlap=${(minRunOverlap*100).toFixed(2)}cm, cover=${(minRunCover*100).toFixed(2)}cm`);
+    assert.ok(minKneeForward>0,'跑步膝盖须始终朝人体正前方屈伸');
+    assert.ok(maxElbowWidth<=.43&&minElbow>=78&&maxElbow<=115,`双臂须贴合体侧自然曲肘摆动不架肘：span=${(maxElbowWidth*100).toFixed(1)}cm, elbow=${minElbow.toFixed(1)}°..${maxElbow.toFixed(1)}°`);
+
+    // 验证异构局部轴下的移动转向叠加：向右转(turnDeltaYaw>0)时头部向右偏转、衣摆裤腰闭合且空中后摆脚不发生大幅侧翻崴脚
+    const headBaseX=pos('Head').x;
+    for(let i=0;i<25;i++){
+      visualRoot.position.z+=3.2/60;
+      animator.update({deltaSeconds:1/60,velocityX:0,velocityZ:3.2,yaw:0,verticalVelocity:0,grounded:true,jumped:false,fly:false,sprint:true,walkSpeed:1.6,runSpeed:3.2,worldScale:scale,turnDeltaYaw:.45});
+      scene.animate();
+      animator.applyUpperBodyOverlay();
+      const contacts=animator.getFootContacts();
+      ik.update({dt:1/60,grounded:true,fly:false,speed:3.2,strideScale:animator.getStrideScale(),footContacts:contacts,movementYawRemaining:.45,turning:true});
+      const seam=measureGarmentSeam();
+      assert.ok(seam.minVerticalOverlap>=.010&&seam.minRadialCover>=.003&&seam.maxThighAboveWaist<=.002,`转向跑分体衣摆须持续覆盖裤腰无裂口：overlap=${(seam.minVerticalOverlap*100).toFixed(2)}cm`);
+      if(contacts.left<.1){
+        const soleUp=Vector3.TransformNormal(binding.footReferenceUp!.get('LeftFoot')!,leftFoot.computeWorldMatrix(true)).normalize();
+        assert.ok(Math.abs(soleUp.x)<.25,`转向跑空中后摆脚不得大幅侧翻崴脚：soleUp.x=${soleUp.x.toFixed(3)}`);
+      }
+    }
+    assert.ok(pos('Head').x>headBaseX+.01,'异构局部轴骨骼向右转向跑时上身应向弯道内侧(右侧)自然微倾');
+
+    ik.dispose();animator.dispose();container.dispose();visualRoot.dispose();
   }finally{scene.dispose();engine.dispose();}
 });

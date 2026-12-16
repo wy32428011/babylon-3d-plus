@@ -1,7 +1,7 @@
 import { LoadAssetContainerAsync } from '@babylonjs/core/Loading/sceneLoader.js';
 import type { AssetContainer, Scene, TransformNode, AnimationGroup } from '@babylonjs/core';
 import { AnimatorAvatar } from '@babylonjs/core/Animations/animatorAvatar.js';
-import { Quaternion, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
+import { Matrix, Quaternion, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
 import '../babylon/babylonGltfLoader.ts';
 import { fetchRuntimeAsset } from '../assets/runtimeAssetFetch.ts';
 import { MANUAL_ROAM_RIG_PROFILE, MANUAL_ROAM_RIG_PROFILE_V2, getManualRoamRigProfile, prepareManualRoamReferencePose, validateManualRoamAvatarRig, validateManualRoamRigNodes, validateManualRoamRestCompatibility } from './manualRoamAvatarRig.ts';
@@ -260,23 +260,46 @@ export class ManualRoamAvatarAnimator {
     if (this.disposed || this.paused) return;
     if (Math.abs(this.turnLean) < 1e-4 && Math.abs(this.turnHeadYaw) < 1e-4) return;
     const joints = this.rigBinding.joints;
-    const apply = (name: string, axis: Vector3, angle: number) => {
-      if (Math.abs(angle) < 1e-5) return;
+    const leftHip = joints.get('LeftUpLeg'), rightHip = joints.get('RightUpLeg');
+    if (!leftHip || !rightHip) return;
+    leftHip.computeWorldMatrix(true); rightHip.computeWorldMatrix(true);
+    const rightWorld = rightHip.getAbsolutePosition().subtract(leftHip.getAbsolutePosition());
+    rightWorld.y = 0;
+    if (rightWorld.lengthSquared() < 1e-8) return;
+    rightWorld.normalize();
+    const upWorld = Vector3.Up();
+    const forwardWorld = Vector3.Cross(rightWorld, upWorld).normalize();
+    // 在父级空间由世界方向对求旋转增量，兼容glTF镜像根与任意外部骨骼局部轴向。
+    const aimWorld = (name: string, fromWorld: Vector3, toWorld: Vector3) => {
       const node = joints.get(name);
       if (!node) return;
+      const parentInverse = Matrix.Invert(node.parent?.computeWorldMatrix(true) ?? Matrix.Identity());
+      const from = Vector3.TransformNormal(fromWorld, parentInverse).normalize();
+      const to = Vector3.TransformNormal(toWorld, parentInverse).normalize();
+      const dot = Math.max(-1, Math.min(1, Vector3.Dot(from, to)));
+      if (dot > 1 - 1e-10) return;
+      const axis = Vector3.Cross(from, to);
+      const delta = new Quaternion(axis.x, axis.y, axis.z, 1 + dot).normalize();
       const current = node.rotationQuaternion ?? Quaternion.FromEulerVector(node.rotation);
-      node.rotationQuaternion = current.multiply(Quaternion.RotationAxis(axis, angle)).normalize();
+      node.rotationQuaternion = delta.multiply(current).normalize();
       node.computeWorldMatrix(true);
     };
-    const axisY = Vector3.Up(), axisZ = new Vector3(0, 0, 1);
-    // 已在实机加载骨架上验证：正deltaYaw(向右转)对应脊柱正Z侧倾向右内倾、颈头负Y向右转头。
-    apply('Spine', axisZ, this.turnLean * 0.42);
-    apply('Spine1', axisZ, this.turnLean * 0.34);
-    apply('Spine2', axisZ, this.turnLean * 0.24);
-    apply('Spine1', axisY, -this.turnHeadYaw * 0.16);
-    apply('Spine2', axisY, -this.turnHeadYaw * 0.20);
-    apply('Neck', axisY, -this.turnHeadYaw * 0.45);
-    apply('Head', axisY, -this.turnHeadYaw * 0.55);
+    const applyLean = (name: string, angle: number) => {
+      if (Math.abs(angle) < 1e-5) return;
+      aimWorld(name, upWorld, upWorld.scale(Math.cos(angle)).add(rightWorld.scale(Math.sin(angle))));
+    };
+    const applyYaw = (name: string, angle: number) => {
+      if (Math.abs(angle) < 1e-5) return;
+      aimWorld(name, forwardWorld, forwardWorld.scale(Math.cos(angle)).add(rightWorld.scale(Math.sin(angle))));
+    };
+    // 正deltaYaw(向右转)对应脊柱向弯道内侧(右侧)微倾、颈头向右侧预判引导。
+    applyLean('Spine', this.turnLean * 0.42);
+    applyLean('Spine1', this.turnLean * 0.34);
+    applyLean('Spine2', this.turnLean * 0.24);
+    applyYaw('Spine1', this.turnHeadYaw * 0.16);
+    applyYaw('Spine2', this.turnHeadYaw * 0.20);
+    applyYaw('Neck', this.turnHeadYaw * 0.45);
+    applyYaw('Head', this.turnHeadYaw * 0.55);
   }
 
   pause(): void {
