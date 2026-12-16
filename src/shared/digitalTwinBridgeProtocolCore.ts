@@ -153,7 +153,7 @@ export type DigitalTwinAssetClickedEvent = BridgeEnvelope & {
     deviceNo?: string;
     slot?: DigitalTwinAssetClickedSlot;
     chartId?: string;
-    unit?: { kind: 'cargo' | 'spawned-device'; containerCode?: string; assetCode?: string };
+    unit?: { kind: 'cargo' | 'spawned-device' | 'painting-line-stopper'; containerCode?: string; assetCode?: string };
     host?: { entityId: string; assetCode?: string; name?: string };
     [key: string]: DigitalTwinClickValue | undefined;
   };
@@ -427,7 +427,7 @@ export function isDigitalTwinClickPayload(value: unknown): value is DigitalTwinA
   if (value.chartId !== undefined && !isBoundedString(value.chartId, 256)) return false;
   if (value.slot !== undefined && !isAssetClickedSlot(value.slot)) return false;
   if (value.unit !== undefined) {
-    if (!isProtocolRecord(value.unit) || (value.unit.kind !== 'cargo' && value.unit.kind !== 'spawned-device')) return false;
+    if (!isProtocolRecord(value.unit) || !['cargo', 'spawned-device', 'painting-line-stopper'].includes(value.unit.kind as string)) return false;
     if (value.unit.containerCode !== undefined && !isBoundedString(value.unit.containerCode, 16_384)) return false;
     if (value.unit.assetCode !== undefined && !isBoundedString(value.unit.assetCode, MAX_ASSET_CODE_LENGTH)) return false;
   }

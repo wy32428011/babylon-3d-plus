@@ -12,7 +12,7 @@ const output = path.resolve('output/playwright/painting-line-generator');
 await mkdir(output, { recursive: true });
 const modelPath = 'Assets/Models/Model-2126240832634290178-涂装线小车/ZYF_EQ_TZXC.glb';
 const modelBytes = await readFile(path.resolve('SharedResources', modelPath));
-const mapPath = 'Assets/Models/Model-2129821371589033986-涂装线线体/涂装线拆分段01.glb';
+const mapPath = 'Assets/Models/Model-2129821371589033986-涂装线线体/ZYF_EQ_TZJFX_Babylon_Draco_全高空人行道防坠网.glb';
 const mapAbsolutePath = path.resolve('SharedResources', mapPath);
 const server = await createServer({ server: { host: '127.0.0.1', port: 0, strictPort: false, hmr: false } });
 server.middlewares.use('/__painting_line_map_asset__', (_request, response) => {
@@ -68,6 +68,11 @@ try {
   assert.equal(await page.getByRole('heading', { name: 'EFF 特效', exact: true }).count(), 0);
   assert.equal(await page.getByText('特效类型', { exact: true }).count(), 0);
   assert.equal(await page.getByText('启用特效', { exact: true }).count(), 0);
+  const clickBinding = page.getByRole('group', { name: '点击事件绑定', exact: true });
+  await clickBinding.waitFor();
+  await clickBinding.locator('button[title="添加事件"]').click();
+  await page.getByLabel('事件 1 作用对象').selectOption('painting-line-stopper');
+  assert.equal(await page.getByLabel('事件 1 作用对象').inputValue(), 'painting-line-stopper');
   const slot = page.getByLabel('共享生成模板拖放槽');
   await slot.waitFor();
   const asset = await page.evaluate(() => window.paintingLineHarness.carrierAsset);
@@ -132,6 +137,7 @@ try {
   await page.evaluate(() => { window.paintingLineHarness.selectGenerator(); window.paintingLineHarness.camera(); });
   assert.equal(await page.getByLabel('涂装线内置路线').inputValue(), 'straight');
   assert.equal(await page.getByLabel('模拟速度 (m/s)').inputValue(), '0');
+  assert.equal(await page.getByLabel('事件 1 作用对象').inputValue(), 'painting-line-stopper');
   await verifyRoute('s-curve', 3.8);
   await verifyRoute('oval', 6);
 
@@ -174,6 +180,93 @@ try {
   await page.getByLabel('线体ST/DC设备').selectOption('ST17');
   await page.waitForFunction(id => window.paintingLineHarness.scene()
     ?.getMeshByName(`${id}_ST17_paintingLineDevice`)?.scaling.x > 1, overlayMapId);
+  const stopperPanel = page.locator('.telemetry-runtime-diagnostics').filter({ hasText: '停止器 MQTT' });
+  await stopperPanel.getByText('停止器 MQTT', { exact: true }).waitFor();
+  await stopperPanel.getByText(/等待 stopper_tz \/ ST17/).waitFor();
+  await page.evaluate(() => window.paintingLineHarness.publishStopper('ST17', ['SKID-1001', 'SKID-1002'], 1));
+  await stopperPanel.getByText('排队小车（队首 → 队尾）：SKID-1001 → SKID-1002', { exact: true }).waitFor();
+  assert.equal(await stopperPanel.getByText('topic：dt/factory/logistics/stopper_tz/ST17/twindatadriven/joint', { exact: true }).count(), 1);
+  await page.evaluate(() => window.paintingLineHarness.publishStopper('ST17', ['SKID-1002'], 2));
+  await stopperPanel.getByText('排队小车（队首 → 队尾）：SKID-1002', { exact: true }).waitFor();
+  const stopperFields = await stopperPanel.locator('.telemetry-runtime-fields').textContent();
+  assert.ok(stopperFields?.includes('SKID-1002'));
+  assert.equal(stopperFields?.includes('SKID-1001'), false);
+  measurements.stopperMqtt = {
+    topic: 'dt/factory/logistics/stopper_tz/ST17/twindatadriven/joint',
+    occupiedSkidNos: ['SKID-1002'], sidebar: true,
+  };
+  await page.screenshot({ path: path.join(output, 'stopper-mqtt-inspector.png') });
+  await page.evaluate(id => {
+    window.paintingLineHarness.scene().getTransformNodeByName(`${id}_modelRoot`).rotation.y = Math.PI / 2;
+  }, overlayMapId);
+  await startPreview();
+  await page.waitForFunction(id => {
+    const generatorId = window.paintingLineHarness.generatorId();
+    return window.paintingLineHarness.scene()?.getMeshByName(
+      `runtime_painting_line_stopper:${generatorId}:ST17_marker`,
+    )?.isEnabled();
+  }, overlayMapId);
+  await page.evaluate(() => {
+    const harness = window.paintingLineHarness;
+    const scene = harness.scene();
+    const marker = scene?.getMeshByName(
+      `runtime_painting_line_stopper:${harness.generatorId()}:ST17_marker`,
+    );
+    const camera = scene?.activeCamera;
+    if (marker && camera) {
+      camera.setTarget(marker.getBoundingInfo().boundingBox.centerWorld);
+      camera.radius = 8;
+    }
+  });
+  await page.waitForTimeout(200);
+  await page.evaluate(() => window.paintingLineHarness.publishStopper('ST17', ['SKID-1002'], 3));
+  const stopperPoint = await page.evaluate(id => window.paintingLineHarness.stopperScreenPoint(id, 'ST17'), overlayMapId);
+  await page.mouse.click(stopperPoint.x, stopperPoint.y);
+  await page.waitForFunction(id => {
+    const state = window.paintingLineHarness.store.getState();
+    return state.scene.selectedEntityId === id && state.selectedPaintingLineDeviceId === 'ST17';
+  }, overlayMapId);
+  await stopperPanel.getByText('排队小车（队首 → 队尾）：SKID-1002', { exact: true }).waitFor();
+  measurements.runtimeStopperClick = await page.evaluate(() => {
+    const harness = window.paintingLineHarness;
+    const marker = harness.scene()?.getMeshByName(
+      `runtime_painting_line_stopper:${harness.generatorId()}:ST17_marker`,
+    );
+    const label = harness.scene()?.getMeshByName(
+      `runtime_painting_line_stopper:${harness.generatorId()}:ST17_label`,
+    );
+    const editorLabel = harness.scene()?.getMeshByName(
+      `${harness.mapId()}_ST17_paintingLineDeviceLabel`,
+    );
+    const pick = harness.scene()?.getMeshByName(
+      `runtime_painting_line_stopper:${harness.generatorId()}:ST17_pick`,
+    );
+    return {
+      assetCode: marker?.metadata?.sourceAssetCode,
+      deviceId: marker?.metadata?.paintingLineStopperId,
+      renderingGroupId: marker?.renderingGroupId,
+      sidebar: harness.store.getState().selectedPaintingLineDeviceId,
+      positionError: label && editorLabel
+        ? Math.hypot(...label.absolutePosition.asArray().map((value, index) => value - editorLabel.absolutePosition.asArray()[index]))
+        : -1,
+      labelParent: label?.parent?.name ?? null,
+      labelSize: label ? [label.getBoundingInfo().boundingBox.extendSize.x * 2, label.getBoundingInfo().boundingBox.extendSize.y * 2] : null,
+      textureSize: label?.material?.emissiveTexture?.getSize(),
+      pickDisableDepthWrite: pick?.material?.disableDepthWrite,
+    };
+  });
+  assert.deepEqual(measurements.runtimeStopperClick, {
+    assetCode: 'ST17', deviceId: 'ST17', renderingGroupId: 0, sidebar: 'ST17',
+    positionError: 0, labelParent: null, labelSize: [1.8, 0.56],
+    textureSize: { width: 256, height: 80 }, pickDisableDepthWrite: true,
+  });
+  await page.screenshot({ path: path.join(output, 'runtime-stopper-click.png') });
+  await stopPreview();
+  await page.evaluate(id => {
+    const store = window.paintingLineHarness.store.getState();
+    store.selectEntity(id);
+    store.selectPaintingLineDevice('ST17');
+  }, overlayMapId);
   const beforeLabelRotation = await page.evaluate(id => {
     const scene = window.paintingLineHarness.scene();
     const root = scene?.getTransformNodeByName(`${id}_modelRoot`);
@@ -219,13 +312,13 @@ try {
   await page.getByLabel(/显示高亮路径线段/).check();
   await page.waitForFunction(id => {
     const scene = window.paintingLineHarness.scene();
-    return scene?.meshes.filter(mesh => typeof mesh.metadata?.paintingLineSegmentId === 'string').length === 158
+    return scene?.meshes.filter(mesh => typeof mesh.metadata?.paintingLineSegmentId === 'string').length === 257
       && scene.getMeshByName(`${id}_ST17_paintingLineDevice`)?.isEnabled();
   }, overlayMapId);
   await page.evaluate(() => window.paintingLineHarness.selectGenerator());
   await page.waitForFunction(id => {
     const scene = window.paintingLineHarness.scene();
-    return scene?.meshes.filter(mesh => typeof mesh.metadata?.paintingLineSegmentId === 'string' && mesh.isEnabled()).length === 158
+    return scene?.meshes.filter(mesh => typeof mesh.metadata?.paintingLineSegmentId === 'string' && mesh.isEnabled()).length === 257
       && scene.getMeshByName(`${id}_ST17_paintingLineDevice`)?.isEnabled();
   }, overlayMapId);
   measurements.overlays = await page.evaluate(id => ({
@@ -235,6 +328,15 @@ try {
       ?.meshes.filter(mesh => typeof mesh.metadata?.paintingLineSegmentId === 'string' && mesh.isEnabled()).length,
   }), overlayMapId);
   await page.screenshot({ path: path.join(output, 'overlays.png') });
+  await page.evaluate(id => {
+    const scene = window.paintingLineHarness.scene();
+    const center = scene?.getMeshByName('ST126_ST172')?.getBoundingInfo().boundingBox.centerWorld;
+    const camera = scene?.activeCamera;
+    if (center && camera) {
+      camera.setTarget(center);
+      camera.radius = 15;
+    }
+  }, overlayMapId);
   const segmentPoint = await page.evaluate(id => window.paintingLineHarness.segmentScreenPoint(id, 'ST126_ST172'), overlayMapId);
   await page.mouse.click(segmentPoint.x, segmentPoint.y);
   await page.waitForFunction(id => {
@@ -248,8 +350,8 @@ try {
       && path?.material?.emissiveColor?.r === 1
       && path.material.emissiveColor.g > 0.94
       && path.material.emissiveColor.b === 0
-      && path.renderingGroupId === 1
-      && label?.renderingGroupId === 2
+      && path.renderingGroupId === 0
+      && label?.renderingGroupId === 0
       && sourceHighlight?.shouldRender();
   }, overlayMapId);
   assert.equal(await page.getByLabel('线体路径线段').inputValue(), 'ST126_ST172');
@@ -348,10 +450,11 @@ try {
     const renderer = await page.evaluate(() => window.paintingLineHarness.renderer());
     await writeFile(path.join(output, 'overlays-result.json'), JSON.stringify({
       ok: true, renderer, overlays: measurements.overlays, segmentSelection: measurements.segmentSelection,
+      runtimeStopperClick: measurements.runtimeStopperClick,
       segmentFocus: measurements.segmentFocus, deviceFocus: measurements.deviceFocus, errors,
     }, null, 2));
     await page.evaluate(() => window.paintingLineHarness.dispose());
-    console.log('PASS: 涂装线控制点持久显示、158 段路径、线段点击高亮与右侧属性联动。');
+    console.log('PASS: 涂装线控制点持久显示、257 段路径、线段点击高亮与右侧属性联动。');
   }
 } catch (error) {
   if (page) await page.screenshot({ path: path.join(output, 'failure.png') });

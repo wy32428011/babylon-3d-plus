@@ -245,6 +245,12 @@ export function useSceneSelectionHandlers({
         ?? (spawnedDeviceId
           ? { kind: 'ignore' as const }
           : resolveClickEventBindingClick(state.scene, pickedEntityId, pickedCell));
+      if (resolution.kind === 'trigger' && generatedUnit?.unitKind === 'painting-line-stopper'
+        && generatedUnit.mapEntityId && generatedUnit.stopperId) {
+        state.selectEntity(generatedUnit.mapEntityId);
+        state.selectPaintingLineDevice(generatedUnit.stopperId);
+        state.setEnvironmentAdjustmentActive(false);
+      }
       if (resolution.kind !== 'ignore') viewportRef.current?.cancelCameraTransition('replaced');
       if (resolution.kind !== 'pass-through') {
         // 命中 show-chart 效果时向宿主页面发送点击事件；编辑器无握手流程，用固定会话标识 + 通配 origin（仅开发预览）。
@@ -256,7 +262,9 @@ export function useSceneSelectionHandlers({
           const unitText = assetClickedPayload.unit
             ? assetClickedPayload.unit.kind === 'cargo'
               ? `，产物货箱 ${assetClickedPayload.unit.containerCode || '匿名'}`
-              : `，产物设备 ${assetClickedPayload.unit.assetCode || '未知编号'}`
+              : assetClickedPayload.unit.kind === 'spawned-device'
+                ? `，产物设备 ${assetClickedPayload.unit.assetCode || '未知编号'}`
+                : `，线体停止器 ${assetClickedPayload.unit.assetCode || '未知编号'}`
             : '';
           const hostText = assetClickedPayload.host
             ? `，承运设备 ${assetClickedPayload.host.name ?? assetClickedPayload.host.entityId}（${assetClickedPayload.host.assetCode ?? '未设置'}）`
@@ -314,8 +322,10 @@ export function useSceneSelectionHandlers({
             } else {
               clickProductHighlightIdRef.current = resolution.entityId;
               runtimeRef.current?.setLocalHighlightEntityIds([resolution.entityId]);
-              // 动态设备已由 selectSpawnedDevice 建立独立 Inspector 选区；其它产物仍清除文档选区。
-              if (generatedUnit?.unitKind !== 'spawned-device') state.selectEntity(null);
+              // 动态设备与停止器分别保留独立 Inspector 选区；其它产物清除文档选区。
+              if (generatedUnit?.unitKind !== 'spawned-device' && generatedUnit?.unitKind !== 'painting-line-stopper') {
+                state.selectEntity(null);
+              }
             }
           }
           if (resolution.effects.includes('follow') && !manualRoamRef.current?.getSnapshot().enabled) {

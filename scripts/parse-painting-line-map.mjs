@@ -12,7 +12,7 @@ if (!unitScaleToMeters) throw new Error('模型包 lengthUnit 无效。');
 const entries = await readdir(packagePath);
 const modelFile = entries.filter(name => name.toLowerCase().endsWith('.glb')).sort()[0];
 if (!modelFile) throw new Error('模型包中未找到 GLB。');
-const result = parsePaintingLineMap(await readFile(path.join(packagePath, modelFile)), modelFile, {
+const result = await parsePaintingLineMap(await readFile(path.join(packagePath, modelFile)), modelFile, {
   start: 'DC3',
   end: 'ST22',
   branches: { DC3: 'FB', DC4: 'FB', DC5: 'FS' },

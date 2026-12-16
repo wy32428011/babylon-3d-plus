@@ -26,6 +26,7 @@ import { ModelGeneratorInspector } from './ModelGeneratorInspector';
 import { DeviceSpawnerInspector } from './DeviceSpawnerInspector';
 import { AgvSpawnerInspector } from './AgvSpawnerInspector';
 import { ClickEventBindingInspector } from './ClickEventBindingInspector';
+import { createGeneratorClickEventBindingComponent } from '../model/clickEventBinding';
 import { LocatorInspector } from './LocatorInspector';
 import { PoiEffectInspector } from './PoiEffectInspector';
 const PaintingLineGeneratorInspector = lazy(() => import('./PaintingLineGeneratorInspector')
@@ -406,7 +407,8 @@ export function InspectorPanel(props: InspectorPanelProps) {
   const deviceSpawner = selectedEntity.components.deviceSpawner;
   const agvMap = selectedEntity.components.agvMap;
   const paintingLineGenerator = selectedEntity.components.paintingLineGenerator;
-  const clickEventBinding = selectedEntity.components.clickEventBinding;
+  const clickEventBinding = selectedEntity.components.clickEventBinding
+    ?? (paintingLineGenerator ? createGeneratorClickEventBindingComponent() : undefined);
   const deviceFloatingBoard = selectedEntity.components.deviceFloatingBoard;
   const poiEffect = selectedEntity.components.poiEffect;
   const autoPatrol = selectedEntity.components.autoPatrol;
@@ -420,7 +422,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
   const isCompactModelInspector = Boolean(
     modelAsset || devicePart || meshRenderer || skybox || modelGenerator || deviceSpawner || agvMap || paintingLineGenerator || clickEventBinding || deviceFloatingBoard || poiEffect || autoPatrol || manualRoamSpawn || locator,
   );
-  const isGeneratorEntity = Boolean(modelGenerator || deviceSpawner);
+  const isGeneratorEntity = Boolean(modelGenerator || deviceSpawner || paintingLineGenerator);
   const isBuiltInBound = Boolean(locator?.builtInBinding);
   const transformDisabled = isLocked || isBuiltInBound;
   const transformFields: readonly TransformField[] = skybox || devicePart ? [] : light
@@ -503,7 +505,11 @@ export function InspectorPanel(props: InspectorPanelProps) {
       ) : null}
       {/* 生成器自带的绑定作用域是它的产物，不参与全场设备类型匹配，因此不与 POI 标记共用说明与渲染分支。 */}
       {isGeneratorEntity && clickEventBinding ? (
-        <ClickEventBindingInspector component={clickEventBinding} disabled={isLocked} variant="generator" />
+        <ClickEventBindingInspector
+          component={clickEventBinding}
+          disabled={isLocked}
+          variant={paintingLineGenerator ? 'painting-line-generator' : 'generator'}
+        />
       ) : null}
       {!isGeneratorEntity && clickEventBinding ? (
         <fieldset className="transform-fieldset" aria-label="点击事件绑定标记提示">

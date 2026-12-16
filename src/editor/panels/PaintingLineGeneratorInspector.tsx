@@ -257,7 +257,7 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
           </> : <span className="model-generator-target-empty">从模型库拖入涂装线小车</span>}
         </div>
       </div>
-      <p className="muted model-generator-unit-hint">模板保存完整资产快照，供后续数据生成规则复用；当前先绑定一辆独立小车验证被动铰接运动，不直接接收 MQTT。</p>
+      <p className="muted model-generator-unit-hint">模板用于本地模拟及停止器模式按编号生成小车。</p>
       <label className="inspector-row"><span>模拟实例</span>
         <select aria-label="涂装线被驱动模型" disabled={disabled} value={config.targetEntityId ?? ''}
           onChange={event => {
@@ -299,8 +299,14 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
           onChange={event => updateDrive({ mode: event.target.value as PaintingLineGeneratorConfig['drive']['mode'] }, '切换涂装线驱动方式')}>
           <option value="demo">内置演示（无需 MQTT）</option>
           <option value="external">外部设备行程</option>
+          <option value="stopper">停止器 MQTT（stopper_tz）</option>
         </select>
       </label>
+      {config.drive.mode === 'stopper' && <>
+        <NumberField label="小车额外间距 (m)" value={config.drive.vehicleGapMeters}
+          min={0} max={20} disabled={disabled}
+          onChange={value => updateDrive({ vehicleGapMeters: value }, '更新涂装线小车额外间距')} />
+      </>}
       <NumberField label="初始行程 (m)" value={config.drive.initialDistanceMeters} min={0} max={1000000} disabled={disabled}
         onChange={value => updateDrive({ initialDistanceMeters: value }, '更新涂装线初始行程')} />
       <NumberField label="模拟速度 (m/s)" value={config.drive.speedMetersPerSecond}

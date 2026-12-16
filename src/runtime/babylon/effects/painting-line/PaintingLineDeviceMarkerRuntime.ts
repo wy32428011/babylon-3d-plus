@@ -198,7 +198,7 @@ export class PaintingLineDeviceMarkerRuntime {
         pin.material = device.issueCodes.length ? issueMaterial : device.kind === 'switch' ? switchMaterial : stopperMaterial;
         pin.isPickable = true;
         pin.alwaysSelectAsActiveMesh = true;
-        pin.renderingGroupId = 2;
+        pin.renderingGroupId = 0;
         pin.metadata = { editorEntityId: entityId, paintingLineDeviceId: device.id };
         pins.set(device.id, pin);
         const stem = MeshBuilder.CreateLines(`${entityId}_${device.id}_paintingLineDeviceStem`, {
@@ -211,7 +211,7 @@ export class PaintingLineDeviceMarkerRuntime {
         stem.color = device.kind === 'switch' ? Color3.FromHexString('#35d0ff') : Color3.FromHexString('#ff9f43');
         stem.isPickable = false;
         stem.alwaysSelectAsActiveMesh = true;
-        stem.renderingGroupId = 2;
+        stem.renderingGroupId = 0;
         if (this.labels) {
           const label = this.createLabel(entityId, device, textures, materials);
           labels.push({
@@ -243,7 +243,7 @@ export class PaintingLineDeviceMarkerRuntime {
         path.material = pathMaterial;
         path.isPickable = false;
         path.alwaysSelectAsActiveMesh = true;
-        path.renderingGroupId = 1;
+        path.renderingGroupId = 0;
         path.metadata = { editorOverlay: true, editorEntityId: entityId, paintingLineSegmentId: segment.id };
         paths.set(segment.id, path);
         pathCount += 1;
@@ -316,7 +316,7 @@ export class PaintingLineDeviceMarkerRuntime {
     label.billboardMode = Mesh.BILLBOARDMODE_ALL;
     label.isPickable = true;
     label.alwaysSelectAsActiveMesh = true;
-    label.renderingGroupId = 2;
+    label.renderingGroupId = 0;
     label.metadata = { editorEntityId: entityId, paintingLineDeviceId: device.id };
     return label;
   }

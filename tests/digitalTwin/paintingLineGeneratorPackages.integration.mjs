@@ -58,7 +58,7 @@ app.whenReady().then(async () => {
     assert.equal(typeof scanned.asset.metaExtensions.paintingLineRig.defaultAxleHeightMeters, 'string');
     const scannedMap = await scanModelPackage(copiedMapPackageRoot);
     assert.equal(scannedMap.asset.metaExtensions.paintingLineMap.sourceNode, 'EQ_04_CarryTrack');
-    assert.equal(scannedMap.asset.metaExtensions.paintingLineMap.segments.length, 158);
+    assert.equal(scannedMap.asset.metaExtensions.paintingLineMap.segments.length, 257);
     assert.equal(scannedMap.asset.metaExtensions.paintingLineMap.tracks[0].segmentIds.length, 13);
     authorizeAssetRoot(projectRoot);
     const { readProjectAssetIndex, writeProjectAssetIndex } = await import('../../dist-electron/ipc/projectAssetStore.js');
@@ -74,11 +74,11 @@ app.whenReady().then(async () => {
     };
     const parsedMap = await parsePaintingLineMapPackage(parseRequest);
     assert.equal(parsedMap.refreshed, true);
-    assert.equal(parsedMap.declaration.segments.length, 158);
+    assert.equal(parsedMap.declaration.segments.length, 257);
     assert.equal(parsedMap.declaration.tracks[0].segmentIds.length, 13);
-    assert.equal(parsedMap.warnings.length, 3);
+    assert.equal(parsedMap.warnings.length, 5);
     const indexed = await readProjectAssetIndex(projectRoot);
-    assert.equal(indexed.assets.find(asset => asset.id === parsedMap.asset.id).metaExtensions.paintingLineMap.segments.length, 158);
+    assert.equal(indexed.assets.find(asset => asset.id === parsedMap.asset.id).metaExtensions.paintingLineMap.segments.length, 257);
     const unchanged = await parsePaintingLineMapPackage(parseRequest);
     assert.equal(unchanged.refreshed, false);
     const exportedMetaPath = path.join(root, 'exported-painting-line-meta.json');
@@ -88,7 +88,7 @@ app.whenReady().then(async () => {
     }, exportedMetaPath);
     const exportedMeta = JSON.parse(await readFile(exportedMetaPath, 'utf8'));
     assert.equal(exportedMeta.paintingLineMap.sourceGlbSha256, unchanged.declaration.sourceGlbSha256);
-    assert.equal(exportedMeta.paintingLineMap.segments.length, 158);
+    assert.equal(exportedMeta.paintingLineMap.segments.length, 257);
     await assert.rejects(exportPaintingLineMapMetadataToFile({
       packagePath: copiedMapPackageRoot,
       expectedSourceGlbSha256: unchanged.declaration.sourceGlbSha256,
@@ -97,7 +97,7 @@ app.whenReady().then(async () => {
     const model = source.scene.entities[targetId].components.modelAsset;
     model.sourcePath = absoluteModelPath;
     model.sourceUrl = 'editor-asset://local/' + encodeURIComponent(absoluteModelPath);
-    const absoluteMapPath = path.join(copiedMapPackageRoot, '涂装线拆分段01.glb');
+    const absoluteMapPath = path.join(copiedMapPackageRoot, 'ZYF_EQ_TZJFX_Babylon_Draco_全高空人行道防坠网.glb');
     const mapModel = source.scene.entities[mapId].components.modelAsset;
     mapModel.sourcePath = absoluteMapPath;
     mapModel.sourceUrl = 'editor-asset://local/' + encodeURIComponent(absoluteMapPath);

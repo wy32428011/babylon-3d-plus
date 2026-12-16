@@ -14,6 +14,7 @@ const server = await createServer({
 after(() => server.close());
 const { createViewerModelClickHandler } = await server.ssrLoadModule('/src/player/viewerModelClick.ts') as typeof import('../../src/player/viewerModelClick.ts');
 const { sanitizeClickEventBindingComponent } = await server.ssrLoadModule('/src/editor/model/clickEventBinding.ts') as typeof import('../../src/editor/model/clickEventBinding.ts');
+await server.ssrLoadModule('/src/runtime/babylon/effects/painting-line/paintingLineStopperClickAdapter.ts');
 
 test('跟随移动效果通过场景序列化清洗后仍然保留', () => {
   const component = sanitizeClickEventBindingComponent({
@@ -301,6 +302,54 @@ test('生成器实体不存在绑定组件时产物命中回落到默认点击�
   });
   assert.deepEqual(f.selections, [[]]);
   assert.deepEqual(f.emitted, []);
+});
+test('涂装线停止器命中使用 ST 资产身份，支持高亮、聚焦和宿主事件', () => {
+  const f = generatorFixture([{
+    eventType: 'click', target: 'painting-line-stopper',
+    effects: ['highlight', 'focus', 'show-chart'],
+    chart: { id: 'chart-stopper', name: '停止器大屏' },
+  }]);
+  const generatedUnit = {
+    bindingEntityId: 'generator', assetCode: 'ST17',
+    highlightEntityId: 'runtime_painting_line_stopper:generator:ST17',
+    unitKind: 'painting-line-stopper' as const,
+    mapEntityId: 'painting-line-map', stopperId: 'ST17',
+  };
+  f.handler(null, null, { generatedUnit });
+  assert.deepEqual(f.selections, [[generatedUnit.highlightEntityId]]);
+  assert.deepEqual(f.focuses, [{ id: generatedUnit.highlightEntityId, cell: undefined }]);
+  assert.deepEqual(f.contexts, [{
+    assetCode: 'ST17', entityId: generatedUnit.highlightEntityId, deviceType: 'stopper_tz',
+  }]);
+  assert.deepEqual(f.emitted, [{
+    assetCode: 'ST17', entityId: generatedUnit.highlightEntityId, deviceType: 'stopper_tz',
+    chartId: 'chart-stopper', unit: { kind: 'painting-line-stopper', assetCode: 'ST17' },
+  }]);
+  assert.equal(isDigitalTwinClickPayload(f.emitted[0]), true);
+});
+
+test('停止器事件不接管普通生成物，普通事件也不接管停止器', () => {
+  const stopper = {
+    bindingEntityId: 'generator', assetCode: 'ST17',
+    highlightEntityId: 'runtime_painting_line_stopper:generator:ST17',
+    unitKind: 'painting-line-stopper' as const, mapEntityId: 'map', stopperId: 'ST17',
+  };
+  const ordinary = generatorFixture([{ eventType: 'click', effects: ['highlight'] }]);
+  ordinary.handler(null, null, { generatedUnit: stopper });
+  assert.deepEqual(ordinary.selections, [[]]);
+  assert.deepEqual(ordinary.emitted, []);
+
+  const stopperOnly = generatorFixture([{
+    eventType: 'click', target: 'painting-line-stopper', effects: ['highlight'],
+  }]);
+  stopperOnly.handler(null, null, {
+    generatedUnit: {
+      bindingEntityId: 'generator', assetCode: 'AGV-77', highlightEntityId: 'spawned:agv-77',
+      unitKind: 'spawned-device',
+    },
+  });
+  assert.deepEqual(stopperOnly.selections, [[]]);
+  assert.deepEqual(stopperOnly.emitted, []);
 });
 
 

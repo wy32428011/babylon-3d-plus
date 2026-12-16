@@ -189,6 +189,7 @@ export class GeneratedModelOutputController {
       this.generatedOutputOwners.delete(entityId);
       owner.loadToken += 1;
       runSceneRuntimeCleanup(this.context, `生成输出 ${entityId}`, () => this.disposeModelGeneratorOutput(owner));
+      if (owner.metadata.carrier === true && !owner.root.isDisposed()) owner.root.dispose();
       owner.failedTargetSignatures.clear();
       owner.reportedLoadFailureKeys.clear();
       owner.onTerminalLoadFailure = undefined;
@@ -353,6 +354,75 @@ export class GeneratedModelOutputController {
     }
 
     this.loadModelGeneratorModelOutput(runtimeEntry, target, targetSignature, resolution);
+  }
+
+  public disposeOutputOwner(owner: GeneratedOutputOwnerRuntimeEntry): void {
+    this.generatedOutputOwners.delete(owner.entityId);
+    owner.loadToken += 1;
+    this.disposeModelGeneratorOutput(owner);
+    owner.failedTargetSignatures.clear();
+    owner.reportedLoadFailureKeys.clear();
+  }
+
+  public createCarrierOutput(
+    generatorId: string,
+    skidNo: string,
+    target: Extract<ModelGeneratorTarget, { kind: 'model' }>,
+  ): GeneratedOutputOwnerRuntimeEntry {
+    const entityId = createId('runtime_painting_line_carrier');
+    const owner = this.createOutputOwner(
+      entityId,
+      `涂装线小车 ${skidNo}`,
+      skidNo,
+      new TransformNode(`${entityId}_carrierRoot`, this.context.scene),
+      { defaultTarget: target, rules: [] },
+      null,
+      {
+        carrier: true,
+        generatorEntityId: generatorId,
+        sourceAssetCode: skidNo,
+        generatedUnitEntityId: entityId,
+      },
+    );
+    this.syncModelGeneratorResolvedTarget(owner, { target, role: 'default', snapshot: null });
+    return owner;
+  }
+
+  public disposeCarrierOutput(owner: GeneratedOutputOwnerRuntimeEntry): void {
+    if (owner.metadata.carrier !== true) return;
+    this.disposeOutputOwner(owner);
+    if (!owner.root.isDisposed()) owner.root.dispose();
+  }
+
+  public createOutputOwner(
+    entityId: string,
+    entityName: string,
+    runtimeAssetCode: string,
+    root: TransformNode,
+    component: ModelGeneratorComponent,
+    activeSnapshot: DeviceTelemetrySnapshot | null,
+    metadata: Record<string, unknown>,
+  ): GeneratedOutputOwnerRuntimeEntry {
+    if (this.updatesStopped || this.dependencies.document.disposed) {
+      throw new Error('生成输出运行时已停止。');
+    }
+    const owner: GeneratedOutputOwnerRuntimeEntry = {
+      entityId,
+      entityName,
+      editorEntityId: null,
+      runtimeAssetCode,
+      root,
+      component,
+      output: null,
+      activeTargetSignature: null,
+      loadToken: 0,
+      failedTargetSignatures: new Set(),
+      reportedLoadFailureKeys: new Set(),
+      activeSnapshot,
+      metadata,
+    };
+    this.generatedOutputOwners.set(entityId, owner);
+    return owner;
   }
 
   /** 创建生成输出的模型运行时条目：稳定根挂到指定父节点，内容根只做单位换算。 */
@@ -859,21 +929,15 @@ export class GeneratedModelOutputController {
     }
 
     const runtimeId = createId(`runtime_${kind}_cargo`);
-    const owner: GeneratedOutputOwnerRuntimeEntry = {
-      entityId: runtimeId,
-      entityName: `${kind === 'stacker' ? '堆垛机' : kind === 'agv' ? 'AGV' : '输送机'} ${cargo.assetCode} 货物 ${cargo.containerCode}`,
-      editorEntityId: null,
-      // 匿名货物（无 containerCode）回退设备编号：生成器模型目标要求 runtimeAssetCode 非空，否则判定快照无效回退内置 Box
-      runtimeAssetCode: cargo.containerCode || cargo.assetCode,
-      root: cargo.root,
+    // 匿名货物（无 containerCode）回退设备编号：生成器模型目标要求 runtimeAssetCode 非空，否则判定快照无效回退内置 Box
+    const owner = this.createOutputOwner(
+      runtimeId,
+      `${kind === 'stacker' ? '堆垛机' : kind === 'agv' ? 'AGV' : '输送机'} ${cargo.assetCode} 货物 ${cargo.containerCode}`,
+      cargo.containerCode || cargo.assetCode,
+      cargo.root,
       component,
-      output: null,
-      activeTargetSignature: null,
-      loadToken: 0,
-      failedTargetSignatures: new Set(),
-      reportedLoadFailureKeys: new Set(),
-      activeSnapshot: snapshot,
-      metadata: {
+      snapshot,
+      {
         generatedCargo: true,
         cargoKind: kind,
         sourceAssetCode: cargo.assetCode,
@@ -882,12 +946,11 @@ export class GeneratedModelOutputController {
         hostEntityId: cargo.hostEntityId,
         generatedUnitEntityId: runtimeId,
       },
-      onTerminalLoadFailure: () => {
-        if (cargo.outputOwner === owner) this.ensureGeneratedCargoFallback(cargo, kind);
-      },
+    );
+    owner.onTerminalLoadFailure = () => {
+      if (cargo.outputOwner === owner) this.ensureGeneratedCargoFallback(cargo, kind);
     };
     cargo.outputOwner = owner;
-    this.generatedOutputOwners.set(owner.entityId, owner);
     return owner;
   }
 
@@ -948,11 +1011,7 @@ export class GeneratedModelOutputController {
   public disposeGeneratedCargoOutputOwner(cargo: GeneratedCargoRuntimeEntry): void {
     const owner = cargo.outputOwner;
     if (!owner) return;
-    owner.loadToken += 1;
-    this.disposeModelGeneratorOutput(owner);
-    owner.failedTargetSignatures.clear();
-    owner.reportedLoadFailureKeys.clear();
-    this.generatedOutputOwners.delete(owner.entityId);
+    this.disposeOutputOwner(owner);
     cargo.outputOwner = null;
   }
 

@@ -6,6 +6,7 @@ import { MeshBuilder } from '@babylonjs/core/Meshes/meshBuilder.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import type { Scene } from '@babylonjs/core/scene.js';
 import { resolvePaintingLineTrackPoints, type PaintingLineMapDeclaration } from '../../../../editor/model/paintingLineMap';
+import type { ClickEventBindingComponent } from '../../../../editor/model/components';
 import { sanitizePaintingLineGeneratorConfig, type PaintingLineGeneratorConfig } from '../../../../editor/model/paintingLineGenerator';
 import { paintingLineSimulationSession } from '../../../paintingLineSimulationSession';
 import type {
@@ -20,6 +21,13 @@ import {
 } from './paintingLineKinematics';
 import { PaintingLineRig } from './PaintingLineRig';
 import { createPaintingLinePolylineTrack, createPaintingLineTrack, type PaintingLineTrack } from './paintingLineTrack';
+import { applyPaintingLineOwnerTransform } from './paintingLineRuntimeTransforms';
+import { PaintingLineStopperInteractionRuntime } from './PaintingLineStopperInteractionRuntime';
+import {
+  PaintingLineTrafficRuntime,
+  transformPaintingLineTrafficDeclaration,
+  type PaintingLineCarrierModelFactory,
+} from './PaintingLineTrafficRuntime';
 
 export type PaintingLineResolvedMap = {
   root: TransformNode;
@@ -54,6 +62,13 @@ export class PaintingLineGeneratorRuntime {
   private rigSignature = '';
   private finished = false;
   private simulationRunId = 0;
+  private traffic: PaintingLineTrafficRuntime | null = null;
+  private trafficMapSignature = '';
+  private mapToOwnerMatrix = Matrix.Identity();
+  private readonly stopperInteraction: PaintingLineStopperInteractionRuntime;
+  private stopperClickEnabled = false;
+  private resolvedMap: PaintingLineResolvedMap | null = null;
+  private resolvedMapEntityId: string | null = null;
   private status: PaintingLineRuntimeStatus = {
     state: 'unbound',
     message: '请拖入涂装线小车。',
@@ -70,10 +85,12 @@ export class PaintingLineGeneratorRuntime {
     private readonly canRun: () => boolean,
     private readonly targetOwners: Map<TransformNode, string>,
     component: PaintingLineGeneratorConfig,
+    private readonly carrierFactory: PaintingLineCarrierModelFactory | null = null,
   ) {
     this.config = sanitizePaintingLineGeneratorConfig(component);
     this.track = createPaintingLineTrack(this.config.route);
     this.rig = new PaintingLineRig(scene);
+    this.stopperInteraction = new PaintingLineStopperInteractionRuntime(scene, id);
     this.update(component);
   }
 
@@ -84,14 +101,27 @@ export class PaintingLineGeneratorRuntime {
   getDistances(): readonly number[] | null { return this.previous ?? null; }
   getMeasurements(): PaintingLineRigMeasurements | null { return this.measurements; }
 
+  run(binding: ClickEventBindingComponent | undefined): void {
+    this.stopperClickEnabled = binding?.events.some(event => event.eventType === 'click'
+      && event.target === 'painting-line-stopper') ?? false;
+    this.syncStopperInteraction();
+  }
+
   update(component: PaintingLineGeneratorConfig): void {
     const next = sanitizePaintingLineGeneratorConfig(component);
+    if (this.config && (this.config.drive.mode !== next.drive.mode
+      || JSON.stringify(this.config.defaultTarget) !== JSON.stringify(next.defaultTarget))) {
+      this.disposeTraffic();
+    }
     const routeSignature = JSON.stringify(next.route);
     if (routeSignature !== this.routeSignature) {
+      this.disposeTraffic();
       this.mapTransformSignature = '';
       this.mapError = null;
       if (next.route.kind !== 'model') {
         this.mapConnectionCount = 0;
+        this.resolvedMap = null;
+        this.resolvedMapEntityId = null;
         this.track = createPaintingLineTrack(next.route);
         this.rebuildPath();
       }
@@ -121,24 +151,30 @@ export class PaintingLineGeneratorRuntime {
     }
     this.direction = next.drive.direction;
     this.config = next;
+    this.traffic?.update(next.drive);
     if (next.route.kind === 'model') this.refreshModelTrack();
+    this.syncStopperInteraction();
     this.applyPathVisibility();
   }
 
   setActive(active: boolean): void {
     this.active = active;
     this.applyPathVisibility();
+    this.syncStopperInteraction();
     if (!active) {
       this.rig.detach();
       this.releaseTarget();
+      this.disposeTraffic();
     }
   }
 
   setSuspended(suspended: boolean): void {
     this.suspended = suspended;
+    this.syncStopperInteraction();
     if (suspended) {
       this.rig.detach();
       this.releaseTarget();
+      this.disposeTraffic();
     }
   }
 
@@ -153,6 +189,7 @@ export class PaintingLineGeneratorRuntime {
   }
 
   tick(deltaSeconds: number): void {
+    this.syncStopperInteraction();
     const simulating = paintingLineSimulationSession.isActive(this.id);
     const simulationRunId = paintingLineSimulationSession.getRunId(this.id);
     if (simulating && simulationRunId !== this.simulationRunId) {
@@ -165,17 +202,28 @@ export class PaintingLineGeneratorRuntime {
     if ((!this.canRun() && !simulating) || !this.active || this.suspended) {
       this.rig.detach();
       this.releaseTarget();
+      this.disposeTraffic();
       return;
     }
     if (this.config.route.kind === 'model') {
       this.refreshModelTrack();
+      this.syncStopperInteraction();
       if (this.mapError) {
         this.rig.detach();
         this.releaseTarget();
+        this.disposeTraffic();
         this.status = { ...this.mapError, distanceMeters: this.distanceMeters };
         this.publishSimulationDiagnostic();
         return;
       }
+    }
+    if (this.config.drive.mode === 'stopper' && !simulating) {
+      this.rig.detach();
+      this.releaseTarget();
+      const trafficStatus = this.tickTraffic(deltaSeconds);
+      this.status = { ...trafficStatus, distanceMeters: this.distanceMeters };
+      this.publishSimulationDiagnostic();
+      return;
     }
     if (!this.targetEntityId || !this.config) {
       this.rig.detach();
@@ -269,9 +317,57 @@ export class PaintingLineGeneratorRuntime {
   }
 
   dispose(): void {
+    this.stopperInteraction.dispose();
+    this.disposeTraffic();
     this.rig.dispose();
     this.releaseTarget();
     this.disposePath();
+  }
+
+  private tickTraffic(deltaSeconds: number): { state: 'unbound' | 'waiting' | 'ready' | 'error'; message: string } {
+    if (this.config.route.kind !== 'model') {
+      return { state: 'error', message: '停止器 MQTT 驱动需要选择涂装线线体业务图。' };
+    }
+    if (!this.mapDeclaration || this.mapDeclaration.version !== 2) {
+      return { state: 'error', message: '停止器 MQTT 驱动需要 paintingLineMap v2 业务图。' };
+    }
+    if (!this.config.defaultTarget) {
+      this.disposeTraffic();
+      return { state: 'unbound', message: '请先拖入涂装线小车共享生成模板。' };
+    }
+    if (this.trafficMapSignature !== this.mapTransformSignature || !this.traffic) {
+      this.disposeTraffic();
+      const declaration = transformPaintingLineTrafficDeclaration(this.mapDeclaration, this.mapToOwnerMatrix);
+      this.traffic = new PaintingLineTrafficRuntime(
+        this.scene,
+        this.ownerRoot,
+        declaration,
+        this.carrierFactory,
+        this.config.drive,
+        this.config.defaultTarget,
+      );
+      this.trafficMapSignature = this.mapTransformSignature;
+    }
+    return this.traffic.tick(deltaSeconds);
+  }
+
+  private disposeTraffic(): void {
+    this.traffic?.dispose();
+    this.traffic = null;
+    this.trafficMapSignature = '';
+  }
+
+  private syncStopperInteraction(): void {
+    if (!this.resolvedMap || !this.resolvedMapEntityId) {
+      this.stopperInteraction.disable();
+      return;
+    }
+    this.stopperInteraction.sync({
+      mapEntityId: this.resolvedMapEntityId,
+      mapRoot: this.resolvedMap.root,
+      declaration: this.resolvedMap.declaration,
+      enabled: this.stopperClickEnabled && this.active && !this.suspended && this.canRun(),
+    });
   }
 
   private publishSimulationDiagnostic(): void {
@@ -311,38 +407,31 @@ export class PaintingLineGeneratorRuntime {
   }
 
   private applyOwnerTransform(target: TransformNode): boolean {
-    this.ownerRoot.computeWorldMatrix(true);
-    const parentWorld = target.parent?.getWorldMatrix() ?? Matrix.Identity();
-    const local = this.ownerRoot.getWorldMatrix().multiply(parentWorld.clone().invert());
-    const scaling = new Vector3();
-    const rotation = Quaternion.Identity();
-    const position = new Vector3();
-    local.decompose(scaling, rotation, position);
-    if (Math.abs(scaling.x - scaling.y) > 1e-6 || Math.abs(scaling.x - scaling.z) > 1e-6) {
-      this.status = {
-        state: 'error',
-        message: '涂装线产生器只支持统一缩放，避免连杆发生非均匀拉伸。',
-        distanceMeters: this.distanceMeters,
-      };
+    const error = applyPaintingLineOwnerTransform(this.ownerRoot, target);
+    if (error) {
+      this.status = { state: 'error', message: error, distanceMeters: this.distanceMeters };
       return false;
     }
-    target.position.copyFrom(position);
-    target.rotationQuaternion = rotation;
-    target.scaling.copyFrom(scaling);
     return true;
   }
 
   private refreshModelTrack(): void {
     const mapEntityId = this.config.route.mapEntityId;
     if (!mapEntityId) {
+      this.resolvedMap = null;
+      this.resolvedMapEntityId = null;
       this.mapError = { state: 'error', message: '请选择已拖入场景的涂装线线体。' };
       return;
     }
     const resolved = this.resolveMap(mapEntityId);
     if (!resolved) {
+      this.resolvedMap = null;
+      this.resolvedMapEntityId = null;
       this.mapError = { state: 'waiting', message: '等待涂装线线体及主路线声明加载。' };
       return;
     }
+    this.resolvedMap = resolved;
+    this.resolvedMapEntityId = mapEntityId;
     const resolvedTrack = resolvePaintingLineTrackPoints(resolved.declaration, this.config.route.trackId);
     if (!resolvedTrack) {
       this.mapError = { state: 'error', message: '涂装线线体主路线缺少有效的业务线段或几何。' };
@@ -365,6 +454,7 @@ export class PaintingLineGeneratorRuntime {
       return;
     }
     const matrix = mapWorld.multiply(ownerInverse);
+    this.mapToOwnerMatrix = matrix.clone();
     const points = resolvedTrack.points.map(point => {
       const transformed = Vector3.TransformCoordinates(new Vector3(point.x, point.y, point.z), matrix);
       return { x: transformed.x, y: transformed.y, z: transformed.z };

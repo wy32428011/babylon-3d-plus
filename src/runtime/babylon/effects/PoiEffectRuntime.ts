@@ -22,7 +22,7 @@ import { Scene } from '@babylonjs/core/scene.js';
 import type { Material, AbstractMesh, Nullable, Observer } from '@babylonjs/core';
 import type { Entity } from '../../../editor/model/Entity';
 import type { SceneAppearanceConfig } from '../../../../electron/shared/sceneLightingConfig.ts';
-import type { PoiEffectComponent, PoiEffectKind, TransformComponent } from '../../../editor/model/components';
+import type { PoiEffectComponent, PoiEffectKind, TransformComponent, ModelGeneratorModelTarget } from '../../../editor/model/components';
 import { sanitizePoiEffectComponent } from '../../../editor/model/poiEffect';
 import { LightWallFence } from './LightWallFence';
 import { ConveyorArrowEffect } from './ConveyorArrowEffect';
@@ -30,6 +30,7 @@ import { isConveyorArrowEffectKind } from '../../../editor/model/conveyorArrowEf
 import type { PaintingLineGeneratorRuntime, PaintingLineResolvedMap, PaintingLineRuntimeStatus } from './painting-line/PaintingLineGeneratorRuntime';
 import { sanitizePaintingLineGeneratorConfig } from '../../../editor/model/paintingLineGenerator';
 import type { PaintingLineRigDeclaration } from '../../../editor/model/paintingLineRig';
+import type { PaintingLineCarrierModelHandle } from './painting-line/PaintingLineTrafficRuntime';
 
 /** 与 SceneRuntime 拾取逻辑保持一致的实体 metadata 字段。 */
 const EDITOR_ENTITY_ID_METADATA_KEY = 'editorEntityId';
@@ -108,15 +109,21 @@ export class PoiEffectRuntime {
   private readonly resolveTarget: (id: string) => TransformNode | AbstractMesh | null;
   private readonly resolvePaintingLineRig?: (id: string) => PaintingLineRigDeclaration | null;
   private readonly resolvePaintingLineMap?: (id: string) => PaintingLineResolvedMap | null;
+  private readonly createCarrier?: (
+    generatorId: string,
+    skidNo: string,
+    target: ModelGeneratorModelTarget,
+  ) => PaintingLineCarrierModelHandle;
   private previousFrameTime: number | null = null;
   private modelEntranceHidden = false;
   private disposed = false;
 
   /** 创建运行时并注册唯一 before-render 观察者。 */
-  constructor(private readonly scene: Scene, resolveNode: (id: string) => TransformNode | AbstractMesh | null = () => null, private readonly canFollow: () => boolean = () => false, private readonly alarmAppearance = false, options: { getRuntimeTargets?: () => readonly EffectRuntimeTarget[]; getRenderMeshOverrides?: ResolveRenderMeshOverrides; resolvePaintingLineRig?: (id: string) => PaintingLineRigDeclaration | null; resolvePaintingLineMap?: (id: string) => PaintingLineResolvedMap | null } = {}) {
+  constructor(private readonly scene: Scene, resolveNode: (id: string) => TransformNode | AbstractMesh | null = () => null, private readonly canFollow: () => boolean = () => false, private readonly alarmAppearance = false, options: { getRuntimeTargets?: () => readonly EffectRuntimeTarget[]; getRenderMeshOverrides?: ResolveRenderMeshOverrides; resolvePaintingLineRig?: (id: string) => PaintingLineRigDeclaration | null; resolvePaintingLineMap?: (id: string) => PaintingLineResolvedMap | null; createCarrier?: (generatorId: string, skidNo: string, target: ModelGeneratorModelTarget) => PaintingLineCarrierModelHandle } = {}) {
     this.resolveTarget = id => this.bindings?.resolveAnchor(id) ?? resolveNode(id);
     this.resolvePaintingLineRig = options.resolvePaintingLineRig;
     this.resolvePaintingLineMap = options.resolvePaintingLineMap;
+    this.createCarrier = options.createCarrier;
     this.targetEffects = new TargetModelEffects(scene, this.resolveTarget, alarmAppearance, options.getRenderMeshOverrides);
     this.environmentEffects = new SceneEnvironmentEffects(scene, this.resolveTarget, canFollow);
     this.bindings = new EffectBindingRuntime(scene, { resolveNode, isRunning: canFollow,
@@ -221,11 +228,15 @@ export class PoiEffectRuntime {
         targetId => this.resolvePaintingLineMap?.(targetId) ?? null,
         this.canFollow,
         this.paintingLineTargetOwners, component,
+        this.createCarrier
+          ? (skidNo, target) => this.createCarrier!(entity.id, skidNo, target)
+          : null,
       );
       entry.signature = signature;
       entry.particlesActive = false;
     }
     entry.resources.paintingLine?.update(component);
+    entry.resources.paintingLine?.run(entity.components.clickEventBinding);
     entry.resources.paintingLine?.setActive(visible);
     entry.resources.paintingLine?.setSuspended(this.modelEntranceHidden);
     entry.pickMesh.metadata = { ...entry.pickMesh.metadata, [EDITOR_ENTITY_ID_METADATA_KEY]: entity.id };

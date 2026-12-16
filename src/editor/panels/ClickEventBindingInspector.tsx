@@ -13,6 +13,7 @@ import type {
   ClickEventBindingEffect,
   ClickEventBindingEvent,
   ClickEventBindingEventType,
+  ClickEventBindingGeneratedTarget,
 } from '../model/components';
 import {
   CLICK_EVENT_BINDING_MAX_DEVICE_TYPES,
@@ -28,9 +29,10 @@ type ClickEventBindingInspectorProps = {
   disabled?: boolean;
   /**
    * marker：独立 POI，运行态按设备类型在全场匹配命中；
-   * generator：挂在模型生成器/设备产生器上，作用域是本生成器的产物，不需要设备类型槽位。
+   * generator：挂在模型生成器/设备产生器上，作用域是本生成器的产物，不需要设备类型槽位；
+   * painting-line-generator：挂在涂装线产生器上，可分别绑定小车和线体停止器。
    */
-  variant?: 'marker' | 'generator';
+  variant?: 'marker' | 'generator' | 'painting-line-generator';
 };
 
 const EFFECT_OPTIONS: readonly { value: ClickEventBindingEffect; label: string }[] = [
@@ -40,6 +42,12 @@ const EFFECT_OPTIONS: readonly { value: ClickEventBindingEffect; label: string }
   { value: 'show-chart', label: '展示图表' },
   { value: 'open-inspection-detail', label: '打开设备详情' },
 ];
+
+function getEffectOptions(target: ClickEventBindingEvent['target']) {
+  return target === 'painting-line-stopper'
+    ? EFFECT_OPTIONS.filter(option => ['highlight', 'focus', 'show-chart'].includes(option.value))
+    : EFFECT_OPTIONS;
+}
 
 /** 判断拖拽事件是否包含模型库可用于设备类型槽位的载荷；内置基础网格没有模型包来源，不接受。 */
 function hasDeviceTypePayload(event: DragEvent<HTMLElement>): boolean {
@@ -81,7 +89,8 @@ export function ClickEventBindingInspector({
 }: ClickEventBindingInspectorProps) {
   const updateSelectedClickEventBinding = useEditorStore((state) => state.updateSelectedClickEventBinding);
   const [activeDropZone, setActiveDropZone] = useState<string | null>(null);
-  const isGeneratorVariant = variant === 'generator';
+  const isGeneratorVariant = variant !== 'marker';
+  const isPaintingLineGenerator = variant === 'painting-line-generator';
 
   /** 提交完整不可变组件，由 Store 统一校验并写入撤销历史。 */
   function commitComponent(nextComponent: ClickEventBindingComponent, label: string): void {
@@ -149,7 +158,12 @@ export function ClickEventBindingInspector({
 
   /** 更新指定事件，label 进入撤销历史。 */
   function updateBindingEvent(eventIndex: number, nextEvent: ClickEventBindingEvent, label: string): void {
-    const events = component.events.map((item, index) => (index === eventIndex ? nextEvent : item));
+    const events = component.events.map((item, index) => {
+      if (index !== eventIndex) return item;
+      return nextEvent.target === 'painting-line-stopper'
+        ? { ...nextEvent, effects: nextEvent.effects.filter(effect => effect !== 'follow' && effect !== 'open-inspection-detail') }
+        : nextEvent;
+    });
     commitComponent({ ...component, events }, label);
   }
 
@@ -157,7 +171,7 @@ export function ClickEventBindingInspector({
   function addEffect(eventIndex: number): void {
     const bindingEvent = component.events[eventIndex];
     if (!bindingEvent) return;
-    const nextEffect = EFFECT_OPTIONS.find((option) => !bindingEvent.effects.includes(option.value));
+    const nextEffect = getEffectOptions(bindingEvent.target).find((option) => !bindingEvent.effects.includes(option.value));
     if (!nextEffect) return;
     updateBindingEvent(eventIndex, { ...bindingEvent, effects: [...bindingEvent.effects, nextEffect.value] }, '添加事件效果');
   }
@@ -355,7 +369,11 @@ export function ClickEventBindingInspector({
     <fieldset className="transform-fieldset model-generator-fieldset">
       <legend>点击事件绑定</legend>
 
-      {isGeneratorVariant ? (
+      {isPaintingLineGenerator ? (
+        <p className="muted">
+          配置小车或停止器点击事件；停止器按 stopper_tz 和 ST 编号上报，无需设备类型槽位。
+        </p>
+      ) : isGeneratorVariant ? (
         <p className="muted">
           在运行预览或发布 Viewer 中，点击本生成器产生的任意单位时执行勾选的效果。
           单位自身带资产编号时上报自身编号（设备产生器克隆的设备）；否则上报宿主设备编号（货箱取 conveyor/RGV 等载体）。
@@ -418,6 +436,25 @@ export function ClickEventBindingInspector({
             </button>
           </div>
 
+          {isPaintingLineGenerator ? (
+            <label className="inspector-row">
+              <span>作用对象</span>
+              <select
+                aria-label={`事件 ${eventIndex + 1} 作用对象`}
+                disabled={disabled}
+                value={bindingEvent.target ?? 'generated-unit'}
+                onChange={(event) => updateBindingEvent(
+                  eventIndex,
+                  { ...bindingEvent, target: event.target.value as ClickEventBindingGeneratedTarget },
+                  '更新点击作用对象',
+                )}
+              >
+                <option value="generated-unit">小车</option>
+                <option value="painting-line-stopper">停止器（stopper_tz）</option>
+              </select>
+            </label>
+          ) : null}
+
           {/* 生成器产物没有货格概念，事件类型固定为整单位点击。 */}
           {isGeneratorVariant ? null : (
             <label className="inspector-row">
@@ -454,7 +491,7 @@ export function ClickEventBindingInspector({
                     changeEvent.target.value as ClickEventBindingEffect,
                   )}
                 >
-                  {EFFECT_OPTIONS.map((option) => (
+                  {getEffectOptions(bindingEvent.target).map((option) => (
                     <option
                       disabled={option.value !== effect && bindingEvent.effects.includes(option.value)}
                       key={option.value}
@@ -500,7 +537,7 @@ export function ClickEventBindingInspector({
 
           <button
             className="click-event-binding-add-effect"
-            disabled={disabled || bindingEvent.effects.length >= EFFECT_OPTIONS.length}
+            disabled={disabled || bindingEvent.effects.length >= getEffectOptions(bindingEvent.target).length}
             onClick={() => addEffect(eventIndex)}
             type="button"
           >
