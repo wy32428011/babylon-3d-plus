@@ -1,5 +1,7 @@
 /* 发布目录独立作用域；只保存清单中的 response，模型原文仍由 IDB 管理。 */
 const RESPONSE_CACHE_PREFIX = 'zending-published-response:v1:';
+const VERIFIED_SHA256_HEADER = 'X-Zending-Verified-Sha256';
+const VERIFIED_SIZE_HEADER = 'X-Zending-Verified-Size';
 const scopeUrl = new URL(self.registration.scope);
 const cachePrefix = RESPONSE_CACHE_PREFIX + encodeURIComponent(scopeUrl.href) + ':';
 const metadataUrl = new URL('.published-response-metadata', scopeUrl).href;
@@ -150,12 +152,16 @@ async function cachedResponse(file) {
     cache = await caches.open(configuration.name);
     const response = await cache.match(file.url);
     if (!response) return null;
-    const actual = await hashResponse(response, file.size);
-    // 校验流读完后重新打开缓存响应，不保留一个未消费的 clone 分支堆积整文件。
-    if (response.status === 200 && actual.size === file.size && actual.hash === file.sha256) return await cache.match(file.url) ?? null;
+    // 写入前已逐字节校验 SHA-256 并附校验头；热读直接凭校验头与状态 O(1) 返回，
+    // 避免每次刷新对所有缓存脚本/资源重复做全量纯 JS SHA-256 与二次 cache.match()。
+    const verifiedHash = response.headers.get(VERIFIED_SHA256_HEADER);
+    const verifiedSize = response.headers.get(VERIFIED_SIZE_HEADER);
+    if (response.status === 200 && verifiedHash === file.sha256 && verifiedSize === String(file.size)) {
+      return response;
+    }
     await cache.delete(file.url);
   } catch {
-    // 包括超出声明大小的损坏缓存；清除失败也不能阻断网络回退。
+    // 清除失败也不能阻断网络回退。
     if (cache) await cache.delete(file.url).catch(() => {});
   }
   return null;
@@ -164,9 +170,13 @@ async function saveResponse(file, response) {
   if (response.status !== 200 || response.type === 'opaque' || response.redirected) return false;
   const cache = await caches.open(configuration.name);
   const copy = response.clone();
-  // 并行消费两条流，避免先完整读一条而把另一条 tee 分支堆积在内存。
-  const writeResponse = cache.put(file.url, copy).catch(error => {
-    if (copy.body && !copy.body.locked) void copy.body.cancel().catch(() => {});
+  const headers = new Headers(copy.headers);
+  headers.set(VERIFIED_SHA256_HEADER, file.sha256);
+  headers.set(VERIFIED_SIZE_HEADER, String(file.size));
+  const storable = new Response(copy.body, { status: copy.status, statusText: copy.statusText, headers });
+  // 并行消费两条流，避免先完整读一条而把另一条 tee 分支堆积在内存；校验不通过立即删除。
+  const writeResponse = cache.put(file.url, storable).catch(error => {
+    if (storable.body && !storable.body.locked) void storable.body.cancel().catch(() => {});
     throw error;
   });
   const [hash, write] = await Promise.allSettled([hashResponse(response, file.size), writeResponse]);

@@ -60,3 +60,43 @@ test('配置及场景文档阶段也有缓慢提示和独立停滞限制', () =>
   assert.equal(monitor.sample(state, 299_000).kind, 'slow');
   assert.equal(monitor.sample(state, 599_000).kind, 'stalled');
 });
+
+test('资源进度详情安全解码百分号编码中文并剥离查询参数，非法转义不抛错', () => {
+  const monitor = new PlayerInitialLoadMonitor();
+  const encoded = {
+    progress: {
+      loading: true,
+      percent: 0.5,
+      completedCount: 1,
+      totalCount: 2,
+      currentFile: 'assets/%E5%A0%86%E5%9E%9B%E6%9C%BA.glb?assetRevision=rev123#frag',
+      filePercent: 0.5,
+    },
+    skybox: { stage: null, receivedBytes: 0, totalBytes: null },
+  };
+  const first = monitor.sample(encoded, 0);
+  assert.equal(first.detail.includes('%E5'), false);
+  assert.equal(first.detail.includes('assetRevision'), false);
+  assert.equal(first.detail.includes('堆垛机.glb'), true);
+
+  const doubleEncoded = {
+    ...encoded,
+    progress: {
+      ...encoded.progress,
+      currentFile: '%25E5%25A0%2586%25E5%259E%259B%25E6%259C%25BA.glb',
+    },
+  };
+  const second = monitor.sample(doubleEncoded, 1_000);
+  assert.equal(second.detail.includes('堆垛机.glb'), true);
+
+  const malformed = {
+    ...encoded,
+    progress: {
+      ...encoded.progress,
+      currentFile: '%E0%A4%A.glb?v=1',
+    },
+  };
+  const third = monitor.sample(malformed, 2_000);
+  assert.equal(third.detail.includes('%E0%A4%A.glb'), true);
+  assert.equal(third.detail.includes('?v=1'), false);
+});

@@ -112,3 +112,30 @@ test('实际 Viewer 真实失败或持续停滞仍阻断，不能被迟到成功
     gate.forceComplete(); assert.equal(completed, 0);
   }
 });
+
+test('Viewer 首次加载失败、阻断或提前退出均恢复 modelInitializationScheduler 默认时间片', () => {
+  const blockBody = variable('blockInitialLoad').initializer?.getText(ast) ?? '';
+  assert.match(blockBody, /modelInitializationScheduler\.setPreparationMode\(false\)/, 'blockInitialLoad 必须退出准备模式');
+  const disposeBody = variable('disposeViewerSession').initializer?.getText(ast) ?? '';
+  assert.match(disposeBody, /modelInitializationScheduler\.setPreparationMode\(false\)/, 'disposeViewerSession 必须退出准备模式');
+  const startFn = variable('start').initializer;
+  assert.ok(startFn && ts.isArrowFunction(startFn) && ts.isBlock(startFn.body));
+  const setTruePos = source.indexOf('modelInitializationScheduler.setPreparationMode(true);');
+  const postStartPos = source.indexOf('const startPostInitialLoadWork =');
+  assert.ok(setTruePos > 0 && postStartPos > setTruePos);
+  const earlyExitGuards: string[] = [];
+  const visitStartStatements = (node: ts.Node): void => {
+    if (ts.isFunctionLike(node) && node !== startFn) return;
+    if (ts.isIfStatement(node) && node.getStart(ast) > setTruePos && node.getStart(ast) < postStartPos) {
+      if (/disposed\s*\|\|\s*initialLoadFailed/.test(node.expression.getText(ast))) {
+        earlyExitGuards.push(node.thenStatement.getText(ast));
+      }
+    }
+    ts.forEachChild(node, visitStartStatements);
+  };
+  visitStartStatements(startFn.body);
+  assert.ok(earlyExitGuards.length >= 2, '应覆盖环境同步与漫游动态加载后的提前退出路径');
+  for (const branch of earlyExitGuards) {
+    assert.match(branch, /modelInitializationScheduler\.setPreparationMode\(false\)/, '开启准备模式后的提前 return 必须先调用 setPreparationMode(false)');
+  }
+});

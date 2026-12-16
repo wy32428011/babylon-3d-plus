@@ -105,7 +105,10 @@ export async function buildDigitalTwinDistPackage(
         skyboxValidationCache: options.skyboxValidationCache,
       },
     );
-    templateFiles = await selectRuntimeTemplateFiles(templateFiles, options.signal);
+    templateFiles = await selectRuntimeTemplateFiles(templateFiles, options.signal, {
+      sceneContent: prepared.sceneContent,
+      skipCadReferences: true,
+    });
     if (options.sourceResourceFiles) prepared.assetFiles = bindSourceResourceIntegrity(prepared.assetFiles, options.sourceResourceFiles);
     assertNoCopyPlanCollisions(templateFiles, prepared.assetFiles, 'dist 文件目标冲突');
 

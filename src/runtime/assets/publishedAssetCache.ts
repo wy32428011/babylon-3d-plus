@@ -26,6 +26,8 @@ export class PublishedAssetCache {
   private readonly rawStore?: PublishedCacheStore;
   private rawAvailable = true;
   private readonly inFlight = new Map<string, Promise<SharedResponse>>();
+  private readonly pendingWrites = new Map<string, { record: CachedResponse; promise: Promise<void> }>();
+  private readonly verifiedResources = new Map<string, PublishedResourceIdentity>();
   private readonly verifyRevision?: () => Promise<void>;
   private readonly resources?: ReadonlyMap<string, PublishedResourceIdentity>;
   private readonly controller = new AbortController();
@@ -96,13 +98,23 @@ export class PublishedAssetCache {
     const signal = init.signal ? AbortSignal.any([init.signal, this.controller.signal]) : this.controller.signal;
     signal.throwIfAborted();
     const url = new URL(source, this.base); url.hash = '';
+    const canonicalUrl = this.resourceUrl(url);
     const key = this.resourceKey(url);
+    const identity = this.resources?.get(canonicalUrl);
+    const pendingWrite = this.pendingWrites.get(key);
+    if (pendingWrite && (!identity || (pendingWrite.record.blob.size === identity.size && pendingWrite.record.sha256 === identity.sha256))) {
+      if (maxBytes !== undefined && pendingWrite.record.blob.size > maxBytes) throw new Error(`资源超过读取上限（${maxBytes} 字节）。`);
+      if (identity) this.verifiedResources.set(canonicalUrl, identity);
+      this.metrics.resourceHits++;
+      onProgress?.(pendingWrite.record.blob.size, pendingWrite.record.blob.size);
+      return this.response(pendingWrite.record);
+    }
     const cached = await this.readRaw(key, source) as CachedResponse | undefined;
-    const identity = this.resources?.get(this.resourceUrl(url));
     signal.throwIfAborted();
     if (cached?.blob instanceof Blob && typeof cached.type === 'string'
-      && (!this.rawStore || !identity || await this.validateCachedBlob(cached.blob, identity, signal, source))) {
+      && (!this.rawStore || !identity || await this.validateCachedRecord(cached, identity, source))) {
       if (maxBytes !== undefined && cached.blob.size > maxBytes) throw new Error(`资源超过读取上限（${maxBytes} 字节）。`);
+      if (identity) this.verifiedResources.set(canonicalUrl, identity);
       this.metrics.resourceHits++;
       onProgress?.(cached.blob.size, cached.blob.size);
       return this.response(cached);
@@ -137,13 +149,14 @@ export class PublishedAssetCache {
           throw new Error('发布资源与清单不一致，可能已重新发布，请重新加载场景。');
         }
       }, source);
+      this.verifiedResources.set(canonicalUrl, identity);
     }
     // 稳定发布地址可能在下载途中被新版本替换，校验后才允许写入旧版本的缓存空间。
     await this.verifyRevision?.();
     signal.throwIfAborted();
     const record: CachedResponse = { blob, type: response.headers.get('content-type') ?? 'application/octet-stream', sha256: identity?.sha256 };
-    await this.writeRaw(key, record, blob.size, source);
-    signal.throwIfAborted();
+    // 校验完成后立即交付 Babylon 解码渲染，IndexedDB 分块写盘在后台异步执行，不阻塞首帧。
+    this.scheduleWriteRaw(key, record, blob.size, source);
     return this.response(record);
   }
 
@@ -171,24 +184,55 @@ export class PublishedAssetCache {
     return `${this.namespace}:resource:${this.rawStore ? this.resourceUrl(url) : url.href}`;
   }
 
+  isVerifiedResource(source: string, sha256: string, size: number): boolean {
+    try {
+      const url = new URL(source, this.base);
+      const verified = this.verifiedResources.get(this.resourceUrl(url));
+      return verified !== undefined && verified.size === size && verified.sha256 === sha256.toLowerCase();
+    } catch { return false; }
+  }
+
+  async flushPendingWrites(): Promise<void> {
+    if (!this.pendingWrites.size) return;
+    await Promise.allSettled([...this.pendingWrites.values()].map(entry => entry.promise));
+  }
+
   async hasResource(source: string): Promise<boolean> {
     const url = new URL(source, this.base);
+    const key = this.resourceKey(url);
+    const pending = this.pendingWrites.get(key);
+    if (pending) await pending.promise;
     const identity = this.resources?.get(this.resourceUrl(url));
-    const record = await this.readRaw(this.resourceKey(url), source) as CachedResponse | undefined;
+    const record = await this.readRaw(key, source) as CachedResponse | undefined;
     return record?.blob instanceof Blob && (!identity || (record.blob.size === identity.size && record.sha256 === identity.sha256));
   }
 
-  private async validateCachedBlob(blob: Blob, identity: PublishedResourceIdentity, signal: AbortSignal, source: string): Promise<boolean> {
+  /**
+   * 写入发布专属隔离库前已通过全量 SHA-256 校验；热读按已校验元数据与字节长度 O(1) 放行，
+   * 避免每次刷新都在主线程重算大型 GLB/ENV 的 SHA-256。
+   */
+  private async validateCachedRecord(cached: CachedResponse, identity: PublishedResourceIdentity, source: string): Promise<boolean> {
     const mismatch = new Error('发布缓存资源与清单不一致。');
     try {
       await this.loadDiagnostics.measureAsync('integrityCheck', async () => {
-        if (blob.size !== identity.size || await hashPublishedBlob(blob, signal) !== identity.sha256) throw mismatch;
+        if (cached.blob.size !== identity.size || cached.sha256 !== identity.sha256) throw mismatch;
       }, source);
       return true;
     } catch (error) {
       if (error === mismatch) return false;
       throw error;
     }
+  }
+
+  private scheduleWriteRaw(key: string, record: CachedResponse, bytes: number, resource: string): void {
+    const entry: { record: CachedResponse; promise: Promise<void> } = {
+      record,
+      promise: Promise.resolve(),
+    };
+    entry.promise = this.writeRaw(key, record, bytes, resource).finally(() => {
+      if (this.pendingWrites.get(key) === entry) this.pendingWrites.delete(key);
+    });
+    this.pendingWrites.set(key, entry);
   }
 
   private async readRaw(key: string, resource: string): Promise<unknown> {
@@ -237,5 +281,5 @@ export class PublishedAssetCache {
     console.warn('[Viewer cache] 持久缓存不可用，本次继续正常加载。', error);
   }
 
-  dispose(): void { this.controller.abort(); this.store.close?.(); this.rawStore?.close?.(); this.inFlight.clear(); }
+  dispose(): void { this.controller.abort(); this.store.close?.(); this.rawStore?.close?.(); this.inFlight.clear(); this.pendingWrites.clear(); this.verifiedResources.clear(); }
 }

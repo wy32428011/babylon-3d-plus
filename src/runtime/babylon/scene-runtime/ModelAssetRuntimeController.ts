@@ -83,6 +83,11 @@ export class ModelAssetRuntimeController {
   private updatesStopped = false;
   private disposed = false;
 
+  /** 按场景运行端需求调整模型资产并发加载窗口。 */
+  public setAssetLoadConcurrency(concurrency: number): void {
+    this.assetLoadScheduler.setMaxConcurrency(concurrency);
+  }
+
   /** 先关闭新增加载与呈现入口；已运行的解码允许结束，但结果不能再交给场景。 */
   public stopUpdates(): void {
     if (this.updatesStopped) return;

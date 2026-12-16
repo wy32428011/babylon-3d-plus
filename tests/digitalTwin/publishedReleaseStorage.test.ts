@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createPublishedReleaseStorageIdentity, assessPublishedReleaseCapacity, isPublishedReleaseCleanupCandidate, isPublishedReleaseComplete } from '../../src/player/publishedReleaseStorage.ts';
+import { createHash } from 'node:crypto';
+import {
+  createPublishedReleaseStorageIdentity,
+  assessPublishedReleaseCapacity,
+  isPublishedReleaseCleanupCandidate,
+  isPublishedReleaseComplete,
+  type PublishedReleaseStorage,
+} from '../../src/player/publishedReleaseStorage.ts';
+import { preparePublishedReleaseCache } from '../../src/player/publishedReleaseCache.ts';
+import type { PublishedAssetCache } from '../../src/runtime/assets/publishedAssetCache.ts';
+import type { PublishedResponseCacheSession } from '../../src/player/publishedResponseCache.ts';
 
 test('存储身份由地址与发布版本 SHA-256 确定，同项目不同 release 可归组且不会跨项目', async () => {
   const first = await createPublishedReleaseStorageIdentity('https://example.test/digital-twin/releases/42/7/', 'a');
@@ -56,5 +66,69 @@ test('只有 ready 且全部文件完成才记录整版本完成，部分或错�
   assert.equal(isPublishedReleaseComplete({ phase: 'ready', completedFiles: 3, totalFiles: 3 }), true);
   for (const state of [undefined, { phase: 'partial', completedFiles: 3, totalFiles: 3 }, { phase: 'ready', completedFiles: 2, totalFiles: 3 }, { phase: 'ready', completedFiles: 0, totalFiles: 0 }]) {
     assert.equal(isPublishedReleaseComplete(state), false);
+  }
+});
+
+test('prefetch 等待响应缓存安装期间发生 dispose 或取消时，晚到会话立即释放不泄漏', async t => {
+  const baseUrl = 'https://example.test/digital-twin/releases/42/9/';
+  const fileHash = createHash('sha256').update('app-js').digest('hex');
+  const manifest = {
+    version: 1,
+    cacheRevision: 'rev-9',
+    totalBytes: 6,
+    files: [
+      { path: 'assets/app.js', size: 6, sha256: fileHash, contentType: 'text/javascript', storage: 'response' },
+    ],
+  };
+  t.mock.method(globalThis, 'fetch', async () => Response.json(manifest));
+
+  for (const abortSignal of [false, true]) {
+    const controller = new AbortController();
+    let resolveInstall!: (session: PublishedResponseCacheSession) => void;
+    let installStarted!: () => void;
+    const installStartedPromise = new Promise<void>(resolve => { installStarted = resolve; });
+    let sessionDisposed = 0;
+    let storageDisposed = 0;
+
+    const fakeStorage = {
+      rawStore: {} as PublishedReleaseStorage['rawStore'],
+      databaseName: 'test-db',
+      admitted: true,
+      async evaluatePrefetchAdmission() { return { admitted: true }; },
+      async markComplete() {},
+      dispose() { storageDisposed += 1; },
+    } as PublishedReleaseStorage;
+
+    const release = await preparePublishedReleaseCache(
+      { cacheRevision: 'rev-9', cacheManifest: 'release-cache-manifest.json' },
+      baseUrl,
+      controller.signal,
+      undefined,
+      {
+        prefetchIdleDelayMs: 0,
+        openStorage: async () => fakeStorage,
+        installResponseCache: () => {
+          installStarted();
+          return new Promise<PublishedResponseCacheSession>(resolve => { resolveInstall = resolve; });
+        },
+      },
+    );
+    assert.ok(release);
+    release.prefetch({} as PublishedAssetCache, async () => {});
+    await installStartedPromise;
+
+    // 卸载发生在 installResponseCache 挂起期间
+    if (abortSignal) controller.abort();
+    release.dispose();
+    assert.equal(storageDisposed, 1);
+
+    resolveInstall({
+      available: true,
+      ensure: async () => true,
+      has: async () => true,
+      dispose() { sessionDisposed += 1; },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(sessionDisposed, 1, `abortSignal=${abortSignal} 晚到 responseSession 必须立即 dispose`);
   }
 });

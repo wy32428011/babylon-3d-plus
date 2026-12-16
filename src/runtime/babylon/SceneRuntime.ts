@@ -381,11 +381,22 @@ export class SceneRuntime {
 
   getModelEntranceSnapshot() { return this.effects.getModelEntranceSnapshot(); }
 
-  async waitForInitialRenderReady(signal?: AbortSignal): Promise<void> {
+  async waitForInitialRenderReady(
+    signal?: AbortSignal,
+    options?: { deferCargoPreload?: boolean; deferGpuCapabilityProbe?: boolean },
+  ): Promise<void> {
     if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException('首帧准备已取消。', 'AbortError'));
     this.preparationClassificationReleased = true;
     this.environment.lightingRuntime?.finishPreparationClassification();
-    return this.readiness.waitForInitialRenderReady(signal);
+    return this.readiness.waitForInitialRenderReady(signal, options);
+  }
+
+  setDeferCargoPreloadInInitialLoad(enabled: boolean): void {
+    this.readiness.setDeferCargoPreloadInInitialLoad(enabled);
+  }
+
+  setAssetLoadConcurrency(concurrency: number): void {
+    this.assets.setAssetLoadConcurrency(concurrency);
   }
 
   setPreparationClassificationGate(gate: () => boolean): void { this.preparationClassificationGate = gate; }

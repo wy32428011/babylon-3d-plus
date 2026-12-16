@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { computePlayerLoadingProgress } from '../../src/player/playerLoadingProgress.ts';
+import {
+  computePlayerLoadingProgress,
+  formatLoadingFileName,
+  formatPlayerLoadingDetail,
+} from '../../src/player/playerLoadingProgress.ts';
 
 test('资源完成后的入场准备显示真实网格数量，准备完成才转首帧验证', () => {
   const input = { phase: 'ready' as const, startupPercent: 50, modelLoadProgress: null,
@@ -168,4 +173,40 @@ test('下载字节已到100%但资源或首帧未成功，显示最多99%', () =
   const progress = computePlayerLoadingProgress({ phase: 'ready', startupPercent: 50, initialLoadCompleted: false, message: '加载中',
     modelLoadProgress: { loading: true, percent: 1, completedCount: 163, totalCount: 164, currentFile: 'skybox.exr' } });
   assert.equal(progress.percent, 99); assert.equal(progress.visible, true);
+});
+
+test('加载文件名解码与进度详情去重避免重复展示并保留慢加载提示', () => {
+  assert.equal(
+    formatLoadingFileName('project/assets/%E7%AB%8B%E4%BD%93%E5%BA%93.glb?assetRevision=abc#top'),
+    'project/assets/立体库.glb',
+  );
+  assert.equal(
+    formatLoadingFileName('%25E7%25AB%258B%25E4%25BD%2593%25E5%25BA%2593.glb'),
+    '立体库.glb',
+  );
+  assert.equal(formatLoadingFileName('  '), '');
+  assert.equal(
+    formatPlayerLoadingDetail('模型 3/5 · 堆垛机.glb', '模型 3/5 · 堆垛机.glb'),
+    '模型 3/5 · 堆垛机.glb',
+  );
+  assert.equal(
+    formatPlayerLoadingDetail('模型 3/5 · 堆垛机.glb', '加载模型资源 3/5 · 堆垛机.glb'),
+    '模型 3/5 · 堆垛机.glb',
+  );
+  assert.equal(
+    formatPlayerLoadingDetail('模型 3/5 · 堆垛机.glb', '加载较慢，仍在继续：加载模型资源 3/5 · 堆垛机.glb'),
+    '模型 3/5 · 堆垛机.glb · 加载较慢，仍在继续：加载模型资源 3/5 · 堆垛机.glb',
+  );
+  assert.equal(
+    formatPlayerLoadingDetail(null, '读取发布配置'),
+    '读取发布配置',
+  );
+});
+
+test('内嵌 Viewer 首次渲染即向宿主发送 viewer.loadingVisible 5字段协议消息', async () => {
+  const playerSource = await readFile(new URL('../../src/player/PlayerApp.tsx', import.meta.url), 'utf8');
+  assert.match(
+    playerSource,
+    /channel:\s*DIGITAL_TWIN_BRIDGE_CHANNEL,\s*version:\s*DIGITAL_TWIN_BRIDGE_VERSION,\s*sessionId:\s*'viewer-boot',\s*type:\s*'viewer\.loadingVisible',\s*payload:\s*\{\s*phase:\s*'loading'\s*\}/,
+  );
 });

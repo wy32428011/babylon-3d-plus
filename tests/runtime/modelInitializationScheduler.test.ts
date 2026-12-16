@@ -37,3 +37,21 @@ test('等待中的模型在被取消后不会启动，随后任务可以在同�
   assert.equal(started, 0);
   assert.equal(await scheduler.run(() => scheduler.run(() => 4)), 4);
 });
+
+test('准备模式放宽单帧时间片与批量任务数，退出后精确恢复默认节拍', async () => {
+  let now = 0;
+  let yields = 0;
+  const scheduler = new ModelInitializationScheduler(6, () => now, async () => { yields += 1; }, {
+    maxTasksPerSlice: 2,
+    deferFirstSlice: true,
+  });
+
+  scheduler.setPreparationMode(true);
+  await Promise.all(Array.from({ length: 6 }, (_, i) => scheduler.run(() => { now += 3; return i; })));
+  assert.equal(yields, 0, '准备模式下 6*3ms < 24ms 且 <=32 任务应在一片内完成且无首片延迟');
+
+  scheduler.setPreparationMode(false);
+  yields = 0;
+  await Promise.all(Array.from({ length: 5 }, (_, i) => scheduler.run(() => { now += 1; return i; })));
+  assert.equal(yields, 3, '恢复默认后应重新启用 deferFirstSlice 并按每片 2 任务让出（1首片 + 2片间）');
+});
