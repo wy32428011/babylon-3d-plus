@@ -7,7 +7,7 @@ import {
   type PaintingLineMapSegment,
 } from '../../../../../electron/shared/paintingLineMapContract';
 import { resolvePaintingLineTrackPoints } from '../../../../editor/model/paintingLineMap';
-import { createPaintingLinePolylineTrack, type PaintingLineTrack } from './paintingLineTrack';
+import { createPaintingLinePolylineTrack, type PaintingLineTrack, type PaintingLineTrackSample } from './paintingLineTrack';
 
 export const PAINTING_LINE_STOPPER_DEVICE_TYPE = 'stopper_tz';
 const STOPPER_END_MARGIN_METERS = 0.05;
@@ -50,6 +50,13 @@ type RouteSearchEntry = {
   distanceMeters: number;
 };
 
+type VehicleSpacingContext = {
+  routeVehicles: Map<string, PaintingLineTrafficVehicle[]>;
+  samples: Map<PaintingLineTrafficVehicle, PaintingLineTrackSample>;
+  grid: Map<string, PaintingLineTrafficVehicle[]>;
+  cellSize: number;
+};
+
 export function readPaintingLineStopperState(
   snapshot: DeviceTelemetrySnapshot,
 ): PaintingLineStopperState | null {
@@ -76,6 +83,7 @@ export class PaintingLineTrafficGraph {
   private readonly outgoing = new Map<string, PaintingLineMapSegment[]>();
   private readonly incoming = new Map<string, PaintingLineMapSegment[]>();
   private readonly junctions = new Map<string, PaintingLineMapSegment>();
+  private readonly downstreamStoppers = new Map<string, ReadonlyMap<string, number>>();
   private readonly declaration: PaintingLineMapDeclaration;
 
   constructor(declaration: PaintingLineMapDeclaration) {
@@ -97,11 +105,59 @@ export class PaintingLineTrafficGraph {
     return this.outgoing.has(stopperId) || this.incoming.has(stopperId) || this.junctions.has(stopperId);
   }
 
+  resolveDownstreamOwner(stopperIds: readonly string[]): string | null {
+    const candidates = [...new Set(stopperIds)]
+      .filter(stopperId => this.hasStopper(stopperId))
+      .sort((left, right) => left.localeCompare(right, undefined, { numeric: true }));
+    let selected = candidates[0] ?? null;
+    for (const candidate of candidates.slice(1)) {
+      if (!selected || candidate === selected) continue;
+      const selectedToCandidate = this.getDownstreamStoppers(selected).get(candidate) ?? Infinity;
+      const candidateToSelected = this.getDownstreamStoppers(candidate).get(selected) ?? Infinity;
+      if (selectedToCandidate < candidateToSelected) selected = candidate;
+    }
+    return selected;
+  }
+
+  private getDownstreamStoppers(originStopperId: string): ReadonlyMap<string, number> {
+    const cached = this.downstreamStoppers.get(originStopperId);
+    if (cached) return cached;
+    const downstream = new Map<string, number>();
+    const visited = new Set<string>();
+    const queue: RouteSearchEntry[] = [{ nodeId: originStopperId, segmentIds: [], distanceMeters: 0 }];
+    while (queue.length > 0 && visited.size < MAX_ROUTE_NODES) {
+      queue.sort((left, right) => left.distanceMeters - right.distanceMeters);
+      const current = queue.shift()!;
+      if (visited.has(current.nodeId)) continue;
+      visited.add(current.nodeId);
+      if (current.nodeId !== originStopperId && /^ST\d+$/.test(current.nodeId)) {
+        downstream.set(current.nodeId, current.distanceMeters);
+      }
+      for (const segment of this.outgoing.get(current.nodeId) ?? []) {
+        if (visited.has(segment.to)) continue;
+        queue.push({
+          nodeId: segment.to,
+          segmentIds: [],
+          distanceMeters: current.distanceMeters + segmentLength(segment),
+        });
+      }
+    }
+    this.downstreamStoppers.set(originStopperId, downstream);
+    return downstream;
+  }
+
   createDepartureRoute(
     originStopperId: string,
     skidNo: string,
     states: ReadonlyMap<string, PaintingLineStopperState>,
   ): PaintingLineTrafficRoute | null {
+    const downstreamStoppers = this.getDownstreamStoppers(originStopperId);
+    const destinationStopperId = this.resolveDownstreamOwner(
+      [...states].flatMap(([stopperId, state]) => (
+        stopperId !== originStopperId && downstreamStoppers.has(stopperId)
+          && state.occupiedSkidNos.includes(skidNo) ? [stopperId] : []
+      )),
+    );
     const queue: RouteSearchEntry[] = [{ nodeId: originStopperId, segmentIds: [], distanceMeters: 0 }];
     const visited = new Set<string>();
     let fallback: RouteSearchEntry | null = null;
@@ -111,7 +167,7 @@ export class PaintingLineTrafficGraph {
       if (visited.has(current.nodeId)) continue;
       visited.add(current.nodeId);
       if (current.nodeId !== originStopperId && /^ST\d+$/.test(current.nodeId)) {
-        if (states.get(current.nodeId)?.occupiedSkidNos.includes(skidNo)) {
+        if (current.nodeId === destinationStopperId) {
           return this.createRoute(
             withJunctionSuffix(current.segmentIds, this.junctions.get(current.nodeId)),
             originStopperId,
@@ -120,7 +176,7 @@ export class PaintingLineTrafficGraph {
           );
         }
         fallback ??= current;
-        continue;
+        if (!destinationStopperId) continue;
       }
       const outgoing = this.outgoing.get(current.nodeId) ?? [];
       if (outgoing.length === 0 && current.segmentIds.length > 0) fallback ??= current;
@@ -211,6 +267,7 @@ export class PaintingLineTrafficGraph {
 export class PaintingLineStopperTrafficController {
   private readonly vehicles = new Map<string, PaintingLineTrafficVehicle>();
   private readonly states = new Map<string, PaintingLineStopperState>();
+  private readonly owners = new Map<string, string>();
   private readonly issues = new Set<string>();
   private speedMetersPerSecond: number;
   private gapMeters: number;
@@ -277,14 +334,19 @@ export class PaintingLineStopperTrafficController {
       if (!nextStates.has(stopperId)) this.states.delete(stopperId);
     }
     for (const [stopperId, state] of nextStates) this.states.set(stopperId, state);
-    if (queuesChanged) this.replanMovingVehicles();
+    if (queuesChanged) {
+      this.updateOwnership();
+      this.replanMovingVehicles();
+      this.reassignQueuedVehicles();
+    }
 
     for (const state of [...nextStates.values()].sort((left, right) => (
       left.assetCode.localeCompare(right.assetCode, undefined, { numeric: true })
     ))) {
       for (const skidNo of state.occupiedSkidNos) {
+        if (this.owners.get(skidNo) !== state.assetCode) continue;
         if (this.vehicles.has(skidNo) || this.hooks.isVehicleKnown?.(skidNo)) continue;
-        const queueIndex = state.occupiedSkidNos.indexOf(skidNo);
+        const queueIndex = this.effectiveQueue(state.assetCode).indexOf(skidNo);
         const route = this.graph.createArrivalRoute(
           state.assetCode,
           (queueIndex + 1) * this.getSpacingMeters() + 8,
@@ -312,6 +374,7 @@ export class PaintingLineStopperTrafficController {
   tick(deltaSeconds: number): void {
     if (!Number.isFinite(deltaSeconds) || deltaSeconds < 0) return;
     const travel = Math.max(0, this.speedMetersPerSecond) * Math.min(deltaSeconds, 0.25);
+    const spacingContext = this.createSpacingContext();
     const candidates = new Map<PaintingLineTrafficVehicle, number>();
     for (const vehicle of this.vehicles.values()) {
       const target = vehicle.state === 'queued'
@@ -322,7 +385,11 @@ export class PaintingLineStopperTrafficController {
         continue;
       }
       const desired = Math.min(target, vehicle.distanceMeters + travel);
-      candidates.set(vehicle, this.applySpacingConstraints(vehicle, Math.max(vehicle.distanceMeters, desired)));
+      candidates.set(vehicle, this.applySpacingConstraints(
+        vehicle,
+        Math.max(vehicle.distanceMeters, desired),
+        spacingContext,
+      ));
     }
 
     const arrivals: PaintingLineTrafficVehicle[] = [];
@@ -331,6 +398,7 @@ export class PaintingLineStopperTrafficController {
       if (vehicle.state !== 'moving' || candidate + 1e-7 < this.movingTargetDistance(vehicle)) continue;
       const destination = vehicle.route.destinationStopperId;
       const reported = destination !== null
+        && this.owners.get(vehicle.skidNo) === destination
         && this.states.get(destination)?.occupiedSkidNos.includes(vehicle.skidNo) === true;
       if (destination && reported) {
         vehicle.state = 'queued';
@@ -356,10 +424,49 @@ export class PaintingLineStopperTrafficController {
   reset(): void {
     for (const vehicle of [...this.vehicles.values()]) this.removeVehicle(vehicle);
     this.states.clear();
+    this.owners.clear();
     this.issues.clear();
   }
 
   dispose(): void { this.reset(); }
+
+  private updateOwnership(): void {
+    this.owners.clear();
+    const candidates = new Map<string, string[]>();
+    for (const [stopperId, state] of this.states) {
+      for (const skidNo of state.occupiedSkidNos) {
+        const stoppers = candidates.get(skidNo) ?? [];
+        stoppers.push(stopperId);
+        candidates.set(skidNo, stoppers);
+      }
+    }
+    for (const [skidNo, stoppers] of candidates) {
+      const owner = this.graph.resolveDownstreamOwner(stoppers);
+      if (owner) this.owners.set(skidNo, owner);
+    }
+  }
+
+  private reassignQueuedVehicles(): void {
+    for (const vehicle of this.vehicles.values()) {
+      if (vehicle.state !== 'queued') continue;
+      const owner = this.owners.get(vehicle.skidNo);
+      if (!owner || owner === vehicle.stopperId) continue;
+      const queueIndex = this.effectiveQueue(owner).indexOf(vehicle.skidNo);
+      const route = this.graph.createArrivalRoute(
+        owner,
+        (Math.max(0, queueIndex) + 1) * this.getSpacingMeters() + 8,
+      );
+      if (!route) {
+        this.issues.add(`${owner} 缺少可供 ${vehicle.skidNo} 排队的上游路线。`);
+        continue;
+      }
+      vehicle.route = route;
+      vehicle.stopperId = owner;
+      vehicle.originStopperId = null;
+      vehicle.positionInitialized = false;
+      vehicle.distanceMeters = this.findSpawnDistance(vehicle, this.queueTargetDistance(vehicle));
+    }
+  }
 
   private releaseVehicle(
     vehicle: PaintingLineTrafficVehicle,
@@ -395,7 +502,7 @@ export class PaintingLineStopperTrafficController {
 
   private queueTargetDistance(vehicle: PaintingLineTrafficVehicle): number {
     const stopperId = vehicle.state === 'queued' ? vehicle.stopperId : vehicle.route.destinationStopperId;
-    const queue = stopperId ? this.states.get(stopperId)?.occupiedSkidNos ?? [] : [];
+    const queue = stopperId ? this.effectiveQueue(stopperId) : [];
     const index = Math.max(0, queue.indexOf(vehicle.skidNo));
     return Math.max(
       STOPPER_END_MARGIN_METERS,
@@ -403,9 +510,15 @@ export class PaintingLineStopperTrafficController {
     );
   }
 
+  private effectiveQueue(stopperId: string): string[] {
+    return (this.states.get(stopperId)?.occupiedSkidNos ?? [])
+      .filter(skidNo => this.owners.get(skidNo) === stopperId);
+  }
+
   private movingTargetDistance(vehicle: PaintingLineTrafficVehicle): number {
     const destination = vehicle.route.destinationStopperId;
     const reported = destination !== null
+      && this.owners.get(vehicle.skidNo) === destination
       && this.states.get(destination)?.occupiedSkidNos.includes(vehicle.skidNo) === true;
     return reported ? this.queueTargetDistance(vehicle) : this.routeEndDistance(vehicle);
   }
@@ -417,18 +530,54 @@ export class PaintingLineStopperTrafficController {
     );
   }
 
-  private applySpacingConstraints(vehicle: PaintingLineTrafficVehicle, requested: number): number {
+  private createSpacingContext(): VehicleSpacingContext {
+    const context: VehicleSpacingContext = {
+      routeVehicles: new Map(),
+      samples: new Map(),
+      grid: new Map(),
+      cellSize: this.getSpacingMeters(),
+    };
+    for (const vehicle of this.vehicles.values()) {
+      appendMapValue(context.routeVehicles, vehicle.route.key, vehicle);
+      const sample = vehicle.route.track.sampleAtDistance(vehicle.distanceMeters);
+      context.samples.set(vehicle, sample);
+      const key = this.spatialKey(sample.position.x, sample.position.z, context.cellSize);
+      appendMapValue(context.grid, key, vehicle);
+    }
+    return context;
+  }
+
+  private applySpacingConstraints(
+    vehicle: PaintingLineTrafficVehicle,
+    requested: number,
+    context: VehicleSpacingContext,
+  ): number {
     let candidate = requested;
     const spacing = this.getSpacingMeters();
-    for (const other of this.vehicles.values()) {
-      if (other === vehicle) continue;
-      if (other.route.key === vehicle.route.key && other.distanceMeters > vehicle.distanceMeters) {
+    for (const other of context.routeVehicles.get(vehicle.route.key) ?? []) {
+      if (other !== vehicle && other.distanceMeters > vehicle.distanceMeters) {
         candidate = Math.min(candidate, other.distanceMeters - spacing);
       }
-      if (candidate <= vehicle.distanceMeters + 1e-7) return vehicle.distanceMeters;
-      if (this.wouldViolateSpatialSpacing(vehicle, candidate, other, spacing)) return vehicle.distanceMeters;
+    }
+    if (candidate <= vehicle.distanceMeters + 1e-7) return vehicle.distanceMeters;
+    const current = context.samples.get(vehicle)!;
+    const cellX = Math.floor(current.position.x / context.cellSize);
+    const cellZ = Math.floor(current.position.z / context.cellSize);
+    for (let x = cellX - 1; x <= cellX + 1; x += 1) {
+      for (let z = cellZ - 1; z <= cellZ + 1; z += 1) {
+        for (const other of context.grid.get(`${x}:${z}`) ?? []) {
+          if (other === vehicle) continue;
+          if (this.wouldViolateSpatialSpacing(vehicle, candidate, other, spacing, context)) {
+            return vehicle.distanceMeters;
+          }
+        }
+      }
     }
     return Math.max(vehicle.distanceMeters, candidate);
+  }
+
+  private spatialKey(x: number, z: number, cellSize: number): string {
+    return `${Math.floor(x / cellSize)}:${Math.floor(z / cellSize)}`;
   }
 
   private wouldViolateSpatialSpacing(
@@ -436,9 +585,10 @@ export class PaintingLineStopperTrafficController {
     candidateDistance: number,
     other: PaintingLineTrafficVehicle,
     spacing: number,
+    context: VehicleSpacingContext,
   ): boolean {
-    const current = vehicle.route.track.sampleAtDistance(vehicle.distanceMeters);
-    const otherPosition = other.route.track.sampleAtDistance(other.distanceMeters).position;
+    const current = context.samples.get(vehicle)!;
+    const otherPosition = context.samples.get(other)!.position;
     const dx = otherPosition.x - current.position.x;
     const dz = otherPosition.z - current.position.z;
     const longitudinal = dx * current.tangent.x + dz * current.tangent.z;
@@ -455,6 +605,7 @@ export class PaintingLineStopperTrafficController {
     while (candidate > STOPPER_END_MARGIN_METERS) {
       const position = vehicle.route.track.sampleAtDistance(candidate).position;
       const occupied = [...this.vehicles.values()].some(other => {
+        if (other === vehicle) return false;
         const otherPosition = other.route.track.sampleAtDistance(other.distanceMeters).position;
         return Math.hypot(position.x - otherPosition.x, position.z - otherPosition.z) < spacing * 0.9;
       });
@@ -471,10 +622,10 @@ export class PaintingLineStopperTrafficController {
   }
 }
 
-function appendMapValue(
-  map: Map<string, PaintingLineMapSegment[]>,
+function appendMapValue<T>(
+  map: Map<string, T[]>,
   key: string,
-  value: PaintingLineMapSegment,
+  value: T,
 ): void {
   const values = map.get(key) ?? [];
   values.push(value);

@@ -4,9 +4,12 @@ import { registerHooks } from 'node:module';
 import test from 'node:test';
 import ts from 'typescript';
 import { NullEngine } from '@babylonjs/core/Engines/nullEngine.js';
+import { FreeCamera } from '@babylonjs/core/Cameras/freeCamera.js';
+import { Vector3 } from '@babylonjs/core/Maths/math.vector.js';
 import { Scene } from '@babylonjs/core/scene.js';
 import { SceneLoader } from '@babylonjs/core/Loading/sceneLoader.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
+import { MeshBuilder } from '@babylonjs/core/Meshes/meshBuilder.js';
 import '@babylonjs/loaders/glTF/2.0/index.js';
 
 const carrierRig = JSON.parse(readFileSync(
@@ -62,6 +65,9 @@ let createDeviceTelemetrySnapshot;
 let DeviceTelemetryStore;
 let getLatestPaintingLineStopperSnapshot;
 let findPaintingLineMapGenerators;
+let readGeneratedUnitClickTarget;
+let PaintingLineCarrierBatchRenderer;
+let declarationReads = 0;
 try {
   ({
     PaintingLineStopperTrafficController,
@@ -75,12 +81,20 @@ try {
     'runtime/babylon/effects/painting-line/PaintingLineTrafficRuntime.ts',
     SOURCE_ROOT,
   ).href));
+  ({ PaintingLineCarrierBatchRenderer } = await import(new URL(
+    'runtime/babylon/effects/painting-line/PaintingLineCarrierBatchRenderer.ts',
+    SOURCE_ROOT,
+  ).href));
   ({ deviceTelemetryStore, ingestDeviceTelemetryMessage, createDeviceTelemetrySnapshot, DeviceTelemetryStore } = await import(new URL(
     'runtime/mqtt/deviceTelemetry.ts',
     SOURCE_ROOT,
   ).href));
   ({ getLatestPaintingLineStopperSnapshot, findPaintingLineMapGenerators } = await import(new URL(
     'editor/model/paintingLineStopperTelemetry.ts',
+    SOURCE_ROOT,
+  ).href));
+  ({ readGeneratedUnitClickTarget } = await import(new URL(
+    'runtime/babylon/scene-runtime/sceneRuntimeTypes.ts',
     SOURCE_ROOT,
   ).href));
   ({ PoiEffectRuntime, loadPaintingLineRuntime } = await import(new URL(
@@ -233,8 +247,10 @@ test('首次消息建立排队，不释放；后续有效变化只释放旧队�
 
 test('道岔按下一停止器中的相同小车编号选择 FS 分支', () => {
   const { controller } = createController();
-  controller.sync([state('ST1', ['A']), state('ST3', ['A'])]);
+  controller.sync([state('ST1', ['A'])]);
   initialize(controller);
+  controller.sync([state('ST1', []), state('ST3', [])]);
+  assert.equal(vehicle(controller, 'A').state, 'moving');
   controller.sync([state('ST1', []), state('ST3', ['A'])]);
   const released = vehicle(controller, 'A');
   assert.equal(released.state, 'moving');
@@ -246,9 +262,9 @@ test('道岔按下一停止器中的相同小车编号选择 FS 分支', () => {
 
 test('车辆尚未过岔可按新数据改路，过岔后保持原分支', () => {
   const { controller } = createController();
-  controller.sync([state('ST1', ['A']), state('ST2', ['A'])]);
+  controller.sync([state('ST1', ['A'])]);
   initialize(controller);
-  controller.sync([state('ST1', []), state('ST2', ['A'])]);
+  controller.sync([state('ST1', []), state('ST2', [])]);
   assert.ok(vehicle(controller, 'A').route.segmentIds.includes('DC1FB_ST2'));
 
   controller.sync([state('ST1', []), state('ST2', []), state('ST3', ['A'])]);
@@ -282,9 +298,9 @@ test('编号未登记时驶离，后续新编号只在目标停止器上游补�
 
 test('连续释放的多辆小车保持实测外廓加额外间距', () => {
   const { controller } = createController();
-  controller.sync([state('ST1', ['A', 'B']), state('ST2', ['A', 'B'])]);
+  controller.sync([state('ST1', ['A', 'B'])]);
   initialize(controller);
-  controller.sync([state('ST1', ['B']), state('ST2', ['A', 'B'])]);
+  controller.sync([state('ST1', ['B']), state('ST2', ['A'])]);
   controller.setVehicleDistance(vehicle(controller, 'A'), 2);
   controller.sync([state('ST1', []), state('ST2', ['A', 'B'])]);
   const second = vehicle(controller, 'B');
@@ -320,6 +336,47 @@ test('场景级编号已被其它产生器占用时不重复生成，释放后�
   assert.deepEqual(second.created, ['A']);
 });
 
+test('重复编号由最下游停止器持有，上游压缩队列并转移已有车辆', () => {
+  const { controller, created } = createController();
+  controller.sync([state('ST1', ['A', 'B', 'C']), state('ST2', ['B'])]);
+  initialize(controller);
+  assert.equal(vehicle(controller, 'A').stopperId, 'ST1');
+  assert.equal(vehicle(controller, 'B').stopperId, 'ST2');
+  assert.equal(vehicle(controller, 'C').stopperId, 'ST1');
+  assert.ok(Math.abs(vehicle(controller, 'A').distanceMeters
+    - vehicle(controller, 'C').distanceMeters - 3.5) < 1e-7, '上游不得为下游车辆保留空位');
+
+  const previousCDistance = vehicle(controller, 'C').distanceMeters;
+  controller.sync([state('ST1', ['A', 'B', 'C']), state('ST2', ['B']), state('ST4', ['A'])]);
+  initialize(controller);
+  assert.equal(vehicle(controller, 'A').stopperId, 'ST4', '更下游的 ST4 应接管 A');
+  assert.equal(vehicle(controller, 'A').positionInitialized, true);
+  for (let index = 0; index < 20; index += 1) controller.tick(0.25);
+  assert.ok(Math.abs(vehicle(controller, 'C').distanceMeters - previousCDistance - 3.5) < 1e-7,
+    'A 转移后 C 应补到 ST1 队首');
+  assert.equal(created.length, 3, '转移所有权不得重新创建车辆模型');
+});
+
+test('真实业务图中 ST18 优先持有与 ST16 重复的小车', () => {
+  const controller = new PaintingLineStopperTrafficController(new PaintingLineTrafficGraph(paintingLineMap), {
+    createVehicle: () => {}, disposeVehicle: () => {},
+  }, { speedMetersPerSecond: 0.6, gapMeters: 0.5 });
+  controller.setVehicleEnvelope([1, 1], 2);
+  controller.sync([
+    state('ST16', ['60', '58', '245']),
+    state('ST18', ['244', '142', '177', '60', '250']),
+  ]);
+  initialize(controller);
+  assert.equal(vehicle(controller, '60').stopperId, 'ST18');
+  assert.deepEqual(controller.getVehicles().filter(item => item.stopperId === 'ST18')
+    .map(item => item.skidNo).sort(), ['142', '177', '244', '250', '60']);
+  const upstream = controller.getVehicles().filter(item => item.stopperId === 'ST16');
+  assert.deepEqual(upstream.map(item => item.skidNo).sort(), ['245', '58']);
+  assert.deepEqual(upstream.map(item => (
+    item.route.track.lengthMeters - 3.05 - item.distanceMeters
+  )).sort((left, right) => left - right), [0, 3.5], 'ST16 只能为实际持有的 58、245 分配连续车位');
+});
+
 test('真实线体业务图沿 DC4 长点选择下一停止器所在分支', () => {
   const graph = new PaintingLineTrafficGraph(paintingLineMap);
   assert.equal(paintingLineMap.segments.length, 257);
@@ -352,6 +409,66 @@ test('ST122 的十一辆小车使用单向弧线且不被队列截断', () => {
   }
 });
 
+test('合批原网格退出激活评估，释放批次后恢复原状态', () => {
+  const scene = new Scene(new NullEngine());
+  const root = new TransformNode('carrier', scene);
+  const mesh = MeshBuilder.CreateBox('carrier_part', { size: 1 }, scene);
+  mesh.parent = root;
+  mesh.layerMask = 0x1000;
+  mesh.isPickable = true;
+  mesh.setEnabled(true);
+  const renderer = new PaintingLineCarrierBatchRenderer(scene);
+  renderer.sync([{
+    key: 'A', root, dirty: true,
+    minimumWorld: new Vector3(-0.5, -0.5, -0.5), maximumWorld: new Vector3(0.5, 0.5, 0.5),
+  }]);
+  assert.equal(mesh.isEnabled(), false);
+  assert.equal(mesh.layerMask, 0);
+  assert.equal(mesh.isPickable, false);
+  assert.equal(renderer.getMetrics().batchCount, 1);
+  renderer.dispose();
+  assert.equal(mesh.isEnabled(), true);
+  assert.equal(mesh.layerMask, 0x1000);
+  assert.equal(mesh.isPickable, true);
+  scene.dispose();
+});
+
+test('可见车辆集合变化时保留货物批次并更新实例身份', () => {
+  const scene = new Scene(new NullEngine());
+  const roots = ['A', 'B'].map((key, index) => {
+    const root = new TransformNode(`carrier_${key}`, scene);
+    root.position.x = index * 100;
+    const mesh = MeshBuilder.CreateBox('cargo', { size: 1 }, scene);
+    mesh.parent = root;
+    mesh.metadata = { generatedUnitEntityId: `${key}_cargo` };
+    root.computeWorldMatrix(true);
+    return root;
+  });
+  roots[0].getChildMeshes()[0].geometry.applyToMesh(roots[1].getChildMeshes()[0]);
+  const entries = roots.map((root, index) => ({
+    key: String.fromCharCode(65 + index), root, dirty: true,
+    minimumWorld: new Vector3(index * 100 - 0.5, -0.5, -0.5),
+    maximumWorld: new Vector3(index * 100 + 0.5, 0.5, 0.5),
+  }));
+  const renderer = new PaintingLineCarrierBatchRenderer(scene);
+  renderer.sync([entries[0]]);
+  const batch = scene.meshes.find(mesh => mesh.metadata?.paintingLineCarrierBatch);
+  assert.ok(batch);
+  assert.equal(batch.thinInstanceCount, 1);
+  assert.equal(batch.metadata.generatedUnitInstances[0].generatedUnitEntityId, 'A_cargo');
+  renderer.sync(entries);
+  assert.equal(scene.meshes.find(mesh => mesh.metadata?.paintingLineCarrierBatch), batch);
+  assert.equal(batch.thinInstanceCount, 2);
+  renderer.sync([entries[1]]);
+  assert.equal(scene.meshes.find(mesh => mesh.metadata?.paintingLineCarrierBatch), batch);
+  assert.equal(batch.thinInstanceCount, 1);
+  assert.equal(batch.metadata.generatedUnitInstances[0].generatedUnitEntityId, 'B_cargo');
+  assert.deepEqual([...batch.thinInstanceGetWorldMatrices()[0].getTranslation().asArray()], [100, 0, 0]);
+  renderer.dispose();
+  assert.equal(roots.every(root => root.getChildMeshes()[0].isEnabled()), true);
+  scene.dispose();
+});
+
 test('真实 GLB 多车接收 MQTT 后独立装配、释放并清理', async t => {
   deviceTelemetryStore.clear();
   const engine = new NullEngine();
@@ -373,6 +490,7 @@ test('真实 GLB 多车接收 MQTT 后独立装配、释放并清理', async t =
   imported.meshes[0].parent = contentRoot;
   const ownerRoot = new TransformNode('painting_line_generator', scene);
   const roots = new Map();
+  declarationReads = 0;
   const runtime = new PaintingLineTrafficRuntime(
     scene,
     ownerRoot,
@@ -382,11 +500,16 @@ test('真实 GLB 多车接收 MQTT 后独立装配、释放并清理', async t =
       assert.ok(root);
       for (const node of root.getDescendants(false)) {
         node.name = node.name.split('.').at(-1) ?? node.name;
+        node.metadata = {
+          generatorEntityId: 'painting-line-generator',
+          sourceAssetCode: skidNo,
+          generatedUnitEntityId: `${skidNo}_runtime`,
+        };
       }
       roots.set(skidNo, root);
       return {
         getRoot: () => root.isDisposed() ? null : root,
-        getRigDeclaration: () => carrierRig,
+        getRigDeclaration: () => { declarationReads += 1; return carrierRig; },
         getError: () => null,
         dispose: () => { if (!root.isDisposed()) root.dispose(false, false); },
       };
@@ -416,7 +539,57 @@ test('真实 GLB 多车接收 MQTT 后独立装配、释放并清理', async t =
     assert.ok(baseCenter, `${skidNo} 未建立独立装配枢轴`);
     const rail = root.getDescendants(false).find(node => node.name === 'Rail_01_M');
     assert.equal(rail.parent.name, 'Rail_01_R');
+    assert.ok(root.getChildMeshes(false).filter(mesh => mesh.getTotalVertices() > 0)
+      .every(mesh => mesh.layerMask === 0 && !mesh.isPickable && !mesh.isEnabled()),
+      '原网格必须退出激活评估、绘制和拾取，避免与薄实例重复');
   }
+  assert.deepEqual(runtime.getPerformanceMetrics(), {
+    appliedVehicleCount: 2, telemetrySyncCount: 1, batchCount: 18, instanceCount: 2, sourceMeshCount: 36,
+  });
+  assert.equal(declarationReads, 2);
+  publish(['A', 'B'], 1);
+  runtime.tick(0);
+  assert.equal(runtime.getPerformanceMetrics().telemetrySyncCount, 1, '重复心跳不得重新调度完整队列');
+  const batches = scene.meshes.filter(mesh => mesh.metadata?.paintingLineCarrierBatch === true);
+  assert.equal(batches.length, 18);
+  assert.ok(batches.every(mesh => mesh.thinInstanceCount === 2));
+  assert.equal(batches[0].metadata.generatedUnitInstances[0].sourceAssetCode, 'A');
+  assert.equal(batches[0].metadata.generatedUnitInstances[1].sourceAssetCode, 'B');
+  assert.deepEqual(readGeneratedUnitClickTarget(batches[0]), {
+    bindingEntityId: 'painting-line-generator', assetCode: 'A', highlightEntityId: 'A_runtime', unitKind: 'cargo',
+  }, '多选拾取预筛选必须承认薄实例批次');
+  assert.deepEqual(readGeneratedUnitClickTarget(batches[0], 1), {
+    bindingEntityId: 'painting-line-generator', assetCode: 'B', highlightEntityId: 'B_runtime', unitKind: 'cargo',
+  });
+  const stopperBatch = { metadata: {
+    paintingLineStopperBatch: true,
+    generatedUnitInstances: [{
+      generatorEntityId: 'painting-line-generator', paintingLineStopperId: 'ST17', paintingLineMapEntityId: 'map',
+      generatedUnitEntityId: 'stopper-17-runtime', sourceAssetCode: 'ST17',
+    }],
+  } };
+  assert.deepEqual(readGeneratedUnitClickTarget(stopperBatch, 0), {
+    bindingEntityId: 'painting-line-generator', assetCode: 'ST17', highlightEntityId: 'stopper-17-runtime',
+    unitKind: 'painting-line-stopper', mapEntityId: 'map', stopperId: 'ST17',
+  });
+  let bufferUpdates = 0;
+  let boundingUpdates = 0;
+  const bufferUpdated = batches[0].thinInstanceBufferUpdated.bind(batches[0]);
+  const boundingUpdated = batches[0].thinInstanceRefreshBoundingInfo.bind(batches[0]);
+  batches[0].thinInstanceBufferUpdated = (...args) => { bufferUpdates += 1; return bufferUpdated(...args); };
+  batches[0].thinInstanceRefreshBoundingInfo = (...args) => { boundingUpdates += 1; return boundingUpdated(...args); };
+  runtime.tick(0);
+  assert.equal(declarationReads, 2, '车辆就绪后不得逐帧重复读取装配声明');
+  assert.equal(runtime.getPerformanceMetrics().appliedVehicleCount, 0, '静止车辆不得重复执行装配和矩阵写入');
+  assert.equal(bufferUpdates, 0, '静止帧不得重复上传实例矩阵');
+  assert.equal(boundingUpdates, 0, '静止帧不得重算实例包围盒');
+  const camera = new FreeCamera('batch_visibility_camera', new Vector3(0, 0, -100), scene);
+  camera.setTarget(new Vector3(0, 0, -200));
+  runtime.tick(0);
+  assert.equal(runtime.getPerformanceMetrics().instanceCount, 0, '视锥外车辆不得提交实例');
+  camera.setTarget(Vector3.Zero());
+  runtime.tick(0);
+  assert.equal(runtime.getPerformanceMetrics().instanceCount, 2);
 
   publish(['B'], 2);
   status = runtime.tick(0.1);
@@ -428,6 +601,7 @@ test('真实 GLB 多车接收 MQTT 后独立装配、释放并清理', async t =
   assert.ok(runtime.getVehicleDistance('B') >= followerDistance);
 
   runtime.dispose();
+  assert.equal(scene.meshes.some(mesh => mesh.metadata?.paintingLineCarrierBatch === true), false);
   for (const root of roots.values()) assert.equal(root.isDisposed(), true);
   assert.equal(sourceRoot.isDisposed(), false);
   assert.equal(sourceRoot.getDescendants(false).some(node => node.name.endsWith('_paintingLineBaseCenter')), false);
@@ -508,7 +682,7 @@ test('涂装线 POI 组件经 MQTT 驱动真实多车并释放运行实例', asy
       roots.set(skidNo, root);
       return {
         getRoot: () => root.isDisposed() ? null : root,
-        getRigDeclaration: () => carrierRig,
+        getRigDeclaration: () => { declarationReads += 1; return carrierRig; },
         getError: () => null,
         dispose: () => { if (!root.isDisposed()) root.dispose(false, false); },
       };

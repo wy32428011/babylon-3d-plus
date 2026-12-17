@@ -565,9 +565,14 @@ export function isChainConveyorModelAsset(modelAsset: ModelAssetComponent): bool
  * 动态设备实例自带资产编号，上报自身；货箱高亮/聚焦落在货物输出宿主自身，
  * 同时透传箱号与点击瞬间的承运设备，供事件载荷说明归属。
  */
-export function readGeneratedUnitClickTarget(mesh: AbstractMesh): GeneratedUnitClickHit | null {
-  const metadata = mesh.metadata as Record<string, unknown> | null | undefined;
-  if (!metadata) return null;
+export function readGeneratedUnitClickTarget(mesh: AbstractMesh, thinInstanceIndex?: number | null): GeneratedUnitClickHit | null {
+  const baseMetadata = mesh.metadata as Record<string, unknown> | null | undefined;
+  if (!baseMetadata) return null;
+  const instanceMetadata = (baseMetadata.paintingLineCarrierBatch === true || baseMetadata.paintingLineStopperBatch === true)
+    && Array.isArray(baseMetadata.generatedUnitInstances)
+    ? baseMetadata.generatedUnitInstances[typeof thinInstanceIndex === 'number' ? thinInstanceIndex : 0] as Record<string, unknown> | undefined
+    : undefined;
+  const metadata = instanceMetadata ?? baseMetadata;
 
   if (metadata.paintingLineStopperId) return stopperClickAdapter.r(metadata);
 
