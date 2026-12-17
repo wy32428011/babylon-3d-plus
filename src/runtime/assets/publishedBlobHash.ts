@@ -60,8 +60,31 @@ class BlobSha256 {
   }
 }
 
+const NATIVE_DIGEST_MAX_BYTES = 64 * 1024 * 1024;
+const NATIVE_DIGEST_MIN_CHUNK_BYTES = 64 * 1024;
+
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
 export async function hashPublishedBlob(blob: Blob, signal?: AbortSignal, chunkBytes = 4 * 1024 * 1024): Promise<string> {
   signal?.throwIfAborted();
+  // 安全上下文优先使用原生 WebCrypto 硬件加速 SHA-256，避免主线程纯 JS 计算大模型哈希阻塞首帧。
+  // 当调用方显式传入极小 chunkBytes（如单元测试验证跨块边界）或文件超大时，回退增量流式实现。
+  if (typeof globalThis.crypto?.subtle?.digest === 'function'
+    && blob.size <= NATIVE_DIGEST_MAX_BYTES
+    && chunkBytes >= NATIVE_DIGEST_MIN_CHUNK_BYTES) {
+    try {
+      const buffer = await blob.arrayBuffer();
+      signal?.throwIfAborted();
+      const digest = await globalThis.crypto.subtle.digest('SHA-256', buffer);
+      signal?.throwIfAborted();
+      return toHex(new Uint8Array(digest));
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      // 非安全上下文或运行时受限时安全回退至纯 JS 增量实现。
+    }
+  }
   const hash = new BlobSha256();
   let yieldedAt = performance.now();
   for (let offset = 0; offset < blob.size; offset += chunkBytes) {
@@ -71,7 +94,7 @@ export async function hashPublishedBlob(blob: Blob, signal?: AbortSignal, chunkB
     for (let index = 0; index < bytes.length; index += 64 * 1024) {
       signal?.throwIfAborted();
       hash.update(bytes.subarray(index, index + 64 * 1024));
-      if (performance.now() - yieldedAt >= 8) {
+      if (performance.now() - yieldedAt >= 16) {
         await new Promise<void>(resolve => setTimeout(resolve, 0)); yieldedAt = performance.now();
       }
     }

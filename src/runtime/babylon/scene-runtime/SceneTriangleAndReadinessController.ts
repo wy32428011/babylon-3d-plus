@@ -83,11 +83,42 @@ export class SceneTriangleAndReadinessController {
 
   private updatesStopped = false;
   private readonly lifetime = new AbortController();
+  private deferCargoPreloadInInitialLoad = false;
+  private idleGpuProbeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** 允许发布 Viewer 将动态货物预解码移出首帧阻塞门控，仍保留编辑器默认行为。 */
+  public setDeferCargoPreloadInInitialLoad(enabled: boolean): void {
+    this.deferCargoPreloadInInitialLoad = enabled;
+  }
+
+  /** 首帧渲染完成后在空闲窗口异步探测 GPU 档位，避免首屏期间创建离屏 WebGL2 Context 同步阻塞。 */
+  private scheduleIdleGpuCapabilityProbe(): void {
+    if (this.updatesStopped || this.dependencies.document.disposed || this.idleGpuProbeTimer !== null) return;
+    const runProbe = () => {
+      if (this.updatesStopped || this.dependencies.document.disposed || this.lifetime.signal.aborted) return;
+      void prepareGpuCapabilityProfile(this.context.scene.getEngine() as Engine, this.lifetime.signal).catch(() => {});
+    };
+    this.idleGpuProbeTimer = setTimeout(() => {
+      this.idleGpuProbeTimer = null;
+      const requestIdle = (globalThis as typeof globalThis & {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      }).requestIdleCallback;
+      if (typeof requestIdle === 'function') {
+        requestIdle(runProbe, { timeout: 2_000 });
+      } else {
+        runProbe();
+      }
+    }, 1_500);
+  }
 
   /** 网格销毁会发布事件；先退订统计和通知，再开始释放其它控制器的节点。 */
   stopUpdates(): void {
     if (this.updatesStopped) return;
     this.updatesStopped = true;
+    if (this.idleGpuProbeTimer !== null) {
+      clearTimeout(this.idleGpuProbeTimer);
+      this.idleGpuProbeTimer = null;
+    }
     this.lifetime.abort();
     this.onModelStatisticsChanged = undefined;
     this.modelStatisticsNotificationPending = false;
@@ -108,21 +139,33 @@ export class SceneTriangleAndReadinessController {
   }
 
   /** 入场准备完成后仍需验证材质就绪与实际渲染；两个阶段独立计量。 */
-  async waitForInitialRenderReady(signal?: AbortSignal): Promise<void> {
+  async waitForInitialRenderReady(
+    signal?: AbortSignal,
+    options?: { deferCargoPreload?: boolean; deferGpuCapabilityProbe?: boolean },
+  ): Promise<void> {
     signal = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal;
     signal.throwIfAborted();
     const traceScope = this.loadDiagnostics.captureTrace();
+    const deferCargoPreload = options?.deferCargoPreload === true || this.deferCargoPreloadInInitialLoad === true;
+    const deferGpuCapabilityProbe = options?.deferGpuCapabilityProbe === true;
     do {
-      await this.loadDiagnostics.measureAsync('cargoReady', () => this.dependencies.outputs.generatorAssetPreloader.waitForReady(signal), undefined, traceScope);
-      if ((this.updatesStopped || this.dependencies.document.disposed)) throw new DOMException('场景准备已取消。', 'AbortError');
-      await this.loadDiagnostics.measureAsync('gpuCapabilityProbe', () => prepareGpuCapabilityProfile(this.context.scene.getEngine() as Engine, signal), undefined, traceScope);
+      if (!deferCargoPreload) {
+        await this.loadDiagnostics.measureAsync('cargoReady', () => this.dependencies.outputs.generatorAssetPreloader.waitForReady(signal), undefined, traceScope);
+        if ((this.updatesStopped || this.dependencies.document.disposed)) throw new DOMException('场景准备已取消。', 'AbortError');
+      }
+      if (!deferGpuCapabilityProbe) {
+        await this.loadDiagnostics.measureAsync('gpuCapabilityProbe', () => prepareGpuCapabilityProfile(this.context.scene.getEngine() as Engine, signal), undefined, traceScope);
+      }
       if (this.dependencies.assets.shaderWarmup.getMetrics().enabled) {
         await this.loadDiagnostics.measureAsync('shaderWarmup', () => this.dependencies.assets.shaderWarmup.prepare(signal), undefined, traceScope);
       }
       if ((this.updatesStopped || this.dependencies.document.disposed)) throw new DOMException('场景准备已取消。', 'AbortError');
       await this.loadDiagnostics.measureAsync('firstFrameValidation', () => waitForSceneRenderReady(this.context.scene, signal), undefined, traceScope);
       // 等首帧期间配置仍可变化；新目标也必须完成预取才能结算当前准备。
-    } while (this.dependencies.outputs.generatorAssetPreloader.getMetrics().pendingCount > 0);
+    } while (!deferCargoPreload && this.dependencies.outputs.generatorAssetPreloader.getMetrics().pendingCount > 0);
+    if (deferGpuCapabilityProbe) {
+      this.scheduleIdleGpuCapabilityProbe?.();
+    }
   }
 
   /** 返回当前场景的完整模型三角面数，不依赖相机裁剪后的渲染批次。 */
@@ -517,7 +560,8 @@ export class SceneTriangleAndReadinessController {
   public computeModelLoadProgress(): SceneRuntimeModelLoadProgress {
     const skyboxPhase = this.dependencies.environment.skyboxRuntime.getReadiness().phase;
     const skyboxLoading = skyboxPhase === 'loading';
-    const cargoPreloadPending = this.dependencies.outputs.generatorAssetPreloader.getMetrics().pendingCount > 0;
+    const cargoPreloadPending = !this.deferCargoPreloadInInitialLoad
+      && this.dependencies.outputs.generatorAssetPreloader.getMetrics().pendingCount > 0;
     const totalCount = this.modelLoadProgressStartedCount + (skyboxPhase === 'idle' ? 0 : 1);
     const settledCount = this.modelLoadProgressSettledCount + (skyboxPhase === 'ready' || skyboxPhase === 'error' ? 1 : 0);
     let weightedSettled = settledCount;

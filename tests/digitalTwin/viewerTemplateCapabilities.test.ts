@@ -4,6 +4,8 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
+import { escapeJsChunkNonAsciiLiterals } from '../../scripts/viewer-ascii-escape.ts';
 import {
   assertViewerTemplateSupportsScene,
   assertViewerCoreIntegrity, selectRuntimeTemplateFiles,
@@ -183,4 +185,65 @@ test('开场可选性不能放宽业务入口完整性，DIST只选择运行所�
   assert.equal(selected.some(file => file.destinationRelativePath.endsWith('.webp') || file.destinationRelativePath === VIEWER_TEMPLATE_CAPABILITIES_PATH), false);
   await f.add(f.entries[1].path, 'broken core runtime');
   await assert.rejects(assertViewerCoreIntegrity(f.files, new AbortController().signal), /资源不一致/);
+});
+
+test('DIST 模板按场景能力剔除无用的漫游默认人物与 CAD 解析器，存在漫游 POI 时保留', async () => {
+  const templateFiles = [
+    { sourcePath: 'index.html', destinationRelativePath: 'index.html', size: 10 },
+    { sourcePath: 'eq.glb', destinationRelativePath: 'manual-roam/EQ_People.glb', size: 1000 },
+    { sourcePath: 'cad.js', destinationRelativePath: 'assets/cadReferenceParser-abc.js', size: 500 },
+    { sourcePath: 'app.js', destinationRelativePath: 'assets/index-abc.js', size: 500 },
+  ];
+  const plainScene = JSON.stringify({ scene: { entityIds: ['box-1'], entities: { 'box-1': { components: {} } } } });
+  const pruned = await selectRuntimeTemplateFiles(templateFiles, new AbortController().signal, {
+    sceneContent: plainScene,
+    skipCadReferences: true,
+  });
+  assert.deepEqual(pruned.map(file => file.destinationRelativePath), ['index.html', 'assets/index-abc.js']);
+
+  const roamScene = JSON.stringify({
+    scene: {
+      entityIds: ['spawn-1'],
+      entities: { 'spawn-1': { components: { manualRoamSpawn: { enabled: true } } } },
+    },
+  });
+  const withRoam = await selectRuntimeTemplateFiles(templateFiles, new AbortController().signal, {
+    sceneContent: roamScene,
+    skipCadReferences: true,
+  });
+  assert.deepEqual(
+    withRoam.map(file => file.destinationRelativePath),
+    ['index.html', 'manual-roam/EQ_People.glb', 'assets/index-abc.js'],
+  );
+});
+
+test('Viewer JS 非 ASCII 字面量 AST 转义保证 100% 纯 ASCII 且运行语义等价，不破坏正则、对象键与除法', () => {
+  const sample = [
+    'const label = "正在加载场景模型";',
+    'const tpl = `模型 ${1 + 1}/5 · 堆垛机😀`;',
+    'const plainTpl = `正在验证场景首帧`;',
+    'const statusMap = { 离线: "offline", 四川: "成都" };',
+    'let regexHit = false;',
+    'if (true) regexHit = /加载较慢|继续/.test("加载较慢，仍在继续");',
+    'const ratio = 10 / 2;',
+    'const result = { label, tpl, plainTpl, status: statusMap["离线"], city: statusMap["四川"], regexHit, ratio };',
+  ].join('\n');
+  const escaped = escapeJsChunkNonAsciiLiterals(sample);
+  assert.equal(/[^\x00-\x7f]/.test(escaped), false, '转义后不应残留任何非 ASCII 字节');
+  assert.equal(/\\u6b63\\u5728\\u52a0\\u8f7d/.test(escaped), true);
+  assert.equal(escaped.includes('正在加载场景模型'), false);
+  assert.equal(escaped.includes('正在验证场景首帧'), false);
+  assert.equal(escaped.includes('堆垛机'), false);
+  const evaluated = vm.runInNewContext(`${escaped}\nresult;`) as {
+    label: string; tpl: string; plainTpl: string; status: string; city: string; regexHit: boolean; ratio: number;
+  };
+  assert.deepEqual({ ...evaluated }, {
+    label: '正在加载场景模型',
+    tpl: '模型 2/5 · 堆垛机😀',
+    plainTpl: '正在验证场景首帧',
+    status: 'offline',
+    city: '成都',
+    regexHit: true,
+    ratio: 5,
+  });
 });

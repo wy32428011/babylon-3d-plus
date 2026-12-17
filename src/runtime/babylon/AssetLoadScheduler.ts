@@ -15,7 +15,7 @@ type QueuedAssetLoadTask<T> = {
  * 调度器保证同一时刻最多只有 maxConcurrency 个任务处于运行态，并按提交顺序启动排队任务。
  */
 export class AssetLoadScheduler {
-  private readonly maxConcurrency: number;
+  private maxConcurrency: number;
   private readonly queue: Array<QueuedAssetLoadTask<unknown>> = [];
   private activeCount = 0;
   private disposed = false;
@@ -26,6 +26,15 @@ export class AssetLoadScheduler {
       throw new RangeError('资产加载并发数必须是大于 0 的整数。');
     }
     this.maxConcurrency = maxConcurrency;
+  }
+
+  /** 动态调整并发窗口上限（如发布 Viewer 设为 6），立即唤醒排队任务。 */
+  setMaxConcurrency(maxConcurrency: number): void {
+    if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1) {
+      throw new RangeError('资产加载并发数必须是大于 0 的整数。');
+    }
+    this.maxConcurrency = maxConcurrency;
+    this.drainQueue();
   }
 
   /**

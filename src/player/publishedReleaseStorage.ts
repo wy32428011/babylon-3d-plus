@@ -16,6 +16,7 @@ type StorageManifest = {
 };
 export type PublishedReleaseStorage = {
   rawStore: PublishedRawStore; databaseName: string; admitted: boolean; reason?: string;
+  evaluatePrefetchAdmission(signal?: AbortSignal): Promise<{ admitted: boolean; reason?: string }>;
   markComplete(state: unknown): Promise<void>; dispose(): void;
 };
 
@@ -92,10 +93,13 @@ async function countReusableRawBytes(store: IndexedDbPublishedCacheStore, signal
 async function countReusableResponseBytes(identity: PublishedReleaseStorageIdentity, manifest: StorageManifest, signal?: AbortSignal): Promise<number> {
   if (!manifest.files || typeof caches === 'undefined' || !await caches.has(identity.responseCacheName)) return 0;
   const cache = await caches.open(identity.responseCacheName);
+  signal?.throwIfAborted();
+  // 一次拉取全部已缓存键集合，避免对清单中数百个文件逐一串行 cache.match()。
+  const cachedUrls = new Set((await cache.keys()).map(request => request.url));
   let bytes = 0;
   for (const file of manifest.files) {
     signal?.throwIfAborted();
-    if (file.storage === 'response' && await cache.match(new URL(file.path, identity.baseUrl).href)) bytes += file.size;
+    if (file.storage === 'response' && cachedUrls.has(new URL(file.path, identity.baseUrl).href)) bytes += file.size;
   }
   return bytes;
 }
@@ -164,31 +168,67 @@ export async function openPublishedReleaseStorage(baseUrl: string, manifest: Sto
     const locks = globalThis.navigator?.locks;
     if (locks) releaseLease = await acquireReleaseLease(locks, identity);
     if (signal?.aborted || disposed) { releaseLease(); signal?.throwIfAborted(); throw new DOMException('发布缓存已关闭。', 'AbortError'); }
-    const existing = await catalog.get(identity.databaseName) as Partial<ReleaseRecord> | undefined;
-    const compatible = existing?.totalBytes === manifest.totalBytes;
-    const record: ReleaseRecord = {
+    // 首屏打开阶段仅获取共享租约并返回 rawStore，不阻塞在目录扫描、过期清理和容量估算上；
+    // 清理、复用扫描与配额准入统一延后至首帧完成后的 evaluatePrefetchAdmission()。
+    let record: ReleaseRecord = {
       ...identity, totalBytes: manifest.totalBytes, lastUsed: Date.now(),
-      complete: compatible && existing?.complete === true, state: compatible ? existing?.state : undefined,
+      complete: false, state: undefined,
     };
-    await catalog.put(identity.databaseName, record, JSON.stringify(record).length * 2);
-    await cleanupExpiredReleases(catalog, identity, locks, signal);
-    const reusable = await countReusableRawBytes(chunkStore, signal) + await countReusableResponseBytes(identity, manifest, signal);
-    let estimate = await estimatePublishedStorage();
-    let capacity = assessPublishedReleaseCapacity(manifest.totalBytes, reusable, estimate);
-    if (!capacity.admitted && Number.isFinite(estimate?.quota) && Number.isFinite(estimate?.usage)) {
-      await reclaimDecodedEntries(signal);
-      estimate = await estimatePublishedStorage();
-      capacity = assessPublishedReleaseCapacity(manifest.totalBytes, reusable, estimate);
-    }
-    signal?.throwIfAborted();
-    return {
-      rawStore, databaseName: identity.databaseName, ...capacity,
+    let catalogInitialized = false;
+    const ensureCatalogRecord = async () => {
+      if (catalogInitialized) return record;
+      const existing = await catalog.get(identity.databaseName) as Partial<ReleaseRecord> | undefined;
+      const compatible = existing?.totalBytes === manifest.totalBytes;
+      record = {
+        ...identity, totalBytes: manifest.totalBytes, lastUsed: Date.now(),
+        complete: compatible && existing?.complete === true, state: compatible ? existing?.state : undefined,
+      };
+      await catalog.put(identity.databaseName, record, JSON.stringify(record).length * 2);
+      catalogInitialized = true;
+      return record;
+    };
+    let admissionPromise: Promise<{ admitted: boolean; reason?: string }> | null = null;
+    const storage: PublishedReleaseStorage = {
+      rawStore, databaseName: identity.databaseName, admitted: true,
+      async evaluatePrefetchAdmission(prefetchSignal?: AbortSignal) {
+        if (disposed) throw new DOMException('发布缓存已关闭。', 'AbortError');
+        if (!admissionPromise) {
+          admissionPromise = (async () => {
+            prefetchSignal?.throwIfAborted();
+            await ensureCatalogRecord();
+            await cleanupExpiredReleases(catalog, identity, locks, prefetchSignal);
+            const [reusableRaw, reusableResponse, initialEstimate] = await Promise.all([
+              countReusableRawBytes(chunkStore, prefetchSignal),
+              countReusableResponseBytes(identity, manifest, prefetchSignal),
+              estimatePublishedStorage(),
+            ]);
+            const reusable = reusableRaw + reusableResponse;
+            let estimate = initialEstimate;
+            let capacity = assessPublishedReleaseCapacity(manifest.totalBytes, reusable, estimate);
+            if (!capacity.admitted && Number.isFinite(estimate?.quota) && Number.isFinite(estimate?.usage)) {
+              await reclaimDecodedEntries(prefetchSignal);
+              estimate = await estimatePublishedStorage();
+              capacity = assessPublishedReleaseCapacity(manifest.totalBytes, reusable, estimate);
+            }
+            storage.admitted = capacity.admitted;
+            storage.reason = capacity.reason;
+            return capacity;
+          })().catch(error => {
+            admissionPromise = null;
+            throw error;
+          });
+        }
+        return admissionPromise;
+      },
       async markComplete(state: unknown) {
         if (disposed) throw new DOMException('发布缓存已关闭。', 'AbortError');
-        const complete: ReleaseRecord = { ...record, lastUsed: Date.now(), complete: isPublishedReleaseComplete(state), state };
+        const baseRecord = await ensureCatalogRecord();
+        const complete: ReleaseRecord = { ...baseRecord, lastUsed: Date.now(), complete: isPublishedReleaseComplete(state), state };
         await catalog.put(identity.databaseName, complete, JSON.stringify(complete).length * 2);
       },
       dispose,
     };
+    signal?.throwIfAborted();
+    return storage;
   } catch (error) { dispose(); throw error; }
 }

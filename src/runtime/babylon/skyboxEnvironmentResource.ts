@@ -2,6 +2,7 @@ import { CubeTexture } from '@babylonjs/core/Materials/Textures/cubeTexture.js';
 import type { AbstractEngine } from '@babylonjs/core/Engines/abstractEngine.js';
 import { inspectSkyboxEnvironmentBytes, normalizeSkyboxEnvironmentResource, type SkyboxEnvironmentResource } from '../../../electron/shared/sceneSkyboxContract.ts';
 import { resolveRuntimeAssetUrl } from '../assets/editorAssetUrl.ts';
+import { getPublishedAssetCache } from '../assets/runtimeAssetFetch.ts';
 import { hashSkyboxContent } from './skyboxContentHash.ts';
 import { loadSkyboxTexture } from './skyboxTextureLoad.ts';
 
@@ -22,9 +23,12 @@ export function loadSkyboxEnvironment(engine: AbstractEngine, value: SkyboxEnvir
     },
     transformBlob: async blob => {
       if (blob.size !== resource.byteLength) throw new Error('天空 ENV 大小与资源描述不一致。');
+      const verifiedByPublishedCache = getPublishedAssetCache()?.isVerifiedResource(url.href, resource.sha256, resource.byteLength) === true;
       const bytes = new Uint8Array(await blob.arrayBuffer());
       signal.throwIfAborted();
-      if (await hashSkyboxContent(bytes) !== resource.sha256) throw new Error('天空 ENV SHA-256 校验失败，请重新准备资源。');
+      if (!verifiedByPublishedCache && await hashSkyboxContent(bytes) !== resource.sha256) {
+        throw new Error('天空 ENV SHA-256 校验失败，请重新准备资源。');
+      }
       inspectSkyboxEnvironmentBytes(bytes, resource.faceSize);
       return blob;
     },

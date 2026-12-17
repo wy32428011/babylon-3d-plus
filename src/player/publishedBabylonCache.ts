@@ -12,7 +12,7 @@ import { installPublishedAssetCache } from '../runtime/assets/runtimeAssetFetch'
 import type { PlayerRuntimeConfig } from './runtimeConfig';
 import { preparePublishedReleaseCache } from './publishedReleaseCache';
 import type { PublishedReleaseCacheState } from './publishedReleasePrefetch';
-import { loadPublishedCacheVersion, verifyPublishedCacheVersion } from './publishedCacheVersion';
+import { isImmutablePublishedReleaseBaseUrl, loadPublishedCacheVersion, verifyPublishedCacheVersion } from './publishedCacheVersion';
 
 let installedCache: PublishedAssetCache | null = null;
 
@@ -146,8 +146,10 @@ export async function installPublishedViewerCache(config: PlayerRuntimeConfig, b
       texture => texture.mipmaps.reduce((sum, mipmap) => sum + (mipmap.data?.byteLength ?? 0), 0));
   };
   KTX2Decoder.prototype.decode = ktx;
+  const skipInitialVerify = Boolean(config.cacheRevision) && isImmutablePublishedReleaseBaseUrl(baseUrl);
   return {
-    cache, assetManifest: version.assetManifest, verifyDocuments: verifyRevision,
+    cache, assetManifest: version.assetManifest,
+    verifyDocuments: skipInitialVerify ? async () => {} : verifyRevision,
     prefetch() { release?.prefetch(cache, verifyRevision); },
     attach(scene) { scene.getEngine().enableOfflineSupport = true; scene.offlineProvider = provider; },
     dispose() {

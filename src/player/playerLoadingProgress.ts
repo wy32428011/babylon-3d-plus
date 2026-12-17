@@ -29,15 +29,39 @@ export type PlayerLoadingProgress = {
   detail: string | null;
 };
 
-/** 仅格式化加载详情；先移除 URL 后缀，避免误删文件名中编码后的 ? 或 #。 */
-function formatLoadingFileName(currentFile: string | null): string {
-  const fileName = (currentFile ?? '').split(/[?#]/, 1)[0];
-  try {
-    return decodeURIComponent(fileName);
-  } catch {
-    // 旧资源可能含有裸 % 或不完整转义，保留原名，避免显示文案异常阻断场景加载。
-    return fileName;
+/** 仅格式化加载详情；先移除 URL 后缀，再安全解码中文文件名，避免裸 %XX 编码串或 query 暴露到进度页。 */
+export function formatLoadingFileName(currentFile: string | null): string {
+  const raw = (currentFile ?? '').trim();
+  if (!raw) return '';
+  const withoutSuffix = raw.split(/[?#]/, 1)[0];
+  let decoded = withoutSuffix;
+  for (let round = 0; round < 2; round += 1) {
+    if (!/%[0-9a-f]{2}/i.test(decoded)) break;
+    try {
+      const next = decodeURIComponent(decoded);
+      if (next === decoded) break;
+      decoded = next;
+    } catch {
+      // 旧资源可能含有裸 % 或不完整转义，保留上一次有效文本，避免显示文案异常阻断场景加载。
+      break;
+    }
   }
+  return decoded;
+}
+
+/** 合并主进度详情与慢加载监控提示，避免正常加载阶段重复显示同一文件名。 */
+export function formatPlayerLoadingDetail(
+  maskDetail: string | null,
+  initialLoadNotice: string,
+): string {
+  const primary = maskDetail?.trim() ?? '';
+  const notice = initialLoadNotice.trim();
+  if (!notice) return primary;
+  if (!primary) return notice;
+  const isWarning = notice.startsWith('加载较慢');
+  if (!isWarning && notice.startsWith('加载模型资源')) return primary;
+  if (primary.includes(notice)) return primary;
+  return `${primary} · ${notice}`;
 }
 
 /**

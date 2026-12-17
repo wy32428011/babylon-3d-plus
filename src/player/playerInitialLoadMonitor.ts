@@ -1,3 +1,5 @@
+import { formatLoadingFileName } from './playerLoadingProgress.ts';
+
 /** 总耗时只触发提示；连续五分钟无资源或阶段进展才判定停滞。 */
 export const PLAYER_SCENE_LOADING_WARNING_MS = 120_000;
 export const PLAYER_SCENE_LOADING_STALL_MS = 300_000;
@@ -26,8 +28,11 @@ export class PlayerInitialLoadMonitor {
     const bytes = skybox.stage === 'env-read'
       ? ` ${(skybox.receivedBytes / 1_000_000).toFixed(1)}${skybox.totalBytes === null ? '' : ` / ${(skybox.totalBytes / 1_000_000).toFixed(1)}`} MB`
       : '';
+    const displayFile = progress.currentFile && !skybox.stage
+      ? formatLoadingFileName(progress.currentFile)
+      : '';
     const kind = now - this.lastProgressAt >= PLAYER_SCENE_LOADING_STALL_MS ? 'stalled'
       : now - this.startedAt >= PLAYER_SCENE_LOADING_WARNING_MS ? 'slow' : 'loading';
-    return { kind, detail: `${stage}${bytes}${progress.currentFile && !skybox.stage ? ` · ${progress.currentFile}` : ''}` };
+    return { kind, detail: `${stage}${bytes}${displayFile ? ` · ${displayFile}` : ''}` };
   }
 }

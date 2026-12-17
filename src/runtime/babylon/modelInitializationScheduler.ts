@@ -22,11 +22,14 @@ export class ModelInitializationScheduler {
   private tasks: Array<(() => boolean) | undefined> = [];
   private head = 0;
   private running = false;
-  private readonly budgetMs: number;
+  private readonly baseBudgetMs: number;
+  private readonly baseMaxTasksPerSlice: number;
+  private readonly baseDeferFirstSlice: boolean;
+  private budgetMs: number;
   private readonly now: () => number;
   private readonly yieldTask: () => Promise<void>;
-  private readonly maxTasksPerSlice: number;
-  private readonly deferFirstSlice: boolean;
+  private maxTasksPerSlice: number;
+  private deferFirstSlice: boolean;
   private readonly metrics = { completedTasks: 0, cancelledTasks: 0, slices: 0, maxTaskMs: 0, maxSliceMs: 0 };
 
   constructor(
@@ -35,11 +38,29 @@ export class ModelInitializationScheduler {
     yieldTask = yieldModelInitializationFrame,
     options: { maxTasksPerSlice?: number; deferFirstSlice?: boolean } = {},
   ) {
-    this.budgetMs = budgetMs; this.now = now; this.yieldTask = yieldTask;
-    this.maxTasksPerSlice = options.maxTasksPerSlice ?? 4;
-    this.deferFirstSlice = options.deferFirstSlice ?? yieldTask === yieldModelInitializationFrame;
+    this.baseBudgetMs = budgetMs;
+    this.budgetMs = budgetMs;
+    this.now = now;
+    this.yieldTask = yieldTask;
+    this.baseMaxTasksPerSlice = options.maxTasksPerSlice ?? 4;
+    this.maxTasksPerSlice = this.baseMaxTasksPerSlice;
+    this.baseDeferFirstSlice = options.deferFirstSlice ?? yieldTask === yieldModelInitializationFrame;
+    this.deferFirstSlice = this.baseDeferFirstSlice;
     if (!Number.isFinite(budgetMs) || budgetMs <= 0 || !Number.isInteger(this.maxTasksPerSlice) || this.maxTasksPerSlice <= 0) {
       throw new RangeError('模型初始化时间片和每片任务数必须为有限正数。');
+    }
+  }
+
+  /** 首屏蒙版遮盖期间适度放宽单帧时间片与批量任务数，减少几十帧的 rAF 等待；首帧完成后恢复平滑值。 */
+  setPreparationMode(preparing: boolean): void {
+    if (preparing) {
+      this.budgetMs = Math.max(this.baseBudgetMs, 24);
+      this.maxTasksPerSlice = Math.max(this.baseMaxTasksPerSlice, 32);
+      this.deferFirstSlice = false;
+    } else {
+      this.budgetMs = this.baseBudgetMs;
+      this.maxTasksPerSlice = this.baseMaxTasksPerSlice;
+      this.deferFirstSlice = this.baseDeferFirstSlice;
     }
   }
 

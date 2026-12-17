@@ -274,11 +274,48 @@ export function assertViewerTemplateSupportsScene(scene: string, files: readonly
   return checkTemplate(scene, files, signal, false);
 }
 
+export type SelectRuntimeTemplateFilesOptions = {
+  /** 可选导出场景文本：无手动漫游 POI 且未引用 manual-roam/ 时跳过默认人物与动作资源，减少 DIST 包体积与预热开销。 */
+  sceneContent?: string;
+  /** DIST 明确跳过 CAD 参考图时排除仅用于 CAD 解析的懒加载 worker/parser。 */
+  skipCadReferences?: boolean;
+};
+
+function sceneNeedsBuiltinManualRoamAssets(sceneContent: string): boolean {
+  if (sceneContent.includes('manual-roam/')) return true;
+  try {
+    const parsed = JSON.parse(sceneContent) as unknown;
+    const scene = isRecord(parsed) && isRecord(parsed.scene) ? parsed.scene : isRecord(parsed) ? parsed : null;
+    const entities = scene && isRecord(scene.entities) ? scene.entities : null;
+    if (!entities) return true;
+    for (const entity of Object.values(entities)) {
+      if (isRecord(entity) && isRecord(entity.components) && isRecord(entity.components.manualRoamSpawn)) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    // 无法安全解析时保守保留，避免误删。
+    return true;
+  }
+}
+
 /** DIST 仅使用已绑定包内素材；模板能力清单与旧内置参考图片是构建期资源。 */
-export async function selectRuntimeTemplateFiles<T extends TemplateFile>(files: readonly T[], signal: AbortSignal): Promise<T[]> {
+export async function selectRuntimeTemplateFiles<T extends TemplateFile>(
+  files: readonly T[],
+  signal: AbortSignal,
+  options?: SelectRuntimeTemplateFilesOptions,
+): Promise<T[]> {
+  const dropManualRoam = typeof options?.sceneContent === 'string' && !sceneNeedsBuiltinManualRoamAssets(options.sceneContent);
+  const dropCadReferences = options?.skipCadReferences === true;
   // 内置天空盒随编辑器分发，发布包只复制场景实际引用的那份资源。
-  const runtimeFiles = files.filter(file => !file.destinationRelativePath.startsWith('builtin-skyboxes/')
-    && !file.destinationRelativePath.startsWith('builtin-skybox-environments/'));
+  const runtimeFiles = files.filter(file => {
+    const rel = file.destinationRelativePath;
+    if (rel.startsWith('builtin-skyboxes/') || rel.startsWith('builtin-skybox-environments/')) return false;
+    if (dropManualRoam && rel.startsWith('manual-roam/')) return false;
+    if (dropCadReferences && /^assets\/cadReference[^/]*\.js$/i.test(rel)) return false;
+    return true;
+  });
   const source = runtimeFiles.find(file => file.destinationRelativePath === VIEWER_TEMPLATE_CAPABILITIES_PATH);
   if (!source) return runtimeFiles;
   assertNotAborted(signal);

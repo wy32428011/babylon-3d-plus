@@ -9,6 +9,16 @@ export type PublishedCacheVersion = {
   resources?: ReadonlyMap<string, PublishedResourceIdentity>;
 };
 
+/** 不可变发布目录按 projectId/releaseNo 隔离，同一路径不会原地覆盖为新版本。 */
+export function isImmutablePublishedReleaseBaseUrl(baseUrl: string): boolean {
+  try {
+    const url = new URL(baseUrl);
+    return !url.search && !url.hash && /\/digital-twin\/releases\/\d+\/\d+\/$/.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
 /** 场景和清单是独立 HTTP 请求，启动前复核，避免热缓存掩盖下载期间的发布切换。 */
 export async function verifyPublishedCacheVersion(config: CacheConfig, baseUrl: string,
   version: PublishedCacheVersion, signal: AbortSignal): Promise<void> {

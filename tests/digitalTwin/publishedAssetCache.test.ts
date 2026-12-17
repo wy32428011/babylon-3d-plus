@@ -264,12 +264,63 @@ test('完整缓存预热与原生资源读取合并下载，持久内容损坏�
   assert.equal(await cache.hasResource(url), true);
   const get = store.get;
   store.get = async key => {
-    const record = await get(key) as { blob?: Blob } | undefined;
-    return record?.blob ? { ...record, blob: new Blob(['bad']) } : record;
+    const record = await get(key) as { blob?: Blob; sha256?: string } | undefined;
+    return record?.blob ? { ...record, blob: new Blob(['truncated']) } : record;
   };
   assert.equal(await (await cache.fetch(url)).text(), 'abc');
   assert.equal(downloads, 2);
+  store.get = async key => {
+    const record = await get(key) as { blob?: Blob; sha256?: string } | undefined;
+    return record?.blob ? { ...record, sha256: '0'.repeat(64) } : record;
+  };
+  assert.equal(await (await cache.fetch(url)).text(), 'abc');
+  assert.equal(downloads, 3);
   cache.dispose();
+});
+
+test('冷读校验通过后立即交付响应，不阻塞等待慢写盘完成且支持在途复用与已校验标记', async t => {
+  const url = 'https://viewer.test/release/project/assets/large.glb';
+  const expectedSha = createHash('sha256').update('model-bytes').digest('hex');
+  const records = new Map<string, unknown>();
+  let finishWrite!: () => void;
+  let writeStarted = false;
+  let writeCompleted = false;
+  const slowStore: PublishedCacheStore = {
+    async get(key) { return structuredClone(records.get(key)); },
+    async put(key, value) {
+      writeStarted = true;
+      await new Promise<void>(resolve => { finishWrite = resolve; });
+      records.set(key, structuredClone(value));
+      writeCompleted = true;
+    },
+  };
+  let downloads = 0;
+  t.mock.method(globalThis, 'fetch', async () => { downloads++; return new Response('model-bytes'); });
+  const cache = new PublishedAssetCache({
+    baseUrl: 'https://viewer.test/release/',
+    revision: 'r1',
+    assetBase: 'project/assets/',
+    documentUrls: [],
+    resources: new Map([[url, { size: 11, sha256: expectedSha }]]),
+    rawStore: slowStore,
+  });
+  try {
+    const first = await cache.fetch(url);
+    assert.equal(await first.text(), 'model-bytes');
+    assert.equal(writeStarted, true, '写盘应在后台启动');
+    assert.equal(writeCompleted, false, '响应返回不应等待慢写盘落盘');
+    assert.equal(cache.isVerifiedResource(url + '?assetRevision=1', expectedSha, 11), true);
+    // 写盘尚未落盘时二次读取应直接命中内存副本，避免重复下载
+    const second = await cache.fetch(url);
+    assert.equal(await second.text(), 'model-bytes');
+    assert.equal(downloads, 1);
+    const hasPromise = cache.hasResource(url);
+    finishWrite();
+    assert.equal(await hasPromise, true);
+    assert.equal(writeCompleted, true);
+  } finally {
+    cache.dispose();
+  }
 });
 
 test('天空盒限额读取与完整预热在任一启动顺序下共用一次下载和写入', async t => {

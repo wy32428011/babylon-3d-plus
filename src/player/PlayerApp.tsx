@@ -1,11 +1,9 @@
-import { RuntimeFollowControls } from '../shared/ui/RuntimeFollowControls';
 import { resolvePackageOpeningSettings } from '../editor/model/sceneOpeningAnimation';
 import type { OpeningSnapshot } from '../runtime/opening/GeographicOpeningRuntime';
 import { createSceneOpeningPlayback } from '../shared/opening/createSceneOpeningPlayback';
 import { SceneModelEntrancePlayback } from '../shared/opening/SceneModelEntrancePlayback';
 import { normalizeSceneModelEntranceSettings } from '../editor/model/sceneModelEntrance';
 import type { OpeningPlaybackCoordinator } from '../shared/opening/OpeningPlaybackCoordinator';
-import { OpeningAnimationOverlay } from '../shared/ui/OpeningAnimationOverlay';
 import { OpeningReplayButton } from './OpeningReplayButton';
 import { GeographicOpeningBridge } from './geographicOpeningBridge';
 import { configureEffectDataTransport } from '../runtime/effects/EffectDataRuntime';
@@ -13,6 +11,10 @@ import type { AlarmActivation } from '../runtime/babylon/AlarmManagerRuntime';
 import { executeChartMarkerClick } from '../runtime/babylon/chartMarkerClick';
 import { openChartMarkerSceneInNewWindow } from '../runtime/babylon/chartMarkerNavigation';
 import { CHART_MARKER_REFRESH_EVENT } from '../shared/chartMarkerEmbed';
+import {
+  DIGITAL_TWIN_BRIDGE_CHANNEL,
+  DIGITAL_TWIN_BRIDGE_VERSION,
+} from '../shared/digitalTwinBridgeProtocolCore';
 import {
   Suspense,
   lazy,
@@ -38,13 +40,36 @@ import { useViewportCanvas } from '../runtime/babylon/useViewportCanvas';
 import { applySavedSceneCameraView } from '../runtime/babylon/sceneCameraView';
 import { DIGITAL_TWIN_CAMERA_CONTROL_STANDARD } from '../runtime/babylon/cameraControlStandard';
 import { SceneRuntime, type SceneRuntimeModelLoadProgress } from '../runtime/babylon/SceneRuntime';
+import { modelInitializationScheduler } from '../runtime/babylon/modelInitializationScheduler';
 import { ScenePerformanceMonitor } from '../runtime/babylon/ScenePerformanceMonitor';
-import { DataPlatformScreenOverlay } from '../runtime/babylon/DataPlatformScreenOverlay';
-import { DataPlatformViewportScreenOverlay } from '../runtime/babylon/DataPlatformViewportScreenOverlay';
 
+const RuntimeFollowControls = lazy(async () => {
+  const mod = await import('../shared/ui/RuntimeFollowControls');
+  return { default: mod.RuntimeFollowControls };
+});
+const OpeningAnimationOverlay = lazy(async () => {
+  const mod = await import('../shared/ui/OpeningAnimationOverlay');
+  return { default: mod.OpeningAnimationOverlay };
+});
+const DataPlatformScreenOverlay = lazy(async () => {
+  const mod = await import('../runtime/babylon/DataPlatformScreenOverlay');
+  return { default: mod.DataPlatformScreenOverlay };
+});
+const DataPlatformViewportScreenOverlay = lazy(async () => {
+  const mod = await import('../runtime/babylon/DataPlatformViewportScreenOverlay');
+  return { default: mod.DataPlatformViewportScreenOverlay };
+});
 const DeviceBoardScreenOverlay = lazy(async () => {
   const mod = await import('../runtime/babylon/DeviceBoardScreenOverlay');
   return { default: mod.DeviceBoardScreenOverlay };
+});
+const AutoPatrolControls = lazy(async () => {
+  const mod = await import('../shared/ui/AutoPatrolControls');
+  return { default: mod.AutoPatrolControls };
+});
+const ManualRoamControls = lazy(async () => {
+  const mod = await import('../shared/ui/ManualRoamControls');
+  return { default: mod.ManualRoamControls };
 });
 import type { DataPlatformScreenOverlayItem } from '../runtime/babylon/SceneRuntime';
 import { findDigitalTwinAsset, buildDigitalTwinAssetIndex, type DigitalTwinAssetIndex } from '../shared/digitalTwinAssetCodes';
@@ -97,12 +122,10 @@ import {
   type PlayerFloatingControl,
 } from './statusOverlayControls';
 import { resolvePlayerLightingRuntimeStatus, updatePlayerRuntimeMessage } from './playerLightingRuntimeStatus';
-import {
-  AutoPatrolControls,
-  type AutoPatrolControlAction,
-  type AutoPatrolControlPayload,
+import type {
+  AutoPatrolControlAction,
+  AutoPatrolControlPayload,
 } from '../shared/ui/AutoPatrolControls';
-import { ManualRoamControls } from '../shared/ui/ManualRoamControls';
 import { useAutoPatrolInspectionHistory } from '../shared/ui/useAutoPatrolInspectionHistory';
 import { SceneLoadingMask } from '../shared/ui/SceneLoadingMask';
 import { useDigitalTwinFullscreen } from './useDigitalTwinFullscreen';
@@ -110,19 +133,18 @@ import {
   parseDigitalTwinHostRenderPixelRatioState,
   syncDigitalTwinViewerRenderSize,
 } from './digitalTwinDisplayBridge';
-import {
-  createInitialManualRoamSnapshot,
-  ManualRoamRuntime,
-  type ManualRoamSnapshot,
-  type ManualRoamTouchAction,
-} from '../runtime/roam/ManualRoamRuntime';
 import type {
-  ManualRoamConfig,
-  ManualRoamLocomotionMode,
-  ManualRoamViewMode,
+  ManualRoamRuntime as ManualRoamRuntimeInstance,
+  ManualRoamSnapshot,
+  ManualRoamTouchAction,
+} from '../runtime/roam/ManualRoamRuntime';
+import {
+  createDefaultManualRoamConfig,
+  type ManualRoamConfig,
+  type ManualRoamLocomotionMode,
+  type ManualRoamViewMode,
 } from '../runtime/roam/manualRoamCore';
-import { createDefaultManualRoamCollisionBoundsResolver } from '../runtime/roam/manualRoamCollisionBounds';
-import { computePlayerLoadingProgress } from './playerLoadingProgress';
+import { computePlayerLoadingProgress, formatPlayerLoadingDetail } from './playerLoadingProgress';
 import { PlayerInitialLoadMonitor } from './playerInitialLoadMonitor';
 import { DeferredAutoPatrolStartGate } from './deferredAutoPatrolStartGate';
 import { PlayerInitialLoadGate } from './playerInitialLoadState';
@@ -152,6 +174,24 @@ import { PlayerHistoryReplayHost, type PlayerTwinHistoryConfig } from './PlayerH
 import './player.css';
 
 const selectMqttLastError = (): string | null => mqttRuntimeStatusStore.getSnapshot().lastError;
+
+/** 内联初始漫游快照，避免在无漫游 POI 的场景首屏同步拉入完整 ManualRoamRuntime 模块树。 */
+function createInitialPlayerManualRoamSnapshot(): ManualRoamSnapshot {
+  return {
+    enabled: false,
+    viewMode: 'thirdPerson',
+    locomotionMode: 'ground',
+    grounded: false,
+    moving: false,
+    sprinting: false,
+    pointerLocked: false,
+    gamepadConnected: false,
+    debugColliders: false,
+    avatarAnimationMode: 'loading',
+    statusMessage: '人物模型加载中...',
+    config: createDefaultManualRoamConfig(),
+  };
+}
 
 /** 隔离每秒 FPS 采样，避免运行状态层刷新触发整棵 PlayerApp（含大屏、漫游与巡检）重渲染。 */
 export const PlayerStatusFpsIndicator = memo(function PlayerStatusFpsIndicator({
@@ -207,7 +247,11 @@ export const PlayerOpeningOverlayHost = memo(function PlayerOpeningOverlayHost({
     snapshotStore.getSnapshot,
     snapshotStore.getSnapshot,
   );
-  return <OpeningAnimationOverlay settings={settings} snapshot={snapshot} onSkip={onSkip} />;
+  return (
+    <Suspense fallback={null}>
+      <OpeningAnimationOverlay settings={settings} snapshot={snapshot} onSkip={onSkip} />
+    </Suspense>
+  );
 });
 
 /** 隔离 ?performance=1 每秒全量性能采样与报告状态，避免性能诊断本身污染 PlayerApp 渲染耗时。 */
@@ -327,7 +371,8 @@ export function PlayerApp() {
   const performanceSessionRef = useRef<PlayerPerformanceSession | null>(null);
   const autoPatrolPlaybackRef = useRef<AutoPatrolPlaybackController | null>(null);
   const autoPatrolStartGateRef = useRef<DeferredAutoPatrolStartGate | null>(null);
-  const manualRoamRef = useRef<ManualRoamRuntime | null>(null);
+  const manualRoamRef = useRef<ManualRoamRuntimeInstance | null>(null);
+  const postInitialLoadTasksRef = useRef<(() => void) | null>(null);
   const dataPlatformScreenContextRef = useRef<{
     sceneDocument: SceneDocument;
     assetIndex: DigitalTwinAssetIndex;
@@ -338,7 +383,7 @@ export function PlayerApp() {
   const [autoPatrolRoutes, setAutoPatrolRoutes] = useState<AutoPatrolPlaybackRoute[]>([]);
   const [autoPatrolSnapshot, setAutoPatrolSnapshot] = useState<AutoPatrolPlaybackSnapshot>(IDLE_AUTO_PATROL_SNAPSHOT);
   const [autoPatrolRecordStore, setAutoPatrolRecordStore] = useState<AutoPatrolInspectionRecordStore | null>(null);
-  const [manualRoamSnapshot, setManualRoamSnapshot] = useState<ManualRoamSnapshot>(createInitialManualRoamSnapshot);
+  const [manualRoamSnapshot, setManualRoamSnapshot] = useState<ManualRoamSnapshot>(createInitialPlayerManualRoamSnapshot);
   /** 发布场景是否包含手动漫游 POI；无出生点时不渲染漫游面板、不创建漫游运行时。 */
   const [hasManualRoamSpawn, setHasManualRoamSpawn] = useState(false);
   const [message, setMessage] = useState('场景加载中...');
@@ -398,6 +443,33 @@ export function PlayerApp() {
     }, 1_000);
     return () => window.clearInterval(timer);
   }, [initialLoadingInProgress]);
+
+  /** 内嵌在数据中台大屏 iframe 时，Viewer 自身的加载蒙版首次渲染后即刻通知宿主撤除外部遮罩。 */
+  useEffect(() => {
+    if (window.parent === window) return;
+    try {
+      window.parent.postMessage(
+        {
+          channel: DIGITAL_TWIN_BRIDGE_CHANNEL,
+          version: DIGITAL_TWIN_BRIDGE_VERSION,
+          sessionId: 'viewer-boot',
+          type: 'viewer.loadingVisible',
+          payload: { phase: 'loading' },
+        },
+        '*',
+      );
+    } catch {
+      // 忽略受限宿主环境下的 postMessage 异常，不阻断场景加载。
+    }
+  }, []);
+
+  /** 首帧就绪并撤下加载蒙版后，恢复初始化时间片并启动 MQTT、Fetch 等非首屏业务负载。 */
+  useEffect(() => {
+    if (!initialLoadCompleted) return;
+    const trigger = postInitialLoadTasksRef.current;
+    postInitialLoadTasksRef.current = null;
+    trigger?.();
+  }, [initialLoadCompleted]);
   const mqttLastError = useSyncExternalStore(
     mqttRuntimeStatusStore.subscribe,
     selectMqttLastError,
@@ -477,7 +549,7 @@ export function PlayerApp() {
     let runtime: SceneRuntime | null = null;
     let autoPatrolPlayback: AutoPatrolPlaybackController | null = null;
     let autoPatrolIntegration: AutoPatrolRuntimeIntegration | null = null;
-    let manualRoam: ManualRoamRuntime | null = null;
+    let manualRoam: ManualRoamRuntimeInstance | null = null;
     let interactionController: DigitalTwinInteractionController | null = null;
     let openingBridge: GeographicOpeningBridge | null = null;
     let sceneOpeningSettings = resolvePackageOpeningSettings(undefined);
@@ -614,7 +686,10 @@ export function PlayerApp() {
         const preparationTimer = window.setInterval(samplePreparation, 100);
         try { await ready; } finally { window.clearInterval(preparationTimer); samplePreparation(); }
         signal.throwIfAborted();
-        await runtime.waitForInitialRenderReady(signal);
+        await runtime.waitForInitialRenderReady(signal, {
+          deferCargoPreload: true,
+          deferGpuCapabilityProbe: true,
+        });
         const after = runtime.getInitialLoadSnapshot().error;
         if (after) throw new Error(after);
       },
@@ -625,6 +700,8 @@ export function PlayerApp() {
     const blockInitialLoad = (detail: string) => {
       if (disposed || initialLoadFailed || initialLoadCompletedForSession) return;
       initialLoadFailed = true;
+      postInitialLoadTasksRef.current = null;
+      modelInitializationScheduler.setPreparationMode(false);
       openingBridge?.setPhase('failed');
       setOpeningActive(false);
       if (!runtime) abortController.abort();
@@ -689,6 +766,8 @@ export function PlayerApp() {
     };
 
     const disposeViewerSession = (markOpeningFailed: boolean): void => {
+      postInitialLoadTasksRef.current = null;
+      modelInitializationScheduler.setPreparationMode(false);
       modelEntrancePlayback?.dispose();
       openingPlaybackRef.current?.dispose();
       openingPlaybackRef.current = null;
@@ -742,19 +821,27 @@ export function PlayerApp() {
       configureEffectDataTransport(null);
     };
 
-    /** 按部署契约顺序启动 Viewer，manifest 必须先于场景反序列化安装。 */
+    /** 按部署契约顺序启动 Viewer，manifest 必须先于场景反序列化安装，网络请求尽可能并行。 */
     const start = async (): Promise<void> => {
       try {
         const runtimeConfigUrl = new URL('./runtime-config.json', document.baseURI);
         const baseConfig = parsePlayerRuntimeConfig(await fetchJson(runtimeConfigUrl, abortController.signal));
-        // 保留原发布缓存读取与一致性保护，再读取静态文档声明，不执行场景运行时代码。
-        publishedCache = await installPublishedViewerCache(baseConfig, new URL('./', document.baseURI).href, abortController.signal,
+        const baseHref = new URL('./', document.baseURI).href;
+        // 并行发起缓存清单准备与项目实时运行配置，消除串行等待；SW 注册与扫描已延后至首帧后。
+        const projectRuntimeConfigPromise = fetchDigitalTwinRuntimeConfig(baseConfig, abortController.signal);
+        publishedCache = await installPublishedViewerCache(baseConfig, baseHref, abortController.signal,
           state => { if (!disposed) setReleaseCacheState(state); });
         if (disposed || initialLoadFailed) { publishedCache?.dispose(); publishedCache = null; return; }
-        startupStage = '读取场景文件';
-        const sceneContent = await fetchText(new URL(baseConfig.paths.scene, document.baseURI), abortController.signal);
-        startupStage = '读取项目运行配置';
-        const projectRuntimeConfig = await fetchDigitalTwinRuntimeConfig(baseConfig, abortController.signal);
+        startupStage = '读取场景与配置';
+        const sceneUrl = new URL(baseConfig.paths.scene, document.baseURI);
+        const manifestUrl = new URL(baseConfig.paths.assetManifest, document.baseURI);
+        const [sceneContent, rawAssetManifest, projectRuntimeConfig] = await Promise.all([
+          fetchText(sceneUrl, abortController.signal),
+          publishedCache?.assetManifest !== undefined
+            ? Promise.resolve(publishedCache.assetManifest)
+            : fetchJson(manifestUrl, abortController.signal),
+          projectRuntimeConfigPromise,
+        ]);
         const parsedConfig = applyDigitalTwinRuntimeConfig(baseConfig, projectRuntimeConfig);
         if (disposed || initialLoadFailed) return;
         openingBridge = new GeographicOpeningBridge({
@@ -800,9 +887,7 @@ export function PlayerApp() {
         setStartupPercent(14);
 
         const assetBaseUrl = new URL(parsedConfig.paths.assetBase, document.baseURI);
-        const manifestUrl = new URL(parsedConfig.paths.assetManifest, document.baseURI);
-        startupStage = '读取资源清单';
-        const manifestMappings = parseDeploymentAssetManifest(publishedCache?.assetManifest ?? await fetchJson(manifestUrl, abortController.signal), assetBaseUrl);
+        const manifestMappings = parseDeploymentAssetManifest(rawAssetManifest, assetBaseUrl);
         if (disposed || initialLoadFailed) return;
         installDeploymentAssetManifest(manifestMappings);
         setStartupPercent(20);
@@ -861,6 +946,7 @@ export function PlayerApp() {
           adaptiveResolution: parsedConfig.viewer.adaptiveResolution,
           requireHardwareAcceleration: !isSoftwareWebGLFallbackAllowed(),
           keepRenderingInBackground: true,
+          isScenePreparing: () => !initialLoadCompletedForSession,
           initialSensitivity: sceneDocument.sceneSettings.sensitivity,
         });
         if (disposed || abortController.signal.aborted || initialLoadFailed) {
@@ -918,6 +1004,11 @@ export function PlayerApp() {
         runtime.disableEditorAutoPatrolMarkers();
         runtime.disableEditorManualRoamSpawnMarkers();
         runtime.disableEditorClickEventBindingMarkers();
+        runtime.setAssetLoadConcurrency(6);
+        runtime.setDeferCargoPreloadInInitialLoad(true);
+        runtime.setPreparationClassificationGate(() => !initialLoadCompletedForSession);
+        runtime.setPreparationClassificationEnabled(true);
+        modelInitializationScheduler.setPreparationMode(true);
         initialLoadGate.startTracking();
         runtime.sync(sceneDocument);
         setStartupPercent(36);
@@ -932,13 +1023,13 @@ export function PlayerApp() {
         } else {
           runtime.syncEnvironment(null);
         }
-        if (disposed || initialLoadFailed) return;
+        if (disposed || initialLoadFailed) {
+          modelInitializationScheduler.setPreparationMode(false);
+          return;
+        }
         setStartupPercent(50);
         checkInitialLoad();
         runtime.beginTelemetryPreview();
-        if (parsedConfig.digitalTwin) {
-          void startPublishedFetchDrive(runtime, sceneDocument.fetchConfig, abortController.signal);
-        }
 
         const patrolRoutes = collectAutoPatrolPlaybackRoutes(sceneDocument);
         const autoPatrolScopeId = parsedConfig.digitalTwin?.projectId
@@ -998,8 +1089,20 @@ export function PlayerApp() {
         };
         const sceneHasManualRoamSpawn = hasManualRoamSpawnEntity(sceneDocument);
         if (!disposed) setHasManualRoamSpawn(sceneHasManualRoamSpawn);
-        // 没有手动漫游 POI 时不创建运行时，避免加载人物并对外暴露 startManualRoam。
-        if (parsedConfig.viewer.allowCameraControl && sceneHasManualRoamSpawn) {
+        // 没有手动漫游 POI 时不加载也不创建漫游运行时，避免拉入人物与碰撞模块并暴露 startManualRoam。
+        const manualRoamModules = parsedConfig.viewer.allowCameraControl && sceneHasManualRoamSpawn
+          ? await Promise.all([
+            import('../runtime/roam/ManualRoamRuntime'),
+            import('../runtime/roam/manualRoamCollisionBounds'),
+          ])
+          : null;
+        if (disposed || initialLoadFailed) {
+          modelInitializationScheduler.setPreparationMode(false);
+          return;
+        }
+        const ManualRoamRuntime = manualRoamModules?.[0].ManualRoamRuntime;
+        const createDefaultManualRoamCollisionBoundsResolver = manualRoamModules?.[1].createDefaultManualRoamCollisionBoundsResolver;
+        if (ManualRoamRuntime && createDefaultManualRoamCollisionBoundsResolver && parsedConfig.viewer.allowCameraControl && sceneHasManualRoamSpawn) {
           manualRoam = new ManualRoamRuntime({
             scene: viewport.scene,
             engine: viewport.engine,
@@ -1346,7 +1449,18 @@ export function PlayerApp() {
         });
 
         mqttClient = new MqttStackerTelemetryClient((logMessage) => console.info(`[Viewer MQTT] ${logMessage}`));
-        mqttClient.updateConfig(parsedConfig.mqtt);
+        let postInitialLoadStarted = false;
+        const startPostInitialLoadWork = (): void => {
+          if (postInitialLoadStarted || disposed || initialLoadFailed) return;
+          postInitialLoadStarted = true;
+          modelInitializationScheduler.setPreparationMode(false);
+          if (parsedConfig.digitalTwin && runtime) {
+            void startPublishedFetchDrive(runtime, sceneDocument.fetchConfig, abortController.signal);
+          }
+          mqttClient?.updateConfig(parsedConfig.mqtt);
+        };
+        postInitialLoadTasksRef.current = startPostInitialLoadWork;
+        if (initialLoadCompletedForSession) startPostInitialLoadWork();
         if (typeof ResizeObserver !== 'undefined') {
           canvasResizeObserver = new ResizeObserver(resize);
           canvasResizeObserver.observe(canvas);
@@ -1608,16 +1722,18 @@ export function PlayerApp() {
           onSkip={handleSkipOpening}
         />
       ) : null}
-      {phase === 'ready' && viewportRef.current && runtimeRef.current ? (
-        <DataPlatformScreenOverlay
-          canvas={canvasRef.current}
-          runtime={runtimeRef.current}
-          onCommand={handleDataPlatformScreenCommand}
-          selectedEntityIds={viewerSelectedEntityIds}
-          scene={viewportRef.current.scene}
-        />
+      {phase === 'ready' && initialLoadCompleted && viewportRef.current && runtimeRef.current ? (
+        <Suspense fallback={null}>
+          <DataPlatformScreenOverlay
+            canvas={canvasRef.current}
+            runtime={runtimeRef.current}
+            onCommand={handleDataPlatformScreenCommand}
+            selectedEntityIds={viewerSelectedEntityIds}
+            scene={viewportRef.current.scene}
+          />
+        </Suspense>
       ) : null}
-      {phase === 'ready' && viewportRef.current && runtimeRef.current ? (
+      {phase === 'ready' && initialLoadCompleted && viewportRef.current && runtimeRef.current ? (
         <Suspense fallback={null}>
           <DeviceBoardScreenOverlay
             active
@@ -1628,37 +1744,47 @@ export function PlayerApp() {
           />
         </Suspense>
       ) : null}
-      {phase === 'ready' ? (
-        <DataPlatformViewportScreenOverlay
-          interactive
-          onCommand={handleViewportDataPlatformScreenCommand}
-          screen={viewportScreen}
-          selectedEntityIds={viewerSelectedEntityIds}
-        />
+      {phase === 'ready' && initialLoadCompleted ? (
+        <Suspense fallback={null}>
+          <DataPlatformViewportScreenOverlay
+            interactive
+            onCommand={handleViewportDataPlatformScreenCommand}
+            screen={viewportScreen}
+            selectedEntityIds={viewerSelectedEntityIds}
+          />
+        </Suspense>
       ) : null}
-      {phase === 'ready' ? <RuntimeFollowControls /> : null}
-      {phase === 'ready' && manualRoamControlsVisible && config?.viewer.allowCameraControl && hasManualRoamSpawn ? (
-        <ManualRoamControls
-          snapshot={manualRoamSnapshot}
-          onEnabledChange={handleManualRoamEnabled}
-          {...manualRoamHandlers}
-        />
+      {phase === 'ready' && initialLoadCompleted ? (
+        <Suspense fallback={null}>
+          <RuntimeFollowControls />
+        </Suspense>
       ) : null}
-      {phase === 'ready'
-      && autoPatrolControlsVisible
-      && (autoPatrolRoutes.length > 0 || Boolean(autoPatrolHistory?.records.length))
-      && !manualRoamSnapshot.enabled ? (
-        <AutoPatrolControls
-          routes={autoPatrolRoutes}
-          snapshot={autoPatrolSnapshot}
-          onAction={handleAutoPatrolAction}
-          history={autoPatrolHistory}
-          onHistoryAction={handleHistoryAction}
-        />
-      ) : null}
+      <Suspense fallback={null}>
+        {phase === 'ready' && manualRoamControlsVisible && config?.viewer.allowCameraControl && hasManualRoamSpawn ? (
+          <ManualRoamControls
+            snapshot={manualRoamSnapshot}
+            onEnabledChange={handleManualRoamEnabled}
+            {...manualRoamHandlers}
+          />
+        ) : null}
+      </Suspense>
+      <Suspense fallback={null}>
+        {phase === 'ready'
+        && autoPatrolControlsVisible
+        && (autoPatrolRoutes.length > 0 || Boolean(autoPatrolHistory?.records.length))
+        && !manualRoamSnapshot.enabled ? (
+          <AutoPatrolControls
+            routes={autoPatrolRoutes}
+            snapshot={autoPatrolSnapshot}
+            onAction={handleAutoPatrolAction}
+            history={autoPatrolHistory}
+            onHistoryAction={handleHistoryAction}
+          />
+        ) : null}
+      </Suspense>
       {loadingMask.visible ? (
         <SceneLoadingMask
-          detail={[loadingMask.detail, initialLoadNotice].filter(Boolean).join(' · ')}
+          detail={formatPlayerLoadingDetail(loadingMask.detail, initialLoadNotice)}
           action={initialLoadNotice.startsWith('加载较慢') ? <button type="button" onClick={() => window.location.reload()}>重新加载场景</button> : undefined}
           label={loadingMask.label}
           percent={loadingMask.percent}

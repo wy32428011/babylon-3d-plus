@@ -89,11 +89,14 @@ test('response manifest excludes raw assets, config, traversal and duplicate pat
   assert.equal((await other.message('configure')).ok, false);
 });
 
-test('ensure coalesces downloads and cached responses are hash verified on every read', async () => {
+test('ensure coalesces downloads and cached responses validate integrity headers on read', async () => {
   const f = await fixture();
   await f.message('configure');
   assert.equal((await Promise.all([f.message('ensure', { path: file.path }), f.message('ensure', { path: file.path })])).every(x => x.ok), true);
   assert.equal(f.counts.get(base + file.path), 1);
+  const stored = [...f.data.values()][0].get(base + file.path);
+  assert.equal(stored.headers.get('X-Zending-Verified-Sha256'), file.sha256);
+  assert.equal(stored.headers.get('X-Zending-Verified-Size'), String(file.size));
   assert.equal(await (await f.request(file.path)).text(), new TextDecoder().decode(bytes));
   assert.equal(f.counts.get(base + file.path), 1);
   const values = [...f.data.values()][0];
