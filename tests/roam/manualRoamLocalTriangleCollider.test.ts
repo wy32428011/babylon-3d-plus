@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { MeshBuilder, NullEngine, Scene, Vector3, VertexBuffer } from '@babylonjs/core';
+import { LoadAssetContainerAsync, MeshBuilder, NullEngine, Scene, Vector3, VertexBuffer } from '@babylonjs/core';
+import '@babylonjs/loaders/glTF/index.js';
+import { GLTF2Export } from '@babylonjs/serializers';
 import { ManualRoamLocalTriangleCollider } from '../../src/runtime/roam/ManualRoamLocalTriangleCollider.ts';
 
 test('高模地面只把人物邻域三角交给碰撞代理，原网格不开启全场景三角碰撞', () => {
@@ -335,6 +337,56 @@ test('probeVerticalRay 直接在空间格子内求得平地、斜坡与镜像高
     assert.equal(collider.probeVerticalRay(100, 100, 5, 6, minNormalY), null);
     flatFloor.isVisible = false;
     assert.equal(collider.probeVerticalRay(2.5, -3.2, 3, 5, minNormalY), null);
+  } finally {
+    collider.dispose();
+    scene.dispose();
+    engine.dispose();
+  }
+});
+
+test('GLB 导入的高模地面（带负行列式与顺时针朝向）保持朝上法线且垂直射线可命中', async () => {
+  const exportEngine = new NullEngine();
+  const exportScene = new Scene(exportEngine);
+  MeshBuilder.CreateGround('glb-factory-floor', { width: 80, height: 80, subdivisions: 64 }, exportScene);
+  const exported = await GLTF2Export.GLBAsync(exportScene, 'factory-floor');
+  const glbBytes = new Uint8Array(await exported.glTFFiles['factory-floor.glb'].arrayBuffer());
+  exportScene.dispose();
+  exportEngine.dispose();
+
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const container = await LoadAssetContainerAsync(glbBytes, scene, {
+    pluginExtension: '.glb',
+    pluginOptions: { gltf: { skipMaterials: true } },
+  });
+  container.addAllToScene();
+  const collider = new ManualRoamLocalTriangleCollider(scene, {
+    refreshIntervalMs: 0,
+    refreshDistanceMeters: 0,
+  });
+  try {
+    collider.captureScene(scene.meshes);
+    assert.equal(collider.indexedCount, 1);
+    collider.sync({ x: 0, y: 0, z: 0 }, 8, 0, true);
+    assert.ok(collider.activeCount > 0);
+    for (const proxy of collider.getActiveMeshes()) {
+      const normals = proxy.getVerticesData(VertexBuffer.NormalKind);
+      assert.ok(normals && normals.length >= 9);
+      for (let index = 1; index < normals.length; index += 3) {
+        assert.ok(normals[index] > 0.99, `GLB 高模地面三角法线应朝上，得到 y=${normals[index]}`);
+      }
+    }
+    const hit = collider.probeVerticalRay(0, 0, 2, 5, Math.cos(Math.PI / 4));
+    assert.ok(hit, 'GLB 高模地面应能被垂直地面探测命中');
+    assert.ok(Math.abs(hit.y) < 1e-4);
+    assert.ok(hit.normal.y > 0.99);
+
+    // 对 GLB 根节点施加镜像（det 变为正，sideOrientation 仍为 CW）后法线依然应保持朝上。
+    container.rootNodes[0].scaling.x = -1;
+    collider.sync({ x: 0, y: 0, z: 0 }, 8, 180, true);
+    const mirroredHit = collider.probeVerticalRay(0, 0, 2, 5, Math.cos(Math.PI / 4));
+    assert.ok(mirroredHit, '镜像后的 GLB 高模地面仍应保持朝上法线');
+    assert.ok(mirroredHit.normal.y > 0.99);
   } finally {
     collider.dispose();
     scene.dispose();

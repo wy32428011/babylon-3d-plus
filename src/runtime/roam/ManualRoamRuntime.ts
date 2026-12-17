@@ -1455,7 +1455,15 @@ export class ManualRoamRuntime {
       for (let index = 0; index < candidates.length; index += 1) {
         const mesh = candidates[index];
         if (useSpatialCandidates && !this.nearbyNativeMeshSet.has(mesh)) continue;
-        if (mesh.isDisposed() || !mesh.isEnabled() || !mesh.isVisible || !mesh.isPickable || !mesh.checkCollisions) {
+        // 厂区环境（editorEnvironmentMesh）和锁定模型默认关闭编辑器点击拾取（isPickable=false），
+        // 但已通过碰撞策略登记为实体网格，地面贴地射线必须继续对其求交。
+        if (
+          mesh.isDisposed()
+          || !mesh.isEnabled()
+          || !mesh.isVisible
+          || mesh.visibility <= 0
+          || !mesh.checkCollisions
+        ) {
           continue;
         }
         if (!mesh.isSynchronized()) {
@@ -1513,7 +1521,7 @@ export class ManualRoamRuntime {
     if (mesh === this.fallbackGround) {
       if (!includeFallback) return bestDistance;
     } else if (!this.collisionProxyPool?.has(mesh) && !this.localTriangleCollider.has(mesh)) {
-      if (!mesh.isVisible || !mesh.isPickable) return bestDistance;
+      if (!mesh.isVisible || mesh.visibility <= 0) return bestDistance;
     }
     if (!mesh.isSynchronized()) {
       mesh.computeWorldMatrix(true);

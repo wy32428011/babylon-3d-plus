@@ -1,4 +1,5 @@
 import { VertexBuffer } from '@babylonjs/core/Buffers/buffer.js';
+import { Constants } from '@babylonjs/core/Engines/constants.js';
 import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial.js';
 import { Color3 } from '@babylonjs/core/Maths/math.color.js';
 import { Vector3 } from '@babylonjs/core/Maths/math.vector.js';
@@ -28,6 +29,7 @@ type IndexedCollisionMesh = {
   geometryRevision: number;
   revisionObserver: ReturnType<typeof acquireCollisionGeometryRevision> | null;
   indices: ReturnType<AbstractMesh['getIndices']>;
+  invertWinding: boolean;
   visible: boolean;
   minX: number;
   maxX: number;
@@ -410,6 +412,7 @@ export class ManualRoamLocalTriangleCollider {
     // Babylon updateIndices 的可更新路径不触发 onGeometryUpdated，但会替换 CPU 索引数组。
     const indices = mesh.getIndices();
     const geometryRevision = existing?.geometry === geometry ? existing.revisionObserver?.read() ?? -1 : -1;
+    const invertWinding = shouldInvertTriangleWinding(mesh, matrix);
     const visible = mesh.isEnabled() && mesh.isVisible && mesh.visibility > 0;
     if (existing && existing.visible !== visible) {
       existing.visible = visible;
@@ -420,6 +423,7 @@ export class ManualRoamLocalTriangleCollider {
       && existing.geometry === geometry && existing.geometryRevision === geometryRevision
       && existing.indices === indices
       && existing.vertexCount === vertexCount
+      && existing.invertWinding === invertWinding
       && !hasMatrixChanged(existing.worldMatrix, matrix)
     ) return;
 
@@ -439,10 +443,6 @@ export class ManualRoamLocalTriangleCollider {
     const cells = new Map<string, number[]>();
     const cellSize = this.cellSizeMeters;
     const m = worldMatrix;
-    const determinant = m[0] * (m[5] * m[10] - m[6] * m[9])
-      - m[1] * (m[4] * m[10] - m[6] * m[8])
-      + m[2] * (m[4] * m[9] - m[5] * m[8]);
-    const invertWinding = determinant < 0;
     let packedTriangleCount = 0;
     let meshMinX = Number.POSITIVE_INFINITY;
     let meshMaxX = Number.NEGATIVE_INFINITY;
@@ -519,6 +519,7 @@ export class ManualRoamLocalTriangleCollider {
       geometryRevision: revisionObserver?.read() ?? -1,
       revisionObserver,
       indices,
+      invertWinding,
       visible,
       minX: meshMinX,
       maxX: meshMaxX,
@@ -680,6 +681,21 @@ function collectTriangleCellKeys(triangle: ArrayLike<number>, cellSize: number):
 
 function makeCellKey(ix: number, iy: number, iz: number): string {
   return `${ix}:${iy}:${iz}`;
+}
+
+function shouldInvertTriangleWinding(mesh: AbstractMesh, matrix: ArrayLike<number>): boolean {
+  const determinant = matrix[0] * (matrix[5] * matrix[10] - matrix[6] * matrix[9])
+    - matrix[1] * (matrix[4] * matrix[10] - matrix[6] * matrix[8])
+    + matrix[2] * (matrix[4] * matrix[9] - matrix[5] * matrix[8]);
+  // GLB 在左手系中带 z=-1 镜像（det<0）且 sideOrientation=CW，与负行列式抵消后绕序本就朝上；
+  // 需结合有效 sideOrientation 与世界矩阵行列式共同判定是否翻转索引。
+  const defaultOrientation = mesh.getScene().useRightHandedSystem
+    ? Constants.MATERIAL_ClockWiseSideOrientation
+    : Constants.MATERIAL_CounterClockWiseSideOrientation;
+  const effectiveOrientation = mesh.material?.sideOrientation
+    ?? (mesh instanceof Mesh ? mesh.sideOrientation : undefined)
+    ?? defaultOrientation;
+  return (effectiveOrientation !== defaultOrientation) !== (determinant < 0);
 }
 
 function hasMatrixChanged(left: Float32Array, right: ArrayLike<number>): boolean {

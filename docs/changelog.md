@@ -4,6 +4,8 @@
 
 ## 最近完成
 
+- 2026-12-17：修复手动漫游接触 AGV 地图点位时人物掉穿地面的问题。① 统一手动漫游碰撞排除策略（普通网格与 thin instance 共用 `isManualRoamCollisionExcludedMesh`），排除 AGV 地图业务节点/路径高亮、`editorOverlay` 及其子节点与 CAD 参考图层（点位填充圆盘、文字标注）等非实体覆盖层，并在 `AgvMapRuntime` / `AgvTaskRouteHighlight` 显式关闭 `checkCollisions`；② 修复 `ManualRoamLocalTriangleCollider` 仅按世界矩阵负行列式翻转绕序、未结合 `sideOrientation` 导致 GLB 高模地板法线全部朝下的缺陷；③ 修复 `ManualRoamRuntime` 地面贴地与遮挡射线跳过 `isPickable=false` 已登记碰撞网格（如 `editorEnvironmentMesh` 低模厂房地板）的问题，避免出生退化到备用地面后踩到 AGV 点位关闭备用地面而坠落。已通过 `test:manual-roam`、`test:agv-spawner`、`typecheck`、`lint`、`format:check` 及 `npm test`（core）回归；实机 WebGL/Electron 交互需在真机视口复测。
+
 - 2026-12-16：涂装线“重新解析轨道”支持 `KHR_draco_mesh_compression` GLB。后台解析复用本地 Draco WASM 解码器，按需恢复轨道 POSITION 与三角索引，整体包围盒直接采用 accessor 的 `min/max`，避免解码无关模型；普通 `bufferView` 解析保持兼容。新 Draco 线体已通过命令行及 Electron Worker/IPC 验收，恢复 257 段业务图和 13 段主路线。
 
 - 2026-12-16：修复涂装线 `ST121_ST122` 中心线被拼成折返环线的问题。中心点最近邻排序出现异常大跳段时改为按主轴分组排序并保留业务端点，该段从约 135.04 m 错误路径恢复为约 47.61 m 单向弧线；同类 `ST163_ST164` 一并修复，其余 255 段不变。重新生成线体模型包 `meta.json`（GLB 未修改），ST122 的 11 辆小车队列全部创建且不再因错误回折路径散落。
