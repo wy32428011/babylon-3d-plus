@@ -13,6 +13,7 @@ import { deviceTelemetryStore } from '../../../mqtt/deviceTelemetry';
 import type { CarrierDistances } from './paintingLineKinematics';
 import { solvePaintingLineCarrier } from './paintingLineKinematics';
 import { PaintingLineRig } from './PaintingLineRig';
+import { PaintingLineCarrierBatchRenderer, type PaintingLineCarrierBatchEntry } from './PaintingLineCarrierBatchRenderer';
 import { applyPaintingLineOwnerTransform } from './paintingLineRuntimeTransforms';
 import {
   PaintingLineStopperTrafficController,
@@ -34,12 +35,13 @@ export type PaintingLineCarrierModelFactory = (
   target: ModelGeneratorModelTarget,
 ) => PaintingLineCarrierModelHandle;
 
-type VehicleVisual = {
+type VehicleVisual = PaintingLineCarrierBatchEntry & {
   handle: PaintingLineCarrierModelHandle;
   rig: PaintingLineRig;
-  root: TransformNode | null;
   previous: CarrierDistances | undefined;
   appliedDistance: number;
+  appliedRoute: PaintingLineTrafficVehicle['route'] | null;
+  appliedOwnerSignature: string;
 };
 
 export type PaintingLineTrafficRuntimeStatus = {
@@ -51,8 +53,15 @@ export class PaintingLineTrafficRuntime {
   private static readonly sceneRuntimes = new WeakMap<Scene, Set<PaintingLineTrafficRuntime>>();
 
   private readonly controller: PaintingLineStopperTrafficController;
+  private readonly batchRenderer: PaintingLineCarrierBatchRenderer;
   private readonly visuals = new Map<PaintingLineTrafficVehicle, VehicleVisual>();
   private readonly errors = new Map<string, string>();
+  private readonly telemetryQueues = new Map<string, string>();
+  private readonly unsubscribeTelemetry: () => void;
+  private telemetryDirty = true;
+  private telemetrySyncDeadline = 0;
+  private appliedVehicleCount = 0;
+  private telemetrySyncCount = 0;
   private receivedStopperCount = 0;
 
   constructor(
@@ -63,6 +72,7 @@ export class PaintingLineTrafficRuntime {
     drive: PaintingLineGeneratorConfig['drive'],
     private readonly target: ModelGeneratorModelTarget,
   ) {
+    this.batchRenderer = new PaintingLineCarrierBatchRenderer(scene);
     this.controller = new PaintingLineStopperTrafficController(
       new PaintingLineTrafficGraph(declaration),
       {
@@ -75,6 +85,18 @@ export class PaintingLineTrafficRuntime {
     const runtimes = PaintingLineTrafficRuntime.sceneRuntimes.get(scene) ?? new Set<PaintingLineTrafficRuntime>();
     runtimes.add(this);
     PaintingLineTrafficRuntime.sceneRuntimes.set(scene, runtimes);
+    this.unsubscribeTelemetry = deviceTelemetryStore.subscribe(snapshot => {
+      if (!snapshot) {
+        this.telemetryDirty = true;
+        this.telemetrySyncDeadline = 0;
+        return;
+      }
+      if (snapshot.deviceType !== 'stopper_tz') return;
+      const signature = JSON.stringify(snapshot.fields.occupiedSkidNos);
+      if (this.telemetryQueues.get(snapshot.assetCode) === signature) return;
+      this.telemetryDirty = true;
+      this.telemetrySyncDeadline = 0;
+    });
   }
 
   update(drive: PaintingLineGeneratorConfig['drive']): void {
@@ -85,10 +107,15 @@ export class PaintingLineTrafficRuntime {
   }
 
   tick(deltaSeconds: number): PaintingLineTrafficRuntimeStatus {
-    this.syncTelemetry();
-    for (const [vehicle, visual] of this.visuals) this.prepareVehicle(vehicle, visual);
+    const now = performance.now();
+    if (this.telemetryDirty && now >= this.telemetrySyncDeadline) this.syncTelemetry(now);
+    this.ownerRoot.computeWorldMatrix(true);
+    const ownerSignature = this.ownerRoot.getWorldMatrix().asArray().join(',');
+    for (const [vehicle, visual] of this.visuals) this.prepareVehicle(vehicle, visual, ownerSignature);
     this.controller.tick(deltaSeconds);
-    for (const [vehicle, visual] of this.visuals) this.applyVehicle(vehicle, visual);
+    this.appliedVehicleCount = 0;
+    for (const [vehicle, visual] of this.visuals) this.applyVehicle(vehicle, visual, ownerSignature);
+    this.batchRenderer.sync([...this.visuals.values()]);
     if (this.errors.size > 0) {
       return { state: 'error', message: [...this.errors.values()][0] };
     }
@@ -103,11 +130,26 @@ export class PaintingLineTrafficRuntime {
   }
 
   getVehicleCount(): number { return this.controller.getVehicles().length; }
+  getPerformanceMetrics(): {
+    appliedVehicleCount: number;
+    telemetrySyncCount: number;
+    batchCount: number;
+    instanceCount: number;
+    sourceMeshCount: number;
+  } {
+    return {
+      appliedVehicleCount: this.appliedVehicleCount,
+      telemetrySyncCount: this.telemetrySyncCount,
+      ...this.batchRenderer.getMetrics(),
+    };
+  }
   getVehicleDistance(skidNo: string): number | null {
     return this.controller.getVehicles().find(vehicle => vehicle.skidNo === skidNo)?.distanceMeters ?? null;
   }
 
   dispose(): void {
+    this.unsubscribeTelemetry();
+    this.batchRenderer.dispose();
     this.controller.dispose();
     this.visuals.clear();
     this.errors.clear();
@@ -123,7 +165,10 @@ export class PaintingLineTrafficRuntime {
     return false;
   }
 
-  private syncTelemetry(): void {
+  private syncTelemetry(now: number): void {
+    this.telemetryDirty = false;
+    this.telemetrySyncCount += 1;
+    this.telemetrySyncDeadline = now + 50;
     const latest = new Map<string, ReturnType<typeof readPaintingLineStopperState>>();
     const receivedAt = new Map<string, number>();
     for (const snapshot of deviceTelemetryStore.getSnapshotsByDeviceType('stopper_tz')) {
@@ -134,6 +179,8 @@ export class PaintingLineTrafficRuntime {
       receivedAt.set(state.assetCode, snapshot.receivedAt);
     }
     const states = [...latest.values()].filter((state): state is PaintingLineStopperState => state !== null);
+    this.telemetryQueues.clear();
+    for (const state of states) this.telemetryQueues.set(state.assetCode, JSON.stringify(state.occupiedSkidNos));
     this.receivedStopperCount = states.length;
     this.controller.sync(states);
   }
@@ -145,11 +192,17 @@ export class PaintingLineTrafficRuntime {
     }
     try {
       this.visuals.set(vehicle, {
+        key: vehicle.skidNo,
         handle: this.factory(vehicle.skidNo, this.target),
         rig: new PaintingLineRig(this.scene),
         root: null,
+        dirty: true,
+        minimumWorld: Vector3.Zero(),
+        maximumWorld: Vector3.Zero(),
         previous: undefined,
         appliedDistance: vehicle.distanceMeters,
+        appliedRoute: null,
+        appliedOwnerSignature: '',
       });
       this.errors.delete(vehicle.skidNo);
     } catch (error) {
@@ -166,50 +219,55 @@ export class PaintingLineTrafficRuntime {
     this.errors.delete(vehicle.skidNo);
   }
 
-  private prepareVehicle(vehicle: PaintingLineTrafficVehicle, visual: VehicleVisual): void {
+  private prepareVehicle(vehicle: PaintingLineTrafficVehicle, visual: VehicleVisual, ownerSignature: string): void {
     const loadError = visual.handle.getError();
     if (loadError) {
       this.errors.set(vehicle.skidNo, `小车 ${vehicle.skidNo}：${loadError}`);
       return;
     }
     const root = visual.handle.getRoot();
-    if (!root || root.isDisposed()) return;
+    if (!root || root.isDisposed() || visual.root === root) return;
     const declaration = visual.handle.getRigDeclaration();
     if (!declaration) {
       this.errors.set(vehicle.skidNo, `小车 ${vehicle.skidNo} 缺少 paintingLineRig 装配声明。`);
       return;
     }
-    if (visual.root !== root) {
-      visual.rig.detach();
-      visual.root = null;
-      visual.previous = undefined;
-      const transformError = applyPaintingLineOwnerTransform(this.ownerRoot, root);
-      if (transformError) {
-        this.errors.set(vehicle.skidNo, transformError);
-        return;
-      }
-      const attached = visual.rig.attach(root, declaration);
-      const measurements = visual.rig.getMeasurements();
-      if (attached.state !== 'ready' || !measurements) {
-        this.errors.set(vehicle.skidNo, `小车 ${vehicle.skidNo}：${attached.message}`);
-        return;
-      }
-      visual.root = root;
-      visual.appliedDistance = vehicle.distanceMeters;
-      this.controller.setVehicleEnvelope(measurements.pairLengthsMeters, measurements.baseLengthMeters);
-    }
+    visual.rig.detach();
+    visual.root = null;
+    visual.previous = undefined;
     const transformError = applyPaintingLineOwnerTransform(this.ownerRoot, root);
-    if (transformError) this.errors.set(vehicle.skidNo, transformError);
-    else this.errors.delete(vehicle.skidNo);
+    if (transformError) {
+      this.errors.set(vehicle.skidNo, transformError);
+      return;
+    }
+    const attached = visual.rig.attach(root, declaration);
+    const measurements = visual.rig.getMeasurements();
+    if (attached.state !== 'ready' || !measurements) {
+      this.errors.set(vehicle.skidNo, `小车 ${vehicle.skidNo}：${attached.message}`);
+      return;
+    }
+    visual.root = root;
+    visual.appliedDistance = vehicle.distanceMeters;
+    visual.appliedRoute = null;
+    visual.appliedOwnerSignature = ownerSignature;
+    visual.dirty = true;
+    this.controller.setVehicleEnvelope(measurements.pairLengthsMeters, measurements.baseLengthMeters);
   }
 
-  private applyVehicle(vehicle: PaintingLineTrafficVehicle, visual: VehicleVisual): void {
+  private applyVehicle(vehicle: PaintingLineTrafficVehicle, visual: VehicleVisual, ownerSignature: string): void {
     if (!visual.root || visual.rig.getStatus().state !== 'ready') return;
+    if (vehicle.positionInitialized && visual.appliedRoute === vehicle.route
+      && visual.appliedDistance === vehicle.distanceMeters && visual.appliedOwnerSignature === ownerSignature) return;
+    const transformError = applyPaintingLineOwnerTransform(this.ownerRoot, visual.root);
+    if (transformError) {
+      this.errors.set(vehicle.skidNo, transformError);
+      return;
+    }
     const result = solvePaintingLineCarrier(
       vehicle.route.track,
       vehicle.distanceMeters,
       visual.rig.getMeasurements()!,
-      visual.previous,
+      visual.appliedRoute === vehicle.route ? visual.previous : undefined,
     );
     if (!result.ok) {
       this.controller.setVehicleDistance(vehicle, visual.appliedDistance);
@@ -218,7 +276,14 @@ export class PaintingLineTrafficRuntime {
     }
     visual.previous = result.solution.distances;
     visual.appliedDistance = vehicle.distanceMeters;
+    visual.appliedRoute = vehicle.route;
+    visual.appliedOwnerSignature = ownerSignature;
     visual.rig.apply(vehicle.route.track, result.solution.distances, vehicle.route.track.heightMeters ?? 0);
+    const bounds = visual.root.getHierarchyBoundingVectors(true);
+    visual.minimumWorld.copyFrom(bounds.min);
+    visual.maximumWorld.copyFrom(bounds.max);
+    visual.dirty = true;
+    this.appliedVehicleCount += 1;
     this.controller.markPositionInitialized(vehicle);
     this.errors.delete(vehicle.skidNo);
   }

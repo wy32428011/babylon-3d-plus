@@ -157,7 +157,12 @@ export class ScenePickingAndSelectionController {
     )) ?? [];
     picks.sort((left, right) => left.distance - right.distance);
     for (const picked of picks) {
-      const hit = picked.pickedMesh ? readGeneratedUnitClickTarget(picked.pickedMesh) : null;
+      const faceIndex = picked.pickedMesh?.metadata?.paintingLineStopperFaceMapped === true
+        && Number.isInteger(picked.faceId) && picked.faceId >= 0
+        ? Math.floor(picked.faceId / 2)
+        : null;
+      const instanceIndex = typeof picked.thinInstanceIndex === 'number' ? picked.thinInstanceIndex : faceIndex;
+      const hit = picked.pickedMesh ? readGeneratedUnitClickTarget(picked.pickedMesh, instanceIndex) : null;
       if (hit) return { hit, distance: picked.distance };
     }
     return null;

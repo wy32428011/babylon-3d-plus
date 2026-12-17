@@ -200,21 +200,25 @@ try {
     window.paintingLineHarness.scene().getTransformNodeByName(`${id}_modelRoot`).rotation.y = Math.PI / 2;
   }, overlayMapId);
   await startPreview();
-  await page.waitForFunction(id => {
+  await page.waitForFunction(() => {
     const generatorId = window.paintingLineHarness.generatorId();
-    return window.paintingLineHarness.scene()?.getMeshByName(
-      `runtime_painting_line_stopper:${generatorId}:ST17_marker`,
-    )?.isEnabled();
-  }, overlayMapId);
+    return window.paintingLineHarness.scene()?.meshes.some(mesh => mesh.metadata?.paintingLineStopperBatch
+      && mesh.metadata.generatedUnitInstances?.some(item => item.paintingLineStopperId === 'ST17')
+      && mesh.isEnabled()
+      && mesh.name.startsWith(generatorId));
+  });
   await page.evaluate(() => {
     const harness = window.paintingLineHarness;
     const scene = harness.scene();
-    const marker = scene?.getMeshByName(
-      `runtime_painting_line_stopper:${harness.generatorId()}:ST17_marker`,
-    );
+    const marker = scene?.meshes.find(mesh => mesh.metadata?.paintingLineStopperBatch
+      && mesh.metadata.generatedUnitInstances?.some(item => item.paintingLineStopperId === 'ST17')
+      && mesh.name.endsWith('Markers'));
+    const index = marker?.metadata?.generatedUnitInstances?.findIndex(item => item.paintingLineStopperId === 'ST17') ?? -1;
+    const matrix = marker && index >= 0
+      ? marker.thinInstanceGetWorldMatrices()[index].multiply(marker.getWorldMatrix()) : null;
     const camera = scene?.activeCamera;
-    if (marker && camera) {
-      camera.setTarget(marker.getBoundingInfo().boundingBox.centerWorld);
+    if (matrix && camera) {
+      camera.setTarget(matrix.getTranslation());
       camera.radius = 8;
     }
   });
@@ -229,37 +233,49 @@ try {
   await stopperPanel.getByText('排队小车（队首 → 队尾）：SKID-1002', { exact: true }).waitFor();
   measurements.runtimeStopperClick = await page.evaluate(() => {
     const harness = window.paintingLineHarness;
-    const marker = harness.scene()?.getMeshByName(
-      `runtime_painting_line_stopper:${harness.generatorId()}:ST17_marker`,
-    );
-    const label = harness.scene()?.getMeshByName(
-      `runtime_painting_line_stopper:${harness.generatorId()}:ST17_label`,
-    );
+    const batches = harness.scene()?.meshes.filter(mesh => mesh.metadata?.paintingLineStopperBatch) ?? [];
+    const findInstance = suffix => {
+      const mesh = batches.find(candidate => candidate.name.endsWith(suffix)
+        && candidate.metadata.generatedUnitInstances.some(item => item.paintingLineStopperId === 'ST17'));
+      const index = mesh?.metadata.generatedUnitInstances.findIndex(item => item.paintingLineStopperId === 'ST17') ?? -1;
+      return { mesh, index };
+    };
+    const marker = findInstance('Markers');
+    const label = findInstance('Labels_0');
+    const pick = findInstance('Picks');
     const editorLabel = harness.scene()?.getMeshByName(
       `${harness.mapId()}_ST17_paintingLineDeviceLabel`,
     );
-    const pick = harness.scene()?.getMeshByName(
-      `runtime_painting_line_stopper:${harness.generatorId()}:ST17_pick`,
-    );
+    const labelVertices = label.mesh?.getVerticesData('position');
+    const labelPosition = labelVertices && label.index >= 0
+      ? [0, 1, 2].map(axis => [0, 1, 2, 3].reduce((sum, vertex) => (
+        sum + labelVertices[(label.index * 4 + vertex) * 3 + axis]
+      ), 0) / 4)
+      : null;
     return {
-      assetCode: marker?.metadata?.sourceAssetCode,
-      deviceId: marker?.metadata?.paintingLineStopperId,
-      renderingGroupId: marker?.renderingGroupId,
+      assetCode: marker.mesh?.metadata?.generatedUnitInstances[marker.index]?.sourceAssetCode,
+      deviceId: marker.mesh?.metadata?.generatedUnitInstances[marker.index]?.paintingLineStopperId,
+      renderingGroupId: marker.mesh?.renderingGroupId,
       sidebar: harness.store.getState().selectedPaintingLineDeviceId,
-      positionError: label && editorLabel
-        ? Math.hypot(...label.absolutePosition.asArray().map((value, index) => value - editorLabel.absolutePosition.asArray()[index]))
+      positionError: labelPosition && editorLabel
+        ? Math.hypot(...labelPosition.map((value, index) => value - editorLabel.absolutePosition.asArray()[index]))
         : -1,
-      labelParent: label?.parent?.name ?? null,
-      labelSize: label ? [label.getBoundingInfo().boundingBox.extendSize.x * 2, label.getBoundingInfo().boundingBox.extendSize.y * 2] : null,
-      textureSize: label?.material?.emissiveTexture?.getSize(),
-      pickDisableDepthWrite: pick?.material?.disableDepthWrite,
+      labelParent: label.mesh?.parent?.name ?? null,
+      labelInstances: label.mesh?.metadata?.generatedUnitInstances?.length,
+      labelMaterial: label.mesh?.material?.getClassName(),
+      pickDisableDepthWrite: pick.mesh?.material?.disableDepthWrite,
     };
   });
-  assert.deepEqual(measurements.runtimeStopperClick, {
-    assetCode: 'ST17', deviceId: 'ST17', renderingGroupId: 0, sidebar: 'ST17',
-    positionError: 0, labelParent: null, labelSize: [1.8, 0.56],
-    textureSize: { width: 256, height: 80 }, pickDisableDepthWrite: true,
-  });
+  assert.equal(measurements.runtimeStopperClick.assetCode, 'ST17');
+  assert.equal(measurements.runtimeStopperClick.deviceId, 'ST17');
+  assert.equal(measurements.runtimeStopperClick.renderingGroupId, 0);
+  assert.equal(measurements.runtimeStopperClick.sidebar, 'ST17');
+  assert.ok(measurements.runtimeStopperClick.positionError >= 0
+    && measurements.runtimeStopperClick.positionError < 0.0001);
+  assert.equal(measurements.runtimeStopperClick.labelParent, null);
+  assert.equal(measurements.runtimeStopperClick.labelInstances, 198);
+  assert.equal(measurements.runtimeStopperClick.labelMaterial, 'StandardMaterial');
+  assert.equal(measurements.runtimeStopperClick.pickDisableDepthWrite, true);
   await page.screenshot({ path: path.join(output, 'runtime-stopper-click.png') });
   await stopPreview();
   await page.evaluate(id => {
@@ -339,21 +355,33 @@ try {
   }, overlayMapId);
   const segmentPoint = await page.evaluate(id => window.paintingLineHarness.segmentScreenPoint(id, 'ST126_ST172'), overlayMapId);
   await page.mouse.click(segmentPoint.x, segmentPoint.y);
-  await page.waitForFunction(id => {
-    const state = window.paintingLineHarness.store.getState();
-    const scene = window.paintingLineHarness.scene();
-    const path = scene?.getMeshByName(`${id}_ST126_ST172_paintingLinePath`);
-    const sourceHighlight = scene?.effectLayers.find(layer => layer.name === `${id}_paintingLineSourceSelection`);
-    const label = scene?.getMeshByName(`${id}_ST17_paintingLineDeviceLabel`);
-    return state.scene.selectedEntityId === id
-      && state.selectedPaintingLineDeviceId === 'segment:ST126_ST172'
-      && path?.material?.emissiveColor?.r === 1
-      && path.material.emissiveColor.g > 0.94
-      && path.material.emissiveColor.b === 0
-      && path.renderingGroupId === 0
-      && label?.renderingGroupId === 0
-      && sourceHighlight?.shouldRender();
-  }, overlayMapId);
+  try {
+    await page.waitForFunction(id => {
+      const state = window.paintingLineHarness.store.getState();
+      const scene = window.paintingLineHarness.scene();
+      const path = scene?.getMeshByName(`${id}_ST126_ST172_paintingLinePath`);
+      const sourceHighlight = scene?.effectLayers.find(layer => layer.name === `${id}_paintingLineSourceSelection`);
+      const label = scene?.getMeshByName(`${id}_ST17_paintingLineDeviceLabel`);
+      return state.scene.selectedEntityId === id
+        && state.selectedPaintingLineDeviceId === 'segment:ST126_ST172'
+        && path?.material?.emissiveColor?.r === 1
+        && path.material.emissiveColor.g > 0.94
+        && path.material.emissiveColor.b === 0
+        && path.renderingGroupId === 0
+        && label?.renderingGroupId === 0
+        && sourceHighlight?.shouldRender();
+    }, overlayMapId);
+  } catch (error) {
+    console.log('segment selection debug', await page.evaluate(() => ({
+      state: {
+        selectedEntityId: window.paintingLineHarness.store.getState().scene.selectedEntityId,
+        selectedPaintingLineDeviceId: window.paintingLineHarness.store.getState().selectedPaintingLineDeviceId,
+      },
+      camera: window.paintingLineHarness.scene()?.activeCamera?.target?.asArray?.(),
+    })));
+    await page.screenshot({ path: path.join(output, 'segment-selection-error.png') });
+    throw error;
+  }
   assert.equal(await page.getByLabel('线体路径线段').inputValue(), 'ST126_ST172');
   assert.equal(await page.getByText('业务方向：ST126 → ST172', { exact: true }).count(), 1);
   measurements.segmentSelection = await page.evaluate(id => ({
