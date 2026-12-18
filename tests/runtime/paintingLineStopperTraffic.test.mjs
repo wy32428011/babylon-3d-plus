@@ -690,9 +690,10 @@ test('涂装线 POI 组件经 MQTT 驱动真实多车并释放运行实例', asy
   );
   imported.meshes[0].parent = contentRoot;
   const mapRoot = new TransformNode('poi_map', scene);
+  const mapDeclaration = createDeclaration();
   const roots = new Map();
   const runtime = new PoiEffectRuntime(scene, () => null, () => true, false, {
-    resolvePaintingLineMap: id => id === 'map' ? { root: mapRoot, declaration: createDeclaration() } : null,
+    resolvePaintingLineMap: id => id === 'map' ? { root: mapRoot, declaration: mapDeclaration } : null,
     createCarrier: (generatorId, skidNo) => {
       assert.equal(generatorId, 'generator');
       const root = sourceRoot.clone(`${skidNo}_poiCarrier`, null, false);

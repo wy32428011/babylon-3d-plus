@@ -12,7 +12,17 @@ import { getPaintingLineMapDeclaration, type PaintingLineMapDeclaration } from '
 import { analyzePaintingLineBusiness, type PaintingLineDevice } from '../../../../editor/model/paintingLineBusiness';
 import { decodePaintingLinePath } from '../../../../../electron/shared/paintingLineMapContract';
 import { collectPaintingLineSourceMeshes } from '../../../../editor/model/paintingLineSourceSelection';
-import { createSceneSelectionHighlightLayer, type SceneSelectionHighlightLayer } from '../../sceneSelectionHighlight';
+import {
+  clearSceneSelectionHighlight,
+  createSceneSelectionHighlightLayer,
+  type SceneSelectionHighlightLayer,
+} from '../../sceneSelectionHighlight';
+import {
+  copyMatrixValues,
+  ensureSyncedWorldMatrix,
+  matrixValuesEqual,
+} from './paintingLineRuntimeTransforms';
+import { setPaintingLineStaticHighlightOverride } from './paintingLineBatchSuppression';
 
 export type PaintingLineDevicePick = { entityId: string; deviceId: string };
 export type PaintingLineSegmentPick = { entityId: string; segmentId: string };
@@ -40,6 +50,9 @@ type Entry = {
   textures: DynamicTexture[];
   declaration: PaintingLineMapDeclaration;
   mapRoot: TransformNode;
+  hasSyncedLabels: boolean;
+  lastEnabled: boolean;
+  lastWorldMatrixValues: Float32Array;
 };
 
 export class PaintingLineDeviceMarkerRuntime {
@@ -131,7 +144,9 @@ export class PaintingLineDeviceMarkerRuntime {
       const sourceMeshes = segmentId
         ? collectPaintingLineSourceMeshes(entry.mapRoot, entry.declaration, segmentId)
         : [];
-      entry.sourceHighlight.setSelectionGroups(sourceMeshes.length ? [sourceMeshes] : []);
+      setPaintingLineStaticHighlightOverride(entry.mapRoot, this.hidden ? [] : sourceMeshes);
+      if (sourceMeshes.length) entry.sourceHighlight.setSelectionGroups([sourceMeshes]);
+      else clearSceneSelectionHighlight(entry.sourceHighlight, this.scene);
       entry.sourceHighlight.isEnabled = !this.hidden;
     }
   }
@@ -197,9 +212,9 @@ export class PaintingLineDeviceMarkerRuntime {
         pin.position.set(device.position.x, device.position.y + 0.7, device.position.z);
         pin.material = device.issueCodes.length ? issueMaterial : device.kind === 'switch' ? switchMaterial : stopperMaterial;
         pin.isPickable = true;
-        pin.alwaysSelectAsActiveMesh = true;
+        pin.receiveShadows = false;
         pin.renderingGroupId = 0;
-        pin.metadata = { editorEntityId: entityId, paintingLineDeviceId: device.id };
+        pin.metadata = { editorOverlay: true, editorEntityId: entityId, paintingLineDeviceId: device.id };
         pins.set(device.id, pin);
         const stem = MeshBuilder.CreateLines(`${entityId}_${device.id}_paintingLineDeviceStem`, {
           points: [
@@ -210,7 +225,6 @@ export class PaintingLineDeviceMarkerRuntime {
         stem.parent = root;
         stem.color = device.kind === 'switch' ? Color3.FromHexString('#35d0ff') : Color3.FromHexString('#ff9f43');
         stem.isPickable = false;
-        stem.alwaysSelectAsActiveMesh = true;
         stem.renderingGroupId = 0;
         if (this.labels) {
           const label = this.createLabel(entityId, device, textures, materials);
@@ -226,10 +240,12 @@ export class PaintingLineDeviceMarkerRuntime {
     let pathMaterial: StandardMaterial | null = null;
     let selectedPathMaterial: StandardMaterial | null = null;
     if (pathsVisible) {
-      pathMaterial = this.createMaterial(`${entityId}_paintingLinePath`, '#00e5ff');
+      pathMaterial = this.createMaterial(`${entityId}_paintingLinePath`, '#00e5ff', false);
       pathMaterial.disableDepthWrite = true;
-      selectedPathMaterial = this.createMaterial(`${entityId}_paintingLinePathSelected`, '#fff200');
+      pathMaterial.freeze();
+      selectedPathMaterial = this.createMaterial(`${entityId}_paintingLinePathSelected`, '#fff200', false);
       selectedPathMaterial.disableDepthWrite = true;
+      selectedPathMaterial.freeze();
       materials.push(pathMaterial, selectedPathMaterial);
       for (const segment of declaration.segments) {
         const points = decodePaintingLinePath(segment.geometry.path);
@@ -242,7 +258,7 @@ export class PaintingLineDeviceMarkerRuntime {
         path.parent = root;
         path.material = pathMaterial;
         path.isPickable = false;
-        path.alwaysSelectAsActiveMesh = true;
+        path.receiveShadows = false;
         path.renderingGroupId = 0;
         path.metadata = { editorOverlay: true, editorEntityId: entityId, paintingLineSegmentId: segment.id };
         paths.set(segment.id, path);
@@ -255,26 +271,37 @@ export class PaintingLineDeviceMarkerRuntime {
     return {
       root, pins, labels, paths, pathMaterial, selectedPathMaterial, sourceHighlight, pathCount,
       markersVisible, pathsVisible, materials, textures, declaration, mapRoot,
+      hasSyncedLabels: false, lastEnabled: false, lastWorldMatrixValues: new Float32Array(16),
     };
   }
 
   private syncLabels(entry: Entry): void {
-    entry.mapRoot.computeWorldMatrix(true);
-    const worldMatrix = entry.mapRoot.getWorldMatrix();
-    const worldScaling = entry.mapRoot.absoluteScaling;
+    const worldMatrix = ensureSyncedWorldMatrix(entry.mapRoot);
     const enabled = entry.root.isEnabled();
+    if (
+      entry.hasSyncedLabels
+      && entry.lastEnabled === enabled
+      && matrixValuesEqual(worldMatrix.m, entry.lastWorldMatrixValues)
+    ) {
+      return;
+    }
+    const worldScaling = entry.mapRoot.absoluteScaling;
     for (const label of entry.labels) {
       Vector3.TransformCoordinatesToRef(label.localPosition, worldMatrix, label.mesh.position);
       label.mesh.scaling.copyFrom(worldScaling);
       label.mesh.setEnabled(enabled);
     }
+    copyMatrixValues(worldMatrix.m, entry.lastWorldMatrixValues);
+    entry.lastEnabled = enabled;
+    entry.hasSyncedLabels = true;
   }
 
-  private createMaterial(name: string, color: string): StandardMaterial {
+  private createMaterial(name: string, color: string, freeze = true): StandardMaterial {
     const material = new StandardMaterial(name, this.scene);
     material.disableLighting = true;
     material.emissiveColor = Color3.FromHexString(color);
     material.diffuseColor = Color3.Black();
+    if (freeze) material.freeze();
     return material;
   }
 
@@ -308,6 +335,7 @@ export class PaintingLineDeviceMarkerRuntime {
     material.opacityTexture = texture;
     material.diffuseColor = Color3.Black();
     material.backFaceCulling = false;
+    material.freeze();
     materials.push(material);
     const label = MeshBuilder.CreatePlane(`${entityId}_${device.id}_paintingLineDeviceLabel`, {
       width: 1.8, height: 0.56,
@@ -315,13 +343,14 @@ export class PaintingLineDeviceMarkerRuntime {
     label.material = material;
     label.billboardMode = Mesh.BILLBOARDMODE_ALL;
     label.isPickable = true;
-    label.alwaysSelectAsActiveMesh = true;
+    label.receiveShadows = false;
     label.renderingGroupId = 0;
-    label.metadata = { editorEntityId: entityId, paintingLineDeviceId: device.id };
+    label.metadata = { editorOverlay: true, editorEntityId: entityId, paintingLineDeviceId: device.id };
     return label;
   }
 
   private disposeEntry(entry: Entry): void {
+    setPaintingLineStaticHighlightOverride(entry.mapRoot, []);
     entry.sourceHighlight.dispose();
     entry.root.dispose(false, false);
     for (const label of entry.labels) label.mesh.dispose();

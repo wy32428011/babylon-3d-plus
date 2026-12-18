@@ -4,6 +4,7 @@ import type { AbstractMesh } from '@babylonjs/core';
 import type { SceneDocument } from '../../editor/model/SceneDocument';
 import {
   MANUAL_ROAM_CHEAP_TRIANGLE_VERTEX_LIMIT,
+  isManualRoamCollisionExcludedMesh,
   resolveManualRoamCollisionStyle,
 } from './manualRoamCollisionPolicy.ts';
 
@@ -542,33 +543,14 @@ function shouldResolveThinInstanceMesh(
 ): boolean {
   if (
     mesh.thinInstanceCount <= 0
-    || mesh.isDisposed()
-    || mesh.getClassName() === 'LinesMesh'
     || !mesh.isEnabled()
     || !mesh.isVisible
     || mesh.visibility <= 0
     || mesh.layerMask === 0
-    || mesh.getTotalVertices() <= 0
-    || mesh.infiniteDistance
     || excludeMesh?.(mesh)
+    || isManualRoamCollisionExcludedMesh(mesh)
   ) return false;
-  const metadata = mesh.metadata as Record<string, unknown> | null;
-  if (
-    metadata?.manualRoamAvatar
-    || metadata?.manualRoamCollider
-    || metadata?.manualRoamCollisionProxy
-    || metadata?.editorGroundGrid
-    || metadata?.editorAutoPatrolMarker
-    || metadata?.editorShadowCatcher
-    || metadata?.editorSkyboxSphere
-    || metadata?.runtimeSkybox
-  ) return false;
-  const name = mesh.name.toLowerCase();
-  return !name.includes('skybox')
-    && !name.includes('gizmo')
-    && !name.includes('marker')
-    && !name.includes('trajectory')
-    && !name.includes('highlight');
+  return true;
 }
 
 function keepNearestCollisionBounds(

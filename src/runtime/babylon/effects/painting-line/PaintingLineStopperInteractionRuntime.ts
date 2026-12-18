@@ -9,6 +9,11 @@ import type { Scene } from '@babylonjs/core/scene.js';
 import '@babylonjs/core/Meshes/thinInstanceMesh.js';
 import { analyzePaintingLineBusiness } from '../../../../editor/model/paintingLineBusiness';
 import type { PaintingLineMapDeclaration } from '../../../../editor/model/paintingLineMap';
+import {
+  copyMatrixValues,
+  ensureSyncedWorldMatrix,
+  matrixValuesEqual,
+} from './paintingLineRuntimeTransforms';
 import './paintingLineStopperClickAdapter';
 
 export function createPaintingLineStopperRuntimeEntityId(generatorId: string, stopperId: string): string {
@@ -42,6 +47,12 @@ const LABEL_ATLAS_COLUMNS = 16;
 const LABELS_PER_ATLAS = 256;
 const LABEL_WORLD_WIDTH = 1.8;
 const LABEL_WORLD_HEIGHT = 0.56;
+const QUAD_CORNER_X = [-1, 1, 1, -1] as const;
+const QUAD_CORNER_Y = [-1, -1, 1, 1] as const;
+const IDENTITY_MATRIX = Matrix.Identity();
+const TMP_RIGHT = new Vector3();
+const TMP_UP = new Vector3();
+const TMP_CENTER = new Vector3();
 
 export class PaintingLineStopperInteractionRuntime {
   private mapRoot: TransformNode | null = null;
@@ -52,8 +63,9 @@ export class PaintingLineStopperInteractionRuntime {
   private pickMesh: Mesh | null = null;
   private pinMaterial: StandardMaterial | null = null;
   private pickMaterial: StandardMaterial | null = null;
-  private lastWorldMatrix: Matrix | null = null;
-  private lastCameraMatrix: Matrix | null = null;
+  private hasSyncedLabels = false;
+  private readonly lastWorldMatrixValues = new Float32Array(16);
+  private readonly lastCameraMatrixValues = new Float32Array(16);
   private lastEnabled: boolean | null = null;
 
   constructor(private readonly scene: Scene, private readonly generatorId: string) {}
@@ -108,10 +120,13 @@ export class PaintingLineStopperInteractionRuntime {
     this.pinMaterial.disableLighting = true;
     this.pinMaterial.emissiveColor = Color3.FromHexString('#ff9f43');
     this.pinMaterial.diffuseColor = Color3.Black();
+    this.pinMaterial.freeze();
     this.pickMaterial = new StandardMaterial(`${this.generatorId}_paintingLineStopperPickMaterial`, this.scene);
     this.pickMaterial.alpha = 0;
     this.pickMaterial.disableLighting = true;
     this.pickMaterial.disableDepthWrite = true;
+    this.pickMaterial.disableColorWrite = true;
+    this.pickMaterial.freeze();
 
     const pinMatrices = new Float32Array(this.entries.length * 16);
     const pickMatrices = new Float32Array(this.entries.length * 16);
@@ -132,7 +147,6 @@ export class PaintingLineStopperInteractionRuntime {
     mesh.parent = mapRoot;
     mesh.isPickable = true;
     mesh.receiveShadows = false;
-    mesh.alwaysSelectAsActiveMesh = true;
     mesh.renderingGroupId = 0;
     mesh.metadata = this.createBatchMetadata(this.entries);
     mesh.thinInstanceEnablePicking = true;
@@ -174,6 +188,7 @@ export class PaintingLineStopperInteractionRuntime {
     material.opacityTexture = texture;
     material.diffuseColor = Color3.Black();
     material.backFaceCulling = false;
+    material.freeze();
 
     const positions = new Float32Array(entries.length * 12);
     const uv = new Float32Array(entries.length * 8);
@@ -196,7 +211,6 @@ export class PaintingLineStopperInteractionRuntime {
     mesh.material = material;
     mesh.isPickable = true;
     mesh.receiveShadows = false;
-    mesh.alwaysSelectAsActiveMesh = true;
     mesh.renderingGroupId = 0;
     mesh.metadata = {
       ...this.createBatchMetadata(entries),
@@ -207,38 +221,57 @@ export class PaintingLineStopperInteractionRuntime {
 
   private syncLabels(): void {
     if (!this.mapRoot) return;
-    this.mapRoot.computeWorldMatrix(true);
-    const worldMatrix = this.mapRoot.getWorldMatrix();
-    const cameraMatrix = this.scene.activeCamera?.getWorldMatrix() ?? Matrix.Identity();
+    const worldMatrix = ensureSyncedWorldMatrix(this.mapRoot);
+    const cameraMatrix = this.scene.activeCamera?.getWorldMatrix() ?? IDENTITY_MATRIX;
     const enabled = this.mapRoot.isEnabled();
-    if (this.lastEnabled === enabled && this.lastWorldMatrix?.equals(worldMatrix)
-      && this.lastCameraMatrix?.equals(cameraMatrix)) return;
+    if (
+      this.hasSyncedLabels
+      && this.lastEnabled === enabled
+      && matrixValuesEqual(worldMatrix.m, this.lastWorldMatrixValues)
+      && matrixValuesEqual(cameraMatrix.m, this.lastCameraMatrixValues)
+    ) {
+      return;
+    }
     const worldScaling = this.mapRoot.absoluteScaling;
     this.pinMesh?.setEnabled(enabled);
     this.pickMesh?.setEnabled(enabled);
 
-    const right = Vector3.TransformNormal(Vector3.Right(), cameraMatrix).normalize();
-    const up = Vector3.TransformNormal(Vector3.Up(), cameraMatrix).normalize();
+    Vector3.TransformNormalToRef(Vector3.RightReadOnly, cameraMatrix, TMP_RIGHT);
+    TMP_RIGHT.normalize();
+    Vector3.TransformNormalToRef(Vector3.UpReadOnly, cameraMatrix, TMP_UP);
+    TMP_UP.normalize();
     const halfWidth = LABEL_WORLD_WIDTH * worldScaling.x / 2;
     const halfHeight = LABEL_WORLD_HEIGHT * worldScaling.y / 2;
+    const rx = TMP_RIGHT.x * halfWidth;
+    const ry = TMP_RIGHT.y * halfWidth;
+    const rz = TMP_RIGHT.z * halfWidth;
+    const ux = TMP_UP.x * halfHeight;
+    const uy = TMP_UP.y * halfHeight;
+    const uz = TMP_UP.z * halfHeight;
     for (const batch of this.labelBatches) {
       batch.mesh.setEnabled(enabled);
+      const positions = batch.positions;
       for (let index = 0; index < batch.entries.length; index += 1) {
-        const center = Vector3.TransformCoordinates(batch.entries[index].labelPosition, worldMatrix);
-        const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+        Vector3.TransformCoordinatesToRef(batch.entries[index].labelPosition, worldMatrix, TMP_CENTER);
+        const cx = TMP_CENTER.x;
+        const cy = TMP_CENTER.y;
+        const cz = TMP_CENTER.z;
+        const base = index * 12;
         for (let vertex = 0; vertex < 4; vertex += 1) {
-          const [x, y] = corners[vertex];
-          const offset = (index * 4 + vertex) * 3;
-          batch.positions[offset] = center.x + right.x * x * halfWidth + up.x * y * halfHeight;
-          batch.positions[offset + 1] = center.y + right.y * x * halfWidth + up.y * y * halfHeight;
-          batch.positions[offset + 2] = center.z + right.z * x * halfWidth + up.z * y * halfHeight;
+          const sx = QUAD_CORNER_X[vertex];
+          const sy = QUAD_CORNER_Y[vertex];
+          const offset = base + vertex * 3;
+          positions[offset] = cx + rx * sx + ux * sy;
+          positions[offset + 1] = cy + ry * sx + uy * sy;
+          positions[offset + 2] = cz + rz * sx + uz * sy;
         }
       }
-      batch.mesh.setVerticesData('position', batch.positions, false);
+      batch.mesh.updateVerticesData('position', positions);
       batch.mesh.refreshBoundingInfo();
     }
-    this.lastWorldMatrix = worldMatrix.clone();
-    this.lastCameraMatrix = cameraMatrix.clone();
+    copyMatrixValues(worldMatrix.m, this.lastWorldMatrixValues);
+    copyMatrixValues(cameraMatrix.m, this.lastCameraMatrixValues);
+    this.hasSyncedLabels = true;
     this.lastEnabled = enabled;
   }
 
@@ -263,8 +296,7 @@ export class PaintingLineStopperInteractionRuntime {
     this.pickMesh = null;
     this.mapRoot = null;
     this.declaration = null;
-    this.lastWorldMatrix = null;
-    this.lastCameraMatrix = null;
+    this.hasSyncedLabels = false;
     this.lastEnabled = null;
     this.pinMaterial?.dispose();
     this.pickMaterial?.dispose();

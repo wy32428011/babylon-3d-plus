@@ -1,3 +1,4 @@
+import { Constants } from '@babylonjs/core/Engines/constants.js';
 import { DirectionalLight } from '@babylonjs/core/Lights/directionalLight.js';
 import { PointLight } from '@babylonjs/core/Lights/pointLight.js';
 import { CascadedShadowGenerator } from '@babylonjs/core/Lights/Shadows/cascadedShadowGenerator.js';
@@ -28,6 +29,10 @@ import {
   setShadowAppearanceMaterialPluginEnabled,
   type ShadowAppearanceUniformState,
 } from './ShadowAppearanceMaterialPlugin.ts';
+import {
+  getPaintingLineCarrierSuppressionVersion,
+  isPaintingLineCarrierSourceMeshSuppressed,
+} from './effects/painting-line/paintingLineBatchSuppression.ts';
 
 export const SCENE_SHADOW_SUN_NAME = '__SceneShadowSun';
 export const SCENE_SHADOW_CATCHER_NAME = '__SceneShadowCatcher';
@@ -85,6 +90,7 @@ const NON_SHADOW_PARENT_SUFFIXES = [
   '_modelGeneratorMarkerRoot',
   '_lightMarkerRoot',
   '_poiEffectRoot',
+  '_paintingLineDevices',
 ];
 
 /** 根据稳定运行时根节点识别只用于编辑提示、不应参与物理光照的辅助 Mesh。 */
@@ -154,15 +160,30 @@ function applyReceiveShadows(mesh: AbstractMesh, enabled: boolean): void {
   for (const material of frozenMaterials) material.freeze();
 }
 
+function isNonSurfaceFillMode(mesh: AbstractMesh): boolean {
+  const fillModeSource = mesh instanceof InstancedMesh ? mesh.sourceMesh : mesh instanceof Mesh ? mesh : null;
+  const fillMode = fillModeSource?.overrideRenderingFillMode ?? mesh.material?.fillMode;
+  return fillMode === Constants.MATERIAL_LineListDrawMode
+    || fillMode === Constants.MATERIAL_LineLoopDrawMode
+    || fillMode === Constants.MATERIAL_LineStripDrawMode
+    || fillMode === Constants.MATERIAL_PointFillMode
+    || fillMode === Constants.MATERIAL_PointListDrawMode;
+}
+
 /** 编辑器辅助网格和天空盒不应写入阴影贴图，否则会遮蔽整个数字孪生场景。 */
 function isShadowSurface(mesh: AbstractMesh): boolean {
-  if (mesh instanceof LinesMesh || mesh.name === 'EditorGroundGrid' || hasNonShadowAncestor(mesh)) return false;
+  if (mesh instanceof LinesMesh || isNonSurfaceFillMode(mesh) || mesh.name === 'EditorGroundGrid' || hasNonShadowAncestor(mesh)) return false;
   if (mesh.name === SCENE_SHADOW_CATCHER_NAME) return false;
   if (mesh.name === 'LegacySceneSkyboxSphere' || mesh.name.endsWith('_skyboxSphere')) return false;
 
+  if (isPaintingLineCarrierSourceMeshSuppressed(mesh)) return false;
   const metadata = mesh.metadata as Record<string, unknown> | null | undefined;
   return metadata?.editorSkyboxSphere !== true
     && metadata?.runtimeSkybox !== true
+    && metadata?.editorOverlay !== true
+    && metadata?.paintingLineStopperBatch !== true
+    && typeof metadata?.paintingLineDeviceId !== 'string'
+    && typeof metadata?.paintingLineSegmentId !== 'string'
     && metadata?.editorChartMarker !== true
     && metadata?.editorAutoPatrolMarker !== true
     && metadata?.editorShadowCatcher !== true
@@ -223,6 +244,7 @@ export class SceneShadowRuntime {
   private lastSceneMeshCount = -1;
   private lastSceneFirstMeshId = -1;
   private lastSceneLastMeshId = -1;
+  private lastCarrierSuppressionVersion = getPaintingLineCarrierSuppressionVersion();
   private readonly meshSyncObserver: Nullable<Observer<Scene>>;
   private readonly shadowPreparationObserver: Nullable<Observer<Scene>>;
   private shadowMembershipRevision = -1;
@@ -293,7 +315,8 @@ export class SceneShadowRuntime {
       return !prior || role.mobility !== prior.mobility || role.castShadows !== prior.castShadows
         || role.receiveShadows !== prior.receiveShadows;
     }) || nextOptions.cacheStaticShadows !== this.hybridOptions.cacheStaticShadows
-      || nextOptions.dynamicShadows !== this.hybridOptions.dynamicShadows;
+      || nextOptions.dynamicShadows !== this.hybridOptions.dynamicShadows
+      || getPaintingLineCarrierSuppressionVersion() !== this.lastCarrierSuppressionVersion;
     if (!changed) {
       this.hybridMaterialsDirty = true;
       return;
@@ -709,9 +732,11 @@ export class SceneShadowRuntime {
     const sentinelChanged = meshCount !== this.lastSceneMeshCount
       || firstMeshId !== this.lastSceneFirstMeshId
       || lastMeshId !== this.lastSceneLastMeshId;
-    if (!force && !this.sceneMeshesDirty && !sentinelChanged) return;
+    const carrierSuppressionVersion = getPaintingLineCarrierSuppressionVersion();
+    const carrierSuppressionChanged = carrierSuppressionVersion !== this.lastCarrierSuppressionVersion;
+    if (!force && !this.sceneMeshesDirty && !sentinelChanged && !carrierSuppressionChanged) return;
 
-    const reRegisterExisting = force || this.forceFullMeshSync;
+    const reRegisterExisting = force || this.forceFullMeshSync || carrierSuppressionChanged;
     const useIncrementalQueue = !reRegisterExisting
       && this.hasMeshLifecycleObservers
       && this.canApplyIncrementalMeshSync(meshes);
@@ -719,6 +744,7 @@ export class SceneShadowRuntime {
     this.lastSceneMeshCount = meshCount;
     this.lastSceneFirstMeshId = firstMeshId;
     this.lastSceneLastMeshId = lastMeshId;
+    this.lastCarrierSuppressionVersion = carrierSuppressionVersion;
     this.sceneMeshesDirty = false;
     this.forceFullMeshSync = false;
 
@@ -817,7 +843,7 @@ export class SceneShadowRuntime {
     renderListSets?: Map<ShadowGenerator, Set<AbstractMesh>>,
   ): void {
     const generators = activeGenerators ?? this.collectActiveGenerators();
-    if (this.renderSuppressedMeshes.has(mesh)) {
+    if (this.renderSuppressedMeshes.has(mesh) || isPaintingLineCarrierSourceMeshSuppressed(mesh)) {
       for (const generator of generators) {
         generator.removeShadowCaster(mesh, false);
         renderListSets?.get(generator)?.delete(mesh);

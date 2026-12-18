@@ -47,7 +47,7 @@ function pickPaintingLineMapItemAtCanvasPoint(
     const entityId = metadata?.editorEntityId;
     const declaration = declarations.get(entityId);
     const segmentId = picked.pickedMesh && declaration
-      ? resolvePaintingLineSourceSegmentId(picked.pickedMesh, declaration)
+      ? resolvePaintingLineSourceSegmentId(picked.pickedMesh, declaration, picked.faceId)
       : null;
     if (entityId && segmentId) return { entityId, segmentId };
   }

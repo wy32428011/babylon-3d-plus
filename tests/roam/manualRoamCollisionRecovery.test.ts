@@ -4,20 +4,28 @@ import { createServer } from 'vite';
 import {
   ArcRotateCamera,
   AssetContainer,
+  LoadAssetContainerAsync,
   MeshBuilder,
   NullEngine,
   Scene,
   SceneLoader,
   Vector3,
 } from '@babylonjs/core';
+import '@babylonjs/loaders/glTF/index.js';
+import { GLTF2Export } from '@babylonjs/serializers';
 import {
   computeCollisionSubstepCount,
   DEFAULT_MAX_COLLISION_SUBSTEPS,
   findOverlappingAabbBounds,
   resolveCapsuleAabbDepenetration,
 } from '../../src/runtime/roam/manualRoamCollisionRecovery.ts';
-import type { ManualRoamCollisionBounds } from '../../src/runtime/roam/manualRoamCollisionBounds.ts';
+import {
+  createDefaultManualRoamCollisionBoundsResolver,
+  type ManualRoamCollisionBounds,
+} from '../../src/runtime/roam/manualRoamCollisionBounds.ts';
 import { UniformSpatialHashGrid2D } from '../../src/runtime/roam/manualRoamSpatialHashGrid.ts';
+import { createDefaultAgvMapComponent } from '../../src/editor/model/agvMap.ts';
+import { AgvMapRuntime } from '../../src/runtime/babylon/agv/AgvMapRuntime.ts';
 
 const server = await createServer({
   appType: 'custom',
@@ -550,6 +558,137 @@ test('千级廉价碰撞网格下空间哈希邻域剪枝、动态移位阻挡�
     );
     scene.dispose();
     engine.dispose();
+    restoreGlobals();
+  }
+});
+
+test('漫游走过导入/内置 AGV 地图点位与不可拾取 GLB 厂房地板时，不会被阻挡或掉穿地面', async (t) => {
+  const restoreGlobals = installTestDomGlobals();
+  const exportGlbFloor = async (subdivisions: number) => {
+    const expEngine = new NullEngine();
+    const expScene = new Scene(expEngine);
+    MeshBuilder.CreateGround('env-floor', { width: 80, height: 80, subdivisions }, expScene);
+    const exported = await GLTF2Export.GLBAsync(expScene, 'env-floor');
+    const bytes = new Uint8Array(await exported.glTFFiles['env-floor.glb'].arrayBuffer());
+    expScene.dispose();
+    expEngine.dispose();
+    return bytes;
+  };
+  const { createCadReferenceFillMesh } = await server.ssrLoadModule('/src/runtime/babylon/scene-runtime/cadReferenceFillMesh.ts');
+
+  const highPolyGlb = await exportGlbFloor(64);
+  const lowPolyGlb = await exportGlbFloor(2);
+
+  const scenarios = [
+    { name: '高模 GLB 厂房地板 + 导入 AGV 地图点位', glb: highPolyGlb, expectFallback: false },
+    { name: '低模 GLB 厂房地板 + 导入 AGV 地图点位', glb: lowPolyGlb, expectFallback: false },
+    { name: '无地板(备用地面) + 导入 AGV 地图点位与 CAD 点位圆盘', glb: null, expectFallback: true },
+  ] as const;
+
+  try {
+    for (const scenario of scenarios) {
+      const engine = new NullEngine();
+      const scene = new Scene(engine);
+      const camera = new ArcRotateCamera('cam', 0, 1, 10, Vector3.Zero(), scene);
+      t.mock.method(engine, 'getDeltaTime', () => 1000 / 60);
+
+      if (scenario.glb) {
+        const container = await LoadAssetContainerAsync(scenario.glb, scene, {
+          pluginExtension: '.glb',
+          pluginOptions: { gltf: { skipMaterials: true } },
+        });
+        container.addAllToScene();
+        for (const mesh of container.meshes) {
+          mesh.isPickable = false;
+          mesh.metadata = { ...(mesh.metadata ?? {}), editorEnvironmentMesh: true };
+          mesh.computeWorldMatrix(true);
+        }
+      }
+
+      const agv = new AgvMapRuntime(scene, 'agv-roam-repro');
+      const nodes = Array.from({ length: 30 }, (_, index) => ({
+        id: `N${index}`,
+        name: `N${index}`,
+        x: 0,
+        y: 1.2 + index * 1.2,
+      }));
+      agv.sync({
+        ...createDefaultAgvMapComponent(),
+        mapId: 'imported-repro',
+        importedMap: { schemaVersion: 1, id: 'imported-repro', name: 'Repro', nodes, tracks: [] },
+        showTrajectories: true,
+      }, true);
+
+      const builtinAgv = new AgvMapRuntime(scene, 'agv-builtin-repro');
+      builtinAgv.sync({
+        ...createDefaultAgvMapComponent(),
+        mapId: 'demo-production-line',
+        showTrajectories: true,
+      }, true);
+      builtinAgv.root.position.set(0, 0, 0.8);
+      builtinAgv.root.computeWorldMatrix(true);
+
+      const cadRoot = MeshBuilder.CreateBox('cad-holder', { size: 0.01 }, scene);
+      cadRoot.setEnabled(false);
+      const cadFill = createCadReferenceFillMesh('cad-repro', cadRoot, [{ x: 0, y: 1.5, radius: 0.25 }]);
+      cadFill.parent = null;
+
+      t.mock.method(SceneLoader, 'LoadAssetContainerAsync', async () => createStaticAvatarContainer(scene));
+      const runtime = new ManualRoamRuntime({
+        scene,
+        engine,
+        camera,
+        canvas: new EventTarget() as unknown as HTMLCanvasElement,
+        preloadAvatar: false,
+        resolveSpawnPose: () => ({ position: { x: 0, y: 0, z: 0 }, yaw: 0 }),
+        resolveCollisionBounds: createDefaultManualRoamCollisionBoundsResolver({
+          getSceneDocument: () => ({ entities: {}, entityIds: [] }),
+          getRuntime: () => null,
+          getMeshes: () => scene.meshes,
+        }),
+        setOrbitControlsEnabled: () => {},
+      });
+
+      try {
+        runtime.setTouchAction('sprint', true);
+        runtime.setEnabled(true);
+        const collider = scene.getMeshByName('__manual_roam_character_collider__');
+        const fallbackGround = scene.getMeshByName('__manual_roam_fallback_ground__');
+        assert.ok(collider && fallbackGround);
+        assert.equal(
+          fallbackGround.isEnabled(),
+          scenario.expectFallback,
+          `${scenario.name}：出生后备用地面启用状态不符合预期`,
+        );
+
+        runtime.setVirtualMovement(0, 1);
+        for (let tick = 0; tick < 100; tick += 1) {
+          scene.render();
+          assert.ok(
+            collider.position.y >= -0.05 && collider.position.y <= 0.05,
+            `${scenario.name}：第 ${tick} 帧碰 AGV 点位时高度异常 y=${collider.position.y} (z=${collider.position.z})`,
+          );
+          assert.equal(
+            runtime.getSnapshot().grounded,
+            true,
+            `${scenario.name}：第 ${tick} 帧应保持贴地行走 (z=${collider.position.z})`,
+          );
+        }
+        assert.ok(
+          collider.position.z > 4.5,
+          `${scenario.name}：走过 AGV 地图点位不应被阻挡，当前 z=${collider.position.z}`,
+        );
+      } finally {
+        runtime.dispose();
+        agv.dispose();
+        builtinAgv.dispose();
+        cadFill.dispose();
+        cadRoot.dispose();
+        scene.dispose();
+        engine.dispose();
+      }
+    }
+  } finally {
     restoreGlobals();
   }
 });

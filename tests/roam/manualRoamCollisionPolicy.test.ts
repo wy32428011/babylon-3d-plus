@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { Matrix, MeshBuilder, NullEngine, Scene, Vector3 } from '@babylonjs/core';
+import { Matrix, MeshBuilder, NullEngine, Scene, TransformNode, Vector3 } from '@babylonjs/core';
+import { createDefaultAgvMapComponent } from '../../src/editor/model/agvMap.ts';
+import { AgvMapRuntime } from '../../src/runtime/babylon/agv/AgvMapRuntime.ts';
 import {
   MANUAL_ROAM_CHEAP_TRIANGLE_VERTEX_LIMIT,
+  isManualRoamCollisionExcludedMesh,
   isManualRoamPointNearWorldAabb,
   resolveManualRoamCollisionStyle,
 } from '../../src/runtime/roam/manualRoamCollisionPolicy.ts';
@@ -48,6 +51,34 @@ test('辅助网格、人物和 thin instance 不进入普通碰撞分类', () =>
   assert.equal(isManualRoamPointNearWorldAabb({ x: 0, y: 1, z: 0 }, { x: 40, y: 0, z: 40 }, { x: 42, y: 2, z: 42 }, 24), false);
   assert.equal(isManualRoamPointNearWorldAabb({ x: 0, y: 1, z: 0 }, { x: -1, y: 0, z: -1 }, { x: 1, y: 2, z: 1 }, 24), true);
 
+  scene.dispose();
+  engine.dispose();
+});
+
+test('AGV 地图点位、editorOverlay 及其子节点与 CAD 参考图层均排除出漫游碰撞', () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const agv = new AgvMapRuntime(scene, 'agv-policy-test');
+  agv.sync({ ...createDefaultAgvMapComponent(), mapId: 'demo-production-line', showTrajectories: true }, true);
+
+  const agvNode = scene.meshes.find((mesh) => mesh.name.endsWith('_businessNode'));
+  assert.ok(agvNode, '内置 AGV 地图应生成业务节点球体');
+  assert.equal(isManualRoamCollisionExcludedMesh(agvNode), true);
+  assert.equal(resolveManualRoamCollisionStyle(agvNode), 'ignore');
+
+  const overlayRoot = new TransformNode('overlay-root', scene);
+  overlayRoot.metadata = { editorOverlay: true };
+  const overlayChild = MeshBuilder.CreateSphere('overlay-pin', { diameter: 0.3 }, scene);
+  overlayChild.parent = overlayRoot;
+  assert.equal(isManualRoamCollisionExcludedMesh(overlayChild), true);
+  assert.equal(resolveManualRoamCollisionStyle(overlayChild), 'ignore');
+
+  const cadText = MeshBuilder.CreatePlane('entity_cadTextMesh_0', { size: 1 }, scene);
+  cadText.metadata = { cadReferenceLayer: 'Ndc8_Point' };
+  assert.equal(isManualRoamCollisionExcludedMesh(cadText), true);
+  assert.equal(resolveManualRoamCollisionStyle(cadText), 'ignore');
+
+  agv.dispose();
   scene.dispose();
   engine.dispose();
 });

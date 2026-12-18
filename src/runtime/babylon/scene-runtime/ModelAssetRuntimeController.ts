@@ -54,7 +54,7 @@ type Dependencies = {
   readonly arrays: Pick<ModelArrayRuntimeController, 'modelArrayInstanceEntities' | 'endModelArrayHostRenderSuppression' | 'disposeModelArrayBatch' | 'syncModelArrayBatch' | 'syncModelArrayTelemetryProxies' | 'beginModelArrayHostRenderSuppression'>;
   readonly transforms: Pick<SceneTransformPreviewController, 'modelArrayGizmoProxy' | 'clearEntityArrayPreviewIfSource'>;
   readonly presentation: Pick<SceneMeshPresentationController, 'applyTransform' | 'syncConveyorTrajectory' | 'conveyorTrajectories' | 'disposeConveyorTrajectory'>;
-  readonly document: Pick<SceneDocumentController, 'syncedEntities' | 'isEntityVisible' | 'isEntityScenePickable'>;
+  readonly document: Pick<SceneDocumentController, 'syncedEntities' | 'isEntityVisible' | 'isEntityScenePickable' | 'shadowDocument'>;
   readonly locators: Pick<SceneLocatorController, 'syncLocatorEntity' | 'locators' | 'computeBuiltInSlotRenderable' | 'refreshBuiltInSlotBindings'>;
   readonly telemetry: Pick<SceneTelemetryController, 'specializedTelemetryRuntime' | 'motionStaticBatchRuntime' | 'telemetryPreviewActive' | 'updateModelExternalScriptRuntimeContext'>;
   readonly parameters: Pick<ModelParameterBindingController, 'applyModelParameters' | 'applyModelUnitScale' | 'syncModelScriptMetadata'>;
@@ -186,6 +186,7 @@ export class ModelAssetRuntimeController {
       // lengthUnit / unitScaleToMeters 已进入 assetSignature，单位契约变化会走完整重载。
       this.dependencies.parameters.applyModelParameters(entity, current);
       this.syncExternalModelScripts(entity, current);
+      this.syncPaintingLineStaticBatch(entity, current);
       this.dependencies.selection.applyModelSelection(current, selected);
       this.applyModelInteractivity(current, entity.id, highlightSet);
       this.dependencies.presentation.syncConveyorTrajectory(entity, current);
@@ -239,6 +240,8 @@ export class ModelAssetRuntimeController {
       hcliftTelemetry: createHcliftTelemetryState(root),
       stackerTelemetryReady: false,
       telemetryPreviewBaseline: null,
+      paintingLineStaticBatch: null,
+      paintingLineStaticBatchLoading: false,
     };
     this.models.set(entity.id, pending);
     this.dependencies.selection.applyModelSelection(pending, selected);
@@ -269,6 +272,7 @@ export class ModelAssetRuntimeController {
           this.normalizeModelContentOrigin(activeEntry);
           this.dependencies.parameters.applyModelParameters(latestEntity, activeEntry);
           this.syncExternalModelScripts(latestEntity, activeEntry);
+          this.syncPaintingLineStaticBatch(latestEntity, activeEntry);
           this.dependencies.selection.applyModelSelection(activeEntry, activeEntry.highlighted);
           this.applyModelInteractivity(activeEntry, latestEntity.id);
           this.dependencies.presentation.syncConveyorTrajectory(latestEntity, activeEntry);
@@ -457,6 +461,7 @@ export class ModelAssetRuntimeController {
     for (const texture of textures) cleanup('参数纹理', () => texture.dispose());
     cleanup('参数变体', () => this.dependencies.variants.disposeModelArrayParameterVariantsForSource(entityId));
     // 批次借用源材质，必须先释放隔离 Geometry，再归还可能共享源几何的资产租约。
+    cleanup('涂装线静态合批', () => this.disposePaintingLineStaticBatch(model));
     cleanup('阵列批次', () => this.dependencies.arrays.disposeModelArrayBatch(model));
     const assetHandle = model.assetHandle;
     model.assetHandle = null;
@@ -604,15 +609,96 @@ export class ModelAssetRuntimeController {
 
   /** 从模型稳定根节点重新收集全部活动 Mesh，并合并运行时元数据。 */
   public refreshModelMeshes(model: ModelRuntimeEntry, metadata: Record<string, unknown>): void {
+    const suppressedSources = model.paintingLineStaticBatch?.suppressedSources;
     // 只收集 contentRoot 下的模型自身内容：绑定货格挂在 model.root 下，混入会被阵列批次克隆、挂起时移出场景。
     model.meshes = [...new Set(model.contentRoot.getChildMeshes(false))]
-      .filter((mesh) => !mesh.isDisposed() && !mesh.metadata?.lightingDerived && !mesh.metadata?.digitalTwinEffectProxy);
+      .filter((mesh) => (
+        !mesh.isDisposed()
+        && !mesh.metadata?.lightingDerived
+        && !mesh.metadata?.digitalTwinEffectProxy
+        && !suppressedSources?.has(mesh)
+      ));
     repairInstancedMeshBufferContainers(model.meshes);
     for (const mesh of model.meshes) {
       mesh.metadata = { ...(mesh.metadata ?? {}), ...metadata };
     }
     this.dependencies.readiness.invalidateModelStatistics();
     this.dependencies.environment.lightingRuntime?.markDirty('model-meshes-refresh-unknown');
+  }
+
+  private disposePaintingLineStaticBatch(model: ModelRuntimeEntry): void {
+    model.paintingLineStaticBatchLoading = false;
+    const batch = model.paintingLineStaticBatch;
+    model.paintingLineStaticBatch = null;
+    batch?.dispose();
+  }
+
+  /** 为纯静态涂装线线体按需懒加载并构建无损静态合批；存在脚本、动画或离线烘焙 GI 时安全回退原网格。 */
+  private syncPaintingLineStaticBatch(entity: Entity, model: ModelRuntimeEntry): void {
+    const modelAsset = entity.components.modelAsset;
+    const rawDeclaration = modelAsset?.metaExtensions?.paintingLineMap as
+      | import('../../../editor/model/paintingLineMap').PaintingLineMapDeclaration
+      | undefined;
+    const hasBakedLighting = Boolean(
+      this.dependencies.document.shadowDocument?.sceneSettings.lighting?.result
+      || Reflect.get(this.dependencies.document.shadowDocument?.sceneSettings ?? {}, 'lightingBakeResult'),
+    );
+    const eligible = Boolean(
+      rawDeclaration
+      && rawDeclaration.version === 2
+      && (modelAsset?.scriptAssets?.length ?? 0) === 0
+      && model.assetHandle
+      && model.assetHandle.animationGroups.length === 0
+      && !hasBakedLighting,
+    );
+
+    if (!eligible) {
+      if (model.paintingLineStaticBatch) {
+        this.disposePaintingLineStaticBatch(model);
+        this.refreshModelEntityMeshes(entity, model);
+        this.applyModelInteractivity(model, entity.id);
+      }
+      return;
+    }
+
+    if (model.paintingLineStaticBatch || model.paintingLineStaticBatchLoading) return;
+    model.paintingLineStaticBatchLoading = true;
+    const loadToken = model.loadToken;
+    const entityId = entity.id;
+
+    void import('../effects/painting-line/PaintingLineStaticMeshBatcher')
+      .then(({ createPaintingLineStaticMeshBatch }) => {
+        if (
+          this.updatesStopped
+          || model.root.isDisposed()
+          || model.loadToken !== loadToken
+          || this.models.get(entityId) !== model
+        ) {
+          return;
+        }
+        model.paintingLineStaticBatchLoading = false;
+        const latestEntity = model.entitySnapshot ?? entity;
+        const latestBaked = Boolean(
+          this.dependencies.document.shadowDocument?.sceneSettings.lighting?.result
+          || Reflect.get(this.dependencies.document.shadowDocument?.sceneSettings ?? {}, 'lightingBakeResult'),
+        );
+        if (latestBaked || model.paintingLineStaticBatch) return;
+        const batch = createPaintingLineStaticMeshBatch({
+          scene: this.context.scene,
+          mapRoot: model.root,
+          contentRoot: model.contentRoot,
+          declaration: rawDeclaration!,
+          entityId,
+        });
+        if (!batch) return;
+        model.paintingLineStaticBatch = batch;
+        this.refreshModelEntityMeshes(latestEntity, model);
+        this.applyModelInteractivity(model, latestEntity.id);
+        this.dependencies.readiness.scheduleModelPresentationRefresh();
+      })
+      .catch(() => {
+        if (model.loadToken === loadToken) model.paintingLineStaticBatchLoading = false;
+      });
   }
 
   /** 同步模型资产脚本生命周期，普通模型和生成模型共享同一份受控实现。 */

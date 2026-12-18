@@ -24,6 +24,7 @@ export class AgvMapRuntime {
 
   constructor(scene: Scene, entityId: string) {
     this.root = new TransformNode(`${entityId}_agvMapRoot`, scene);
+    this.root.metadata = { editorOverlay: true };
   }
 
   public sync(component: AgvMapComponent, visible: boolean): void {
@@ -56,6 +57,7 @@ export class AgvMapRuntime {
       line.parent = this.root;
       line.color = TRACK_COLOR;
       line.isPickable = false;
+      line.checkCollisions = false;
       line.metadata = { editorOverlay: true, agvMapTrackId: track.id };
     }
 
@@ -66,6 +68,7 @@ export class AgvMapRuntime {
       marker.position.set(position.x, position.y + MAP_HEIGHT_OFFSET_METERS * 2, position.z);
       marker.material = this.nodeMaterial;
       marker.isPickable = false;
+      marker.checkCollisions = false;
       marker.metadata = { editorOverlay: true, agvBusinessNodeId: node.id };
     }
   }
@@ -90,6 +93,7 @@ export class AgvMapRuntime {
       mesh.parent = this.root;
       mesh.color = TRACK_COLOR;
       mesh.isPickable = false;
+      mesh.checkCollisions = false;
       mesh.metadata = { editorOverlay: true };
       lines = [];
       pointCount = 0;
@@ -118,6 +122,7 @@ export class AgvMapRuntime {
     markers.parent = this.root;
     markers.material = material;
     markers.isPickable = false;
+    markers.checkCollisions = false;
     markers.metadata = { editorOverlay: true };
     markers.thinInstanceSetBuffer('matrix', matrices, 16, true);
   }

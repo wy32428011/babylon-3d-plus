@@ -23,6 +23,14 @@ export type PaintingLineRigStatus = {
   message: string;
 };
 
+const TMP_POS = new Vector3();
+const TMP_TANGENT = new Vector3();
+const TMP_FRAME_POS = [new Vector3(), new Vector3(), new Vector3(), new Vector3()];
+const TMP_M_POS = [new Vector3(), new Vector3(), new Vector3(), new Vector3()];
+const TMP_R_POS = [new Vector3(), new Vector3()];
+const TMP_YAWS = [0, 0, 0, 0];
+const TMP_R_YAWS = [0, 0];
+
 export class PaintingLineRig {
   private root: TransformNode | null = null;
   private frameInverseRelative = Matrix.Identity();
@@ -144,50 +152,58 @@ export class PaintingLineRig {
 
   apply(track: PaintingLineTrack, distances: CarrierDistances, heightMeters: number): void {
     if (!this.baseCenter || this.status.state !== 'ready') return;
-    const frames = distances.map(distance => {
-      const sample = track.sampleAtDistance(distance);
-      const position = Vector3.TransformCoordinates(
-        new Vector3(sample.position.x, heightMeters, sample.position.z),
-        this.frameInverseRelative,
+    for (let index = 0; index < 4; index += 1) {
+      const sample = track.sampleAtDistance(distances[index]);
+      TMP_POS.set(sample.position.x, heightMeters, sample.position.z);
+      Vector3.TransformCoordinatesToRef(TMP_POS, this.frameInverseRelative, TMP_FRAME_POS[index]);
+      TMP_TANGENT.set(sample.tangent.x, 0, sample.tangent.z);
+      Vector3.TransformNormalToRef(TMP_TANGENT, this.frameInverseRelative, TMP_TANGENT);
+      TMP_TANGENT.normalize();
+      const yaw = yawForDirection(TMP_TANGENT.x, TMP_TANGENT.z);
+      TMP_YAWS[index] = yaw;
+      const offset = this.wheelOffsets[index];
+      const cos = Math.cos(yaw);
+      const sin = Math.sin(yaw);
+      const ox = offset.x * cos + offset.z * sin;
+      const oz = -offset.x * sin + offset.z * cos;
+      TMP_M_POS[index].set(
+        TMP_FRAME_POS[index].x - ox,
+        TMP_FRAME_POS[index].y - offset.y,
+        TMP_FRAME_POS[index].z - oz,
       );
-      const tangent = Vector3.TransformNormal(
-        new Vector3(sample.tangent.x, 0, sample.tangent.z),
-        this.frameInverseRelative,
-      ).normalize();
-      return { position, tangent };
-    });
-    const yaws = frames.map(frame => yawForDirection(frame.tangent.x, frame.tangent.z));
-    const mPositions = frames.map((frame, index) => {
-      const offset = rotateY(this.wheelOffsets[index], yaws[index]);
-      return frame.position.subtract(offset);
-    });
-    const rYaws = [
-      yawForDirection(mPositions[1].x - mPositions[0].x, mPositions[1].z - mPositions[0].z),
-      yawForDirection(mPositions[3].x - mPositions[2].x, mPositions[3].z - mPositions[2].z),
-    ];
-    const rPositions = [0, 1].map(rIndex => {
+    }
+    TMP_R_YAWS[0] = yawForDirection(TMP_M_POS[1].x - TMP_M_POS[0].x, TMP_M_POS[1].z - TMP_M_POS[0].z);
+    TMP_R_YAWS[1] = yawForDirection(TMP_M_POS[3].x - TMP_M_POS[2].x, TMP_M_POS[3].z - TMP_M_POS[2].z);
+    for (let rIndex = 0; rIndex < 2; rIndex += 1) {
       const first = rIndex * 2;
-      const firstOffset = rotateY(this.mLocalPositions[first], rYaws[rIndex]);
-      const secondOffset = rotateY(this.mLocalPositions[first + 1], rYaws[rIndex]);
-      return new Vector3(
-        (mPositions[first].x - firstOffset.x + mPositions[first + 1].x - secondOffset.x) / 2,
-        (mPositions[first].y - firstOffset.y + mPositions[first + 1].y - secondOffset.y) / 2,
-        (mPositions[first].z - firstOffset.z + mPositions[first + 1].z - secondOffset.z) / 2,
+      const rYaw = TMP_R_YAWS[rIndex];
+      const cos = Math.cos(rYaw);
+      const sin = Math.sin(rYaw);
+      const firstLocal = this.mLocalPositions[first];
+      const secondLocal = this.mLocalPositions[first + 1];
+      const firstOx = firstLocal.x * cos + firstLocal.z * sin;
+      const firstOz = -firstLocal.x * sin + firstLocal.z * cos;
+      const secondOx = secondLocal.x * cos + secondLocal.z * sin;
+      const secondOz = -secondLocal.x * sin + secondLocal.z * cos;
+      TMP_R_POS[rIndex].set(
+        (TMP_M_POS[first].x - firstOx + TMP_M_POS[first + 1].x - secondOx) * 0.5,
+        (TMP_M_POS[first].y - firstLocal.y + TMP_M_POS[first + 1].y - secondLocal.y) * 0.5,
+        (TMP_M_POS[first].z - firstOz + TMP_M_POS[first + 1].z - secondOz) * 0.5,
       );
-    });
+    }
     const baseYaw = yawForDirection(
-      rPositions[1].x - rPositions[0].x,
-      rPositions[1].z - rPositions[0].z,
+      TMP_R_POS[1].x - TMP_R_POS[0].x,
+      TMP_R_POS[1].z - TMP_R_POS[0].z,
     );
     this.baseCenter.position.set(
-      (rPositions[0].x + rPositions[1].x) / 2,
-      (rPositions[0].y + rPositions[1].y) / 2,
-      (rPositions[0].z + rPositions[1].z) / 2,
+      (TMP_R_POS[0].x + TMP_R_POS[1].x) * 0.5,
+      (TMP_R_POS[0].y + TMP_R_POS[1].y) * 0.5,
+      (TMP_R_POS[0].z + TMP_R_POS[1].z) * 0.5,
     );
     setYaw(this.baseCenter, baseYaw);
-    for (let index = 0; index < 2; index += 1) setYaw(this.rNodes[index], rYaws[index] - baseYaw);
+    for (let index = 0; index < 2; index += 1) setYaw(this.rNodes[index], TMP_R_YAWS[index] - baseYaw);
     for (let index = 0; index < 4; index += 1) {
-      setYaw(this.mNodes[index], yaws[index] - rYaws[index < 2 ? 0 : 1]);
+      setYaw(this.mNodes[index], TMP_YAWS[index] - TMP_R_YAWS[index < 2 ? 0 : 1]);
     }
   }
 
@@ -243,15 +259,15 @@ function applyLocalMatrix(node: TransformNode, matrix: Matrix): void {
 }
 
 function setYaw(node: TransformNode, yaw: number): void {
-  node.rotationQuaternion = Quaternion.RotationAxis(Vector3.Up(), yaw);
+  if (node.rotationQuaternion) {
+    Quaternion.RotationAxisToRef(Vector3.UpReadOnly, yaw, node.rotationQuaternion);
+  } else {
+    node.rotationQuaternion = Quaternion.RotationAxis(Vector3.UpReadOnly, yaw);
+  }
 }
 
 function yawForDirection(x: number, z: number): number {
   return Math.atan2(-z, x);
-}
-
-function rotateY(vector: Vector3, yaw: number): Vector3 {
-  return Vector3.TransformCoordinates(vector, Matrix.RotationY(yaw));
 }
 
 function planarDistance(left: Vector3, right: Vector3): number {

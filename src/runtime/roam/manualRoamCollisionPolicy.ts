@@ -1,3 +1,4 @@
+import { Constants } from '@babylonjs/core/Engines/constants.js';
 import { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh.js';
 import { Mesh } from '@babylonjs/core/Meshes/mesh.js';
 import type { ManualRoamPoint } from './manualRoamCollisionBounds.ts';
@@ -7,15 +8,34 @@ export const MANUAL_ROAM_CHEAP_TRIANGLE_VERTEX_LIMIT = 2048;
 /** 超过廉价顶点数但最大边不超过该尺寸的物体用 AABB 代理，避免走进实心盒子。 */
 export const MANUAL_ROAM_COMPACT_PROXY_MAX_EXTENT_METERS = 8;
 
+const NON_SURFACE_FILL_MODES = new Set<number>([
+  Constants.MATERIAL_PointFillMode,
+  Constants.MATERIAL_PointListDrawMode,
+  Constants.MATERIAL_LineListDrawMode,
+  Constants.MATERIAL_LineLoopDrawMode,
+  Constants.MATERIAL_LineStripDrawMode,
+]);
+
 export type ManualRoamCollisionStyle = 'ignore' | 'native-triangle' | 'aabb-proxy' | 'local-triangle';
+
+function hasExcludedOverlayAncestor(mesh: AbstractMesh): boolean {
+  let parent = mesh.parent;
+  while (parent) {
+    const parentMetadata = parent.metadata as Record<string, unknown> | null | undefined;
+    if (parentMetadata?.editorOverlay || parentMetadata?.paintingLineRuntimeOverlay) return true;
+    parent = parent.parent;
+  }
+  return false;
+}
 
 /**
  * 判断网格是否应排除出漫游碰撞世界。
- * 人物、辅助层、代理体和天空盒都不参与场景碰撞登记。
+ * 人物、辅助层、代理体、AGV/CAD 覆盖层和天空盒都不参与场景碰撞登记。
  */
 export function isManualRoamCollisionExcludedMesh(mesh: AbstractMesh): boolean {
   if (mesh.isDisposed() || mesh.getTotalVertices() <= 0 || mesh.infiniteDistance) return true;
   if (mesh.getClassName() === 'LinesMesh') return true;
+  if (mesh.material && NON_SURFACE_FILL_MODES.has(mesh.material.fillMode)) return true;
   const metadata = mesh.metadata as Record<string, unknown> | null;
   if (
     metadata?.manualRoamAvatar
@@ -25,11 +45,30 @@ export function isManualRoamCollisionExcludedMesh(mesh: AbstractMesh): boolean {
     || metadata?.manualRoamLocalTriangleCollider
     || metadata?.manualRoamFallbackGround
     || metadata?.editorGroundGrid
+    || metadata?.editorOverlay
+    || metadata?.editorHelper
+    || metadata?.editorChartMarker
+    || metadata?.deviceFloatingBoardBatch
     || metadata?.editorAutoPatrolMarker
     || metadata?.editorManualRoamSpawn
     || metadata?.editorShadowCatcher
     || metadata?.editorSkyboxSphere
     || metadata?.runtimeSkybox
+    || metadata?.lightingDerived
+    || metadata?.digitalTwinEffectProxy
+    || metadata?.effectBoundsProxy
+    || metadata?.cadReferenceLayer
+    || metadata?.agvBusinessNodeId
+    || metadata?.agvMapTrackId
+    || metadata?.agvTaskRouteHighlight
+    || metadata?.conveyorSurfaceArrow
+    || metadata?.liftMotionArrow
+    || metadata?.rgvMotionArrow
+    || metadata?.stackerMotionArrow
+    || metadata?.paintingLineDeviceId
+    || metadata?.paintingLineSegmentId
+    || metadata?.paintingLineRuntimeOverlay
+    || hasExcludedOverlayAncestor(mesh)
   ) return true;
   const name = mesh.name.toLowerCase();
   return name.includes('skybox')

@@ -9,6 +9,8 @@ import {
   Scene,
   Vector3,
 } from '@babylonjs/core';
+import { createDefaultAgvMapComponent } from '../../src/editor/model/agvMap.ts';
+import { AgvMapRuntime } from '../../src/runtime/babylon/agv/AgvMapRuntime.ts';
 import {
   combineManualRoamCollisionBoundsResolvers,
   createManualRoamCompactMeshCollisionBoundsResolver,
@@ -388,4 +390,39 @@ test('大型阵列实例的轴心在预筛半径外时，包围盒边缘仍能�
   });
 
   assert.deepEqual(resolver({ x: 0, y: 1, z: 0 }, 5).map(({ id }) => id), ['large-instance']);
+});
+
+test('导入 AGV 地图的 thin instance 业务节点与 CAD 填充圆盘不进入漫游碰撞代理', () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const agv = new AgvMapRuntime(scene, 'agv-imported-bounds-test');
+  agv.sync({
+    ...createDefaultAgvMapComponent(),
+    mapId: 'imported-map',
+    importedMap: {
+      schemaVersion: 1,
+      id: 'imported-map',
+      name: 'Imported',
+      nodes: [
+        { id: 'N1', name: 'N1', x: 0, y: 1 },
+        { id: 'N2', name: 'N2', x: 1, y: 1 },
+      ],
+      tracks: [{ id: 'T1', fromNodeId: 'N1', toNodeId: 'N2' }],
+    },
+    showTrajectories: true,
+  }, true);
+
+  const cadFillDisc = MeshBuilder.CreateDisc('entity_cadPointFills', { radius: 0.25 }, scene);
+  cadFillDisc.metadata = { cadReferenceLayer: 'Ndc8_Point' };
+  cadFillDisc.thinInstanceSetBuffer('matrix', new Float32Array(Matrix.Translation(0, 0.01, 1).m), 16, true);
+
+  const resolver = createManualRoamThinInstanceCollisionBoundsResolver({
+    getMeshes: () => scene.meshes,
+  });
+  assert.deepEqual(resolver({ x: 0, y: 0, z: 1 }, 12), []);
+
+  agv.dispose();
+  cadFillDisc.dispose();
+  scene.dispose();
+  engine.dispose();
 });

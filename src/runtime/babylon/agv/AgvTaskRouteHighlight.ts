@@ -147,6 +147,7 @@ export class AgvTaskRouteHighlight {
   private prepareMesh(mesh: Mesh): void {
     mesh.parent = this.root;
     mesh.isPickable = false;
+    mesh.checkCollisions = false;
     mesh.metadata = { editorOverlay: true, agvTaskRouteHighlight: true };
   }
 

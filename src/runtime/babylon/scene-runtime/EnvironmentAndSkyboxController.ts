@@ -21,6 +21,8 @@ import type { Entity } from '../../../editor/model/Entity';
 import { createSceneSkyboxSettingsFromEntity, getSceneSkyboxEntity, getSceneSkyboxSettings, type SceneDocument, type SceneEnvironmentSettings } from '../../../editor/model/SceneDocument';
 import { SceneSkyboxRuntime } from '../SceneSkyboxRuntime';
 import { SceneShadowRuntime } from '../SceneShadowRuntime';
+import { SceneTransmissionRuntime } from '../SceneTransmissionRuntime';
+import { isPaintingLineCarrierSourceMeshSuppressed } from '../effects/painting-line/paintingLineBatchSuppression';
 import { MobileBlobShadowRuntime } from '../MobileBlobShadowRuntime';
 import { getShadowDepthPercent } from '../../../../electron/shared/warehouseLightingPresets';
 import { SceneEnvironmentRuntime, type SceneEnvironmentApplyOptions } from '../SceneEnvironmentRuntime';
@@ -72,6 +74,7 @@ export class EnvironmentAndSkyboxController {
   public skyboxLightingSignature = '';
   public allowDayNightCycle: boolean | null = null;
   public shadowRuntime!: SceneShadowRuntime;
+  public transmissionRuntime!: SceneTransmissionRuntime;
   public mobileBlobShadowRuntime!: MobileBlobShadowRuntime;
   public lightingRuntime!: SceneLightingRuntime;
   /** 内部完整分类A/B诊断；不写入场景，不改变失效或业务输入。 */
@@ -116,6 +119,7 @@ export class EnvironmentAndSkyboxController {
     this.disposed = true;
     this.disposeEnvironment();
     runSceneRuntimeCleanup(this.context, '移动底盘软影', () => this.mobileBlobShadowRuntime?.dispose());
+    runSceneRuntimeCleanup(this.context, '折射通道视锥门控', () => this.transmissionRuntime?.dispose());
     runSceneRuntimeCleanup(this.context, '场景阴影', () => this.shadowRuntime.dispose());
     runSceneRuntimeCleanup(this.context, '场景天空', () => this.skyboxRuntime.dispose());
     this.appearanceSignature = this.skyboxLightingSignature = '';
@@ -330,6 +334,7 @@ export class EnvironmentAndSkyboxController {
     const api = typeof window !== 'undefined' ? window.editorApi : undefined;
     if (!api?.lightingBakeResourceBudget) throw new Error('轻量烘焙检查需要更新后的桌面编辑器。');
     this.lightingBakeRunning = true;
+    this.releasePaintingLineStaticBatchesForLightingBake();
     try {
       await awaitLightingTaskStep(this.lightingRuntime.whenReady(), signal);
       this.lightingRuntime.markDirty('bake-preflight');
@@ -367,6 +372,7 @@ export class EnvironmentAndSkyboxController {
     };
     signal?.addEventListener('abort', cancel, { once: true });
     this.lightingBakeRunning = true;
+    this.releasePaintingLineStaticBatchesForLightingBake();
     let applied = false, uploadStarted = false, uploadFinished = false;
     try {
       check();
@@ -521,7 +527,25 @@ export class EnvironmentAndSkyboxController {
   initializeShadowRuntime(): void {
     this.shadowRuntime = new SceneShadowRuntime(this.context.scene);
     this.shadowRuntime.setCacheInvalidationMode(this.lightingOptimizationOptions.shadowCache);
+    this.transmissionRuntime = new SceneTransmissionRuntime(this.context.scene);
     this.mobileBlobShadowRuntime = new MobileBlobShadowRuntime(this.context.scene);
+  }
+
+  /** 离线光照烘焙前还原被静态合批接管的涂装线源网格，保证烘焙节点键与 UV 绑定完整。 */
+  private releasePaintingLineStaticBatchesForLightingBake(): void {
+    let released = false;
+    for (const model of this.dependencies.assets.models.values()) {
+      if (!model.paintingLineStaticBatch) continue;
+      model.paintingLineStaticBatch.dispose();
+      model.paintingLineStaticBatch = null;
+      model.meshes = [...new Set(model.contentRoot.getChildMeshes(false))]
+        .filter((mesh) => !mesh.isDisposed() && !mesh.metadata?.lightingDerived && !mesh.metadata?.digitalTwinEffectProxy);
+      released = true;
+    }
+    if (released) {
+      this.dependencies.readiness.invalidateModelStatistics();
+      this.lightingRuntime?.markDirty('painting-line-static-batch-released-for-bake');
+    }
   }
 
   /** 按原构造顺序连接此领域的资源与回调。 */
@@ -652,7 +676,10 @@ export class EnvironmentAndSkyboxController {
             environment: this.environmentRuntime.getLightingSurfaces(), environmentSource: this.environmentRuntime.getLightingSourceReference(),
             batches, sourceOwners, batchOwners,
             resolveBatchSource: (batch, id, source) => this.dependencies.telemetry.motionStaticBatchRuntime.getSourceMeshForEntity(batch, id) ?? source,
-            isModelMeshRenderSuppressed: mesh => this.dependencies.telemetry.motionStaticBatchRuntime.isSuspended(mesh),
+            isModelMeshRenderSuppressed: mesh => (
+              this.dependencies.telemetry.motionStaticBatchRuntime.isSuspended(mesh)
+              || isPaintingLineCarrierSourceMeshSuppressed(mesh)
+            ),
             getMotionTargets: model => this.dependencies.telemetry.specializedTelemetryRuntime.getLightingMotionNodes(model),
             readEntityId: mesh => this.dependencies.selection.readEntityIdFromMesh(mesh),
           }, { contextAssembly: this.lightingContextAssemblyMode });
