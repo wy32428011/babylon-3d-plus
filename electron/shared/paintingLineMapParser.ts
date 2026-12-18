@@ -317,6 +317,43 @@ function orderCenterCandidates(candidates: Vec3[]): Vec3[] {
   return result;
 }
 
+function orderCenterLoopCandidates(candidates: Vec3[]): Vec3[] | null {
+  if (candidates.length < 4) return null;
+  const count = candidates.length;
+  const turns = candidates.map((point, index) => {
+    let previousIndex = (index + count - 1) % count;
+    while (previousIndex !== index && distance(candidates[previousIndex], point) < 1e-7) {
+      previousIndex = (previousIndex + count - 1) % count;
+    }
+    let nextIndex = (index + 1) % count;
+    while (nextIndex !== index && distance(candidates[nextIndex], point) < 1e-7) {
+      nextIndex = (nextIndex + 1) % count;
+    }
+    if (previousIndex === index || nextIndex === index) return 1;
+    const previous = candidates[previousIndex];
+    const next = candidates[nextIndex];
+    const incoming = [point[0] - previous[0], point[2] - previous[2]];
+    const outgoing = [next[0] - point[0], next[2] - point[2]];
+    return (incoming[0] * outgoing[0] + incoming[1] * outgoing[1])
+      / ((Math.hypot(...incoming) * Math.hypot(...outgoing)) || 1);
+  });
+  const first = turns.reduce((best, turn, index) => turn < turns[best] ? index : best, 0);
+  if (turns[first] > 0.5) return null;
+  let second = -1;
+  for (let index = 0; index < count; index += 1) {
+    const separation = Math.abs(index - first);
+    if (Math.min(separation, count - separation) < Math.ceil(count * 0.4)) continue;
+    if (second < 0 || turns[index] < turns[second]) second = index;
+  }
+  if (second < 0 || turns[second] > 0.5) return null;
+  const result: Vec3[] = [];
+  for (let index = first; ; index = (index + 1) % count) {
+    result.push(candidates[index]);
+    if (index === second) break;
+  }
+  return result;
+}
+
 function orderAlongDominantAxis(candidates: Vec3[], proximityOrdered: Vec3[]): Vec3[] {
   const rangeX = Math.max(...candidates.map(point => point[0])) - Math.min(...candidates.map(point => point[0]));
   const rangeZ = Math.max(...candidates.map(point => point[2])) - Math.min(...candidates.map(point => point[2]));
@@ -417,6 +454,115 @@ function simplify(points: Vec3[], tolerance: number): Vec3[] {
   return [...left.slice(0, -1), ...right];
 }
 
+function extractPairedCenterline(
+  group: BoundaryLoop[],
+  other: BoundaryLoop[],
+  fixedRadius?: 1 | 2,
+): Vec3[] {
+  const candidates: Vec3[] = [];
+  const candidateLoops: Vec3[][] = [];
+  for (const loop of group) {
+    const loopCandidates: Vec3[] = [];
+    for (const point of loop.points) {
+      let nearest: Vec3 | null = null;
+      let nearestDistance = Infinity;
+      for (const otherLoop of other) {
+        for (let index = 0; index < otherLoop.points.length; index += 1) {
+          const projected = closestOnSegment(point, otherLoop.points[index], otherLoop.points[(index + 1) % otherLoop.points.length]);
+          const value = distance(point, projected);
+          if (value < nearestDistance) {
+            nearest = projected;
+            nearestDistance = value;
+          }
+        }
+      }
+      assertCondition(nearest, '轨道下层轮廓配对失败。');
+      const center = [(point[0] + nearest[0]) / 2, (point[1] + nearest[1]) / 2, (point[2] + nearest[2]) / 2] as Vec3;
+      candidates.push(center);
+      loopCandidates.push(center);
+    }
+    candidateLoops.push(loopCandidates);
+  }
+  const fragmented = group.length !== 1 || other.length !== 1;
+  if (fragmented) {
+    for (const loop of other) {
+      for (const point of loop.points) {
+        let nearest: Vec3 | null = null;
+        let nearestDistance = Infinity;
+        for (const otherLoop of group) {
+          for (let index = 0; index < otherLoop.points.length; index += 1) {
+            const projected = closestOnSegment(point, otherLoop.points[index], otherLoop.points[(index + 1) % otherLoop.points.length]);
+            const value = distance(point, projected);
+            if (value < nearestDistance) {
+              nearest = projected;
+              nearestDistance = value;
+            }
+          }
+        }
+        assertCondition(nearest, '轨道下层轮廓配对失败。');
+        candidates.push([(point[0] + nearest[0]) / 2, (point[1] + nearest[1]) / 2, (point[2] + nearest[2]) / 2]);
+      }
+    }
+  }
+  const loopOrdered = fragmented ? null : orderCenterLoopCandidates(candidateLoops[0]);
+  const proximityOrdered = loopOrdered ?? orderCenterCandidates(candidates);
+  const candidatesInOrder = loopOrdered ?? orderAlongDominantAxis(candidates, proximityOrdered);
+  const spacings = candidatesInOrder.slice(1).map((point, index) => distance(point, candidatesInOrder[index])).sort((a, b) => a - b);
+  const medianSpacing = spacings[Math.floor(spacings.length / 2)] ?? 0;
+  const preserveLoopSampling = loopOrdered && (spacings.at(-1) ?? 0) > medianSpacing * 4;
+  return fitStraightLine(candidatesInOrder) ?? simplify(
+    preserveLoopSampling ? candidatesInOrder : smoothCenterline(candidatesInOrder, fixedRadius),
+    0.005,
+  );
+}
+
+function joinCenterlineFragments(fragments: Vec3[][]): Vec3[] {
+  assertCondition(fragments.length >= 2 && fragments.every(fragment => fragment.length >= 2), '长点轨道碎片无法组成完整中心线。');
+  let best: Vec3[][] | null = null;
+  let bestGap = Infinity;
+  for (let startIndex = 0; startIndex < fragments.length; startIndex += 1) {
+    for (const startReversed of [false, true]) {
+      const used = new Set([startIndex]);
+      const first = startReversed ? [...fragments[startIndex]].reverse() : fragments[startIndex];
+      const chain = [first];
+      let totalGap = 0;
+      while (used.size < fragments.length) {
+        const end = chain[chain.length - 1][chain[chain.length - 1].length - 1];
+        let nextIndex = -1;
+        let nextReversed = false;
+        let nextGap = Infinity;
+        for (let index = 0; index < fragments.length; index += 1) {
+          if (used.has(index)) continue;
+          const fragment = fragments[index];
+          const forwardGap = distance(end, fragment[0]);
+          const reverseGap = distance(end, fragment[fragment.length - 1]);
+          if (forwardGap < nextGap || reverseGap < nextGap) {
+            nextIndex = index;
+            nextReversed = reverseGap < forwardGap;
+            nextGap = Math.min(forwardGap, reverseGap);
+          }
+        }
+        used.add(nextIndex);
+        const next = nextReversed ? [...fragments[nextIndex]].reverse() : fragments[nextIndex];
+        chain.push(next);
+        totalGap += nextGap;
+      }
+      if (totalGap < bestGap) {
+        best = chain;
+        bestGap = totalGap;
+      }
+    }
+  }
+  const result: Vec3[] = [];
+  for (const fragment of best ?? []) {
+    const append = result.length && distance(result[result.length - 1], fragment[0]) <= 0.03
+      ? fragment.slice(1)
+      : fragment;
+    result.push(...append);
+  }
+  return result;
+}
+
 function extractCenterline(
   primitives: GltfPrimitive[],
   positions: Map<number, number[][]>,
@@ -424,6 +570,7 @@ function extractCenterline(
   matrix: Mat4,
   normalization: Vec3,
   unitScale: number,
+  joinFragments: boolean,
 ): PaintingLineMapPoint[] {
   let exactLoops: BoundaryLoop[] = [];
   let detectedLoops: BoundaryLoop[] = [];
@@ -470,34 +617,15 @@ function extractCenterline(
   ), 0);
   groups.sort((left, right) => perimeter(right) - perimeter(left));
   assertCondition(groups.length >= 2, '轨道下层轮廓无法分为两条钢轨。');
-  const candidates: Vec3[] = [];
-  for (const [groupIndex, group] of groups.slice(0, 2).entries()) {
-    const other = groups[1 - groupIndex];
-    for (const loop of group) {
-      for (const point of loop.points) {
-        let nearest: Vec3 | null = null;
-        let nearestDistance = Infinity;
-        for (const otherLoop of other) {
-          for (let index = 0; index < otherLoop.points.length; index += 1) {
-            const projected = closestOnSegment(point, otherLoop.points[index], otherLoop.points[(index + 1) % otherLoop.points.length]);
-            const value = distance(point, projected);
-            if (value < nearestDistance) {
-              nearest = projected;
-              nearestDistance = value;
-            }
-          }
-        }
-        assertCondition(nearest, '轨道下层轮廓配对失败。');
-        candidates.push([(point[0] + nearest[0]) / 2, (point[1] + nearest[1]) / 2, (point[2] + nearest[2]) / 2]);
-      }
+  const fixedRadius = exactLoops.length === 2 ? 2 : undefined;
+  if (joinFragments && groups.length > 2 && groups.length % 2 === 0) {
+    const fragments: Vec3[][] = [];
+    for (let index = 0; index < groups.length; index += 2) {
+      fragments.push(extractPairedCenterline(groups[index], groups[index + 1], fixedRadius));
     }
+    return joinCenterlineFragments(fragments).map(point => ({ x: point[0], y: point[1], z: point[2] }));
   }
-  const proximityOrdered = orderCenterCandidates(candidates);
-  const candidatesInOrder = orderAlongDominantAxis(candidates, proximityOrdered);
-  const ordered = fitStraightLine(candidatesInOrder) ?? simplify(
-    smoothCenterline(candidatesInOrder, exactLoops.length === 2 ? 2 : undefined),
-    0.005,
-  );
+  const ordered = extractPairedCenterline(groups[0], groups[1], fixedRadius);
   return ordered.map(point => ({ x: point[0], y: point[1], z: point[2] }));
 }
 
@@ -652,6 +780,7 @@ export async function parsePaintingLineMap(
     assertCondition(sourceNode && matrix, 'EQ_04_CarryTrack 的直接子节点必须具有名称和场景变换。');
     const primitives = gltf.meshes?.[nodes[nodeIndex].mesh ?? -1]?.primitives;
     assertCondition(primitives && primitives.length > 0, `轨道节点 ${sourceNode} 缺少网格。`);
+    const business = parsePaintingLineNodeName(sourceNode);
     let points: PaintingLineMapPoint[];
     try {
       for (const primitive of primitives) {
@@ -661,14 +790,16 @@ export async function parsePaintingLineMap(
           if (primitive.indices !== undefined) getIndices(primitive.indices);
         }
       }
-      points = extractCenterline(primitives, positions, indices, matrix, normalization, unitScaleToMeters);
+      points = extractCenterline(
+        primitives, positions, indices, matrix, normalization, unitScaleToMeters, business.kind === 'junction',
+      );
     } catch (error) {
       throw new Error(`轨道节点 ${sourceNode}：${error instanceof Error ? error.message : String(error)}`, { cause: error });
     }
     segments.push({
       id: sourceNode,
       sourceNode,
-      ...parsePaintingLineNodeName(sourceNode),
+      ...business,
       geometry: { kind: points.length === 2 ? 'line' : 'composite', path: encodePaintingLinePath(points) },
     });
   }

@@ -219,8 +219,36 @@ test('关联线段端点投票统一业务方向而不采用单段几何朝向',
   assert.deepEqual(result.controls.get('ST3').position, { x: 2, y: 0, z: 0 });
 });
 
-test('Draco GLB 解析按节点名称恢复业务图，保留长点、岔路和几何断口', async () => {
-  const sourceGlbFile = 'ZYF_EQ_TZJFX_Babylon_Draco_全高空人行道防坠网_钢构修复版(1).glb';
+test('业务路线的小几何接缝不会生成侧向微线段', () => {
+  const segment = (id, from, to, path) => ({
+    id, sourceNode: id, from, to, kind: 'segment', geometry: { kind: 'line', path },
+  });
+  const declaration = {
+    version: 2,
+    kind: 'carry-track-business-graph',
+    parserVersion: 1,
+    sourceNode: 'EQ_04_CarryTrack',
+    sourceGlbFile: 'fixture.glb',
+    sourceGlbSha256: '0'.repeat(64),
+    referenceLayer: 'lower',
+    coordinateSpace: 'normalized-model-meters',
+    segments: [
+      segment('ST1_ST2', 'ST1', 'ST2', '0.000000000,0.000000000,0.000000000;1.000000000,0.000000000,0.000000000'),
+      segment('ST2_ST3', 'ST2', 'ST3', '1.020000000,0.000000000,0.005000000;2.000000000,0.000000000,0.000000000'),
+    ],
+    tracks: [{ id: 'main', name: 'main', closed: false, segmentIds: ['ST1_ST2', 'ST2_ST3'] }],
+  };
+  const resolved = resolvePaintingLineTrackPoints(declaration, 'main');
+  assert.deepEqual(resolved.points, [
+    { x: 0, y: 0, z: 0 },
+    { x: 1, y: 0, z: 0 },
+    { x: 2, y: 0, z: 0 },
+  ]);
+  assert.deepEqual(resolved.connections, []);
+});
+
+test('Draco GLB 解析恢复连续中心线，并贯通长点和中间道岔', async () => {
+  const sourceGlbFile = mapMetadata.paintingLineMap.sourceGlbFile;
   const bytes = readFileSync(`SharedResources/Assets/Models/Model-2129821371589033986-涂装线线体/${sourceGlbFile}`);
   const { declaration, warnings } = await paintingLineMapParser.parsePaintingLineMap(bytes, sourceGlbFile, {
     start: 'DC3', end: 'ST22', branches: { DC3: 'FB', DC4: 'FB', DC5: 'FS' },
@@ -245,25 +273,41 @@ test('Draco GLB 解析按节点名称恢复业务图，保留长点、岔路和�
     || Math.abs(point[1] - 8.597037554) < 0.000001));
   assert.equal(byId.has('ST123_ST124'), true);
   const calibratedLine = path('ST21_ST22');
-  assert.ok(Math.abs(calibratedLine[0][0] - 138.301600337) < 0.000001);
-  assert.ok(Math.abs(calibratedLine[0][2] + 48.320486985) < 0.000001);
-  assert.ok(Math.abs(calibratedLine[1][0] - 132.501899719) < 0.000001);
-  const turn = path('ST18_ST19');
-  assert.ok(turn.length > 50);
-  assert.ok(Math.max(...turn.map(point => point[2])) - Math.min(...turn.map(point => point[2])) > 20);
+  assert.ok(Math.abs(calibratedLine[0][0] + 48.047386109) < 0.000001);
+  assert.ok(Math.abs(calibratedLine[0][2] + 138.241190229) < 0.000001);
+  assert.ok(Math.abs(calibratedLine[1][0] + 48.035261681) < 0.000001);
+  const distance = (left, right) => Math.hypot(...left.map((value, axis) => value - right[axis]));
+  const polylineLength = points => points.slice(1).reduce((sum, point, index) => sum + distance(point, points[index]), 0);
+  const continuousSegments = {
+    ST121_ST122: [44.5, 49.2],
+    DC25_ST199: [23.2, 25.7],
+    ST18_ST19: [21.3, 23.7],
+    ST39_ST40: [76.6, 84.8],
+    ST108: [50.9, 56.3],
+    ST133_ST134: [37.5, 41.6],
+    DC16FS_ST146: [20.0, 22.2],
+    ST167_ST168: [20.8, 23.1],
+    ST163_ST164: [22.9, 25.4],
+  };
+  for (const [id, [minimum, maximum]] of Object.entries(continuousSegments)) {
+    const points = path(id);
+    const length = polylineLength(points);
+    assert.ok(length >= minimum && length <= maximum, `${id}: ${length}`);
+    assert.ok(length / distance(points[0], points.at(-1)) < 1.2, `${id} 存在折返`);
+  }
+  const st108 = path('ST108');
+  assert.ok(st108[0][0] < -51.4, 'ST108 缺少道岔前的入口段');
+  assert.ok(distance(st108.at(-1), path('ST108_DC11')[0]) < 0.02);
+  const st197 = path('ST197');
+  const st197Length = polylineLength(st197);
+  assert.ok(st197Length > 12.9 && st197Length < 14.3, `ST197: ${st197Length}`);
+  assert.ok(st197[0][0] < -21.8 && st197[0][2] < 144, 'ST197 缺少第一道岔前的入口段');
+  assert.ok(st197.at(-1)[0] > -14.92 && st197.at(-1)[2] > 152.6, 'ST197 缺少第二道岔后的出口段');
+  assert.ok(distance(st197.at(-1), path('ST197_ST132')[0]) < 0.02);
   const st125St126 = path('ST125_ST126');
   const st126St172 = path('ST126_ST172');
   const st122St172 = path('ST122_ST172');
   const st172Dc1 = path('ST172_DC1');
-  const distance = (left, right) => Math.hypot(...left.map((value, axis) => value - right[axis]));
-  const polylineLength = points => points.slice(1).reduce((sum, point, index) => sum + distance(point, points[index]), 0);
-  const st121St122 = path('ST121_ST122');
-  assert.ok(polylineLength(st121St122) > 40 && polylineLength(st121St122) < 60);
-  assert.ok(st121St122.every((point, index) => index === 0 || point[0] >= st121St122[index - 1][0] - 0.005));
-  assert.ok(distance(st121St122[0], [-36.598287582, 4.207037687, -28.384508133]) < 0.000001);
-  assert.ok(distance(st121St122.at(-1), st122St172[0]) < 0.03);
-  const st163St164 = path('ST163_ST164');
-  assert.ok(polylineLength(st163St164) > 15 && polylineLength(st163St164) < 40);
   assert.ok(distance(st125St126.at(-1), st126St172[0]) < 0.04);
   const st172 = st122St172.at(-1).map((value, axis) => (value + st172Dc1[0][axis]) / 2);
   assert.ok(distance(st126St172.at(-1), st172) < 0.5);
@@ -272,6 +316,12 @@ test('Draco GLB 解析按节点名称恢复业务图，保留长点、岔路和�
   for (let index = 1; index < declaration.tracks[0].segmentIds.length; index += 1) {
     assert.equal(byId.get(declaration.tracks[0].segmentIds[index - 1]).to, byId.get(declaration.tracks[0].segmentIds[index]).from);
   }
+  const throughJunction = paintingLineMapParser.resolvePaintingLineSegmentRoute(declaration.segments, {
+    start: 'ST97', end: 'ST109', branches: { DC11: 'FB' },
+  });
+  assert.deepEqual(throughJunction.map(segment => segment.id), [
+    'ST97_ST108', 'ST108', 'ST108_DC11', 'DC11FB_ST109',
+  ]);
   assert.equal(warnings.length, 5);
   assert.match(warnings.join('\n'), /未强行焊接/);
   const alternate = await paintingLineMapParser.parsePaintingLineMap(bytes, sourceGlbFile, {
@@ -293,6 +343,15 @@ test('线体业务图派生停止器、道岔、长点控制位置和待改模�
   assert.equal(st17.controlPlacement, 'junction-exit');
   assert.equal(st17.junctionSegmentId, 'ST17');
   assert.deepEqual(st17.outgoingSegmentIds, ['ST17_ST18']);
+  const st108 = analysis.devices.find(device => device.id === 'ST108');
+  assert.deepEqual(st108.outgoingSegmentIds, ['ST108_DC11']);
+  assert.ok(Math.abs(st108.position.x + 46.419309275) < 0.000001);
+  assert.ok(Math.abs(st108.position.z - 104.571060181) < 0.000001);
+  const st197 = analysis.devices.find(device => device.id === 'ST197');
+  assert.equal(st197.controlPlacement, 'junction-exit');
+  assert.deepEqual(st197.outgoingSegmentIds, ['ST197_ST132']);
+  assert.ok(Math.abs(st197.position.x + 14.907913419) < 0.000001);
+  assert.ok(Math.abs(st197.position.z - 152.627237067) < 0.000001);
   const st118 = analysis.devices.find(device => device.id === 'ST118');
   assert.deepEqual(st118.outgoingSegmentIds, ['ST118_ST120']);
   assert.equal(st118.issueCodes.length, 0);
