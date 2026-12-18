@@ -1,0 +1,1535 @@
+/* ============================================================================
+ * ZENDING 3D EDITOR · 「星枢工坊 · Prism Foundry」UI 视觉主题与动效层
+ * 纯视觉与交互反馈升级，不改变任何布局尺寸契约（如模型树 24px 虚拟行高）与业务逻辑。
+ * ============================================================================ */
+
+:root {
+  color-scheme: dark;
+
+  /* 物理缓动曲线：标准 cubic-bezier 回退 + 原生 CSS linear() 弹簧曲线 */
+  --prism-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --prism-spring: cubic-bezier(0.34, 1.45, 0.64, 1);
+  --prism-spring: linear(
+    0,
+    0.012 1.2%,
+    0.05 2.5%,
+    0.19 5.5%,
+    0.56 12%,
+    0.87 19%,
+    1.05 26%,
+    1.11 32%,
+    1.08 40%,
+    1.01 52%,
+    0.99 66%,
+    1.003 82%,
+    1
+  );
+
+  /* 六维光学语义色标 */
+  --prism-spatial: #38bdf8;
+  --prism-view: #a78bfa;
+  --prism-light: #fbbf24;
+  --prism-sim: #34d399;
+  --prism-asset: #fb923c;
+  --prism-danger: #f87171;
+  --prism-fx: #f472b6;
+  --prism-cyan: #2dd4bf;
+
+  /* 三维坐标标准轴色 */
+  --prism-axis-x: #ff5b6a;
+  --prism-axis-y: #4ade80;
+  --prism-axis-z: #4aa3ff;
+
+  /* 深海钛岩表面阶梯（告别沉闷 #1e1e1e / #252526） */
+  --prism-surface-base: #0d121b;
+  --prism-surface-panel: #141c28;
+  --prism-surface-elevated: #1b2535;
+  --prism-surface-control: #222f44;
+  --prism-surface-control-hover: #2b3b55;
+  --prism-surface-input: #0f1622;
+  --prism-surface-well: #101723;
+  --prism-surface-card: #192334;
+  --prism-surface-glass: rgb(15 23 36 / 86%);
+
+  --prism-border-subtle: rgb(148 179 219 / 16%);
+  --prism-border-strong: rgb(148 179 219 / 30%);
+  --prism-border-highlight: rgb(186 220 255 / 20%);
+
+  --prism-text-primary: #eef4fc;
+  --prism-text-secondary: #98acc7;
+  --prism-text-muted: #6c819e;
+
+  --prism-radius-sm: 5px;
+  --prism-radius-md: 8px;
+  --prism-radius-lg: 11px;
+
+  color: var(--prism-text-primary);
+  background: var(--prism-surface-base);
+}
+
+/* 滚动条贴合深海钛岩质感 */
+* {
+  scrollbar-color: rgb(118 148 188 / 48%) transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgb(118 148 188 / 44%);
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgb(148 184 230 / 68%);
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:active {
+  background: var(--prism-spatial);
+  background-clip: padding-box;
+}
+
+/* ============================================================================
+ * 1. 通用彩色矢量图标与语义微动效（Compositor-Only + Reduced Motion 遵守）
+ * ============================================================================ */
+.prism-icon {
+  display: block;
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+  transition: transform 240ms var(--prism-ease-out), filter 180ms ease;
+}
+
+.prism-icon-sm {
+  width: 15px;
+  height: 15px;
+}
+
+.prism-icon-xs {
+  width: 13px;
+  height: 13px;
+}
+
+.prism-icon-lg {
+  width: 24px;
+  height: 24px;
+}
+
+.prism-icon-xl {
+  width: 40px;
+  height: 40px;
+}
+
+@keyframes prism-wiggle {
+  0%,
+  100% {
+    transform: rotate(0deg);
+  }
+
+  25% {
+    transform: rotate(-10deg) scale(1.06);
+  }
+
+  60% {
+    transform: rotate(8deg) scale(1.06);
+  }
+}
+
+@keyframes prism-live-pulse {
+  0% {
+    transform: scale(0.72);
+    opacity: 0.92;
+  }
+
+  100% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+}
+
+@keyframes prism-signal-wave {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  50% {
+    opacity: 0.48;
+    transform: scale(1.12);
+  }
+}
+
+@keyframes prism-aura-breath {
+  0%,
+  100% {
+    box-shadow:
+      inset 0 0 0 1px rgb(16 185 129 / 42%),
+      inset 0 0 22px rgb(52 211 153 / 16%);
+  }
+
+  50% {
+    box-shadow:
+      inset 0 0 0 1px rgb(52 211 153 / 78%),
+      inset 0 0 34px rgb(52 211 153 / 30%);
+  }
+}
+
+@keyframes prism-dialog-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.975);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .toolbar button:active:not(:disabled),
+  .home-actions button:active:not(:disabled),
+  .project-library .library-import-button:active:not(:disabled) {
+    transform: scale(0.95);
+  }
+
+  .toolbar button:hover:not(:disabled) .prism-motion-pop,
+  .home-actions button:hover:not(:disabled) .prism-motion-pop,
+  .panel button:hover:not(:disabled) .prism-motion-pop {
+    transform: scale(1.14);
+    transition: transform 320ms var(--prism-spring);
+  }
+
+  .toolbar button:hover:not(:disabled) .prism-motion-spin {
+    transform: rotate(55deg) scale(1.08);
+    transition: transform 420ms var(--prism-spring);
+  }
+
+  .toolbar button:hover:not(:disabled) .prism-motion-sun {
+    transform: rotate(45deg) scale(1.12);
+    transition: transform 460ms var(--prism-spring);
+  }
+
+  .toolbar button:hover:not(:disabled) .prism-motion-float {
+    transform: translateY(-2.5px) scale(1.07);
+    transition: transform 320ms var(--prism-spring);
+  }
+
+  .toolbar button:hover:not(:disabled) .prism-motion-rewind {
+    transform: rotate(-42deg) scale(1.08);
+    transition: transform 380ms var(--prism-spring);
+  }
+
+  .toolbar button:hover:not(:disabled) .prism-motion-wiggle {
+    animation: prism-wiggle 360ms ease-in-out;
+  }
+
+  .toolbar button:hover:not(:disabled) .prism-motion-signal .prism-wave-outer,
+  .toolbar button.active .prism-motion-signal .prism-wave-outer {
+    animation: prism-signal-wave 1.8s ease-in-out infinite;
+    transform-origin: center;
+  }
+
+  .mqtt-runtime-status-connected::before,
+  .mqtt-runtime-status-simulating::before {
+    animation: prism-live-pulse 2.2s ease-out infinite;
+  }
+
+  .scene-viewport-preview {
+    animation: prism-aura-breath 2.8s ease-in-out infinite;
+  }
+
+  .mqtt-config-dialog,
+  .fetch-config-dialog,
+  .console-dialog,
+  .hierarchy-context-menu,
+  .hierarchy-array-dialog,
+  .environment-dialog,
+  .home-config-dialog,
+  .deployment-export-dialog {
+    animation: prism-dialog-enter 220ms var(--prism-ease-out);
+  }
+}
+
+/* ============================================================================
+ * 2. 顶部工具栏 Toolbar（光学胶囊按钮 + 六维语义高亮 + 翡翠运行控制）
+ * ============================================================================ */
+.toolbar {
+  gap: 6px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--prism-border-subtle);
+  background: linear-gradient(180deg, #1f2a3c 0%, #161f2d 100%);
+  box-shadow: inset 0 1px 0 var(--prism-border-highlight);
+}
+
+.toolbar-scroll {
+  gap: 6px;
+  padding: 4px 0;
+}
+
+.toolbar-title {
+  padding-right: 8px;
+  border-right: 1px solid var(--prism-border-subtle);
+}
+
+.toolbar-product-name {
+  padding: 2px 6px;
+  border-radius: 4px;
+  color: #09121f;
+  background: linear-gradient(135deg, var(--prism-spatial), var(--prism-view));
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+}
+
+.toolbar button,
+.panel button {
+  border: 1px solid var(--prism-border-subtle);
+  border-radius: var(--prism-radius-sm);
+  color: var(--prism-text-primary);
+  background: var(--prism-surface-control);
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    box-shadow 180ms ease,
+    transform 180ms var(--prism-ease-out);
+}
+
+.toolbar button:hover:not(:disabled),
+.panel button:hover:not(:disabled) {
+  border-color: var(--prism-border-strong);
+  background: var(--prism-surface-control-hover);
+}
+
+.toolbar button:focus-visible,
+.panel button:focus-visible {
+  outline: 2px solid var(--prism-spatial);
+  outline-offset: 1px;
+}
+
+.toolbar button:disabled,
+.panel button:disabled {
+  color: var(--prism-text-muted);
+  opacity: 0.48;
+}
+
+.toolbar .toolbar-home-button {
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px 0 8px;
+  border-color: color-mix(in oklab, var(--prism-spatial) 28%, var(--prism-border-subtle));
+  background: color-mix(in oklab, var(--prism-spatial) 10%, var(--prism-surface-well));
+  font-weight: 600;
+}
+
+.toolbar .toolbar-home-button:hover:not(:disabled) {
+  border-color: color-mix(in oklab, var(--prism-spatial) 65%, transparent);
+  background: color-mix(in oklab, var(--prism-spatial) 18%, var(--prism-surface-control));
+}
+
+.toolbar .toolbar-icon-button {
+  position: relative;
+  width: 31px;
+  min-width: 31px;
+  height: 30px;
+  min-height: 30px;
+  border-color: transparent;
+  background: color-mix(in oklab, var(--prism-surface-control) 68%, transparent);
+}
+
+.toolbar .toolbar-icon-button:hover:not(:disabled) {
+  border-color: color-mix(in oklab, var(--prism-btn-accent, var(--prism-spatial)) 48%, var(--prism-border-strong));
+  background: color-mix(in oklab, var(--prism-btn-accent, var(--prism-spatial)) 14%, var(--prism-surface-control));
+}
+
+.toolbar .toolbar-icon-button svg {
+  width: 17px;
+  height: 17px;
+}
+
+.toolbar .toolbar-icon-button[data-prism-tone='view'] svg {
+  color: var(--prism-view);
+}
+
+.toolbar .toolbar-home-button svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* 六维语义色变量映射 */
+.toolbar-button[data-prism-tone='spatial'] {
+  --prism-btn-accent: var(--prism-spatial);
+}
+
+.toolbar-button[data-prism-tone='view'] {
+  --prism-btn-accent: var(--prism-view);
+}
+
+.toolbar-button[data-prism-tone='light'] {
+  --prism-btn-accent: var(--prism-light);
+}
+
+.toolbar-button[data-prism-tone='sim'] {
+  --prism-btn-accent: var(--prism-sim);
+}
+
+.toolbar-button[data-prism-tone='asset'] {
+  --prism-btn-accent: var(--prism-asset);
+}
+
+.toolbar-button[data-prism-tone='danger'] {
+  --prism-btn-accent: var(--prism-danger);
+}
+
+.toolbar-button[data-prism-tone='cyan'] {
+  --prism-btn-accent: var(--prism-cyan);
+}
+
+.toolbar-button.active {
+  border-color: color-mix(in oklab, var(--prism-btn-accent, var(--prism-spatial)) 72%, transparent);
+  color: var(--prism-text-primary);
+  background: color-mix(in oklab, var(--prism-btn-accent, var(--prism-spatial)) 22%, var(--prism-surface-control));
+  box-shadow:
+    0 0 12px color-mix(in oklab, var(--prism-btn-accent, var(--prism-spatial)) 24%, transparent),
+    inset 0 1px 0 rgb(255 255 255 / 16%);
+}
+
+.toolbar .toolbar-icon-button.active::after {
+  position: absolute;
+  right: 6px;
+  bottom: 1px;
+  left: 6px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--prism-btn-accent, var(--prism-spatial));
+  content: '';
+}
+
+.toolbar-segment {
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--prism-border-subtle);
+  border-radius: var(--prism-radius-md);
+  background: var(--prism-surface-well);
+}
+
+.toolbar-checkbox,
+.toolbar-number,
+.toolbar-select {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 7px;
+  border: 1px solid var(--prism-border-subtle);
+  border-radius: var(--prism-radius-sm);
+  color: var(--prism-text-secondary);
+  background: color-mix(in oklab, var(--prism-surface-well) 85%, transparent);
+  font-size: 12px;
+}
+
+.toolbar-checkbox {
+  cursor: pointer;
+}
+
+.toolbar-checkbox:has(input:checked) {
+  border-color: color-mix(in oklab, var(--prism-spatial) 45%, var(--prism-border-subtle));
+  color: var(--prism-text-primary);
+  background: color-mix(in oklab, var(--prism-spatial) 12%, var(--prism-surface-well));
+}
+
+.toolbar-checkbox input {
+  accent-color: var(--prism-spatial);
+  cursor: pointer;
+}
+
+.toolbar-number input,
+.toolbar-select select {
+  height: 22px;
+  padding: 0 5px;
+  border: 1px solid var(--prism-border-subtle);
+  border-radius: 4px;
+  color: var(--prism-text-primary);
+  background: var(--prism-surface-input);
+  font-variant-numeric: tabular-nums;
+}
+
+.toolbar-number input:focus,
+.toolbar-select select:focus {
+  border-color: var(--prism-spatial);
+  outline: none;
+}
+
+/* 运行 / 性能运行 / 停止：翡翠激光绿 & 朱砂红控制岛质感 */
+.toolbar .toolbar-icon-button[aria-label='运行'] {
+  width: 34px;
+  min-width: 34px;
+  border-color: color-mix(in oklab, var(--prism-sim) 55%, transparent);
+  color: #dcffef;
+  background: color-mix(in oklab, var(--prism-sim) 20%, var(--prism-surface-control));
+  box-shadow: 0 0 12px color-mix(in oklab, var(--prism-sim) 18%, transparent);
+}
+
+.toolbar .toolbar-icon-button[aria-label='运行']:hover:not(:disabled) {
+  border-color: var(--prism-sim);
+  background: color-mix(in oklab, var(--prism-sim) 32%, var(--prism-surface-control));
+  box-shadow: 0 0 16px color-mix(in oklab, var(--prism-sim) 30%, transparent);
+}
+
+.toolbar .toolbar-performance-run {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-color: color-mix(in oklab, var(--prism-spatial) 42%, var(--prism-border-subtle));
+  border-radius: 999px;
+  color: #c9ebff;
+  background: color-mix(in oklab, var(--prism-spatial) 14%, var(--prism-surface-control));
+  font-weight: 600;
+}
+
+.toolbar .toolbar-performance-run:hover:not(:disabled) {
+  border-color: var(--prism-spatial);
+  color: #ffffff;
+  background: color-mix(in oklab, var(--prism-spatial) 24%, var(--prism-surface-control));
+}
+
+.toolbar .toolbar-icon-button[aria-label='停止'] {
+  border-color: color-mix(in oklab, var(--prism-danger) 48%, transparent);
+  color: #ffdada;
+  background: color-mix(in oklab, var(--prism-danger) 16%, var(--prism-surface-control));
+}
+
+.toolbar .toolbar-icon-button[aria-label='停止']:hover:not(:disabled) {
+  border-color: var(--prism-danger);
+  background: color-mix(in oklab, var(--prism-danger) 30%, var(--prism-surface-control));
+}
+
+/* MQTT 状态脉冲胶囊 */
+.mqtt-runtime-status {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--prism-border-subtle);
+  border-radius: 999px;
+  color: var(--prism-text-secondary);
+  background: var(--prism-surface-well);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.mqtt-runtime-status::after {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--prism-text-muted);
+  content: '';
+  order: -1;
+}
+
+.mqtt-runtime-status-connected,
+.mqtt-runtime-status-simulating {
+  border-color: color-mix(in oklab, var(--prism-sim) 60%, transparent);
+  color: #b7fce0;
+  background: color-mix(in oklab, var(--prism-sim) 18%, var(--prism-surface-panel));
+  box-shadow: 0 0 14px color-mix(in oklab, var(--prism-sim) 20%, transparent);
+}
+
+.mqtt-runtime-status-connected::after,
+.mqtt-runtime-status-simulating::after {
+  background: var(--prism-sim);
+  box-shadow: 0 0 8px var(--prism-sim);
+}
+
+.mqtt-runtime-status-connected::before,
+.mqtt-runtime-status-simulating::before {
+  position: absolute;
+  left: 10px;
+  width: 7px;
+  height: 7px;
+  border: 2px solid var(--prism-sim);
+  border-radius: 999px;
+  content: '';
+  pointer-events: none;
+}
+
+.mqtt-runtime-status-error {
+  border-color: color-mix(in oklab, var(--prism-danger) 62%, transparent);
+  color: #ffc5c5;
+  background: color-mix(in oklab, var(--prism-danger) 18%, var(--prism-surface-panel));
+}
+
+.mqtt-runtime-status-error::after {
+  background: var(--prism-danger);
+}
+
+.toolbar-task-progress {
+  border: 1px solid color-mix(in oklab, var(--prism-cyan) 48%, var(--prism-border-subtle));
+  border-radius: var(--prism-radius-sm);
+  background: color-mix(in oklab, var(--prism-cyan) 12%, var(--prism-surface-panel));
+}
+
+.toolbar-task-progress-fill {
+  background: linear-gradient(90deg, var(--prism-spatial), var(--prism-sim));
+}
+
+/* ============================================================================
+ * 3. 主面板与 3D 视口（翡翠流光运行态 + 玻璃态徽标）
+ * ============================================================================ */
+.panel,
+.scene-panel {
+  background: var(--prism-surface-panel);
+  color: var(--prism-text-primary);
+}
+
+.panel h2,
+.scene-panel h2 {
+  color: var(--prism-text-primary);
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.muted {
+  color: var(--prism-text-secondary);
+}
+
+.scene-canvas,
+.scene-viewport {
+  background: radial-gradient(circle at 50% 42%, #142033 0%, #090e17 100%);
+}
+
+.scene-viewport-preview {
+  border: 2px solid var(--prism-sim);
+  box-shadow:
+    inset 0 0 0 1px rgb(16 185 129 / 45%),
+    inset 0 0 24px rgb(52 211 153 / 18%);
+}
+
+.scene-preview-badge {
+  border: 1px solid color-mix(in oklab, var(--prism-sim) 72%, transparent);
+  color: #d1fae5;
+  background: color-mix(in oklab, var(--prism-sim) 22%, rgb(10 18 28 / 88%));
+  backdrop-filter: blur(8px);
+  box-shadow: 0 4px 16px color-mix(in oklab, var(--prism-sim) 28%, transparent);
+}
+
+.scene-environment-adjustment-badge {
+  border: 1px solid color-mix(in oklab, var(--prism-spatial) 72%, transparent);
+  color: #e0f2fe;
+  background: color-mix(in oklab, var(--prism-spatial) 20%, rgb(10 18 28 / 88%));
+  backdrop-filter: blur(8px);
+}
+
+/* ============================================================================
+ * 4. 左侧模型树 HierarchyPanel（严格维持 24px 虚拟行高 + 彩色对象基因图标）
+ * ============================================================================ */
+.hierarchy-panel {
+  border-left: 0;
+  background: var(--prism-surface-panel);
+}
+
+.hierarchy-scene-title {
+  border-bottom: 1px solid var(--prism-border-subtle);
+  color: var(--prism-text-primary);
+  background: linear-gradient(180deg, #1b2536 0%, #141c28 100%);
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.hierarchy-tab-label {
+  color: var(--prism-spatial);
+  background: var(--prism-surface-elevated);
+  font-weight: 700;
+}
+
+.hierarchy-tab-label::after {
+  background: linear-gradient(135deg, var(--prism-surface-elevated) 0 49%, transparent 50%);
+}
+
+.hierarchy-toolbar {
+  border-top: 1px solid var(--prism-border-subtle);
+  border-bottom: 1px solid var(--prism-border-subtle);
+  background: color-mix(in oklab, var(--prism-surface-elevated) 75%, var(--prism-surface-panel));
+}
+
+.hierarchy-search-box {
+  border: 1px solid var(--prism-border-subtle);
+  border-radius: var(--prism-radius-sm);
+  color: var(--prism-text-muted);
+  background: var(--prism-surface-input);
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.hierarchy-search-box:focus-within {
+  border-color: var(--prism-spatial);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--prism-spatial) 22%, transparent);
+}
+
+.hierarchy-search-input {
+  color: var(--prism-text-primary);
+}
+
+.hierarchy-search-input::placeholder {
+  color: var(--prism-text-muted);
+}
+
+.panel .hierarchy-tree-action-button {
+  border-color: var(--prism-border-subtle);
+  border-radius: var(--prism-radius-sm);
+  color: var(--prism-text-secondary);
+  background: var(--prism-surface-control);
+}
+
+.panel .hierarchy-tree-action-button:hover:not(:disabled) {
+  border-color: color-mix(in oklab, var(--prism-spatial) 55%, transparent);
+  color: var(--prism-text-primary);
+  background: color-mix(in oklab, var(--prism-spatial) 16%, var(--prism-surface-control));
+}
+
+.hierarchy-new-folder-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid color-mix(in oklab, var(--prism-light) 55%, transparent);
+  border-radius: var(--prism-radius-sm);
+  color: #fef3c7;
+  background: color-mix(in oklab, var(--prism-light) 22%, var(--prism-surface-control));
+  font-weight: 650;
+}
+
+.hierarchy-new-folder-button:hover:not(:disabled) {
+  border-color: var(--prism-light);
+  color: #ffffff;
+  background: color-mix(in oklab, var(--prism-light) 34%, var(--prism-surface-control));
+}
+
+.hierarchy-panel .entity-list {
+  border-top: 1px solid var(--prism-border-subtle);
+  background: var(--prism-surface-panel);
+}
+
+/* 保持 height: 24px 与 HIERARCHY_ROW_HEIGHT 严格一致 */
+.entity-tree-row {
+  --prism-row-accent: var(--prism-spatial);
+
+  border-bottom: 1px solid rgb(148 179 219 / 7%);
+  color: var(--prism-text-primary);
+  background: transparent;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.entity-tree-row[data-entity-kind='folder'] {
+  --prism-row-accent: var(--prism-light);
+}
+
+.entity-tree-row[data-entity-kind='light'] {
+  --prism-row-accent: var(--prism-light);
+}
+
+.entity-tree-row[data-entity-kind='skybox'] {
+  --prism-row-accent: var(--prism-view);
+}
+
+.entity-tree-row[data-entity-kind='poi'] {
+  --prism-row-accent: var(--prism-sim);
+}
+
+.entity-tree-row[data-entity-kind='effect'] {
+  --prism-row-accent: var(--prism-fx);
+}
+
+.entity-tree-row[data-entity-kind='cad'] {
+  --prism-row-accent: var(--prism-asset);
+}
+
+.entity-tree-row[data-entity-kind='alarm'] {
+  --prism-row-accent: var(--prism-danger);
+}
+
+.entity-tree-row[data-entity-kind='patrol'],
+.entity-tree-row[data-entity-kind='spawner'] {
+  --prism-row-accent: var(--prism-cyan);
+}
+
+.entity-tree-row:hover {
+  background: color-mix(in oklab, var(--prism-surface-control) 68%, transparent);
+}
+
+.entity-tree-row.folder {
+  background: color-mix(in oklab, var(--prism-surface-elevated) 44%, transparent);
+}
+
+.entity-tree-row.folder:hover {
+  background: color-mix(in oklab, var(--prism-light) 12%, var(--prism-surface-control));
+}
+
+.entity-tree-row.selected,
+.entity-tree-row.selected.folder {
+  color: #ffffff;
+  background: color-mix(in oklab, var(--prism-row-accent) 22%, var(--prism-surface-control));
+  box-shadow: inset 3px 0 0 var(--prism-row-accent);
+}
+
+.entity-tree-row.primary-selected {
+  box-shadow:
+    inset 3px 0 0 var(--prism-row-accent),
+    inset 0 0 0 1px color-mix(in oklab, var(--prism-row-accent) 42%, transparent);
+}
+
+.entity-tree-row.hidden .entity-tree-name {
+  color: var(--prism-text-muted);
+}
+
+.entity-tree-row.locked .entity-tree-name {
+  color: #fde68a;
+}
+
+.panel .entity-state-button,
+.panel .entity-tree-toggle {
+  border-right-color: rgb(148 179 219 / 8%);
+  color: var(--prism-text-muted);
+}
+
+.panel .entity-state-button + .entity-state-button {
+  border-left-color: rgb(148 179 219 / 8%);
+}
+
+.entity-tree-row.selected .entity-state-button {
+  border-right-color: rgb(255 255 255 / 12%);
+  background: color-mix(in oklab, var(--prism-row-accent) 16%, transparent);
+  color: #ffffff;
+}
+
+.panel .entity-tree-row.selected .entity-state-button:hover {
+  background: color-mix(in oklab, var(--prism-row-accent) 32%, transparent);
+}
+
+.entity-tree-toggle {
+  transition: color 120ms ease, transform 180ms var(--prism-ease-out);
+}
+
+.entity-folder-count {
+  border: 1px solid var(--prism-border-subtle);
+  border-radius: 999px;
+  color: var(--prism-text-secondary);
+  background: var(--prism-surface-well);
+  font-variant-numeric: tabular-nums;
+}
+
+.entity-tree-rename-input {
+  border: 1px solid var(--prism-spatial);
+  border-radius: 3px;
+  background: var(--prism-surface-input);
+}
+
+.hierarchy-context-menu {
+  border: 1px solid var(--prism-border-strong);
+  border-radius: var(--prism-radius-md);
+  color: var(--prism-text-primary);
+  background: var(--prism-surface-elevated);
+  box-shadow: 0 14px 36px rgb(0 0 0 / 52%);
+}
+
+.hierarchy-context-menu-separator {
+  background: var(--prism-border-subtle);
+}
+
+.panel .hierarchy-context-menu-item:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--prism-spatial) 24%, var(--prism-surface-control));
+}
+
+/* ============================================================================
+ * 5. 右侧属性面板 InspectorPanel（深岩卡片组 + 红绿蓝 X/Y/Z 轴彩标）
+ * ============================================================================ */
+.inspector-panel .transform-fieldset,
+.scene-settings-panel .transform-fieldset {
+  border: 1px solid var(--prism-border-subtle);
+  border-radius: var(--prism-radius-md);
+  background: color-mix(in oklab, var(--prism-surface-card) 84%, var(--prism-surface-panel));
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 4%);
+}
+
+.inspector-panel .transform-fieldset legend,
+.scene-settings-panel .transform-fieldset legend {
+  padding: 0 6px;
+  color: #d5e6fb;
+  font-weight: 700;
+}
+
+.inspector-row input,
+.inspector-row select,
+.number-row input,
+.group-spatial-axis input,
+.scene-slider-row input[type='number'],
+.environment-transform-row input,
+.texture-control-stack input,
+.texture-control-stack select,
+.searchable-select__input {
+  border: 1px solid var(--prism-border-subtle);
+  border-radius: 4px;
+  color: var(--prism-text-primary);
+  background: var(--prism-surface-input);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.inspector-row input:focus,
+.inspector-row select:focus,
+.number-row input:focus,
+.group-spatial-axis input:focus,
+.searchable-select__input:focus {
+  border-color: var(--prism-spatial);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--prism-spatial) 20%, transparent);
+  outline: none;
+}
+
+/* 三轴 X / Y / Z 彩色基因胶囊 */
+.number-row[data-axis='x'] > span,
+.group-spatial-axis[data-axis='x'] > span {
+  display: inline-grid;
+  place-items: center;
+  height: 22px;
+  border-radius: 4px;
+  color: var(--prism-axis-x);
+  background: color-mix(in oklab, var(--prism-axis-x) 20%, transparent);
+  font-weight: 800;
+  text-align: center;
+}
+
+.number-row[data-axis='y'] > span,
+.group-spatial-axis[data-axis='y'] > span {
+  display: inline-grid;
+  place-items: center;
+  height: 22px;
+  border-radius: 4px;
+  color: var(--prism-axis-y);
+  background: color-mix(in oklab, var(--prism-axis-y) 20%, transparent);
+  font-weight: 800;
+  text-align: center;
+}
+
+.number-row[data-axis='z'] > span,
+.group-spatial-axis[data-axis='z'] > span {
+  display: inline-grid;
+  place-items: center;
+  height: 22px;
+  border-radius: 4px;
+  color: var(--prism-axis-z);
+  background: color-mix(in oklab, var(--prism-axis-z) 20%, transparent);
+  font-weight: 800;
+  text-align: center;
+}
+
+.number-row[data-axis='x'] input:focus,
+.group-spatial-axis[data-axis='x'] input:focus {
+  border-color: var(--prism-axis-x);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--prism-axis-x) 22%, transparent);
+}
+
+.number-row[data-axis='y'] input:focus,
+.group-spatial-axis[data-axis='y'] input:focus {
+  border-color: var(--prism-axis-y);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--prism-axis-y) 22%, transparent);
+}
+
+.number-row[data-axis='z'] input:focus,
+.group-spatial-axis[data-axis='z'] input:focus {
+  border-color: var(--prism-axis-z);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--prism-axis-z) 22%, transparent);
+}
+
+.inspector-panel-compact-model .transform-axis-fieldset .number-row {
+  grid-template-columns: 20px minmax(0, 1fr);
+  gap: 4px;
+}
+
+.group-spatial-axis {
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 3px;
+}
+
+.scene-slider-row input[type='range'],
+.environment-opacity-row input[type='range'] {
+  accent-color: var(--prism-spatial);
+}
+
+.environment-summary-card,
+.environment-transform-editor,
+.environment-statistics,
+.telemetry-channel-editor,
+.model-generator-rule-card,
+.model-generator-binding-card,
+.auto-patrol-waypoint-card,
+.auto-patrol-settings-section,
+.auto-patrol-definition-section,
+.auto-patrol-definition-card {
+  border-color: var(--prism-border-subtle);
+  border-radius: var(--prism-radius-sm);
+  background: var(--prism-surface-well);
+}
+
+.searchable-select__list {
+  border-color: var(--prism-border-strong);
+  border-radius: var(--prism-radius-sm);
+  background: var(--prism-surface-elevated);
+}
+
+.searchable-select__option--active {
+  background: color-mix(in oklab, var(--prism-spatial) 28%, var(--prism-surface-control));
+}
+
+/* ============================================================================
+ * 6. 底部资源库 ProjectPanel（9大彩色 Tab + Anchor Positioning 磁吸光轨 + 卡片微浮）
+ * ============================================================================ */
+.project-library {
+  background: var(--prism-surface-panel);
+}
+
+.project-library .library-tabs {
+  position: relative;
+  gap: 2px;
+  padding: 0 6px;
+  border-bottom: 1px solid var(--prism-border-subtle);
+  background: var(--prism-surface-well);
+}
+
+/* Anchor Positioning 磁吸滑轨 */
+.project-library .library-tabs::before {
+  position: absolute;
+  position-anchor: --prism-active-lib-tab;
+  inset-block-start: calc(anchor(self-end) - 2.5px);
+  inset-inline-start: calc(anchor(self-start) + 6px);
+  inset-inline-end: calc(anchor(self-end) + 6px);
+  block-size: 2.5px;
+  border-radius: 999px;
+  background: var(--prism-active-lib-color, var(--prism-spatial));
+  box-shadow: 0 0 10px var(--prism-active-lib-color, var(--prism-spatial));
+  content: '';
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .project-library .library-tabs::before {
+    transition: inset 280ms var(--prism-spring), background-color 220ms ease;
+  }
+}
+
+@supports not (position-anchor: --prism-active-lib-tab) {
+  .project-library .library-tabs::before {
+    content: none;
+  }
+
+  .project-library .library-tab.active {
+    border-block-end: 2.5px solid var(--prism-tab-accent, var(--prism-spatial));
+  }
+}
+
+/* 各资源库分类专属光色 */
+.project-library .library-tabs[data-active-library='model'] {
+  --prism-active-lib-color: var(--prism-spatial);
+}
+
+.project-library .library-tabs[data-active-library='poi'] {
+  --prism-active-lib-color: var(--prism-sim);
+}
+
+.project-library .library-tabs[data-active-library='effect'] {
+  --prism-active-lib-color: var(--prism-fx);
+}
+
+.project-library .library-tabs[data-active-library='theme'] {
+  --prism-active-lib-color: var(--prism-view);
+}
+
+.project-library .library-tabs[data-active-library='composition'] {
+  --prism-active-lib-color: var(--prism-asset);
+}
+
+.project-library .library-tabs[data-active-library='environment'] {
+  --prism-active-lib-color: var(--prism-cyan);
+}
+
+.project-library .library-tabs[data-active-library='skybox'] {
+  --prism-active-lib-color: #818cf8;
+}
+
+.project-library .library-tabs[data-active-library='chart'] {
+  --prism-active-lib-color: var(--prism-sim);
+}
+
+.project-library .library-tabs[data-active-library='image'] {
+  --prism-active-lib-color: var(--prism-light);
+}
+
+.project-library .library-tab {
+  --prism-tab-accent: var(--prism-spatial);
+
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 96px;
+  padding: 0 12px;
+  border-right: 0;
+  border-radius: 5px 5px 0 0;
+  color: var(--prism-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.project-library .library-tab[data-library-key='poi'] {
+  --prism-tab-accent: var(--prism-sim);
+}
+
+.project-library .library-tab[data-library-key='effect'] {
+  --prism-tab-accent: var(--prism-fx);
+}
+
+.project-library .library-tab[data-library-key='theme'] {
+  --prism-tab-accent: var(--prism-view);
+}
+
+.project-library .library-tab[data-library-key='composition'] {
+  --prism-tab-accent: var(--prism-asset);
+}
+
+.project-library .library-tab[data-library-key='environment'] {
+  --prism-tab-accent: var(--prism-cyan);
+}
+
+.project-library .library-tab[data-library-key='skybox'] {
+  --prism-tab-accent: #818cf8;
+}
+
+.project-library .library-tab[data-library-key='chart'] {
+  --prism-tab-accent: var(--prism-sim);
+}
+
+.project-library .library-tab[data-library-key='image'] {
+  --prism-tab-accent: var(--prism-light);
+}
+
+.project-library .library-tab:hover {
+  color: var(--prism-text-primary);
+  background: color-mix(in oklab, var(--prism-surface-control) 65%, transparent);
+}
+
+.project-library .library-tab.active {
+  anchor-name: --prism-active-lib-tab;
+  color: #ffffff;
+  background: color-mix(in oklab, var(--prism-tab-accent) 16%, var(--prism-surface-elevated));
+  font-weight: 700;
+}
+
+.project-library .library-tab.active::before {
+  display: none;
+}
+
+.project-library .library-filter-row {
+  border-bottom: 1px solid var(--prism-border-subtle);
+  background: color-mix(in oklab, var(--prism-surface-elevated) 72%, var(--prism-surface-panel));
+}
+
+.project-library .library-filter-label {
+  color: var(--prism-text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.project-library .library-filter-input,
+.project-library .library-filter-select {
+  border: 1px solid var(--prism-border-subtle);
+  border-radius: var(--prism-radius-sm);
+  color: var(--prism-text-primary);
+  background: var(--prism-surface-input);
+}
+
+.project-library .library-filter-input:focus,
+.project-library .library-filter-select:focus {
+  border-color: var(--prism-spatial);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--prism-spatial) 20%, transparent);
+}
+
+.project-library .library-import-button {
+  border: 1px solid color-mix(in oklab, var(--prism-cyan) 48%, transparent);
+  border-radius: var(--prism-radius-sm);
+  color: #d4fdf8;
+  background: color-mix(in oklab, var(--prism-cyan) 16%, var(--prism-surface-control));
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.project-library .library-import-button:hover:not(:disabled) {
+  border-color: var(--prism-cyan);
+  color: #ffffff;
+  background: color-mix(in oklab, var(--prism-cyan) 28%, var(--prism-surface-control));
+}
+
+.project-library .resource-card-list {
+  background: var(--prism-surface-panel);
+}
+
+.project-library .resource-card {
+  --prism-card-accent: var(--prism-spatial);
+
+  border: 1px solid var(--prism-border-subtle);
+  border-radius: var(--prism-radius-md);
+  color: var(--prism-text-primary);
+  background: var(--prism-surface-card);
+  box-shadow: 0 3px 10px rgb(0 0 0 / 24%);
+  overflow: hidden;
+  transition:
+    border-color 160ms ease,
+    box-shadow 180ms ease,
+    background-color 160ms ease,
+    transform 240ms var(--prism-spring);
+}
+
+.project-library .resource-card[data-library-key='poi'] {
+  --prism-card-accent: var(--prism-sim);
+}
+
+.project-library .resource-card[data-library-key='effect'] {
+  --prism-card-accent: var(--prism-fx);
+}
+
+.project-library .resource-card[data-library-key='theme'] {
+  --prism-card-accent: var(--prism-view);
+}
+
+.project-library .resource-card[data-library-key='composition'] {
+  --prism-card-accent: var(--prism-asset);
+}
+
+.project-library .resource-card[data-library-key='environment'] {
+  --prism-card-accent: var(--prism-cyan);
+}
+
+.project-library .resource-card[data-library-key='skybox'] {
+  --prism-card-accent: #818cf8;
+}
+
+.project-library .resource-card[data-library-key='chart'] {
+  --prism-card-accent: var(--prism-sim);
+}
+
+.project-library .resource-card[data-library-key='image'] {
+  --prism-card-accent: var(--prism-light);
+}
+
+.project-library .resource-card::before {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  height: 2.5px;
+  background: var(--prism-card-accent);
+  content: '';
+  opacity: 0.5;
+  pointer-events: none;
+  transition: opacity 160ms ease;
+}
+
+.project-library .resource-card-clickable:hover {
+  border-color: color-mix(in oklab, var(--prism-card-accent) 68%, transparent);
+  background: color-mix(in oklab, var(--prism-card-accent) 10%, var(--prism-surface-card));
+  box-shadow: 0 8px 20px color-mix(in oklab, var(--prism-card-accent) 22%, rgb(0 0 0 / 32%));
+}
+
+.project-library .resource-card-clickable:hover::before {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .project-library .resource-card-clickable:hover {
+    transform: translateY(-2px);
+  }
+}
+
+.project-library .resource-card-focused {
+  border-color: var(--prism-cyan);
+  background: color-mix(in oklab, var(--prism-cyan) 14%, var(--prism-surface-card));
+  box-shadow:
+    0 0 0 1px color-mix(in oklab, var(--prism-cyan) 72%, transparent),
+    0 0 16px color-mix(in oklab, var(--prism-cyan) 28%, transparent);
+}
+
+.project-library .resource-card-preview {
+  border: 1px solid var(--prism-border-subtle);
+  border-radius: var(--prism-radius-sm);
+  background:
+    radial-gradient(
+      circle at 50% 38%,
+      color-mix(in oklab, var(--prism-card-accent) 18%, var(--prism-surface-well)),
+      var(--prism-surface-well)
+    );
+}
+
+.project-library .resource-card-name {
+  color: var(--prism-text-primary);
+  font-size: 13px;
+}
+
+.project-library .resource-card-subtitle {
+  color: var(--prism-text-secondary);
+  font-size: 11px;
+}
+
+.project-library .resource-card-prism-icon {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border: 1px solid color-mix(in oklab, var(--prism-card-accent) 34%, transparent);
+  border-radius: 12px;
+  background: color-mix(in oklab, var(--prism-card-accent) 12%, var(--prism-surface-panel));
+  box-shadow: 0 0 18px color-mix(in oklab, var(--prism-card-accent) 18%, transparent);
+}
+
+/* ============================================================================
+ * 7. 底部 Console 控制台与弹窗
+ * ============================================================================ */
+.console-dock {
+  border-top: 1px solid var(--prism-border-subtle);
+  background: var(--prism-surface-elevated);
+}
+
+.console-dock-button {
+  grid-template-columns: auto auto auto minmax(0, 1fr);
+  color: var(--prism-text-primary);
+}
+
+.console-dock-button:hover {
+  background: var(--prism-surface-control);
+}
+
+.console-dock-count {
+  border-color: color-mix(in oklab, var(--prism-spatial) 45%, transparent);
+  color: #bae6fd;
+  background: color-mix(in oklab, var(--prism-spatial) 18%, var(--prism-surface-well));
+  font-weight: 700;
+}
+
+.console-dock-message {
+  color: var(--prism-text-secondary);
+}
+
+.console-dialog-backdrop,
+.mqtt-config-dialog-backdrop,
+.fetch-config-dialog-backdrop,
+.environment-dialog-backdrop,
+.home-config-dialog-backdrop,
+.hierarchy-array-dialog-backdrop {
+  background: rgb(6 10 18 / 58%);
+  backdrop-filter: blur(4px);
+}
+
+.console-dialog,
+.mqtt-config-dialog,
+.fetch-config-dialog,
+.environment-dialog,
+.home-config-dialog,
+.hierarchy-array-dialog,
+.deployment-export-dialog {
+  border: 1px solid var(--prism-border-strong);
+  border-radius: var(--prism-radius-lg);
+  color: var(--prism-text-primary);
+  background: var(--prism-surface-elevated);
+  box-shadow: 0 22px 54px rgb(0 0 0 / 56%);
+}
+
+.console-dialog-header,
+.environment-dialog-header {
+  border-bottom: 1px solid var(--prism-border-subtle);
+  background: var(--prism-surface-panel);
+}
+
+.console-dialog-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.console-log-list {
+  background: var(--prism-surface-input);
+}
+
+.console-log {
+  padding: 2px 0;
+  color: #cbd8ea;
+}
+
+/* ============================================================================
+ * 8. 启动台首页 HomePage（星枢工业光晕 + 彩色图标操作按钮 + 悬浮卡片）
+ * ============================================================================ */
+.home-page {
+  color: var(--prism-text-primary);
+  background:
+    radial-gradient(circle at 10% 8%, rgb(56 189 248 / 12%), transparent 40%),
+    radial-gradient(circle at 90% 10%, rgb(167 139 250 / 11%), transparent 38%),
+    var(--prism-surface-base);
+}
+
+.home-topbar {
+  border-bottom: 1px solid var(--prism-border-subtle);
+  background: linear-gradient(180deg, #1d2738 0%, #151e2c 100%);
+  box-shadow: inset 0 1px 0 var(--prism-border-highlight);
+}
+
+.home-brand-product {
+  padding: 2px 7px;
+  border-radius: 4px;
+  color: #09121f;
+  background: linear-gradient(135deg, var(--prism-spatial), var(--prism-view));
+  font-weight: 800;
+}
+
+.home-brand-version {
+  border-color: color-mix(in oklab, var(--prism-spatial) 40%, transparent);
+  border-radius: 999px;
+  color: #bae6fd;
+  background: color-mix(in oklab, var(--prism-spatial) 16%, var(--prism-surface-well));
+  font-weight: 600;
+}
+
+.home-actions button,
+.home-recent-actions button,
+.home-workspace-actions button,
+.home-panel-header-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--prism-border-subtle);
+  border-radius: var(--prism-radius-sm);
+  color: var(--prism-text-primary);
+  background: var(--prism-surface-control);
+  font-weight: 500;
+  transition:
+    border-color 150ms ease,
+    background-color 150ms ease,
+    box-shadow 180ms ease,
+    transform 220ms var(--prism-spring);
+}
+
+.home-actions button:hover:not(:disabled),
+.home-recent-actions button:hover:not(:disabled),
+.home-workspace-actions button:hover:not(:disabled),
+.home-panel-header-actions button:hover:not(:disabled) {
+  border-color: color-mix(in oklab, var(--prism-spatial) 68%, transparent);
+  color: #ffffff;
+  background: color-mix(in oklab, var(--prism-spatial) 18%, var(--prism-surface-control));
+  box-shadow: 0 4px 14px color-mix(in oklab, var(--prism-spatial) 20%, transparent);
+}
+
+.home-workspace-bar {
+  border-bottom: 1px solid var(--prism-border-subtle);
+  background: color-mix(in oklab, var(--prism-surface-panel) 88%, transparent);
+}
+
+.home-workspace-heading {
+  gap: 7px;
+}
+
+.home-workspace-badge {
+  border-color: color-mix(in oklab, var(--prism-sim) 45%, transparent);
+  color: #a7f3d0;
+  background: color-mix(in oklab, var(--prism-sim) 14%, var(--prism-surface-well));
+}
+
+.home-workspace-badge-custom {
+  border-color: color-mix(in oklab, var(--prism-spatial) 55%, transparent);
+  color: #bae6fd;
+  background: color-mix(in oklab, var(--prism-spatial) 16%, var(--prism-surface-well));
+}
+
+.home-panel {
+  border: 1px solid var(--prism-border-subtle);
+  border-radius: var(--prism-radius-lg);
+  background: var(--prism-surface-panel);
+  box-shadow: 0 10px 28px rgb(0 0 0 / 28%);
+}
+
+.home-panel-header {
+  border-bottom: 1px solid var(--prism-border-subtle);
+  background: color-mix(in oklab, var(--prism-surface-elevated) 78%, var(--prism-surface-panel));
+}
+
+.home-panel-header h2 {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.home-project-search {
+  border-bottom: 1px solid var(--prism-border-subtle);
+  background: color-mix(in oklab, var(--prism-surface-panel) 94%, var(--prism-surface-well));
+}
+
+.home-project-search input {
+  border-color: var(--prism-border-subtle);
+  border-radius: var(--prism-radius-sm);
+  background: var(--prism-surface-input);
+}
+
+.home-project-search input:focus {
+  border-color: var(--prism-spatial);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--prism-spatial) 20%, transparent);
+}
+
+.home-project-search button {
+  border-color: color-mix(in oklab, var(--prism-spatial) 68%, transparent);
+  color: #061320;
+  background: linear-gradient(135deg, #38bdf8, #2dd4bf);
+}
+
+.home-recent-card {
+  border: 1px solid var(--prism-border-subtle);
+  border-radius: var(--prism-radius-md);
+  background: var(--prism-surface-card);
+  transition: border-color 160ms ease, box-shadow 180ms ease, transform 220ms var(--prism-spring);
+}
+
+.home-recent-card:hover {
+  border-color: color-mix(in oklab, var(--prism-spatial) 55%, transparent);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 28%);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .home-recent-card:hover {
+    transform: translateY(-1px);
+  }
+}
+
+.home-data-platform-stats span {
+  border-color: var(--prism-border-subtle);
+  border-radius: var(--prism-radius-sm);
+  background: var(--prism-surface-well);
+}
+
+.home-data-platform-stats strong {
+  color: var(--prism-spatial);
+}
+
+.home-status {
+  border-top: 1px solid var(--prism-border-subtle);
+  background: var(--prism-surface-elevated);
+}
+
+/* ============================================================================
+ * 9. Windows 高对比度模式 (Forced Colors Mode) 兼容回退
+ * ============================================================================ */
+@media (forced-colors: active) {
+  .project-library .library-tabs::before,
+  .toolbar .toolbar-icon-button.active::after {
+    background: CanvasText;
+  }
+
+  .entity-tree-row.selected,
+  .toolbar-button.active {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}

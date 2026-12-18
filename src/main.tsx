@@ -2,6 +2,7 @@ import React, { type ErrorInfo, type ReactNode } from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
 import './styles/global.css';
+import './styles/prism-theme.css';
 
 type EditorErrorBoundaryProps = {
   children: ReactNode;

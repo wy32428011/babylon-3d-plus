@@ -41,6 +41,7 @@ import { DATA_PLATFORM_SCREEN_ASSET_DRAG_MIME_TYPE } from '../assets/dataPlatfor
 import { setSyncedImageAssets } from '../../assets/syncedImageAssets';
 import { useEditorStore } from '../store/editorStore';
 import { ResourceCard } from '../ui/ResourceCard';
+import { ProjectLibraryTabIcon } from '../ui/PrismIcons';
 import { SCENE_THEME_DRAG_MIME_TYPE } from '../model/sceneTheme';
 import {
   createProjectPanelSkyboxSelector,
@@ -2131,7 +2132,7 @@ export function ProjectPanel(props: ProjectPanelProps) {
 
   return (
     <section className="panel project-library" aria-label="Project 资源库">
-      <nav className="library-tabs" aria-label="资源库分类">
+      <nav className="library-tabs" data-active-library={activeLibrary.key} aria-label="资源库分类">
         {PROJECT_LIBRARIES.map((library) => {
           const isActive = library.key === activeLibrary.key;
 
@@ -2139,6 +2140,7 @@ export function ProjectPanel(props: ProjectPanelProps) {
             <button
               aria-pressed={isActive}
               className={isActive ? 'library-tab active' : 'library-tab'}
+              data-library-key={library.key}
               key={library.key}
               onDragEnter={event => {
                 if (!props.readOnly && library.key === 'composition' && event.dataTransfer.types.includes(COMPOSITION_SELECTION_DRAG)) {
@@ -2152,6 +2154,7 @@ export function ProjectPanel(props: ProjectPanelProps) {
               }}
               type="button"
             >
+              <ProjectLibraryTabIcon libraryKey={library.key} />
               {library.label}
             </button>
           );
