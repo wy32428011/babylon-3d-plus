@@ -199,7 +199,7 @@ export function resolvePaintingLineTrackPoints(
       connections.push({ before: previousSegmentId, after: segmentId, gapMeters });
       points.push(...createBusinessTransition(points, segmentPoints));
     }
-    const append = previous && gapMeters <= 0.01 ? segmentPoints.slice(1) : segmentPoints;
+    const append = previous && gapMeters <= 0.03 ? segmentPoints.slice(1) : segmentPoints;
     points.push(...append.map(point => ({ ...point })));
     previousSegmentId = segmentId;
   }

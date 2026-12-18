@@ -4,6 +4,10 @@
 
 ## 最近完成
 
+- 2026-12-18：修复 `ST197`、`ST108` 长点被中间道岔轮廓截短的问题。长点中的多对断开钢轨轮廓现在分别恢复中心线，再按空间端点顺序和最小累计断口连接；`ST197` 恢复三对轮廓组成的约 13.59 m 完整长段，`ST108` 补回道岔前入口段。两者均接入各自唯一出口，ST197/ST108 控制点同步移到完整路径的出口端，真实 GLB 回归同时检查前后缺失区段、出口端点差和控制点坐标。
+
+- 2026-12-18：修复升级版涂装线线体重新解析后的中心线折返与道岔截断。完整钢轨轮廓改为按两个真实端部提取单侧连续路径，中间道岔的小轮廓不再混入主轴排序，稀疏长直边不再跨段平滑；3 cm 内的小几何接缝跳过重复起点，避免形成侧向微线段。真实 GLB 回归覆盖 `ST121_ST122`、`DC25_ST199`、`ST18_ST19`、`ST39_ST40`、`ST108`、`ST133_ST134`、`DC16FS_ST146`、`ST167_ST168`、`ST163_ST164`，路径长度/首尾距离比恢复至 1.01～1.15，并验证 `ST97 → ST108 → DC11 → ST109` 连续选路。完整主路线的真实弯道四轮约束仍有既有未收敛项，未放宽运动学约束。
+
 - 2026-12-18：修复“涂装物料”小车模板动态生成后链条不显示的问题。glTF 手性转换产生镜像世界矩阵，单面链节由共享原生实例转入薄实例合批后无法正确绘制；现在这类零件保留 Babylon 原生 `InstancedMesh` 渲染与拾取，其余 54 类零件继续合批，零件批次不再重复克隆子网格。真实双车 NullEngine 回归覆盖 54 个部件批次和 136 个原生链节实例，Chrome WebGL 验收确认两辆动态小车的链条均恢复金属实体显示。
 
 - 2026-12-17：修复手动漫游接触 AGV 地图点位时人物掉穿地面的问题。① 统一手动漫游碰撞排除策略（普通网格与 thin instance 共用 `isManualRoamCollisionExcludedMesh`），排除 AGV 地图业务节点/路径高亮、`editorOverlay` 及其子节点与 CAD 参考图层（点位填充圆盘、文字标注）等非实体覆盖层，并在 `AgvMapRuntime` / `AgvTaskRouteHighlight` 显式关闭 `checkCollisions`；② 修复 `ManualRoamLocalTriangleCollider` 仅按世界矩阵负行列式翻转绕序、未结合 `sideOrientation` 导致 GLB 高模地板法线全部朝下的缺陷；③ 修复 `ManualRoamRuntime` 地面贴地与遮挡射线跳过 `isPickable=false` 已登记碰撞网格（如 `editorEnvironmentMesh` 低模厂房地板）的问题，避免出生退化到备用地面后踩到 AGV 点位关闭备用地面而坠落。已通过 `test:manual-roam`、`test:agv-spawner`、`typecheck`、`lint`、`format:check` 及 `npm test`（core）回归；实机 WebGL/Electron 交互需在真机视口复测。
