@@ -4,6 +4,8 @@
 
 ## 最近完成
 
+- 2026-12-18：修复“涂装物料”小车模板动态生成后链条不显示的问题。glTF 手性转换产生镜像世界矩阵，单面链节由共享原生实例转入薄实例合批后无法正确绘制；现在这类零件保留 Babylon 原生 `InstancedMesh` 渲染与拾取，其余 54 类零件继续合批，零件批次不再重复克隆子网格。真实双车 NullEngine 回归覆盖 54 个部件批次和 136 个原生链节实例，Chrome WebGL 验收确认两辆动态小车的链条均恢复金属实体显示。
+
 - 2026-12-17：修复手动漫游接触 AGV 地图点位时人物掉穿地面的问题。① 统一手动漫游碰撞排除策略（普通网格与 thin instance 共用 `isManualRoamCollisionExcludedMesh`），排除 AGV 地图业务节点/路径高亮、`editorOverlay` 及其子节点与 CAD 参考图层（点位填充圆盘、文字标注）等非实体覆盖层，并在 `AgvMapRuntime` / `AgvTaskRouteHighlight` 显式关闭 `checkCollisions`；② 修复 `ManualRoamLocalTriangleCollider` 仅按世界矩阵负行列式翻转绕序、未结合 `sideOrientation` 导致 GLB 高模地板法线全部朝下的缺陷；③ 修复 `ManualRoamRuntime` 地面贴地与遮挡射线跳过 `isPickable=false` 已登记碰撞网格（如 `editorEnvironmentMesh` 低模厂房地板）的问题，避免出生退化到备用地面后踩到 AGV 点位关闭备用地面而坠落。已通过 `test:manual-roam`、`test:agv-spawner`、`typecheck`、`lint`、`format:check` 及 `npm test`（core）回归；实机 WebGL/Electron 交互需在真机视口复测。
 
 - 2026-12-17：修复涂装线小车及悬挂货物在轻微转动视角时闪烁的问题。可见车辆进出视锥时不再销毁并新建全部零部件批次，相同几何和材质的载体继续复用，仅更新实例矩阵、数量及点击身份；真实“诺力五期-AGV”场景的 90 次近景微转对照中，修复前 131 个部件整体更换 6 次，修复后全程保持同一批 Mesh。

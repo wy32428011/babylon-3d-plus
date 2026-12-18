@@ -44,7 +44,7 @@ app.whenReady().then(async () => {
     const projectRoot = path.join(root, 'project');
     const entrySceneFilePath = path.join(projectRoot, 'Scenes', 'main.scene.json');
     await mkdir(path.dirname(entrySceneFilePath), { recursive: true });
-    const packageName = 'Model-2126240832634290178-涂装线小车';
+    const packageName = 'Model-2133117905625784321-涂装物料';
     await mkdir(path.join(projectRoot, 'Assets', 'Models'), { recursive: true });
     const copiedPackageRoot = path.join(projectRoot, 'Assets', 'Models', packageName);
     await cp(path.resolve('SharedResources', 'Assets', 'Models', packageName), copiedPackageRoot, { recursive: true });
@@ -93,11 +93,11 @@ app.whenReady().then(async () => {
       packagePath: copiedMapPackageRoot,
       expectedSourceGlbSha256: unchanged.declaration.sourceGlbSha256,
     }, path.join(copiedMapPackageRoot, 'meta.json')), /不能覆盖/);
-    const absoluteModelPath = path.join(copiedPackageRoot, 'ZYF_EQ_TZXC.glb');
+    const absoluteModelPath = path.join(copiedPackageRoot, 'ZYF_EQ_TZXC_Optimized_LowPoly_Draco.glb');
     const model = source.scene.entities[targetId].components.modelAsset;
     model.sourcePath = absoluteModelPath;
     model.sourceUrl = 'editor-asset://local/' + encodeURIComponent(absoluteModelPath);
-    const absoluteMapPath = path.join(copiedMapPackageRoot, 'ZYF_EQ_TZJFX_Babylon_Draco_全高空人行道防坠网.glb');
+    const absoluteMapPath = path.join(copiedMapPackageRoot, 'ZYF_EQ_TZJFX_Babylon_Draco_全高空人行道防坠网_钢构修复版(1).glb');
     const mapModel = source.scene.entities[mapId].components.modelAsset;
     mapModel.sourcePath = absoluteMapPath;
     mapModel.sourceUrl = 'editor-asset://local/' + encodeURIComponent(absoluteMapPath);

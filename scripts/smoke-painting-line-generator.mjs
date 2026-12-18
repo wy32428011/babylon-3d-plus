@@ -10,9 +10,9 @@ import mqttPacket from 'mqtt-packet';
 
 const output = path.resolve('output/playwright/painting-line-generator');
 await mkdir(output, { recursive: true });
-const modelPath = 'Assets/Models/Model-2126240832634290178-涂装线小车/ZYF_EQ_TZXC.glb';
+const modelPath = 'Assets/Models/Model-2133117905625784321-涂装物料/ZYF_EQ_TZXC_Optimized_LowPoly_Draco.glb';
 const modelBytes = await readFile(path.resolve('SharedResources', modelPath));
-const mapPath = 'Assets/Models/Model-2129821371589033986-涂装线线体/ZYF_EQ_TZJFX_Babylon_Draco_全高空人行道防坠网.glb';
+const mapPath = 'Assets/Models/Model-2129821371589033986-涂装线线体/ZYF_EQ_TZJFX_Babylon_Draco_全高空人行道防坠网_钢构修复版(1).glb';
 const mapAbsolutePath = path.resolve('SharedResources', mapPath);
 const server = await createServer({ server: { host: '127.0.0.1', port: 0, strictPort: false, hmr: false } });
 server.middlewares.use('/__painting_line_map_asset__', (_request, response) => {
@@ -199,6 +199,87 @@ try {
   await page.evaluate(id => {
     window.paintingLineHarness.scene().getTransformNodeByName(`${id}_modelRoot`).rotation.y = Math.PI / 2;
   }, overlayMapId);
+  if (process.argv.includes('--carrier-only')) {
+  await page.evaluate(() => window.paintingLineHarness.publishStopper('ST17', ['SKID-1001', 'SKID-1002'], 3));
+  await page.evaluate(() => {
+    const harness = window.paintingLineHarness;
+    harness.selectGenerator();
+    const config = harness.currentConfig();
+    harness.store.getState().updateSelectedPaintingLineGenerator({
+      ...config,
+      drive: { ...config.drive, mode: 'stopper' },
+    }, '测试停止器动态小车');
+  });
+  await startPreview();
+  await page.evaluate(() => window.paintingLineHarness.publishStopper('ST17', ['SKID-1001', 'SKID-1002'], 4));
+  await page.waitForFunction(() => {
+    const generatorId = window.paintingLineHarness.generatorId();
+    return window.paintingLineHarness.scene()?.meshes.some(mesh => mesh.metadata?.paintingLineStopperBatch
+      && mesh.metadata.generatedUnitInstances?.some(item => item.paintingLineStopperId === 'ST17')
+      && mesh.isEnabled()
+      && mesh.name.startsWith(generatorId));
+  });
+  await page.waitForFunction(() => {
+    const roots = window.paintingLineHarness.scene()?.transformNodes
+      .filter(node => node.name.endsWith('_carrierRoot')) ?? [];
+    return roots.length === 2 && roots.every(root => root.getDescendants(false)
+      .filter(node => node.name.includes('Link_')).length === 68);
+  }, null, { timeout: 120000 });
+  await page.evaluate(() => {
+    const harness = window.paintingLineHarness;
+    harness.selectGenerator();
+    harness.scene()?.getTransformNodeByName(`${harness.carrierId()}_modelRoot`)?.setEnabled(false);
+  });
+  await page.waitForTimeout(200);
+  await page.evaluate(() => {
+    const scene = window.paintingLineHarness.scene();
+    const roots = scene?.transformNodes.filter(node => node.name.endsWith('_carrierRoot')) ?? [];
+    if (!roots.length || !scene.activeCamera) return;
+    const bounds = roots.map(root => root.getHierarchyBoundingVectors(true));
+    const min = bounds[0].min.clone();
+    const max = bounds[0].max.clone();
+    for (const item of bounds.slice(1)) {
+      min.minimizeInPlace(item.min);
+      max.maximizeInPlace(item.max);
+    }
+    scene.activeCamera.setTarget(min.add(max).scale(0.5));
+    scene.activeCamera.radius = 6;
+  });
+  await page.waitForFunction(() => {
+    const scene = window.paintingLineHarness.scene();
+    const roots = scene?.transformNodes.filter(node => node.name.endsWith('_carrierRoot')) ?? [];
+    const batches = scene?.meshes.filter(mesh => mesh.metadata?.paintingLineCarrierBatch) ?? [];
+    return batches.length === 54 && roots.every(root => root.getChildMeshes(false)
+      .filter(mesh => mesh.name.includes('Link_'))
+      .every(mesh => mesh.isEnabled() && mesh.layerMask !== 0 && mesh.isPickable));
+  });
+  measurements.carrierChains = await page.evaluate(() => {
+    const scene = window.paintingLineHarness.scene();
+    const roots = scene?.transformNodes.filter(node => node.name.endsWith('_carrierRoot')) ?? [];
+    const batches = scene?.meshes.filter(mesh => mesh.metadata?.paintingLineCarrierBatch) ?? [];
+    const chains = roots.flatMap(root => root.getChildMeshes(false).filter(mesh => mesh.name.includes('Link_')));
+    return {
+      batchCount: batches.length,
+      nativeLinkCount: chains.length,
+      nativeLinksVisible: chains.every(mesh => mesh.isEnabled() && mesh.layerMask !== 0 && mesh.isPickable),
+      batchChildren: batches.reduce((sum, mesh) => sum + mesh.getChildMeshes(false).length, 0),
+    };
+  });
+  assert.deepEqual(measurements.carrierChains, {
+    batchCount: 54, nativeLinkCount: 136, nativeLinksVisible: true, batchChildren: 0,
+  });
+  await page.screenshot({ path: path.join(output, 'runtime-carrier-chain.png') });
+  await page.evaluate(() => {
+    const harness = window.paintingLineHarness;
+    harness.scene()?.getTransformNodeByName(`${harness.carrierId()}_modelRoot`)?.setEnabled(true);
+  });
+  assert.deepEqual(errors, []);
+  await writeFile(path.join(output, 'carrier-result.json'), JSON.stringify({
+    ok: true, carrierChains: measurements.carrierChains, errors,
+  }, null, 2));
+  await page.evaluate(() => window.paintingLineHarness.dispose());
+  console.log('PASS: 两辆动态涂装线小车保留 136 个原生链节实例，54 类零件继续合批。');
+  } else {
   await startPreview();
   await page.waitForFunction(() => {
     const generatorId = window.paintingLineHarness.generatorId();
@@ -483,6 +564,7 @@ try {
     }, null, 2));
     await page.evaluate(() => window.paintingLineHarness.dispose());
     console.log('PASS: 涂装线控制点持久显示、257 段路径、线段点击高亮与右侧属性联动。');
+  }
   }
 } catch (error) {
   if (page) await page.screenshot({ path: path.join(output, 'failure.png') });

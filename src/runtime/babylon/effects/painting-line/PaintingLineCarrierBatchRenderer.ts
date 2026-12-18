@@ -240,7 +240,7 @@ export class PaintingLineCarrierBatchRenderer {
   }
 
   private createBatch(key: string, source: Mesh, instanceCount: number): CarrierBatch {
-    const mesh = source.clone(`painting_line_carrier_batch_${key}`, null, true, false);
+    const mesh = source.clone(`painting_line_carrier_batch_${key}`, null, false, false);
     mesh.parent = null;
     mesh.position.setAll(0);
     mesh.scaling.setAll(1);
@@ -338,10 +338,10 @@ export class PaintingLineCarrierBatchRenderer {
       root: entry.root!,
       meshes,
       meshMap: map,
-      hasRenderable: map.size > 0,
+      hasRenderable: childMeshes.some(mesh => mesh.getTotalVertices() > 0),
     });
     for (const mesh of meshes) {
-      if (mesh.getTotalVertices() <= 0) continue;
+      if (mesh.getTotalVertices() <= 0 || requiresNativeInstance(mesh)) continue;
       if (!this.originalStates.has(mesh)) {
         this.originalStates.set(mesh, {
           layerMask: mesh.layerMask,
@@ -407,7 +407,12 @@ function meshMap(root: TransformNode): Map<string, AbstractMesh> {
 
 function meshMapFromArray(childMeshes: readonly AbstractMesh[]): Map<string, AbstractMesh> {
   const meshes = childMeshes
-    .filter(mesh => mesh.getTotalVertices() > 0)
+    .filter(mesh => mesh.getTotalVertices() > 0 && !requiresNativeInstance(mesh))
     .sort((left, right) => left.name.localeCompare(right.name));
   return new Map(meshes.map((mesh, index) => [`${index}_${mesh.name}`, mesh]));
+}
+
+function requiresNativeInstance(mesh: AbstractMesh): boolean {
+  return mesh instanceof InstancedMesh && mesh.material?.backFaceCulling === true
+    && mesh.getWorldMatrix().determinant() < 0;
 }
