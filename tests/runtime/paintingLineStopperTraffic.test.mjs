@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
+import vm from 'node:vm';
 import ts from 'typescript';
 import { NullEngine } from '@babylonjs/core/Engines/nullEngine.js';
 import { FreeCamera } from '@babylonjs/core/Cameras/freeCamera.js';
@@ -10,7 +11,18 @@ import { Scene } from '@babylonjs/core/scene.js';
 import { SceneLoader } from '@babylonjs/core/Loading/sceneLoader.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import { MeshBuilder } from '@babylonjs/core/Meshes/meshBuilder.js';
+import { DracoDecoder } from '@babylonjs/core/Meshes/Compression/dracoDecoder.js';
 import '@babylonjs/loaders/glTF/2.0/index.js';
+
+const dracoContext = vm.createContext({ window: {}, console, WebAssembly, TextDecoder, URL });
+vm.runInContext(readFileSync('public/babylon-decoders/draco/draco_wasm_wrapper_gltf.js', 'utf8'), dracoContext);
+DracoDecoder._Default = new DracoDecoder({
+  numWorkers: 0,
+  wasmUrl: 'embedded',
+  wasmBinaryUrl: 'embedded',
+  jsModule: dracoContext.DracoDecoderModule,
+  wasmBinary: readFileSync('public/babylon-decoders/draco/draco_decoder_gltf.wasm'),
+});
 
 const carrierRig = JSON.parse(readFileSync(
   'SharedResources/Assets/Models/Model-2126240832634290178-涂装线小车/meta.json',
@@ -473,21 +485,16 @@ test('真实 GLB 多车接收 MQTT 后独立装配、释放并清理', async t =
   deviceTelemetryStore.clear();
   const engine = new NullEngine();
   const scene = new Scene(engine);
-  const sourceRoot = new TransformNode('source_carrier', scene);
-  const contentRoot = new TransformNode('source_content', scene);
-  contentRoot.parent = sourceRoot;
   const modelData = readFileSync(
-    'SharedResources/Assets/Models/Model-2126240832634290178-涂装线小车/ZYF_EQ_TZXC.glb',
+    'SharedResources/Assets/Models/Model-2133117905625784321-涂装物料/ZYF_EQ_TZXC_Optimized_LowPoly_Draco.glb',
   ).toString('base64');
-  const imported = await SceneLoader.ImportMeshAsync(
-    null,
+  const container = await SceneLoader.LoadAssetContainerAsync(
     '',
     `data:model/gltf-binary;base64,${modelData}`,
     scene,
     null,
     '.glb',
   );
-  imported.meshes[0].parent = contentRoot;
   const ownerRoot = new TransformNode('painting_line_generator', scene);
   const roots = new Map();
   declarationReads = 0;
@@ -496,8 +503,9 @@ test('真实 GLB 多车接收 MQTT 后独立装配、释放并清理', async t =
     ownerRoot,
     createDeclaration(),
     skidNo => {
-      const root = sourceRoot.clone(`${skidNo}_carrierRoot`, null, false);
-      assert.ok(root);
+      const root = new TransformNode(`${skidNo}_carrierRoot`, scene);
+      const instantiated = container.instantiateModelsToScene(name => name, false, { doNotInstantiate: false });
+      for (const node of instantiated.rootNodes) node.parent = root;
       for (const node of root.getDescendants(false)) {
         node.name = node.name.split('.').at(-1) ?? node.name;
         node.metadata = {
@@ -511,7 +519,7 @@ test('真实 GLB 多车接收 MQTT 后独立装配、释放并清理', async t =
         getRoot: () => root.isDisposed() ? null : root,
         getRigDeclaration: () => { declarationReads += 1; return carrierRig; },
         getError: () => null,
-        dispose: () => { if (!root.isDisposed()) root.dispose(false, false); },
+        dispose: () => { instantiated.dispose(); if (!root.isDisposed()) root.dispose(false, false); },
       };
     },
     { speedMetersPerSecond: 2, vehicleGapMeters: 0.5 },
@@ -519,6 +527,7 @@ test('真实 GLB 多车接收 MQTT 后独立装配、释放并清理', async t =
   );
   t.after(() => {
     runtime.dispose();
+    container.dispose();
     deviceTelemetryStore.clear();
     scene.dispose();
     engine.dispose();
@@ -539,20 +548,30 @@ test('真实 GLB 多车接收 MQTT 后独立装配、释放并清理', async t =
     assert.ok(baseCenter, `${skidNo} 未建立独立装配枢轴`);
     const rail = root.getDescendants(false).find(node => node.name === 'Rail_01_M');
     assert.equal(rail.parent.name, 'Rail_01_R');
-    assert.ok(root.getChildMeshes(false).filter(mesh => mesh.getTotalVertices() > 0)
+    const nativeInstance = mesh => mesh.getClassName() === 'InstancedMesh' && mesh.material.backFaceCulling
+      && mesh.getWorldMatrix().determinant() < 0;
+    assert.ok(root.getChildMeshes(false).filter(mesh => mesh.getTotalVertices() > 0 && !nativeInstance(mesh))
       .every(mesh => mesh.layerMask === 0 && !mesh.isPickable && !mesh.isEnabled()),
-      '原网格必须退出激活评估、绘制和拾取，避免与薄实例重复');
+      '已合批原网格必须退出激活评估、绘制和拾取，避免与薄实例重复');
+    const nativeChains = root.getChildMeshes(false).filter(mesh => mesh.name.includes('Link_'));
+    assert.equal(nativeChains.length, 68);
+    assert.ok(nativeChains.every(mesh => mesh.getClassName() === 'InstancedMesh' && mesh.material.backFaceCulling
+      && mesh.getWorldMatrix().determinant() < 0 && mesh.layerMask !== 0 && mesh.isPickable && mesh.isEnabled()),
+      '镜像单面链节必须保留原生实例绘制和拾取');
   }
   assert.deepEqual(runtime.getPerformanceMetrics(), {
-    appliedVehicleCount: 2, telemetrySyncCount: 1, batchCount: 18, instanceCount: 2, sourceMeshCount: 36,
+    appliedVehicleCount: 2, telemetrySyncCount: 1, batchCount: 54, instanceCount: 2, sourceMeshCount: 108,
   });
   assert.equal(declarationReads, 2);
   publish(['A', 'B'], 1);
   runtime.tick(0);
   assert.equal(runtime.getPerformanceMetrics().telemetrySyncCount, 1, '重复心跳不得重新调度完整队列');
   const batches = scene.meshes.filter(mesh => mesh.metadata?.paintingLineCarrierBatch === true);
-  assert.equal(batches.length, 18);
+  assert.equal(batches.length, 54);
   assert.ok(batches.every(mesh => mesh.thinInstanceCount === 2));
+  assert.equal(batches.some(mesh => mesh.name.includes('_Link_')), false);
+  assert.ok(batches.every(mesh => mesh.getChildMeshes(false).length === 0),
+    '零件批次不得重复克隆已由其它批次或原生实例承载的子网格');
   assert.equal(batches[0].metadata.generatedUnitInstances[0].sourceAssetCode, 'A');
   assert.equal(batches[0].metadata.generatedUnitInstances[1].sourceAssetCode, 'B');
   assert.deepEqual(readGeneratedUnitClickTarget(batches[0]), {
@@ -603,8 +622,8 @@ test('真实 GLB 多车接收 MQTT 后独立装配、释放并清理', async t =
   runtime.dispose();
   assert.equal(scene.meshes.some(mesh => mesh.metadata?.paintingLineCarrierBatch === true), false);
   for (const root of roots.values()) assert.equal(root.isDisposed(), true);
-  assert.equal(sourceRoot.isDisposed(), false);
-  assert.equal(sourceRoot.getDescendants(false).some(node => node.name.endsWith('_paintingLineBaseCenter')), false);
+  assert.equal(container.rootNodes[0].isDisposed(), false);
+  assert.equal(container.rootNodes[0].getDescendants(false).some(node => node.name.endsWith('_paintingLineBaseCenter')), false);
 });
 
 test('控制点侧边栏按线体反查产生器并选择最近接收的停止器快照', () => {
@@ -659,7 +678,7 @@ test('涂装线 POI 组件经 MQTT 驱动真实多车并释放运行实例', asy
   const contentRoot = new TransformNode('poi_source_content', scene);
   contentRoot.parent = sourceRoot;
   const modelData = readFileSync(
-    'SharedResources/Assets/Models/Model-2126240832634290178-涂装线小车/ZYF_EQ_TZXC.glb',
+    'SharedResources/Assets/Models/Model-2133117905625784321-涂装物料/ZYF_EQ_TZXC_Optimized_LowPoly_Draco.glb',
   ).toString('base64');
   const imported = await SceneLoader.ImportMeshAsync(
     null,

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
+import vm from 'node:vm';
 import ts from 'typescript';
 import { NullEngine } from '@babylonjs/core/Engines/nullEngine.js';
 import { Scene } from '@babylonjs/core/scene.js';
@@ -11,7 +12,18 @@ import { SceneLoader } from '@babylonjs/core/Loading/sceneLoader.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import { MeshBuilder } from '@babylonjs/core/Meshes/meshBuilder.js';
 import { Vector3 } from '@babylonjs/core/Maths/math.vector.js';
+import { DracoDecoder } from '@babylonjs/core/Meshes/Compression/dracoDecoder.js';
 import '@babylonjs/loaders/glTF/2.0/index.js';
+
+const dracoContext = vm.createContext({ window: {}, console, WebAssembly, TextDecoder, URL });
+vm.runInContext(readFileSync('public/babylon-decoders/draco/draco_wasm_wrapper_gltf.js', 'utf8'), dracoContext);
+DracoDecoder._Default = new DracoDecoder({
+  numWorkers: 0,
+  wasmUrl: 'embedded',
+  wasmBinaryUrl: 'embedded',
+  jsModule: dracoContext.DracoDecoderModule,
+  wasmBinary: readFileSync('public/babylon-decoders/draco/draco_decoder_gltf.wasm'),
+});
 
 const carrierRig = JSON.parse(readFileSync(
   'SharedResources/Assets/Models/Model-2126240832634290178-涂装线小车/meta.json',
@@ -124,7 +136,7 @@ async function createHarness(t, kind = 'straight', drivePatch = {}) {
   const mapRoot = new TransformNode('map_modelRoot', scene);
   const contentRoot = new TransformNode('car_modelContentRoot', scene);
   contentRoot.parent = modelRoot;
-  const modelData = readFileSync('SharedResources/Assets/Models/Model-2126240832634290178-涂装线小车/ZYF_EQ_TZXC.glb').toString('base64');
+  const modelData = readFileSync('SharedResources/Assets/Models/Model-2133117905625784321-涂装物料/ZYF_EQ_TZXC_Optimized_LowPoly_Draco.glb').toString('base64');
   const imported = await SceneLoader.ImportMeshAsync(null, '', `data:model/gltf-binary;base64,${modelData}`, scene, null, '.glb');
   imported.meshes[0].parent = contentRoot;
   modelRoot.position.set(20, 2, 3);
@@ -208,7 +220,7 @@ test('关联线段端点投票统一业务方向而不采用单段几何朝向',
 });
 
 test('Draco GLB 解析按节点名称恢复业务图，保留长点、岔路和几何断口', async () => {
-  const sourceGlbFile = 'ZYF_EQ_TZJFX_Babylon_Draco_全高空人行道防坠网.glb';
+  const sourceGlbFile = 'ZYF_EQ_TZJFX_Babylon_Draco_全高空人行道防坠网_钢构修复版(1).glb';
   const bytes = readFileSync(`SharedResources/Assets/Models/Model-2129821371589033986-涂装线线体/${sourceGlbFile}`);
   const { declaration, warnings } = await paintingLineMapParser.parsePaintingLineMap(bytes, sourceGlbFile, {
     start: 'DC3', end: 'ST22', branches: { DC3: 'FB', DC4: 'FB', DC5: 'FS' },
@@ -504,7 +516,7 @@ test('真实小车按直线装配，轮轴落在轨迹上，退出后恢复原�
   const measured = runtime.getPaintingLineMeasurements('generator');
   assert.ok(Math.abs(measured.pairLengthsMeters[0] - 1.1200103759765625) < 0.0001, JSON.stringify(measured));
   assert.ok(Math.abs(measured.pairLengthsMeters[1] - 1.12005615234375) < 0.0001, JSON.stringify(measured));
-  assert.ok(Math.abs(measured.baseLengthMeters - 2) < 0.000001, JSON.stringify(measured));
+  assert.ok(Math.abs(measured.baseLengthMeters - 2) < 0.0001, JSON.stringify(measured));
   assert.equal(scene.getTransformNodeByName('Rail_01_M').parent.name, 'Rail_01_R');
   assert.equal(scene.getTransformNodeByName('Rail_04_M').parent.name, 'Rail_02_R');
   assert.equal(scene.getTransformNodeByName('Rail_01_R').parent.name, 'car_modelRoot_paintingLineBaseCenter');

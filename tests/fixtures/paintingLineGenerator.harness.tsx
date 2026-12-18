@@ -13,7 +13,7 @@ import { getPaintingLineMapDeclaration, resolvePaintingLineTrackPoints } from '.
 import { decodePaintingLinePath } from '../../electron/shared/paintingLineMapContract';
 import { analyzePaintingLineBusiness } from '../../src/editor/model/paintingLineBusiness';
 import { deviceTelemetryStore, ingestDeviceTelemetryMessage } from '../../src/runtime/mqtt/deviceTelemetry';
-import carrierMetadata from '../../SharedResources/Assets/Models/Model-2126240832634290178-涂装线小车/meta.json';
+import carrierMetadata from '../../SharedResources/Assets/Models/Model-2133117905625784321-涂装物料/meta.json';
 import mapMetadata from '../../SharedResources/Assets/Models/Model-2129821371589033986-涂装线线体/meta.json';
 import '../../src/styles/global.css';
 
@@ -26,7 +26,7 @@ installDeploymentAssetManifest({
   [mapSourceUrl]: location.origin + '/__painting_line_map_asset__',
 });
 const carrierAsset = {
-  id: 'painting-line-carrier', name: 'ZYF_EQ_TZXC.glb', displayName: '涂装线小车',
+  id: 'painting-line-carrier', name: 'ZYF_EQ_TZXC_Optimized_LowPoly_Draco.glb', displayName: '涂装线小车',
   path: modelPath, sourceUrl, kind: 'model' as const, libraryKind: 'model' as const,
   lengthUnit: 'meter' as const, unitScaleToMeters: 1,
   metaExtensions: { paintingLineRig: carrierMetadata.paintingLineRig },
