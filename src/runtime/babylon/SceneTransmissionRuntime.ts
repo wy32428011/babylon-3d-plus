@@ -28,7 +28,10 @@ export type SceneTransmissionMetrics = {
   opaqueTargetSkippedFrames: number;
   visibleTransmissiveCount: number;
   opaqueRenderListCount: number;
+  lastActiveOpaqueCount: number;
 };
+
+type CustomRenderListCallback = RenderTargetTexture['getCustomRenderList'];
 
 const TMP_VIEW_PROJ = new Matrix();
 const TMP_FRUSTUM_PLANES: [Plane, Plane, Plane, Plane, Plane, Plane] = [
@@ -43,12 +46,17 @@ const TMP_FRUSTUM_PLANES: [Plane, Plane, Plane, Plane, Plane, Plane] = [
 /**
  * 为 glTF `KHR_materials_transmission` 自动创建的 `opaqueSceneTexture` 提供零画质损失优化：
  * 1. 当全部折射网格均在当前相机视锥外或被隐藏时，暂停离屏折射全场景重绘；进入视野首帧立即恢复逐帧渲染。
- * 2. 同步剔除已被涂装线静态合批或小车薄实例接管隐藏的源网格，避免折射通道重复绘制被抑制的原件。
+ * 2. 屏幕空间折射与主相机共享完全一致的视图/投影矩阵，通过 `getCustomRenderList` 仅绘制当前主相机
+ *    `_evaluateActiveMeshes` 活跃不透明子集（同步剔除被抑制的合批源网格），避免离屏重绘主相机视锥外的全厂物体。
  */
 export class SceneTransmissionRuntime {
   private readonly observer: Nullable<Observer<Scene>>;
   private readonly filteredOpaqueMeshes: AbstractMesh[] = [];
+  private readonly activeOpaqueMeshes: AbstractMesh[] = [];
+  private readonly opaqueMeshSet = new Set<AbstractMesh>();
   private lastOpaqueTarget: RenderTargetTexture | null = null;
+  private boundCustomRenderListTarget: RenderTargetTexture | null = null;
+  private savedCustomRenderList: CustomRenderListCallback = null;
   private lastSourceCacheLength = -1;
   private lastSourceCacheFirstId = -1;
   private lastSourceCacheLastId = -1;
@@ -58,6 +66,13 @@ export class SceneTransmissionRuntime {
   private opaqueTargetRenderedFrames = 0;
   private opaqueTargetSkippedFrames = 0;
   private visibleTransmissiveCount = 0;
+  private lastActiveOpaqueCount = 0;
+
+  private readonly customRenderListHandler: NonNullable<CustomRenderListCallback> = (
+    _layerOrFace,
+    _renderList,
+    _renderListLength,
+  ) => this.resolveActiveOpaqueRenderList();
 
   constructor(private readonly scene: Scene) {
     this.observer = scene.onBeforeRenderTargetsRenderObservable.add(() => {
@@ -73,6 +88,7 @@ export class SceneTransmissionRuntime {
       opaqueTargetSkippedFrames: this.opaqueTargetSkippedFrames,
       visibleTransmissiveCount: this.visibleTransmissiveCount,
       opaqueRenderListCount: target?.renderList?.length ?? 0,
+      lastActiveOpaqueCount: this.lastActiveOpaqueCount,
     };
   }
 
@@ -81,13 +97,16 @@ export class SceneTransmissionRuntime {
     const helper = this.getTransmissionHelper();
     const opaqueTarget = helper?.getOpaqueTarget?.() ?? null;
     if (!helper || !opaqueTarget) {
+      this.unbindCustomRenderList();
       this.lastOpaqueTarget = null;
       this.paused = false;
       this.visibleTransmissiveCount = 0;
+      this.lastActiveOpaqueCount = 0;
       return;
     }
 
     this.syncOpaqueRenderList(helper, opaqueTarget);
+    this.bindCustomRenderList(opaqueTarget);
 
     const visibleCount = this.countVisibleTransmissiveMeshes(helper._transparentMeshesCache ?? []);
     this.visibleTransmissiveCount = visibleCount;
@@ -95,6 +114,7 @@ export class SceneTransmissionRuntime {
     if (visibleCount === 0) {
       this.pauseOpaqueTarget(opaqueTarget);
       this.opaqueTargetSkippedFrames += 1;
+      this.lastActiveOpaqueCount = 0;
       return;
     }
 
@@ -108,6 +128,7 @@ export class SceneTransmissionRuntime {
     if (this.observer) {
       this.scene.onBeforeRenderTargetsRenderObservable.remove(this.observer);
     }
+    this.unbindCustomRenderList();
     const helper = this.getTransmissionHelper();
     const opaqueTarget = helper?.getOpaqueTarget?.() ?? this.lastOpaqueTarget;
     if (opaqueTarget) {
@@ -119,6 +140,8 @@ export class SceneTransmissionRuntime {
       }
     }
     this.filteredOpaqueMeshes.length = 0;
+    this.activeOpaqueMeshes.length = 0;
+    this.opaqueMeshSet.clear();
     this.lastOpaqueTarget = null;
     this.paused = false;
   }
@@ -127,6 +150,55 @@ export class SceneTransmissionRuntime {
     const candidate = (this.scene as Scene & { _transmissionHelper?: BabylonTransmissionHelperLike })
       ._transmissionHelper;
     return candidate ?? null;
+  }
+
+  private bindCustomRenderList(opaqueTarget: RenderTargetTexture): void {
+    if (this.boundCustomRenderListTarget === opaqueTarget) return;
+    this.unbindCustomRenderList();
+    this.boundCustomRenderListTarget = opaqueTarget;
+    this.savedCustomRenderList = opaqueTarget.getCustomRenderList;
+    opaqueTarget.getCustomRenderList = this.customRenderListHandler;
+  }
+
+  private unbindCustomRenderList(): void {
+    const target = this.boundCustomRenderListTarget;
+    if (!target) return;
+    if (target.getCustomRenderList === this.customRenderListHandler) {
+      target.getCustomRenderList = this.savedCustomRenderList;
+    }
+    this.boundCustomRenderListTarget = null;
+    this.savedCustomRenderList = null;
+  }
+
+  private resolveActiveOpaqueRenderList(): Nullable<AbstractMesh[]> {
+    if (this.disposed || this.paused) return null;
+    const helper = this.getTransmissionHelper();
+    const opaqueTarget = helper?.getOpaqueTarget?.() ?? null;
+    if (!helper || !opaqueTarget) return null;
+    // 若外部将折射 RTT 绑定到了非主相机，保留原不透明列表避免误裁非主相机视锥。
+    if (opaqueTarget.activeCamera && opaqueTarget.activeCamera !== this.scene.activeCamera) {
+      return null;
+    }
+    const activeMeshes = this.scene.getActiveMeshes();
+    // 尚未经过主相机 _evaluateActiveMeshes（例如离屏单测直接调用）时回退至已过滤的完整列表。
+    if (activeMeshes.length === 0 && this.filteredOpaqueMeshes.length > 0 && !this.scene.activeCamera) {
+      this.lastActiveOpaqueCount = this.filteredOpaqueMeshes.length;
+      return this.filteredOpaqueMeshes;
+    }
+    const output = this.activeOpaqueMeshes;
+    output.length = 0;
+    const opaqueSet = this.opaqueMeshSet;
+    const data = activeMeshes.data;
+    const length = activeMeshes.length;
+    for (let index = 0; index < length; index += 1) {
+      const mesh = data[index];
+      if (!mesh || mesh.isDisposed() || !opaqueSet.has(mesh) || isPaintingLineCarrierSourceMeshSuppressed(mesh)) {
+        continue;
+      }
+      output.push(mesh);
+    }
+    this.lastActiveOpaqueCount = output.length;
+    return output;
   }
 
   private syncOpaqueRenderList(
@@ -158,11 +230,14 @@ export class SceneTransmissionRuntime {
     this.lastSourceCacheLastId = lastId;
 
     const filtered = this.filteredOpaqueMeshes;
+    const opaqueSet = this.opaqueMeshSet;
     filtered.length = 0;
+    opaqueSet.clear();
     for (let index = 0; index < length; index += 1) {
       const mesh = sourceCache[index];
       if (!mesh || mesh.isDisposed() || isPaintingLineCarrierSourceMeshSuppressed(mesh)) continue;
       filtered.push(mesh);
+      opaqueSet.add(mesh);
     }
     opaqueTarget.renderList = filtered;
   }

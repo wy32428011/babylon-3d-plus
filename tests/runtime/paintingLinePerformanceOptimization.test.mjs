@@ -9,6 +9,7 @@ import { FreeCamera } from '@babylonjs/core/Cameras/freeCamera.js';
 import { Matrix, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import { MeshBuilder } from '@babylonjs/core/Meshes/meshBuilder.js';
+import { Material } from '@babylonjs/core/Materials/material.js';
 import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial.js';
 import { PBRMaterial } from '@babylonjs/core/Materials/PBR/pbrMaterial.js';
 import { RenderTargetTexture } from '@babylonjs/core/Materials/Textures/renderTargetTexture.js';
@@ -65,6 +66,7 @@ let createPaintingLineStaticMeshBatch;
 let resolvePaintingLineSourceSegmentId;
 let collectPaintingLineSourceMeshes;
 let SceneTransmissionRuntime;
+let LocatorFetchRuntime;
 let createDefaultPaintingLineGeneratorConfig;
 let deviceTelemetryStore;
 let ingestDeviceTelemetryMessage;
@@ -88,6 +90,10 @@ try {
   ).href));
   ({ SceneTransmissionRuntime } = await import(new URL(
     'runtime/babylon/SceneTransmissionRuntime.ts',
+    SOURCE_ROOT,
+  ).href));
+  ({ LocatorFetchRuntime } = await import(new URL(
+    'runtime/babylon/LocatorFetchRuntime.ts',
     SOURCE_ROOT,
   ).href));
   ({ ensureSyncedWorldMatrix } = await import(new URL(
@@ -901,6 +907,399 @@ test('SceneTransmissionRuntime 折射网格在视锥外自动暂停离屏全场�
     markPaintingLineCarrierSourceMeshSuppressed(opaqueSuppressed, false);
     transmissionRuntime.dispose();
     opaqueTarget.dispose();
+    scene.dispose();
+    engine.dispose();
+  }
+});
+
+test('PaintingLineStaticMeshBatcher 支持真实 glTF __root__ 负行列式镜像合批、绕序翻转与 scene.meshes 移出还原', () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const mapRoot = new TransformNode('gltf_map_modelRoot', scene);
+  const contentRoot = new TransformNode('gltf_map_modelContentRoot', scene);
+  contentRoot.parent = mapRoot;
+  // 模拟 Babylon glTF Loader 默认生成的右手转左手镜像根节点
+  const gltfRoot = new TransformNode('__root__', scene);
+  gltfRoot.scaling.set(1, 1, -1);
+  gltfRoot.parent = contentRoot;
+
+  const trackMat = new PBRMaterial('Mat_GLTF_SingleSided', scene);
+  trackMat.backFaceCulling = true;
+  const lineMat = new StandardMaterial('Mat_GLTF_Lines', scene);
+  lineMat.fillMode = Constants.MATERIAL_LineListDrawMode;
+
+  const carryGroup = new TransformNode('EQ_04_CarryTrack', scene);
+  carryGroup.parent = gltfRoot;
+  const segments = [];
+  const sourceMeshes = [];
+  for (let i = 0; i < 6; i += 1) {
+    const id = `GLTF_SEG_${i}`;
+    segments.push({
+      id,
+      sourceNode: id,
+      from: `A${i}`,
+      to: `A${i + 1}`,
+      kind: 'segment',
+      geometry: { kind: 'line', path: `${i * 4},0,0;${(i + 1) * 4},0,0` },
+    });
+    const box = MeshBuilder.CreateBox(id, { width: 2, height: 0.4, depth: 0.5 }, scene);
+    box.material = trackMat;
+    box.sideOrientation = Material.ClockWiseSideOrientation;
+    // 附带切线缓冲以验证镜像变换下 tangent.w 手性取反
+    const vCount = box.getTotalVertices();
+    const tangents = new Float32Array(vCount * 4);
+    for (let v = 0; v < vCount; v += 1) {
+      tangents[v * 4] = 1;
+      tangents[v * 4 + 3] = 1;
+    }
+    box.setVerticesData('tangent', tangents, false, 4);
+    box.parent = carryGroup;
+    box.position.set(i * 4, 1, 2);
+    sourceMeshes.push(box);
+  }
+
+  const lineA = new Mesh('CL_GLTF_0', scene);
+  lineA.setVerticesData('position', [0, 0, 0, 2, 0, 1], false);
+  lineA.setIndices([0, 1]);
+  lineA.material = lineMat;
+  lineA.overrideRenderingFillMode = Constants.MATERIAL_LineListDrawMode;
+  lineA.parent = gltfRoot;
+
+  const lineB = new Mesh('CL_GLTF_1', scene);
+  lineB.setVerticesData('position', [2, 0, 1, 4, 0, 2], false);
+  lineB.setIndices([0, 1]);
+  lineB.material = lineMat;
+  lineB.overrideRenderingFillMode = Constants.MATERIAL_LineListDrawMode;
+  lineB.parent = gltfRoot;
+
+  const declaration = {
+    version: 2,
+    kind: 'carry-track-business-graph',
+    parserVersion: 1,
+    sourceNode: 'EQ_04_CarryTrack',
+    sourceGlbFile: 'gltf.glb',
+    sourceGlbSha256: 'd'.repeat(64),
+    referenceLayer: 'lower',
+    coordinateSpace: 'normalized-model-meters',
+    segments,
+    tracks: [{ id: 'main', name: '主线', closed: false, segmentIds: segments.map(s => s.id) }],
+  };
+
+  mapRoot.computeWorldMatrix(true);
+  sourceMeshes[0].computeWorldMatrix(true);
+  assert.ok(sourceMeshes[0].getWorldMatrix().determinant() < 0, '前置：glTF __root__ 下源网格必须为负行列式');
+  const origIndices0 = [...sourceMeshes[0].getIndices()];
+  const sceneCountBefore = scene.meshes.length;
+
+  const batch = createPaintingLineStaticMeshBatch({
+    scene,
+    mapRoot,
+    contentRoot,
+    declaration,
+    entityId: 'gltf_map',
+  });
+
+  try {
+    assert.ok(batch, '真实 glTF 负行列式模型必须成功合批，不得全部跳过');
+    assert.equal(batch.getMetrics().batchedSourceMeshCount, 8);
+    assert.equal(batch.getMetrics().mergedMeshCount, 2, '6 个轨道块 + 2 条中心线应合并为 2 个批次');
+
+    // 验证已合批源网格从 scene.meshes 移出，彻底退出每帧激活遍历
+    for (const src of sourceMeshes) {
+      assert.equal(scene.meshes.includes(src), false, '已合批源网格必须从 scene.meshes 移出');
+    }
+    assert.equal(scene.meshes.length, sceneCountBefore - 8 + 2);
+
+    // 验证合并后的三角形绕序按负行列式精确翻转、保留源 sideOrientation (CW) 且切线 w 取反
+    const carryBatch = batch.batchMeshes.find(m => Array.isArray(m.metadata?.paintingLineSegmentFaceRanges));
+    assert.ok(carryBatch);
+    assert.equal(carryBatch.sideOrientation, Material.ClockWiseSideOrientation);
+    const mergedIndices = carryBatch.getIndices();
+    assert.equal(mergedIndices[0], origIndices0[0]);
+    assert.equal(mergedIndices[1], origIndices0[2], '负行列式三角形必须交换 (i1, i2) 保持正面朝向');
+    assert.equal(mergedIndices[2], origIndices0[1], '负行列式三角形必须交换 (i1, i2) 保持正面朝向');
+    const mergedTangents = carryBatch.getVerticesData('tangent');
+    assert.ok(mergedTangents && mergedTangents[3] === -1, '负行列式镜像变换后切线手性 w 必须取反');
+
+    // 选段高亮临时唤醒单段源网格时放回 scene.meshes，取消选段再次移出
+    const foundSeg2 = collectPaintingLineSourceMeshes(mapRoot, declaration, 'GLTF_SEG_2');
+    assert.deepEqual(foundSeg2, [sourceMeshes[2]], '移出 scene.meshes 后仍可通过 mapRoot 子树反查源段');
+    setPaintingLineStaticHighlightOverride(mapRoot, foundSeg2);
+    assert.equal(scene.meshes.includes(sourceMeshes[2]), true);
+    assert.equal(sourceMeshes[2].isEnabled(false), true);
+    setPaintingLineStaticHighlightOverride(mapRoot, []);
+    assert.equal(scene.meshes.includes(sourceMeshes[2]), false);
+
+    // dispose 后所有源网格完整放回 scene.meshes
+    batch.dispose();
+    for (const src of sourceMeshes) {
+      assert.equal(scene.meshes.includes(src), true);
+      assert.equal(src.isEnabled(false), true);
+    }
+  } finally {
+    batch?.dispose();
+    scene.dispose();
+    engine.dispose();
+  }
+});
+
+test('PaintingLineCarrierBatchRenderer 负方向载体收编镜像单面链节、同几何同材质归并并移出隐藏源网格', () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const singleSidedMat = new PBRMaterial('Mat_Link_Single', scene);
+  singleSidedMat.backFaceCulling = true;
+  const origMatSide = singleSidedMat.sideOrientation;
+  const doubleSidedMat = new PBRMaterial('Mat_Frame_Double', scene);
+  doubleSidedMat.backFaceCulling = false;
+
+  // 共享模板源（模拟 SharedModelAssetCache 实例化出的 InstancedMesh 源）
+  const linkTemplate = MeshBuilder.CreateBox('Link_Template', { width: 0.2, height: 0.15, depth: 0.3 }, scene);
+  linkTemplate.material = singleSidedMat;
+  linkTemplate.sideOrientation = Material.ClockWiseSideOrientation;
+  linkTemplate.setEnabled(false);
+
+  const wheelTemplate = MeshBuilder.CreateBox('Wheel_Template', { width: 0.25, height: 0.25, depth: 0.25 }, scene);
+  wheelTemplate.material = doubleSidedMat;
+  wheelTemplate.sideOrientation = Material.ClockWiseSideOrientation;
+  wheelTemplate.setEnabled(false);
+
+  const vehicleCount = 12;
+  const linksPerCar = 10;
+  const wheelsPerCar = 4;
+  const entries = [];
+  const allCarMeshes = [];
+
+  for (let car = 0; car < vehicleCount; car += 1) {
+    const root = new TransformNode(`car_${car}`, scene);
+    root.position.set(car * 3, 0, 0);
+    const gltfRoot = new TransformNode('__root__', scene);
+    gltfRoot.scaling.set(1, 1, -1);
+    gltfRoot.parent = root;
+    const meta = {
+      generatorEntityId: 'gen_1',
+      sourceAssetCode: `SKID_${car}`,
+      generatedUnitEntityId: `car_runtime_${car}`,
+    };
+    for (let l = 0; l < linksPerCar; l += 1) {
+      const link = linkTemplate.createInstance(`Link_${String(l).padStart(2, '0')}`);
+      link.parent = gltfRoot;
+      link.position.set(l * 0.22, 0.5, 0.1);
+      link.metadata = meta;
+      allCarMeshes.push(link);
+    }
+    for (let w = 0; w < wheelsPerCar; w += 1) {
+      const wheel = wheelTemplate.createInstance(`Wheel_${w}`);
+      wheel.parent = gltfRoot;
+      wheel.position.set(w * 0.6, 0.2, -0.2);
+      wheel.metadata = meta;
+      allCarMeshes.push(wheel);
+    }
+    root.computeWorldMatrix(true);
+    entries.push({
+      key: `SKID_${car}`,
+      root,
+      dirty: true,
+      minimumWorld: new Vector3(car * 3 - 2, -1, -2),
+      maximumWorld: new Vector3(car * 3 + 4, 2, 2),
+    });
+  }
+
+  // 记录第 5 辆车第 3 节链节的精确原始世界矩阵，稍后与负方向薄实例最终世界变换比对
+  const probeLink = allCarMeshes[5 * (linksPerCar + wheelsPerCar) + 3];
+  probeLink.computeWorldMatrix(true);
+  const expectedWorldBefore = probeLink.getWorldMatrix().clone();
+  assert.ok(expectedWorldBefore.determinant() < 0, '前置：镜像链节必须为负行列式');
+
+  const renderer = new PaintingLineCarrierBatchRenderer(scene);
+  try {
+    renderer.sync(entries);
+
+    // 1. 12 车 × (10 节链节 + 4 车轮) = 168 个源网格应合并成仅 2 个薄实例批次（1 个负方向链节 + 1 个正方向车轮）
+    const metrics = renderer.getMetrics();
+    assert.equal(metrics.batchCount, 2, `同几何同材质应归并为 2 个批次，实际 ${metrics.batchCount}`);
+    assert.equal(metrics.instanceCount, vehicleCount);
+    assert.equal(metrics.sourceMeshCount, vehicleCount * (linksPerCar + wheelsPerCar));
+
+    const batchMeshes = scene.meshes.filter(m => m.metadata?.paintingLineCarrierBatch === true);
+    assert.equal(batchMeshes.length, 2);
+    const linkBatch = batchMeshes.find(m => m.scaling.x === -1);
+    const wheelBatch = batchMeshes.find(m => m.scaling.x === 1);
+    assert.ok(linkBatch, '镜像单面链节必须创建 scaling=(-1,1,1) 的负方向薄实例载体');
+    assert.ok(wheelBatch, '双面车轮必须创建 scaling=(1,1,1) 的正方向薄实例载体');
+    assert.equal(linkBatch.thinInstanceCount, vehicleCount * linksPerCar);
+    assert.equal(wheelBatch.thinInstanceCount, vehicleCount * wheelsPerCar);
+    assert.equal(linkBatch.sideOrientation, Material.ClockWiseSideOrientation);
+    assert.equal(singleSidedMat.sideOrientation, origMatSide, '共享材质的 sideOrientation 不得被篡改');
+
+    // 2. 所有被薄实例接管的 168 个源网格（含全部镜像单面链节）必须从 scene.meshes 移出
+    for (const src of allCarMeshes) {
+      assert.equal(scene.meshes.includes(src), false, '已接管源小车网格必须从 scene.meshes 移出');
+      assert.equal(src.isEnabled(false), false);
+      assert.equal(isPaintingLineCarrierSourceMeshSuppressed(src), true);
+    }
+
+    // 3. 验证负方向薄实例最终世界矩阵 M_inst * W_batch 与原源网格世界矩阵比特级一致
+    const probeIndex = 5 * linksPerCar + 3;
+    const instMatrix = Matrix.FromArray(linkBatch._thinInstanceDataStorage.matrixData, probeIndex * 16);
+    const effectiveWorld = instMatrix.multiply(linkBatch.getWorldMatrix());
+    for (let i = 0; i < 16; i += 1) {
+      assert.ok(
+        Math.abs(effectiveWorld.m[i] - expectedWorldBefore.m[i]) < 1e-5,
+        `负方向薄实例世界矩阵第 ${i} 项偏差过大: ${effectiveWorld.m[i]} vs ${expectedWorldBefore.m[i]}`,
+      );
+    }
+    assert.equal(linkBatch.metadata.generatedUnitInstances[probeIndex].sourceAssetCode, 'SKID_5');
+
+    // 4. 移动第 5 辆车父节点后，即使源链节已移出 scene.meshes，其世界矩阵仍能正确同步到薄实例
+    entries[5].root.position.x += 12.5;
+    entries[5].dirty = true;
+    renderer.sync(entries);
+    const movedInst = Matrix.FromArray(linkBatch._thinInstanceDataStorage.matrixData, probeIndex * 16);
+    const movedWorld = movedInst.multiply(linkBatch.getWorldMatrix());
+    assert.ok(
+      Math.abs(movedWorld.m[12] - (expectedWorldBefore.m[12] + 12.5)) < 1e-4,
+      '移出 scene.meshes 后移动父节点，薄实例世界位置必须精确同步',
+    );
+
+    // 5. dispose 后全部源网格恢复并放回 scene.meshes
+    renderer.dispose();
+    for (const src of allCarMeshes) {
+      assert.equal(scene.meshes.includes(src), true);
+      assert.equal(src.isEnabled(false), true);
+      assert.equal(isPaintingLineCarrierSourceMeshSuppressed(src), false);
+    }
+  } finally {
+    renderer.dispose();
+    linkTemplate.dispose();
+    wheelTemplate.dispose();
+    scene.dispose();
+    engine.dispose();
+  }
+});
+
+test('SceneTransmissionRuntime 通过 getCustomRenderList 仅渲染主相机视锥活跃不透明集', () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const camera = new FreeCamera('main_cam', new Vector3(0, 5, -20), scene);
+  camera.setTarget(new Vector3(0, 0, 0));
+  const otherCamera = new FreeCamera('other_cam', new Vector3(0, 50, -50), scene);
+
+  const inViewA = MeshBuilder.CreateBox('in_view_a', { size: 2 }, scene);
+  const inViewB = MeshBuilder.CreateBox('in_view_b', { size: 2 }, scene);
+  inViewB.position.set(3, 0, 0);
+  const inViewSuppressed = MeshBuilder.CreateBox('in_view_suppressed', { size: 2 }, scene);
+  markPaintingLineCarrierSourceMeshSuppressed(inViewSuppressed, true);
+
+  const outOfViewMeshes = [];
+  for (let i = 0; i < 5; i += 1) {
+    const far = MeshBuilder.CreateBox(`out_of_view_${i}`, { size: 2 }, scene);
+    far.position.set(0, 0, -200 - i * 20);
+    outOfViewMeshes.push(far);
+  }
+  const glass = MeshBuilder.CreateBox('Room_Glass', { size: 2 }, scene);
+  glass.position.set(0, 0, -2);
+
+  const opaqueTarget = new RenderTargetTexture('opaqueSceneTexture', 256, scene, true);
+  opaqueTarget.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONEVERYFRAME;
+  const opaqueCache = [inViewA, inViewB, inViewSuppressed, ...outOfViewMeshes];
+  opaqueTarget.renderList = opaqueCache;
+  scene._transmissionHelper = {
+    getOpaqueTarget: () => opaqueTarget,
+    _opaqueMeshesCache: opaqueCache,
+    _transparentMeshesCache: [glass],
+  };
+
+  const transmissionRuntime = new SceneTransmissionRuntime(scene);
+  try {
+    scene.render();
+    assert.equal(typeof opaqueTarget.getCustomRenderList, 'function');
+    const customList = opaqueTarget.getCustomRenderList(0, opaqueCache, opaqueCache.length);
+    assert.ok(Array.isArray(customList));
+    assert.deepEqual(
+      customList.map(m => m.name).sort(),
+      ['in_view_a', 'in_view_b'],
+      '屏幕空间折射通道必须裁掉主相机背后/视锥外的 5 个不透明物体及已抑制源网格',
+    );
+    assert.equal(transmissionRuntime.getMetrics().lastActiveOpaqueCount, 2);
+
+    // 绑定到非主相机时必须安全回退 null，不误裁非主相机视角
+    opaqueTarget.activeCamera = otherCamera;
+    assert.equal(opaqueTarget.getCustomRenderList(0, opaqueCache, opaqueCache.length), null);
+
+    transmissionRuntime.dispose();
+    assert.equal(opaqueTarget.getCustomRenderList, null);
+  } finally {
+    markPaintingLineCarrierSourceMeshSuppressed(inViewSuppressed, false);
+    transmissionRuntime.dispose();
+    opaqueTarget.dispose();
+    scene.dispose();
+    engine.dispose();
+  }
+});
+
+test('LocatorFetchRuntime 无损合并同材质同属性模板子网格，大幅减少批次与材质克隆数', async () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const frameMat = new PBRMaterial('ZYF_EQ_QXGJ_frame', scene);
+  const accentMat = new PBRMaterial('ZYF_EQ_QXGJ_accent', scene);
+  const glbRoot = new TransformNode('__root__', scene);
+  glbRoot.scaling.set(1, 1, -1);
+
+  const templateMeshes = [];
+  let expectedTriangles = 0;
+  for (let i = 0; i < 12; i += 1) {
+    const part = MeshBuilder.CreateBox(`frame_${i}`, { width: 0.4, height: 0.4, depth: 0.4 }, scene);
+    part.parent = glbRoot;
+    part.position.set(i * 0.5, 0.2, 0);
+    part.sideOrientation = Material.ClockWiseSideOrientation;
+    part.material = frameMat;
+    templateMeshes.push(part);
+    expectedTriangles += part.getTotalIndices() / 3;
+  }
+  for (let i = 0; i < 3; i += 1) {
+    const part = MeshBuilder.CreateBox(`accent_${i}`, { width: 0.3, height: 0.3, depth: 0.3 }, scene);
+    part.parent = glbRoot;
+    part.position.set(i * 0.5, 0.8, 0);
+    part.sideOrientation = Material.ClockWiseSideOrientation;
+    part.material = accentMat;
+    templateMeshes.push(part);
+    expectedTriangles += part.getTotalIndices() / 3;
+  }
+
+  const runtime = new LocatorFetchRuntime(scene, 'loc_merge');
+  try {
+    const modelTarget = {
+      kind: 'model',
+      assetId: 'qxgj',
+      displayName: '清洗挂具',
+      modelAsset: { sourcePath: 'qxgj.glb', sourceUrl: 'qxgj.glb', assetRevision: null },
+    };
+    const records = [
+      { containerCode: 'C1', containerType: 'box', isEmpty: false, locType: '', row: '1', column: 1, layer: 1, tier: 0, stackingRow: '1', stackingColumn: 1, stackingLayer: 1 },
+      { containerCode: 'C2', containerType: 'box', isEmpty: false, locType: '', row: '1', column: 2, layer: 1, tier: 0, stackingRow: '1', stackingColumn: 2, stackingLayer: 1 },
+    ];
+    await runtime.applyRecords(
+      records,
+      { entityId: 'loc_merge' },
+      { rowNumber: 1, assetId: 'L1' },
+      { defaultTarget: modelTarget, rules: [] },
+      (_loc, col) => Matrix.Translation(col * 3, 0, 0),
+      async () => ({
+        meshes: templateMeshes,
+        dispose: () => {
+          for (const m of templateMeshes) m.dispose();
+          glbRoot.dispose();
+        },
+      }),
+    );
+
+    const batches = scene.meshes.filter(m => m.name.startsWith('fetch_batch_loc_merge_'));
+    assert.equal(batches.length, 2, '12 个 frame + 3 个 accent 子网格应按材质无损合并为 2 个批次');
+    assert.ok(batches.every(m => m.thinInstanceCount === 2));
+    assert.ok(batches.every(m => m.sideOrientation === Material.ClockWiseSideOrientation));
+    assert.equal(runtime.getTriangleStatistics().triangleCount, expectedTriangles * 2, '合批后总三角面数必须 100% 守恒');
+  } finally {
+    runtime.dispose();
     scene.dispose();
     engine.dispose();
   }
