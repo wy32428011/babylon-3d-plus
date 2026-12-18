@@ -40,3 +40,44 @@ export function setPaintingLineStaticHighlightOverride(
   if (!mapRoot) return;
   staticHighlightHandlers.get(mapRoot)?.(meshes);
 }
+
+type SceneMeshCollectionLike<TMesh extends { isDisposed(): boolean }> = {
+  readonly meshes: readonly TMesh[];
+  removeMesh(mesh: TMesh, recursive?: boolean): number;
+  addMesh(mesh: TMesh): void;
+};
+
+/**
+ * 按 scene.meshes 倒序移除目标网格，近似尾部弹出以降低批量移除时的数组搬移开销，
+ * 同时保持父节点引用完整并触发 onMeshRemovedObservable 让阴影/折射列表自动清理。
+ */
+export function removeMeshesFromSceneFast<TMesh extends { isDisposed(): boolean }>(
+  scene: SceneMeshCollectionLike<TMesh>,
+  targets: ReadonlySet<TMesh>,
+): Set<TMesh> {
+  const removed = new Set<TMesh>();
+  if (targets.size === 0) return removed;
+  for (let index = scene.meshes.length - 1; index >= 0; index -= 1) {
+    const mesh = scene.meshes[index];
+    if (!mesh || !targets.has(mesh)) continue;
+    if (scene.removeMesh(mesh, false) >= 0) {
+      removed.add(mesh);
+    }
+  }
+  return removed;
+}
+
+/** 将此前移出 scene.meshes 的未销毁源网格幂等放回场景。 */
+export function restoreMeshesToScene<TMesh extends { isDisposed(): boolean }>(
+  scene: SceneMeshCollectionLike<TMesh>,
+  meshes: Iterable<TMesh>,
+): void {
+  let existing: Set<TMesh> | null = null;
+  for (const mesh of meshes) {
+    if (!mesh || mesh.isDisposed()) continue;
+    existing ??= new Set(scene.meshes);
+    if (existing.has(mesh)) continue;
+    scene.addMesh(mesh);
+    existing.add(mesh);
+  }
+}

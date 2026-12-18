@@ -633,23 +633,20 @@ export class ModelAssetRuntimeController {
     batch?.dispose();
   }
 
-  /** 为纯静态涂装线线体按需懒加载并构建无损静态合批；存在脚本、动画或离线烘焙 GI 时安全回退原网格。 */
+  /** 为纯静态涂装线线体按需懒加载并构建无损静态合批；存在脚本、动画或本实体被离线烘焙 GI 接管时安全回退原网格。 */
   private syncPaintingLineStaticBatch(entity: Entity, model: ModelRuntimeEntry): void {
     const modelAsset = entity.components.modelAsset;
-    const rawDeclaration = modelAsset?.metaExtensions?.paintingLineMap as
-      | import('../../../editor/model/paintingLineMap').PaintingLineMapDeclaration
-      | undefined;
-    const hasBakedLighting = Boolean(
-      this.dependencies.document.shadowDocument?.sceneSettings.lighting?.result
-      || Reflect.get(this.dependencies.document.shadowDocument?.sceneSettings ?? {}, 'lightingBakeResult'),
+    const rawMapMeta = modelAsset?.metaExtensions?.paintingLineMap as { version?: unknown } | undefined;
+    const hasEntityBakedLighting = Boolean(
+      this.dependencies.environment.lightingRuntime?.getRenderMeshOverrides(entity.id)?.size,
     );
     const eligible = Boolean(
-      rawDeclaration
-      && rawDeclaration.version === 2
+      rawMapMeta
+      && rawMapMeta.version === 2
       && (modelAsset?.scriptAssets?.length ?? 0) === 0
       && model.assetHandle
       && model.assetHandle.animationGroups.length === 0
-      && !hasBakedLighting,
+      && !hasEntityBakedLighting,
     );
 
     if (!eligible) {
@@ -665,9 +662,20 @@ export class ModelAssetRuntimeController {
     model.paintingLineStaticBatchLoading = true;
     const loadToken = model.loadToken;
     const entityId = entity.id;
+    const hasSceneBakedLighting = Boolean(
+      this.dependencies.document.shadowDocument?.sceneSettings.lighting?.result
+      || Reflect.get(this.dependencies.document.shadowDocument?.sceneSettings ?? {}, 'lightingBakeResult'),
+    );
+    const lightingReadyPromise = hasSceneBakedLighting
+      ? this.dependencies.environment.lightingRuntime?.whenReady().catch(() => undefined)
+      : Promise.resolve();
 
-    void import('../effects/painting-line/PaintingLineStaticMeshBatcher')
-      .then(({ createPaintingLineStaticMeshBatch }) => {
+    void Promise.all([
+      import('../effects/painting-line/PaintingLineStaticMeshBatcher'),
+      import('../../../editor/model/paintingLineMap'),
+      lightingReadyPromise,
+    ])
+      .then(([{ createPaintingLineStaticMeshBatch }, { getPaintingLineMapDeclaration }]) => {
         if (
           this.updatesStopped
           || model.root.isDisposed()
@@ -678,16 +686,18 @@ export class ModelAssetRuntimeController {
         }
         model.paintingLineStaticBatchLoading = false;
         const latestEntity = model.entitySnapshot ?? entity;
-        const latestBaked = Boolean(
-          this.dependencies.document.shadowDocument?.sceneSettings.lighting?.result
-          || Reflect.get(this.dependencies.document.shadowDocument?.sceneSettings ?? {}, 'lightingBakeResult'),
+        const latestDeclaration = getPaintingLineMapDeclaration(latestEntity.components.modelAsset);
+        const latestEntityBaked = Boolean(
+          this.dependencies.environment.lightingRuntime?.getRenderMeshOverrides(entityId)?.size,
         );
-        if (latestBaked || model.paintingLineStaticBatch) return;
+        if (!latestDeclaration || latestDeclaration.version !== 2 || latestEntityBaked || model.paintingLineStaticBatch) {
+          return;
+        }
         const batch = createPaintingLineStaticMeshBatch({
           scene: this.context.scene,
           mapRoot: model.root,
           contentRoot: model.contentRoot,
-          declaration: rawDeclaration!,
+          declaration: latestDeclaration,
           entityId,
         });
         if (!batch) return;

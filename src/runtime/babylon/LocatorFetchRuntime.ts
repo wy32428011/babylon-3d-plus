@@ -1,4 +1,6 @@
+import { Constants } from '@babylonjs/core/Engines/constants.js';
 import { Material } from '@babylonjs/core/Materials/material.js';
+import { MultiMaterial } from '@babylonjs/core/Materials/multiMaterial.js';
 import { Matrix, Quaternion, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
 import { CreateBox } from '@babylonjs/core/Meshes/Builders/boxBuilder.js';
 import { CreatePlane } from '@babylonjs/core/Meshes/Builders/planeBuilder.js';
@@ -301,7 +303,7 @@ export class LocatorFetchRuntime {
 
     try {
       // 逐 mesh 抽取顶点并烘焙各自世界矩阵（含单位换算、锚定偏移与 GLB 节点 TRS），
-      // 不跨 mesh 合并：属性集不一致会错位顶点，多材质模型必须保留各自材质。
+      // 仅对材质、绕向与顶点属性集完全一致的标准三角形子网格做无损合批，避免多部件货箱产生数十倍 Draw Call 与重复材质克隆。
       const parts = this.extractTemplateParts(template.meshes);
       if (parts.length === 0) {
         template.dispose();
@@ -379,17 +381,107 @@ export class LocatorFetchRuntime {
     return { meshes: [mesh], dispose: () => mesh.dispose() };
   }
 
-  /** 逐 mesh 抽取顶点数据（烘焙各自世界矩阵）、材质与 sideOrientation；无几何的 mesh 跳过。 */
+  /**
+   * 逐 mesh 抽取顶点数据（烘焙各自世界矩阵）、材质与 sideOrientation；无几何的 mesh 跳过。
+   * 对材质、sideOrientation、渲染模式与顶点属性集完全一致的子网格按 65,000 顶点上限无损合并。
+   */
   private extractTemplateParts(
     meshes: Mesh[],
   ): Array<{ vertexData: VertexData; material: Material | null; sideOrientation: number }> {
-    const parts: Array<{ vertexData: VertexData; material: Material | null; sideOrientation: number }> = [];
+    type ExtractedPart = {
+      vertexData: VertexData;
+      material: Material | null;
+      sideOrientation: number;
+      mergeKey: string | null;
+      vertexCount: number;
+    };
+    const extracted: ExtractedPart[] = [];
     for (const mesh of meshes) {
       if (mesh.getTotalVertices() === 0) continue;
       mesh.computeWorldMatrix(true);
       const vertexData = VertexData.ExtractFromMesh(mesh, true, true);
       vertexData.transform(mesh.getWorldMatrix());
-      parts.push({ vertexData, material: mesh.material ?? null, sideOrientation: mesh.sideOrientation });
+      const material = mesh.material ?? null;
+      const positions = vertexData.positions;
+      const vertexCount = positions ? Math.floor(positions.length / 3) : 0;
+      const fillMode = mesh.overrideRenderingFillMode ?? material?.fillMode ?? Constants.MATERIAL_TriangleFillMode;
+      const mergeable = vertexCount > 0
+        && vertexCount <= 65_000
+        && fillMode === Constants.MATERIAL_TriangleFillMode
+        && !(material instanceof MultiMaterial)
+        && !vertexData.matricesIndices
+        && !vertexData.matricesWeights
+        && !vertexData.matricesIndicesExtra
+        && !vertexData.matricesWeightsExtra
+        && !vertexData.uvs3
+        && !vertexData.uvs4
+        && !vertexData.uvs5
+        && !vertexData.uvs6;
+      const attrMask = [
+        vertexData.normals ? 'N' : '',
+        vertexData.uvs ? 'U1' : '',
+        vertexData.uvs2 ? 'U2' : '',
+        vertexData.colors ? 'C' : '',
+        vertexData.tangents ? 'T' : '',
+      ].join(',');
+      const mergeKey = mergeable
+        ? `${material ? material.uniqueId : 'none'}|${mesh.sideOrientation}|${attrMask}`
+        : null;
+      extracted.push({
+        vertexData,
+        material,
+        sideOrientation: mesh.sideOrientation,
+        mergeKey,
+        vertexCount,
+      });
+    }
+
+    const parts: Array<{ vertexData: VertexData; material: Material | null; sideOrientation: number }> = [];
+    const grouped = new Map<string, ExtractedPart[]>();
+    for (const item of extracted) {
+      if (!item.mergeKey) {
+        parts.push({
+          vertexData: item.vertexData,
+          material: item.material,
+          sideOrientation: item.sideOrientation,
+        });
+        continue;
+      }
+      const list = grouped.get(item.mergeKey);
+      if (list) list.push(item);
+      else grouped.set(item.mergeKey, [item]);
+    }
+
+    for (const group of grouped.values()) {
+      let chunk: ExtractedPart[] = [];
+      let chunkVertices = 0;
+      const flushChunk = (): void => {
+        if (chunk.length === 0) return;
+        const first = chunk[0];
+        if (chunk.length === 1) {
+          parts.push({
+            vertexData: first.vertexData,
+            material: first.material,
+            sideOrientation: first.sideOrientation,
+          });
+        } else {
+          parts.push({
+            vertexData: mergeExtractedVertexData(chunk.map(entry => entry.vertexData)),
+            material: first.material,
+            sideOrientation: first.sideOrientation,
+          });
+        }
+        chunk = [];
+        chunkVertices = 0;
+      };
+      for (const item of group) {
+        if (chunk.length > 0 && chunkVertices + item.vertexCount > 65_000) {
+          flushChunk();
+        }
+        chunk.push(item);
+        chunkVertices += item.vertexCount;
+      }
+      flushChunk();
     }
     return parts;
   }
@@ -617,4 +709,60 @@ export class LocatorFetchRuntime {
     this.disposed = true;
     this.clearAllBatches();
   }
+}
+
+/** 合并同材质且顶点属性集完全一致的烘焙 VertexData，保持所有索引绕向与顶点属性零失真。 */
+function mergeExtractedVertexData(items: readonly VertexData[]): VertexData {
+  const sample = items[0];
+  let totalVertices = 0;
+  let totalIndices = 0;
+  for (const item of items) {
+    const vCount = item.positions ? Math.floor(item.positions.length / 3) : 0;
+    totalVertices += vCount;
+    totalIndices += item.indices && item.indices.length > 0 ? item.indices.length : vCount;
+  }
+
+  const positions = new Float32Array(totalVertices * 3);
+  const normals = sample.normals ? new Float32Array(totalVertices * 3) : null;
+  const uvs = sample.uvs ? new Float32Array(totalVertices * 2) : null;
+  const uvs2 = sample.uvs2 ? new Float32Array(totalVertices * 2) : null;
+  const colors = sample.colors ? new Float32Array(totalVertices * 4) : null;
+  const tangents = sample.tangents ? new Float32Array(totalVertices * 4) : null;
+  const indices = totalVertices <= 65_535 ? new Uint16Array(totalIndices) : new Uint32Array(totalIndices);
+
+  let vertexOffset = 0;
+  let indexOffset = 0;
+  for (const item of items) {
+    const srcPos = item.positions!;
+    const vCount = Math.floor(srcPos.length / 3);
+    positions.set(srcPos, vertexOffset * 3);
+    if (normals && item.normals) normals.set(item.normals, vertexOffset * 3);
+    if (uvs && item.uvs) uvs.set(item.uvs, vertexOffset * 2);
+    if (uvs2 && item.uvs2) uvs2.set(item.uvs2, vertexOffset * 2);
+    if (colors && item.colors) colors.set(item.colors, vertexOffset * 4);
+    if (tangents && item.tangents) tangents.set(item.tangents, vertexOffset * 4);
+
+    if (item.indices && item.indices.length > 0) {
+      for (let i = 0; i < item.indices.length; i += 1) {
+        indices[indexOffset + i] = item.indices[i] + vertexOffset;
+      }
+      indexOffset += item.indices.length;
+    } else {
+      for (let v = 0; v < vCount; v += 1) {
+        indices[indexOffset + v] = vertexOffset + v;
+      }
+      indexOffset += vCount;
+    }
+    vertexOffset += vCount;
+  }
+
+  const merged = new VertexData();
+  merged.positions = positions;
+  merged.indices = indices;
+  if (normals) merged.normals = normals;
+  if (uvs) merged.uvs = uvs;
+  if (uvs2) merged.uvs2 = uvs2;
+  if (colors) merged.colors = colors;
+  if (tangents) merged.tangents = tangents;
+  return merged;
 }

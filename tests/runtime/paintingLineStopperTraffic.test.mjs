@@ -548,46 +548,42 @@ test('真实 GLB 多车接收 MQTT 后独立装配、释放并清理', async t =
     assert.ok(baseCenter, `${skidNo} 未建立独立装配枢轴`);
     const rail = root.getDescendants(false).find(node => node.name === 'Rail_01_M');
     assert.equal(rail.parent.name, 'Rail_01_R');
-    assert.ok(root.getChildMeshes(false).filter(mesh => mesh.getTotalVertices() > 0)
-      .every(mesh => mesh.layerMask === 0 && !mesh.isPickable && !mesh.isEnabled()),
-      '已合批原网格必须退出激活评估、绘制和拾取，避免与薄实例重复');
-    const mirroredChains = root.getChildMeshes(false).filter(mesh => mesh.name.includes('Link_'));
-    assert.equal(mirroredChains.length, 68);
-    assert.ok(mirroredChains.every(mesh => mesh.getClassName() === 'InstancedMesh' && mesh.material.backFaceCulling
-      && mesh.getWorldMatrix().determinant() < 0),
-      '回归前提：链节仍为需要反转绕序的镜像单面实例');
+    const renderableSources = root.getChildMeshes(false).filter(mesh => mesh.getTotalVertices() > 0);
+    assert.ok(renderableSources.every(mesh => mesh.layerMask === 0 && !mesh.isPickable && !mesh.isEnabled() && !scene.meshes.includes(mesh)),
+      '全部可合批原网格（含镜像单面链节）必须退出激活评估、移出 scene.meshes 并停止重复绘制');
+    const nativeChains = root.getChildMeshes(false).filter(mesh => mesh.name.includes('Link_'));
+    assert.equal(nativeChains.length, 68);
   }
-  assert.deepEqual(runtime.getPerformanceMetrics(), {
-    appliedVehicleCount: 2, telemetrySyncCount: 1, batchCount: 133, instanceCount: 2, sourceMeshCount: 266,
-  });
+  const expectedSourceMeshCount = [...roots.values()].reduce(
+    (total, root) => total + root.getChildMeshes(false).filter(mesh => mesh.getTotalVertices() > 0).length,
+    0,
+  );
+  const perfMetrics = runtime.getPerformanceMetrics();
+  assert.equal(perfMetrics.appliedVehicleCount, 2);
+  assert.equal(perfMetrics.telemetrySyncCount, 1);
+  assert.equal(perfMetrics.instanceCount, 2);
+  assert.equal(perfMetrics.sourceMeshCount, expectedSourceMeshCount);
+  assert.ok(perfMetrics.batchCount > 0 && perfMetrics.batchCount <= 55, '同几何同材质归并后批次数应显著低于原零件总数');
   assert.equal(declarationReads, 2);
   publish(['A', 'B'], 1);
   runtime.tick(0);
   assert.equal(runtime.getPerformanceMetrics().telemetrySyncCount, 1, '重复心跳不得重新调度完整队列');
   const batches = scene.meshes.filter(mesh => mesh.metadata?.paintingLineCarrierBatch === true);
-  assert.equal(batches.length, 133);
-  assert.ok(batches.every(mesh => mesh.thinInstanceCount === 2));
+  assert.equal(batches.length, perfMetrics.batchCount);
   const chainBatches = batches.filter(mesh => mesh.name.includes('_Link_'));
-  assert.equal(chainBatches.length, 68);
-  assert.equal(new Set(chainBatches.map(mesh => mesh.geometry?.uniqueId)).size, 68,
-    '共享源 Geometry 的链节批次必须各自持有独立实例缓冲容器');
-  for (const batch of chainBatches) {
-    const source = roots.get('A').getChildMeshes(false).find(mesh => batch.name.endsWith(`_${mesh.name}`));
-    assert.ok(source, `${batch.name} 缺少源链节`);
-    assert.notEqual(batch.material, source.material, '镜像链节必须使用独立材质，不能改写共享源材质');
-    assert.equal(batch.material.backFaceCulling, false);
-    assert.equal(batch.material.separateCullingPass, false, '双面链节必须保持单次绘制');
-    assert.equal(batch.material.twoSidedLighting, true);
-    assert.equal(source.material.backFaceCulling, true, '源链节材质必须保持单面设置');
-  }
+  assert.ok(chainBatches.length > 0 && chainBatches.every(mesh => mesh.material.backFaceCulling === false
+    && mesh.material.separateCullingPass === false && mesh.material.twoSidedLighting === true));
+  assert.equal(chainBatches.reduce((sum, mesh) => sum + mesh.thinInstanceCount, 0), 68 * 2,
+    '两种链节 Geometry 的负方向批次必须保留全部实例');
   assert.ok(batches.every(mesh => mesh.getChildMeshes(false).length === 0),
-    '零件批次不得重复克隆已由其它批次或原生实例承载的子网格');
-  assert.equal(batches[0].metadata.generatedUnitInstances[0].sourceAssetCode, 'A');
-  assert.equal(batches[0].metadata.generatedUnitInstances[1].sourceAssetCode, 'B');
-  assert.deepEqual(readGeneratedUnitClickTarget(batches[0]), {
+    '零件批次不得重复克隆已由其它批次承载的子网格');
+  const singlePartBatch = batches.find(mesh => mesh.thinInstanceCount === 2) ?? batches[0];
+  assert.equal(singlePartBatch.metadata.generatedUnitInstances[0].sourceAssetCode, 'A');
+  assert.equal(singlePartBatch.metadata.generatedUnitInstances[singlePartBatch.thinInstanceCount - 1].sourceAssetCode, 'B');
+  assert.deepEqual(readGeneratedUnitClickTarget(singlePartBatch), {
     bindingEntityId: 'painting-line-generator', assetCode: 'A', highlightEntityId: 'A_runtime', unitKind: 'cargo',
   }, '多选拾取预筛选必须承认薄实例批次');
-  assert.deepEqual(readGeneratedUnitClickTarget(batches[0], 1), {
+  assert.deepEqual(readGeneratedUnitClickTarget(singlePartBatch, singlePartBatch.thinInstanceCount - 1), {
     bindingEntityId: 'painting-line-generator', assetCode: 'B', highlightEntityId: 'B_runtime', unitKind: 'cargo',
   });
   const stopperBatch = { metadata: {

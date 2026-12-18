@@ -1,8 +1,9 @@
-import { Material } from '@babylonjs/core/Materials/material.js';
 import { BoundingSphere } from '@babylonjs/core/Culling/boundingSphere.js';
+import { Material } from '@babylonjs/core/Materials/material.js';
+import { MultiMaterial } from '@babylonjs/core/Materials/multiMaterial.js';
 import { Frustum } from '@babylonjs/core/Maths/math.frustum.js';
 import { Plane } from '@babylonjs/core/Maths/math.plane.js';
-import { Matrix, Quaternion, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
+import { Matrix, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
 import type { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh.js';
 import { InstancedMesh } from '@babylonjs/core/Meshes/instancedMesh.js';
 import { Mesh } from '@babylonjs/core/Meshes/mesh.js';
@@ -10,11 +11,16 @@ import '@babylonjs/core/Meshes/thinInstanceMesh.js';
 import type { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import type { Scene } from '@babylonjs/core/scene.js';
 import { matrixUploadRangesForRows, uploadMatrixRanges } from '../../thinInstanceSparseUpdates';
-import { markPaintingLineCarrierSourceMeshSuppressed } from './paintingLineBatchSuppression';
+import {
+  markPaintingLineCarrierSourceMeshSuppressed,
+  removeMeshesFromSceneFast,
+  restoreMeshesToScene,
+} from './paintingLineBatchSuppression';
 import { ensureSyncedWorldMatrix } from './paintingLineRuntimeTransforms';
 
 const MIN_BATCH_CAPACITY = 16;
 const SPARSE_UPLOAD_MIN_INSTANCES = 16;
+const DETERMINANT_EPSILON = 1e-9;
 const TMP_VIEW_PROJ = new Matrix();
 const TMP_FRUSTUM_PLANES: [Plane, Plane, Plane, Plane, Plane, Plane] = [
   new Plane(0, 0, 0, 0),
@@ -34,17 +40,34 @@ export type PaintingLineCarrierBatchEntry = {
   maximumWorld: Vector3;
 };
 
+type CarrierPartTemplate = {
+  key: string;
+  cloneSource: Mesh;
+  sample: AbstractMesh;
+  orientation: 1 | -1;
+  geometryId: number;
+  materialId: number;
+  layerMask: number;
+  renderingGroupId: number;
+  alphaIndex: number;
+  receiveShadows: boolean;
+  hasVertexAlpha: boolean;
+  useVertexColors: boolean;
+  applyFog: boolean;
+};
+
 type BatchEntry = {
   owner: PaintingLineCarrierBatchEntry;
-  meshes: Map<string, AbstractMesh>;
+  source: AbstractMesh;
   instanceIndex: number;
 };
 
 type CarrierBatch = {
   key: string;
   mesh: Mesh;
+  orientation: 1 | -1;
   sourceGeometryId: number;
-  sourceMaterial: Material | null;
+  sourceMaterialId: number;
   matrices: Float32Array;
   capacity: number;
   entries: BatchEntry[];
@@ -68,12 +91,14 @@ type OriginalMeshState = {
   layerMask: number;
   isPickable: boolean;
   enabled: boolean;
+  removedFromScene: boolean;
 };
 
 type OriginalRootRecord = {
   root: TransformNode;
   meshes: Set<AbstractMesh>;
-  meshMap: Map<string, AbstractMesh>;
+  groupedMeshes: Map<string, AbstractMesh[]>;
+  templates: Map<string, CarrierPartTemplate>;
   hasRenderable: boolean;
 };
 
@@ -86,6 +111,7 @@ export class PaintingLineCarrierBatchRenderer {
   private readonly readyByKey = new Map<string, TransformNode>();
   private readonly visibleEntries: PaintingLineCarrierBatchEntry[] = [];
   private layoutSignature = '';
+  private batchOrdinal = 0;
 
   constructor(private readonly scene: Scene) {}
 
@@ -100,14 +126,26 @@ export class PaintingLineCarrierBatchRenderer {
       ready.push(entry);
       readyByKey.set(entry.key, entry.root!);
     }
+    const toRestore: AbstractMesh[] = [];
     for (const [key, record] of this.originalRoots) {
       if (readyByKey.get(key) === record.root) continue;
-      this.restoreOriginalRoot(key, record.meshes);
+      this.restoreOriginalRoot(key, record.meshes, toRestore);
     }
+    if (toRestore.length > 0) {
+      restoreMeshesToScene(this.scene, toRestore);
+    }
+    const newlySuppressed = new Set<AbstractMesh>();
     for (let index = 0; index < ready.length; index += 1) {
       const entry = ready[index];
       if (this.originalRoots.get(entry.key)?.root === entry.root) continue;
-      this.hideOriginalMeshes(entry);
+      this.hideOriginalMeshes(entry, newlySuppressed);
+    }
+    if (newlySuppressed.size > 0) {
+      const removed = removeMeshesFromSceneFast(this.scene, newlySuppressed);
+      for (const mesh of removed) {
+        const state = this.originalStates.get(mesh);
+        if (state) state.removedFromScene = true;
+      }
     }
     const camera = this.scene.activeCamera;
     let frustum: Plane[] | null = null;
@@ -128,7 +166,7 @@ export class PaintingLineCarrierBatchRenderer {
       visible.push(entry);
       layoutSignature += (layoutSignature ? '|' : '') + `${entry.key}:${entry.root!.uniqueId}`;
     }
-    if (layoutSignature !== this.layoutSignature || !this.matchesTemplate(visible[0])) {
+    if (layoutSignature !== this.layoutSignature || !this.matchesTemplate(visible)) {
       this.rebuild(visible);
       this.layoutSignature = layoutSignature;
     } else {
@@ -170,7 +208,7 @@ export class PaintingLineCarrierBatchRenderer {
   getMetrics(): { batchCount: number; instanceCount: number; sourceMeshCount: number } {
     return {
       batchCount: this.batches.length,
-      instanceCount: this.batches[0]?.mesh.thinInstanceCount ?? 0,
+      instanceCount: this.batches.length > 0 ? this.visibleEntries.length : 0,
       sourceMeshCount: this.originalStates.size,
     };
   }
@@ -178,7 +216,11 @@ export class PaintingLineCarrierBatchRenderer {
   dispose(): void {
     for (const batch of this.batches) batch.mesh.dispose(false, false);
     this.batches.length = 0;
-    for (const [mesh, state] of this.originalStates) this.restoreOriginalMesh(mesh, state);
+    const toRestore: AbstractMesh[] = [];
+    for (const [mesh, state] of this.originalStates) this.restoreOriginalMesh(mesh, state, toRestore);
+    if (toRestore.length > 0) {
+      restoreMeshesToScene(this.scene, toRestore);
+    }
     for (const material of this.mirroredMaterials.values()) material.dispose();
     this.mirroredMaterials.clear();
     this.originalStates.clear();
@@ -193,50 +235,60 @@ export class PaintingLineCarrierBatchRenderer {
     const previous = new Map(this.batches.map(batch => [batch.key, batch]));
     this.batches.length = 0;
     if (entries.length > 0) {
-      const batchEntries: BatchEntry[] = entries.map(owner => ({
+      const records = entries.map(owner => ({
         owner,
-        meshes: this.getMeshMap(owner),
-        instanceIndex: 0,
+        record: this.getRootRecord(owner),
       }));
-      const template = batchEntries[0].meshes;
-      for (const [key, source] of template) {
-        const cloneSource = source instanceof InstancedMesh ? source.sourceMesh : source instanceof Mesh ? source : null;
-        if (!cloneSource) continue;
+      const templates = new Map<string, CarrierPartTemplate>();
+      const instanceCounts = new Map<string, number>();
+      for (const { record } of records) {
+        for (const [key, template] of record.templates) {
+          if (!templates.has(key)) templates.set(key, template);
+          const count = record.groupedMeshes.get(key)?.length ?? 0;
+          instanceCounts.set(key, (instanceCounts.get(key) ?? 0) + count);
+        }
+      }
+      for (const [key, template] of templates) {
+        const needed = instanceCounts.get(key) ?? 0;
+        if (needed <= 0) continue;
         let batch = previous.get(key);
         if (batch) previous.delete(key);
-        if (batch?.sourceGeometryId !== (cloneSource.geometry?.uniqueId ?? 0)
-          || batch?.sourceMaterial !== cloneSource.material) {
-          batch?.mesh.dispose(false, false);
+        if (
+          batch
+          && (
+            batch.orientation !== template.orientation
+            || batch.sourceGeometryId !== template.geometryId
+            || batch.sourceMaterialId !== template.materialId
+          )
+        ) {
+          batch.mesh.dispose(false, false);
           batch = undefined;
         }
         if (batch) {
           batch.entries.length = 0;
           batch.mesh.metadata = { paintingLineCarrierBatch: true, generatedUnitInstances: [] };
         } else {
-          batch = this.createBatch(
-            key,
-            cloneSource,
-            batchEntries.length,
-            source.material?.backFaceCulling === true && ensureSyncedWorldMatrix(source).determinant() < 0,
-          );
+          batch = this.createBatch(template, needed);
         }
-        const needed = batchEntries.length;
         let resized = false;
         if (batch.capacity < needed) {
           batch.capacity = nextBatchCapacity(needed, batch.capacity);
           batch.matrices = new Float32Array(batch.capacity * 16);
           resized = true;
         }
-        for (let index = 0; index < batchEntries.length; index += 1) {
-          const entry = batchEntries[index];
-          if (!entry.meshes.has(key)) continue;
-          const instanceEntry: BatchEntry = {
-            owner: entry.owner,
-            meshes: entry.meshes,
-            instanceIndex: batch.entries.length,
-          };
-          batch.entries.push(instanceEntry);
-          this.updateInstance(batch, instanceEntry, true);
+        for (let index = 0; index < records.length; index += 1) {
+          const { owner, record } = records[index];
+          const sources = record.groupedMeshes.get(key);
+          if (!sources) continue;
+          for (let partIndex = 0; partIndex < sources.length; partIndex += 1) {
+            const instanceEntry: BatchEntry = {
+              owner,
+              source: sources[partIndex],
+              instanceIndex: batch.entries.length,
+            };
+            batch.entries.push(instanceEntry);
+            this.updateInstance(batch, instanceEntry, true);
+          }
         }
         if (resized) {
           batch.mesh.thinInstanceSetBuffer('matrix', batch.matrices, 16, false);
@@ -251,27 +303,55 @@ export class PaintingLineCarrierBatchRenderer {
     for (const batch of previous.values()) batch.mesh.dispose(false, false);
   }
 
-  private createBatch(key: string, source: Mesh, instanceCount: number, mirrored: boolean): CarrierBatch {
-    const mesh = source.clone(`painting_line_carrier_batch_${key}`, null, false, false);
+  private createBatch(template: CarrierPartTemplate, instanceCount: number): CarrierBatch {
+    const { key, cloneSource: source, sample, orientation, geometryId, materialId } = template;
+    const ordinal = this.batchOrdinal++;
+    const mesh = source.clone(`painting_line_carrier_batch_${ordinal}_${source.name}`, null, true, false);
+    // 独立几何避免 thinInstance world0-world3 顶点缓冲污染同源模型或其它批次。
     source.geometry?.copy(`${mesh.name}_geometry`)?.applyToMesh(mesh);
-    if (mirrored && source.material) mesh.material = this.getMirroredMaterial(source.material);
+    const sourceMaterial = sample.material ?? source.material;
+    const materialSideOrientation = sourceMaterial?.sideOrientation;
+    mesh.sideOrientation = source.sideOrientation;
+    const batchMaterial = orientation < 0 && sourceMaterial
+      ? this.getMirroredMaterial(sourceMaterial)
+      : sourceMaterial;
+    if (mesh.material !== batchMaterial) mesh.material = batchMaterial;
+    if (sourceMaterial && sourceMaterial.sideOrientation !== materialSideOrientation) {
+      sourceMaterial.sideOrientation = materialSideOrientation ?? null;
+    }
+    mesh.unfreezeWorldMatrix();
     mesh.parent = null;
     mesh.position.setAll(0);
+    mesh.rotationQuaternion = null;
+    mesh.rotation.setAll(0);
     mesh.scaling.setAll(1);
-    mesh.rotationQuaternion = Quaternion.Identity();
-    mesh.computeWorldMatrix(true);
+    mesh.setPivotMatrix(Matrix.Identity());
+    mesh.setPreTransformMatrix(Matrix.Identity());
+    mesh.freezeWorldMatrix(mesh.computeWorldMatrix(true));
+    if (source.overrideRenderingFillMode !== null && source.overrideRenderingFillMode !== undefined) {
+      mesh.overrideRenderingFillMode = source.overrideRenderingFillMode;
+    }
+    mesh.layerMask = template.layerMask;
+    mesh.renderingGroupId = template.renderingGroupId;
+    mesh.alphaIndex = template.alphaIndex;
+    mesh.receiveShadows = template.receiveShadows;
+    mesh.hasVertexAlpha = template.hasVertexAlpha;
+    mesh.useVertexColors = template.useVertexColors;
+    mesh.applyFog = template.applyFog;
     mesh.isVisible = true;
     mesh.setEnabled(true);
     mesh.isPickable = true;
     mesh.thinInstanceEnablePicking = true;
+    mesh.doNotSerialize = true;
     mesh.metadata = { paintingLineCarrierBatch: true, generatedUnitInstances: [] };
     const capacity = nextBatchCapacity(instanceCount, 0);
     const localBox = source.getBoundingInfo().boundingBox;
     const batch: CarrierBatch = {
       key,
       mesh,
-      sourceGeometryId: source.geometry?.uniqueId ?? 0,
-      sourceMaterial: source.material,
+      orientation,
+      sourceGeometryId: geometryId,
+      sourceMaterialId: materialId,
       matrices: new Float32Array(capacity * 16),
       capacity,
       entries: [],
@@ -310,10 +390,11 @@ export class PaintingLineCarrierBatchRenderer {
 
   private updateInstance(batch: CarrierBatch, entry: BatchEntry, force = false): boolean {
     if (!force && !entry.owner.dirty) return false;
-    const source = entry.meshes.get(batch.key);
+    const source = entry.source;
     if (!source || source.isDisposed()) return false;
     const worldMatrix = ensureSyncedWorldMatrix(source);
-    worldMatrix.copyToArray(batch.matrices, entry.instanceIndex * 16);
+    const offset = entry.instanceIndex * 16;
+    worldMatrix.copyToArray(batch.matrices, offset);
     const metadata = batch.mesh.metadata as { generatedUnitInstances?: unknown[] };
     metadata.generatedUnitInstances![entry.instanceIndex] = source.metadata;
     return true;
@@ -354,68 +435,83 @@ export class PaintingLineCarrierBatchRenderer {
     batch.hasBounds = Number.isFinite(min.x) && Number.isFinite(max.x);
   }
 
-  private getMeshMap(entry: PaintingLineCarrierBatchEntry): Map<string, AbstractMesh> {
+  private getRootRecord(entry: PaintingLineCarrierBatchEntry): OriginalRootRecord {
     const record = this.originalRoots.get(entry.key);
-    if (record?.root === entry.root) return record.meshMap;
-    return meshMap(entry.root!);
+    if (record?.root === entry.root) return record;
+    return buildRootRecord(entry.root!);
   }
 
-  private hideOriginalMeshes(entry: PaintingLineCarrierBatchEntry): void {
-    const childMeshes = entry.root!.getChildMeshes(false);
-    const meshes = new Set(childMeshes);
-    const map = meshMapFromArray(childMeshes);
-    this.originalRoots.set(entry.key, {
-      root: entry.root!,
-      meshes,
-      meshMap: map,
-      hasRenderable: childMeshes.some(mesh => mesh.getTotalVertices() > 0),
-    });
-    for (const mesh of meshes) {
-      if (mesh.getTotalVertices() <= 0) continue;
-      if (!this.originalStates.has(mesh)) {
-        this.originalStates.set(mesh, {
-          layerMask: mesh.layerMask,
-          isPickable: mesh.isPickable,
-          enabled: mesh.isEnabled(),
-        });
+  private hideOriginalMeshes(
+    entry: PaintingLineCarrierBatchEntry,
+    newlySuppressed: Set<AbstractMesh>,
+  ): void {
+    const record = buildRootRecord(entry.root!);
+    this.originalRoots.set(entry.key, record);
+    for (const sources of record.groupedMeshes.values()) {
+      for (const mesh of sources) {
+        if (!this.originalStates.has(mesh)) {
+          this.originalStates.set(mesh, {
+            layerMask: mesh.layerMask,
+            isPickable: mesh.isPickable,
+            enabled: mesh.isEnabled(),
+            removedFromScene: false,
+          });
+        }
+        markPaintingLineCarrierSourceMeshSuppressed(mesh, true);
+        mesh.layerMask = 0;
+        mesh.isPickable = false;
+        mesh.setEnabled(false);
+        newlySuppressed.add(mesh);
       }
-      markPaintingLineCarrierSourceMeshSuppressed(mesh, true);
-      mesh.layerMask = 0;
-      mesh.isPickable = false;
-      mesh.setEnabled(false);
     }
   }
 
-  private restoreOriginalMesh(mesh: AbstractMesh, state: OriginalMeshState): void {
+  private restoreOriginalMesh(
+    mesh: AbstractMesh,
+    state: OriginalMeshState,
+    toRestore: AbstractMesh[],
+  ): void {
     markPaintingLineCarrierSourceMeshSuppressed(mesh, false);
     if (mesh.isDisposed()) return;
     mesh.layerMask = state.layerMask;
     mesh.isPickable = state.isPickable;
     mesh.setEnabled(state.enabled);
+    if (state.removedFromScene) toRestore.push(mesh);
   }
 
-  private restoreOriginalRoot(key: string, meshes: ReadonlySet<AbstractMesh>): void {
+  private restoreOriginalRoot(
+    key: string,
+    meshes: ReadonlySet<AbstractMesh>,
+    toRestore: AbstractMesh[],
+  ): void {
     for (const mesh of meshes) {
       const state = this.originalStates.get(mesh);
       if (!state) continue;
-      this.restoreOriginalMesh(mesh, state);
+      this.restoreOriginalMesh(mesh, state, toRestore);
       this.originalStates.delete(mesh);
     }
     this.originalRoots.delete(key);
   }
 
-  private matchesTemplate(entry: PaintingLineCarrierBatchEntry | undefined): boolean {
-    if (!entry?.root) return this.batches.length === 0;
-    const template = this.getMeshMap(entry);
-    if (template.size !== this.batches.length) return false;
+  private matchesTemplate(entries: readonly PaintingLineCarrierBatchEntry[]): boolean {
+    if (entries.length === 0) return this.batches.length === 0;
+    const expected = new Map<string, CarrierPartTemplate>();
+    for (let index = 0; index < entries.length; index += 1) {
+      const record = this.getRootRecord(entries[index]);
+      for (const [key, template] of record.templates) {
+        if (!expected.has(key)) expected.set(key, template);
+      }
+    }
+    if (expected.size !== this.batches.length) return false;
     let index = 0;
-    for (const [key, mesh] of template) {
+    for (const [key, template] of expected) {
       const batch = this.batches[index];
       if (
         !batch
         || batch.key !== key
-        || batch.sourceGeometryId !== (mesh.geometry?.uniqueId ?? 0)
-        || (batch.sourceMaterial?.uniqueId ?? 0) !== (mesh.material?.uniqueId ?? 0)
+        || batch.orientation !== template.orientation
+        || batch.sourceGeometryId !== template.geometryId
+        || batch.sourceMaterialId !== template.materialId
       ) {
         return false;
       }
@@ -431,13 +527,101 @@ function nextBatchCapacity(needed: number, current: number): number {
   return capacity;
 }
 
-function meshMap(root: TransformNode): Map<string, AbstractMesh> {
-  return meshMapFromArray(root.getChildMeshes(false));
+function resolveCloneSource(mesh: AbstractMesh): Mesh | null {
+  if (mesh instanceof InstancedMesh) {
+    const source = mesh.sourceMesh;
+    return source && !source.isDisposed() && Object.getPrototypeOf(source) === Mesh.prototype
+      ? source
+      : null;
+  }
+  return Object.getPrototypeOf(mesh) === Mesh.prototype ? (mesh as Mesh) : null;
 }
 
-function meshMapFromArray(childMeshes: readonly AbstractMesh[]): Map<string, AbstractMesh> {
-  const meshes = childMeshes
-    .filter(mesh => mesh.getTotalVertices() > 0)
+function isBatchableCarrierMesh(mesh: AbstractMesh, cloneSource: Mesh | null): cloneSource is Mesh {
+  if (!cloneSource || mesh.getTotalVertices() <= 0) return false;
+  if (
+    mesh.skeleton
+    || mesh.morphTargetManager
+    || mesh.bakedVertexAnimationManager
+    || cloneSource.skeleton
+    || cloneSource.morphTargetManager
+    || cloneSource.bakedVertexAnimationManager
+    || mesh.billboardMode !== 0
+    || mesh.infiniteDistance
+    || mesh.renderOutline
+    || mesh.renderOverlay
+    || mesh.material instanceof MultiMaterial
+    || cloneSource.subMeshes.length !== 1
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function buildRootRecord(root: TransformNode): OriginalRootRecord {
+  const childMeshes = root.getChildMeshes(false);
+  const meshes = new Set(childMeshes);
+  const groupedMeshes = new Map<string, AbstractMesh[]>();
+  const templates = new Map<string, CarrierPartTemplate>();
+  let hasRenderable = false;
+
+  const sortedMeshes = childMeshes
+    .filter(mesh => !mesh.isDisposed() && mesh.getTotalVertices() > 0)
     .sort((left, right) => left.name.localeCompare(right.name));
-  return new Map(meshes.map((mesh, index) => [`${index}_${mesh.name}`, mesh]));
+
+  for (let index = 0; index < sortedMeshes.length; index += 1) {
+    const mesh = sortedMeshes[index];
+    hasRenderable = true;
+    const cloneSource = resolveCloneSource(mesh);
+    if (!isBatchableCarrierMesh(mesh, cloneSource)) continue;
+    const determinant = ensureSyncedWorldMatrix(mesh).determinant();
+    if (!Number.isFinite(determinant)) continue;
+    const orientation: 1 | -1 = mesh.material?.backFaceCulling === true && determinant < -DETERMINANT_EPSILON
+      ? -1
+      : 1;
+    const geometryId = cloneSource.geometry?.uniqueId ?? cloneSource.uniqueId;
+    const materialId = mesh.material?.uniqueId ?? -1;
+    const key = [
+      geometryId,
+      materialId,
+      cloneSource.sideOrientation,
+      orientation,
+      mesh.layerMask,
+      mesh.renderingGroupId,
+      mesh.alphaIndex,
+      mesh.receiveShadows ? 1 : 0,
+      cloneSource.overrideRenderingFillMode ?? -1,
+      mesh.hasVertexAlpha ? 1 : 0,
+      mesh.useVertexColors ? 1 : 0,
+      mesh.applyFog ? 1 : 0,
+    ].join('|');
+    const list = groupedMeshes.get(key);
+    if (list) list.push(mesh);
+    else groupedMeshes.set(key, [mesh]);
+    if (!templates.has(key)) {
+      templates.set(key, {
+        key,
+        cloneSource,
+        sample: mesh,
+        orientation,
+        geometryId,
+        materialId,
+        layerMask: mesh.layerMask,
+        renderingGroupId: mesh.renderingGroupId,
+        alphaIndex: mesh.alphaIndex,
+        receiveShadows: mesh.receiveShadows,
+        hasVertexAlpha: mesh.hasVertexAlpha,
+        useVertexColors: mesh.useVertexColors,
+        applyFog: mesh.applyFog,
+      });
+    }
+  }
+
+  return {
+    root,
+    meshes,
+    groupedMeshes,
+    templates,
+    hasRenderable,
+  };
 }

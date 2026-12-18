@@ -16,6 +16,8 @@ import { LIGHTING_UV_ATTRIBUTE } from '../../BakedLightingMaterialPlugin';
 import {
   markPaintingLineCarrierSourceMeshSuppressed,
   registerPaintingLineStaticHighlightHandler,
+  removeMeshesFromSceneFast,
+  restoreMeshesToScene,
   unregisterPaintingLineStaticHighlightHandler,
 } from './paintingLineBatchSuppression';
 
@@ -74,6 +76,7 @@ type MergeCandidate = {
   vertexCount: number;
   indexCount: number;
   relativeMatrix: Matrix;
+  flipWinding: boolean;
   centerX: number;
   centerZ: number;
   minX: number;
@@ -87,6 +90,7 @@ type SavedSourceState = {
   enabled: boolean;
   visible: boolean;
   pickable: boolean;
+  removedFromScene: boolean;
 };
 
 export class PaintingLineStaticMeshBatch {
@@ -96,6 +100,7 @@ export class PaintingLineStaticMeshBatch {
   private disposed = false;
 
   constructor(
+    private readonly scene: Scene,
     private readonly mapRoot: TransformNode,
     public readonly batchMeshes: readonly Mesh[],
     savedStates: Map<AbstractMesh, SavedSourceState>,
@@ -114,28 +119,42 @@ export class PaintingLineStaticMeshBatch {
     return { ...this.metrics };
   }
 
-  /** 仅临时唤醒当前选中的单段源网格供 SelectionOutlineLayer 描边，取消选段立即重新隐藏。 */
+  /** 仅临时唤醒当前选中的单段源网格供 SelectionOutlineLayer 描边，取消选段立即重新隐藏并移出场景评估列表。 */
   setHighlightOverride(meshes: readonly AbstractMesh[]): void {
     if (this.disposed) return;
     const next = new Set<AbstractMesh>();
     for (const mesh of meshes) {
       if (this.savedStates.has(mesh) && !mesh.isDisposed()) next.add(mesh);
     }
+    const toRemove = new Set<AbstractMesh>();
     for (const previous of this.highlightedSources) {
       if (next.has(previous)) continue;
       if (!previous.isDisposed()) {
         previous.isVisible = false;
         previous.isPickable = false;
         previous.setEnabled(false);
+        if (this.savedStates.get(previous)?.removedFromScene) {
+          toRemove.add(previous);
+        }
       }
       this.highlightedSources.delete(previous);
     }
+    if (toRemove.size > 0) {
+      removeMeshesFromSceneFast(this.scene, toRemove);
+    }
+    const toRestore: AbstractMesh[] = [];
     for (const mesh of next) {
       if (this.highlightedSources.has(mesh)) continue;
+      if (this.savedStates.get(mesh)?.removedFromScene) {
+        toRestore.push(mesh);
+      }
       mesh.setEnabled(true);
       mesh.isVisible = true;
       mesh.isPickable = false;
       this.highlightedSources.add(mesh);
+    }
+    if (toRestore.length > 0) {
+      restoreMeshesToScene(this.scene, toRestore);
     }
   }
 
@@ -150,12 +169,17 @@ export class PaintingLineStaticMeshBatch {
         mesh.dispose(false, false);
       }
     }
+    const toRestore: AbstractMesh[] = [];
     for (const [source, state] of this.savedStates) {
       markPaintingLineCarrierSourceMeshSuppressed(source, false);
       if (source.isDisposed()) continue;
       source.setEnabled(state.enabled);
       source.isVisible = state.visible;
       source.isPickable = state.pickable;
+      if (state.removedFromScene) toRestore.push(source);
+    }
+    if (toRestore.length > 0) {
+      restoreMeshesToScene(this.scene, toRestore);
     }
     this.savedStates.clear();
     this.suppressedSourceSet.clear();
@@ -237,6 +261,7 @@ export function createPaintingLineStaticMeshBatch(
               enabled: source.isEnabled(false),
               visible: source.isVisible,
               pickable: source.isPickable,
+              removedFromScene: false,
             });
           }
           markPaintingLineCarrierSourceMeshSuppressed(source, true);
@@ -250,6 +275,12 @@ export function createPaintingLineStaticMeshBatch(
 
   if (batchMeshes.length === 0) return null;
 
+  const removedFromScene = removeMeshesFromSceneFast(scene, new Set(savedStates.keys()));
+  for (const source of removedFromScene) {
+    const state = savedStates.get(source);
+    if (state) state.removedFromScene = true;
+  }
+
   const batchedSourceMeshCount = savedStates.size;
   const skippedMeshCount = Math.max(0, renderableSourceCount - batchedSourceMeshCount);
   const metrics: PaintingLineStaticBatchMetrics = {
@@ -259,7 +290,7 @@ export function createPaintingLineStaticMeshBatch(
     skippedMeshCount,
     finalDrawCallCount: skippedMeshCount + batchMeshes.length,
   };
-  return new PaintingLineStaticMeshBatch(mapRoot, batchMeshes, savedStates, metrics);
+  return new PaintingLineStaticMeshBatch(scene, mapRoot, batchMeshes, savedStates, metrics);
 }
 
 function resolveGeometrySource(mesh: AbstractMesh): Mesh | null {
@@ -349,7 +380,8 @@ function inspectCandidate(
   source.computeWorldMatrix(true);
   const relativeMatrix = source.getWorldMatrix().multiply(inverseContentWorld);
   const determinant = relativeMatrix.determinant();
-  if (!Number.isFinite(determinant) || determinant <= MIN_POSITIVE_DETERMINANT) return null;
+  if (!Number.isFinite(determinant) || Math.abs(determinant) <= MIN_POSITIVE_DETERMINANT) return null;
+  const flipWinding = determinant < 0;
   for (let i = 0; i < 16; i += 1) {
     if (!Number.isFinite(relativeMatrix.m[i])) return null;
   }
@@ -415,6 +447,7 @@ function inspectCandidate(
     vertexCount: totalVertices,
     indexCount: totalIndices > 0 ? totalIndices : totalVertices,
     relativeMatrix,
+    flipWinding,
     centerX: (minX + maxX) * 0.5,
     centerZ: (minZ + maxZ) * 0.5,
     minX,
@@ -596,7 +629,7 @@ function buildMergedMesh(
           tangents[tanStart + i + 1] = 0;
           tangents[tanStart + i + 2] = 0;
         }
-        tangents[tanStart + i + 3] = srcTan[i + 3];
+        tangents[tanStart + i + 3] = item.flipWinding ? -srcTan[i + 3] : srcTan[i + 3];
       }
     }
 
@@ -622,6 +655,7 @@ function buildMergedMesh(
     }
 
     const srcIndices = geo.getIndices();
+    const itemIndexStart = indexOffset;
     const startFace = indexOffset / 3;
     if (srcIndices && srcIndices.length > 0) {
       for (let i = 0; i < srcIndices.length; i += 1) {
@@ -633,6 +667,15 @@ function buildMergedMesh(
         indices[indexOffset + v] = vertexOffset + v;
       }
       indexOffset += item.vertexCount;
+    }
+    // 真实 glTF 资产经 __root__ (scale 1,1,-1) 进入 contentRoot 正空间时，需按 VertexData.transform 规则翻转三角形绕序，
+    // 再保留源 sideOrientation (CW) 抵消，使单面裁剪与原网格完全等价；线段无正反面不得翻转。
+    if (item.flipWinding && item.fillMode === Constants.MATERIAL_TriangleFillMode) {
+      for (let i = itemIndexStart; i + 2 < indexOffset; i += 3) {
+        const tmp = indices[i + 1];
+        indices[i + 1] = indices[i + 2];
+        indices[i + 2] = tmp;
+      }
     }
     if (faceRanges && item.segmentId) {
       const endFace = indexOffset / 3 - 1;

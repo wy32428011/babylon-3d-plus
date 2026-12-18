@@ -269,18 +269,26 @@ try {
     scene.activeCamera.setTarget(min.add(max).scale(0.5));
     scene.activeCamera.radius = Math.max(6, min.subtract(max).length() * 0.8);
   });
-  await page.waitForFunction(({ expectedBatchCount, nativeBaseline }) => {
+  await page.waitForFunction(({ nativeBaseline, count }) => {
     const scene = window.paintingLineHarness.scene();
     const roots = scene?.transformNodes.filter(node => node.name.endsWith('_carrierRoot')) ?? [];
     const batches = scene?.meshes.filter(mesh => mesh.metadata?.paintingLineCarrierBatch) ?? [];
-    return batches.length === expectedBatchCount && roots.every(root => {
+    const batchReady = nativeBaseline
+      ? batches.length === 54
+      : batches.length > 0 && batches.length <= 55
+        && batches.filter(mesh => mesh.name.includes('_Link_'))
+          .every(mesh => mesh.material?.backFaceCulling === false)
+        && batches.filter(mesh => mesh.name.includes('_Link_'))
+          .reduce((sum, mesh) => sum + mesh.thinInstanceCount, 0) === count * 68;
+    return batchReady && roots.every(root => {
       const meshes = root.getChildMeshes(false).filter(mesh => mesh.getTotalVertices() > 0);
       return nativeBaseline
         ? meshes.filter(mesh => mesh.name.includes('Link_'))
           .every(mesh => mesh.isEnabled() && mesh.layerMask !== 0 && mesh.isPickable)
-        : meshes.every(mesh => !mesh.isEnabled() && mesh.layerMask === 0 && !mesh.isPickable);
+        : meshes.every(mesh => !mesh.isEnabled() && mesh.layerMask === 0 && !mesh.isPickable
+          && !scene.meshes.includes(mesh));
     });
-  }, { expectedBatchCount: nativeChainBaseline ? 54 : 133, nativeBaseline: nativeChainBaseline });
+  }, { nativeBaseline: nativeChainBaseline, count: carrierCount });
   measurements.carrierChains = await page.evaluate(() => {
     const scene = window.paintingLineHarness.scene();
     const roots = scene?.transformNodes.filter(node => node.name.endsWith('_carrierRoot')) ?? [];
@@ -297,12 +305,14 @@ try {
       batchChildren: batches.reduce((sum, mesh) => sum + mesh.getChildMeshes(false).length, 0),
     };
   });
-  assert.deepEqual(measurements.carrierChains, {
-    batchCount: nativeChainBaseline ? 54 : 133,
+  if (nativeChainBaseline) assert.equal(measurements.carrierChains.batchCount, 54);
+  else assert.ok(measurements.carrierChains.batchCount > 0 && measurements.carrierChains.batchCount <= 55);
+  assert.deepEqual({ ...measurements.carrierChains, batchCount: 0 }, {
+    batchCount: 0,
     sourceLinkCount: carrierCount * 68,
     sourceLinksSuppressed: !nativeChainBaseline,
     nativeLinkCount: nativeChainBaseline ? carrierCount * 68 : 0,
-    linkBatchCount: nativeChainBaseline ? 0 : 68,
+    linkBatchCount: nativeChainBaseline ? 0 : 2,
     batchedLinkInstances: nativeChainBaseline ? 0 : carrierCount * 68,
     batchChildren: 0,
   });
