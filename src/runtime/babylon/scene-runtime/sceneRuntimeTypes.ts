@@ -179,6 +179,13 @@ export type ModelRuntimeEntry = {
   hcliftTelemetry: HcliftModelTelemetryState;
   stackerTelemetryReady: boolean;
   telemetryPreviewBaseline: ModelTelemetryPreviewBaseline | null;
+  /** 涂装线静态线体运行期无损合批句柄；仅在无脚本、无动画且无离线烘焙 GI 结果时激活。 */
+  paintingLineStaticBatch?: {
+    readonly batchMeshes: readonly AbstractMesh[];
+    readonly suppressedSources: ReadonlySet<AbstractMesh>;
+    dispose: () => void;
+  } | null;
+  paintingLineStaticBatchLoading?: boolean;
   /**
    * 合批阵列中承载独立设备身份的代理条目：指向提供几何与脚本配置的宿主模型（源模型或参数变体）。
    * 普通模型为 undefined；conveyor 代理无网格，LED 代理仅持有独立 Box010 文字层。

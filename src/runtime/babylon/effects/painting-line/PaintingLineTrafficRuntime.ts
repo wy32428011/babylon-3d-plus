@@ -14,7 +14,12 @@ import type { CarrierDistances } from './paintingLineKinematics';
 import { solvePaintingLineCarrier } from './paintingLineKinematics';
 import { PaintingLineRig } from './PaintingLineRig';
 import { PaintingLineCarrierBatchRenderer, type PaintingLineCarrierBatchEntry } from './PaintingLineCarrierBatchRenderer';
-import { applyPaintingLineOwnerTransform } from './paintingLineRuntimeTransforms';
+import {
+  applyPaintingLineOwnerTransform,
+  copyMatrixValues,
+  ensureSyncedWorldMatrix,
+  matrixValuesEqual,
+} from './paintingLineRuntimeTransforms';
 import {
   PaintingLineStopperTrafficController,
   PaintingLineTrafficGraph,
@@ -41,7 +46,9 @@ type VehicleVisual = PaintingLineCarrierBatchEntry & {
   previous: CarrierDistances | undefined;
   appliedDistance: number;
   appliedRoute: PaintingLineTrafficVehicle['route'] | null;
-  appliedOwnerSignature: string;
+  appliedOwnerVersion: number;
+  envelopeRadius: number;
+  envelopeBaseScale: number;
 };
 
 export type PaintingLineTrafficRuntimeStatus = {
@@ -55,9 +62,13 @@ export class PaintingLineTrafficRuntime {
   private readonly controller: PaintingLineStopperTrafficController;
   private readonly batchRenderer: PaintingLineCarrierBatchRenderer;
   private readonly visuals = new Map<PaintingLineTrafficVehicle, VehicleVisual>();
+  private readonly visualList: VehicleVisual[] = [];
   private readonly errors = new Map<string, string>();
   private readonly telemetryQueues = new Map<string, string>();
   private readonly unsubscribeTelemetry: () => void;
+  private readonly lastOwnerWorldValues = new Float32Array(16);
+  private hasOwnerWorldCache = false;
+  private ownerTransformVersion = 0;
   private telemetryDirty = true;
   private telemetrySyncDeadline = 0;
   private appliedVehicleCount = 0;
@@ -109,23 +120,37 @@ export class PaintingLineTrafficRuntime {
   tick(deltaSeconds: number): PaintingLineTrafficRuntimeStatus {
     const now = performance.now();
     if (this.telemetryDirty && now >= this.telemetrySyncDeadline) this.syncTelemetry(now);
-    this.ownerRoot.computeWorldMatrix(true);
-    const ownerSignature = this.ownerRoot.getWorldMatrix().asArray().join(',');
-    for (const [vehicle, visual] of this.visuals) this.prepareVehicle(vehicle, visual, ownerSignature);
+    const ownerWorld = ensureSyncedWorldMatrix(this.ownerRoot);
+    if (!this.hasOwnerWorldCache || !matrixValuesEqual(ownerWorld.m, this.lastOwnerWorldValues)) {
+      copyMatrixValues(ownerWorld.m, this.lastOwnerWorldValues);
+      this.hasOwnerWorldCache = true;
+      this.ownerTransformVersion += 1;
+    }
+    const ownerVersion = this.ownerTransformVersion;
+    for (const [vehicle, visual] of this.visuals) this.prepareVehicle(vehicle, visual, ownerVersion);
     this.controller.tick(deltaSeconds);
     this.appliedVehicleCount = 0;
-    for (const [vehicle, visual] of this.visuals) this.applyVehicle(vehicle, visual, ownerSignature);
-    this.batchRenderer.sync([...this.visuals.values()]);
+    const visualList = this.visualList;
+    visualList.length = 0;
+    for (const [vehicle, visual] of this.visuals) {
+      this.applyVehicle(vehicle, visual, ownerVersion);
+      visualList.push(visual);
+    }
+    this.batchRenderer.sync(visualList);
     if (this.errors.size > 0) {
       return { state: 'error', message: [...this.errors.values()][0] };
     }
     if (this.receivedStopperCount === 0) {
       return { state: 'waiting', message: '等待 stopper_tz 停止器 MQTT 数据。' };
     }
-    const moving = this.controller.getVehicles().filter(vehicle => vehicle.state === 'moving').length;
+    const vehicles = this.controller.getVehicles();
+    let moving = 0;
+    for (let index = 0; index < vehicles.length; index += 1) {
+      if (vehicles[index].state === 'moving') moving += 1;
+    }
     return {
       state: 'ready',
-      message: `停止器 MQTT：${this.controller.getVehicles().length} 辆小车，${moving} 辆行驶中，最小中心间距 ${this.controller.getSpacingMeters().toFixed(2)} m。`,
+      message: `停止器 MQTT：${vehicles.length} 辆小车，${moving} 辆行驶中，最小中心间距 ${this.controller.getSpacingMeters().toFixed(2)} m。`,
     };
   }
 
@@ -152,6 +177,7 @@ export class PaintingLineTrafficRuntime {
     this.batchRenderer.dispose();
     this.controller.dispose();
     this.visuals.clear();
+    this.visualList.length = 0;
     this.errors.clear();
     const runtimes = PaintingLineTrafficRuntime.sceneRuntimes.get(this.scene);
     runtimes?.delete(this);
@@ -202,7 +228,9 @@ export class PaintingLineTrafficRuntime {
         previous: undefined,
         appliedDistance: vehicle.distanceMeters,
         appliedRoute: null,
-        appliedOwnerSignature: '',
+        appliedOwnerVersion: -1,
+        envelopeRadius: 2.5,
+        envelopeBaseScale: 1,
       });
       this.errors.delete(vehicle.skidNo);
     } catch (error) {
@@ -219,7 +247,7 @@ export class PaintingLineTrafficRuntime {
     this.errors.delete(vehicle.skidNo);
   }
 
-  private prepareVehicle(vehicle: PaintingLineTrafficVehicle, visual: VehicleVisual, ownerSignature: string): void {
+  private prepareVehicle(vehicle: PaintingLineTrafficVehicle, visual: VehicleVisual, ownerVersion: number): void {
     const loadError = visual.handle.getError();
     if (loadError) {
       this.errors.set(vehicle.skidNo, `小车 ${vehicle.skidNo}：${loadError}`);
@@ -246,22 +274,40 @@ export class PaintingLineTrafficRuntime {
       this.errors.set(vehicle.skidNo, `小车 ${vehicle.skidNo}：${attached.message}`);
       return;
     }
+    const initialBounds = root.getHierarchyBoundingVectors(true);
+    const baseCenter = visual.rig.getBaseCenter();
+    const baseWorld = baseCenter ? ensureSyncedWorldMatrix(baseCenter) : ensureSyncedWorldMatrix(root);
+    const cx = baseWorld.m[12];
+    const cy = baseWorld.m[13];
+    const cz = baseWorld.m[14];
+    const dx = Math.max(Math.abs(initialBounds.min.x - cx), Math.abs(initialBounds.max.x - cx));
+    const dy = Math.max(Math.abs(initialBounds.min.y - cy), Math.abs(initialBounds.max.y - cy));
+    const dz = Math.max(Math.abs(initialBounds.min.z - cz), Math.abs(initialBounds.max.z - cz));
+    const measuredRadius = Math.hypot(dx, dy, dz);
+    const fallbackRadius = measurements.baseLengthMeters + Math.max(...measurements.pairLengthsMeters) + 1;
+    const baseScale = Math.hypot(baseWorld.m[0], baseWorld.m[1], baseWorld.m[2]);
+    visual.envelopeBaseScale = Number.isFinite(baseScale) && baseScale > 1e-6 ? baseScale : 1;
+    visual.envelopeRadius = (Number.isFinite(measuredRadius) && measuredRadius > 0.1 ? measuredRadius : fallbackRadius) + 0.25;
+    visual.minimumWorld.copyFrom(initialBounds.min);
+    visual.maximumWorld.copyFrom(initialBounds.max);
     visual.root = root;
     visual.appliedDistance = vehicle.distanceMeters;
     visual.appliedRoute = null;
-    visual.appliedOwnerSignature = ownerSignature;
+    visual.appliedOwnerVersion = ownerVersion;
     visual.dirty = true;
     this.controller.setVehicleEnvelope(measurements.pairLengthsMeters, measurements.baseLengthMeters);
   }
 
-  private applyVehicle(vehicle: PaintingLineTrafficVehicle, visual: VehicleVisual, ownerSignature: string): void {
+  private applyVehicle(vehicle: PaintingLineTrafficVehicle, visual: VehicleVisual, ownerVersion: number): void {
     if (!visual.root || visual.rig.getStatus().state !== 'ready') return;
     if (vehicle.positionInitialized && visual.appliedRoute === vehicle.route
-      && visual.appliedDistance === vehicle.distanceMeters && visual.appliedOwnerSignature === ownerSignature) return;
-    const transformError = applyPaintingLineOwnerTransform(this.ownerRoot, visual.root);
-    if (transformError) {
-      this.errors.set(vehicle.skidNo, transformError);
-      return;
+      && visual.appliedDistance === vehicle.distanceMeters && visual.appliedOwnerVersion === ownerVersion) return;
+    if (visual.appliedOwnerVersion !== ownerVersion || !vehicle.positionInitialized) {
+      const transformError = applyPaintingLineOwnerTransform(this.ownerRoot, visual.root);
+      if (transformError) {
+        this.errors.set(vehicle.skidNo, transformError);
+        return;
+      }
     }
     const result = solvePaintingLineCarrier(
       vehicle.route.track,
@@ -277,11 +323,24 @@ export class PaintingLineTrafficRuntime {
     visual.previous = result.solution.distances;
     visual.appliedDistance = vehicle.distanceMeters;
     visual.appliedRoute = vehicle.route;
-    visual.appliedOwnerSignature = ownerSignature;
+    visual.appliedOwnerVersion = ownerVersion;
     visual.rig.apply(vehicle.route.track, result.solution.distances, vehicle.route.track.heightMeters ?? 0);
-    const bounds = visual.root.getHierarchyBoundingVectors(true);
-    visual.minimumWorld.copyFrom(bounds.min);
-    visual.maximumWorld.copyFrom(bounds.max);
+    // 仅同步 7 个刚体关节矩阵并以保守包围球更新视锥边界，避免每车每帧全树递归 getHierarchyBoundingVectors(true)。
+    ensureSyncedWorldMatrix(visual.root);
+    const baseCenter = visual.rig.getBaseCenter();
+    const centerMatrix = baseCenter ? ensureSyncedWorldMatrix(baseCenter) : ensureSyncedWorldMatrix(visual.root);
+    for (const rNode of visual.rig.getRNodes()) ensureSyncedWorldMatrix(rNode);
+    for (const mNode of visual.rig.getMNodes()) ensureSyncedWorldMatrix(mNode);
+    const cx = centerMatrix.m[12];
+    const cy = centerMatrix.m[13];
+    const cz = centerMatrix.m[14];
+    const currentScale = Math.hypot(centerMatrix.m[0], centerMatrix.m[1], centerMatrix.m[2]);
+    const scaleRatio = Number.isFinite(currentScale) && currentScale > 1e-6
+      ? currentScale / visual.envelopeBaseScale
+      : 1;
+    const r = visual.envelopeRadius * scaleRatio;
+    visual.minimumWorld.set(cx - r, cy - r, cz - r);
+    visual.maximumWorld.set(cx + r, cy + r, cz + r);
     visual.dirty = true;
     this.appliedVehicleCount += 1;
     this.controller.markPositionInitialized(vehicle);

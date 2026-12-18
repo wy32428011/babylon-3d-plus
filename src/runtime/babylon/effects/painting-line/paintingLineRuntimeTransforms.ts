@@ -1,22 +1,57 @@
 import { Matrix, Quaternion, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
-import type { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
+import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
+
+const TMP_INVERSE_PARENT = new Matrix();
+const TMP_LOCAL = new Matrix();
+const TMP_SCALING = new Vector3();
+const TMP_POSITION = new Vector3();
+const TMP_ROTATION = Quaternion.Identity();
+
+/** 仅在自身或祖先变换脏时重算世界矩阵，避免静止帧强制递增 _childUpdateId 导致整棵子树失效。 */
+export function ensureSyncedWorldMatrix(node: TransformNode): Matrix {
+  if (node.isSynchronized()) return node.getWorldMatrix();
+  const parent = node.parent;
+  if (parent instanceof TransformNode && !parent.isSynchronized()) {
+    ensureSyncedWorldMatrix(parent);
+  }
+  return node.computeWorldMatrix(true);
+}
+
+/** 零分配比较两个 4x4 矩阵数组，避免每帧 JSON.stringify / join 构造字符串。 */
+export function matrixValuesEqual(left: ArrayLike<number>, right: ArrayLike<number>): boolean {
+  for (let index = 0; index < 16; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
+export function copyMatrixValues(source: ArrayLike<number>, target: Float32Array): void {
+  for (let index = 0; index < 16; index += 1) {
+    target[index] = source[index];
+  }
+}
 
 export function applyPaintingLineOwnerTransform(
   ownerRoot: TransformNode,
   target: TransformNode,
 ): string | null {
-  ownerRoot.computeWorldMatrix(true);
-  const parentWorld = target.parent?.getWorldMatrix() ?? Matrix.Identity();
-  const local = ownerRoot.getWorldMatrix().multiply(parentWorld.clone().invert());
-  const scaling = new Vector3();
-  const rotation = Quaternion.Identity();
-  const position = new Vector3();
-  local.decompose(scaling, rotation, position);
-  if (Math.abs(scaling.x - scaling.y) > 1e-6 || Math.abs(scaling.x - scaling.z) > 1e-6) {
+  const ownerWorld = ensureSyncedWorldMatrix(ownerRoot);
+  const targetParent = target.parent;
+  let local: Matrix;
+  if (targetParent instanceof TransformNode) {
+    ensureSyncedWorldMatrix(targetParent).invertToRef(TMP_INVERSE_PARENT);
+    ownerWorld.multiplyToRef(TMP_INVERSE_PARENT, TMP_LOCAL);
+    local = TMP_LOCAL;
+  } else {
+    local = ownerWorld;
+  }
+  local.decompose(TMP_SCALING, TMP_ROTATION, TMP_POSITION);
+  if (Math.abs(TMP_SCALING.x - TMP_SCALING.y) > 1e-6 || Math.abs(TMP_SCALING.x - TMP_SCALING.z) > 1e-6) {
     return '涂装线产生器只支持统一缩放，避免连杆发生非均匀拉伸。';
   }
-  target.position.copyFrom(position);
-  target.rotationQuaternion = rotation;
-  target.scaling.copyFrom(scaling);
+  target.position.copyFrom(TMP_POSITION);
+  if (target.rotationQuaternion) target.rotationQuaternion.copyFrom(TMP_ROTATION);
+  else target.rotationQuaternion = TMP_ROTATION.clone();
+  target.scaling.copyFrom(TMP_SCALING);
   return null;
 }

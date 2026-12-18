@@ -8,6 +8,7 @@ export type PaintingLineTrack = {
   readonly heightMeters?: number;
   normalizeDistance(distanceMeters: number): number;
   sampleAtDistance(distanceMeters: number): PaintingLineTrackSample;
+  samplePositionToRef?(distanceMeters: number, target: PlanarPoint): PlanarPoint;
   getPathPoints(): PlanarPoint[];
 };
 
@@ -41,6 +42,13 @@ abstract class BaseTrack implements PaintingLineTrack {
     return Math.min(this.lengthMeters, Math.max(0, distanceMeters));
   }
 
+  samplePositionToRef(distanceMeters: number, target: PlanarPoint): PlanarPoint {
+    const position = this.sampleAtDistance(distanceMeters).position;
+    target.x = position.x;
+    target.z = position.z;
+    return target;
+  }
+
   getPathPoints(): PlanarPoint[] {
     const count = this.closed ? 192 : 128;
     const points: PlanarPoint[] = [];
@@ -56,6 +64,7 @@ class PolylineTrack extends BaseTrack {
   readonly heightMeters: number;
   private readonly points: PlanarPoint[];
   private readonly distances: number[] = [0];
+  private lastSegmentIndex = 0;
 
   constructor(points: readonly { x: number; y: number; z: number }[], readonly closed: boolean) {
     super();
@@ -71,37 +80,65 @@ class PolylineTrack extends BaseTrack {
 
   sampleAtDistance(distanceMeters: number): PaintingLineTrackSample {
     const distance = this.normalizeDistance(distanceMeters);
-    const position = this.sampleRaw(distance).position;
+    const position = { x: 0, z: 0 };
+    this.samplePositionRawToRef(distance, position);
     const window = Math.min(0.25, this.lengthMeters / 100);
-    const before = this.sampleRaw(this.normalizeDistance(distance - window)).position;
-    const after = this.sampleRaw(this.normalizeDistance(distance + window)).position;
+    const before = { x: 0, z: 0 };
+    const after = { x: 0, z: 0 };
+    this.samplePositionRawToRef(this.normalizeDistance(distance - window), before);
+    this.samplePositionRawToRef(this.normalizeDistance(distance + window), after);
     const tangent = normalizePoint({ x: after.x - before.x, z: after.z - before.z });
     return { position, tangent };
+  }
+
+  override samplePositionToRef(distanceMeters: number, target: PlanarPoint): PlanarPoint {
+    return this.samplePositionRawToRef(distanceMeters, target);
   }
 
   override getPathPoints(): PlanarPoint[] {
     return this.closed ? [...this.points, this.points[0]] : [...this.points];
   }
 
-  private sampleRaw(distanceMeters: number): PaintingLineTrackSample {
+  private findSegmentIndex(distance: number): number {
+    const distances = this.distances;
+    const maxIndex = distances.length - 2;
+    if (maxIndex <= 0) return 0;
+    const cached = this.lastSegmentIndex;
+    if (cached >= 0 && cached <= maxIndex) {
+      if (distances[cached] <= distance && distance <= distances[cached + 1]) return cached;
+      if (cached + 1 <= maxIndex && distances[cached + 1] <= distance && distance <= distances[cached + 2]) {
+        this.lastSegmentIndex = cached + 1;
+        return cached + 1;
+      }
+      if (cached > 0 && distances[cached - 1] <= distance && distance <= distances[cached]) {
+        this.lastSegmentIndex = cached - 1;
+        return cached - 1;
+      }
+    }
+    let low = 0;
+    let high = distances.length - 1;
+    while (low + 1 < high) {
+      const middle = (low + high) >> 1;
+      if (distances[middle] <= distance) low = middle;
+      else high = middle;
+    }
+    this.lastSegmentIndex = low;
+    return low;
+  }
+
+  private samplePositionRawToRef(distanceMeters: number, target: PlanarPoint): PlanarPoint {
     const distance = this.closed
       ? this.normalizeDistance(distanceMeters)
       : Math.min(this.lengthMeters, Math.max(0, distanceMeters));
-    let low = 0;
-    let high = this.distances.length - 1;
-    while (low + 1 < high) {
-      const middle = (low + high) >> 1;
-      if (this.distances[middle] <= distance) low = middle;
-      else high = middle;
-    }
-    const start = this.points[low % this.points.length];
-    const end = this.points[(low + 1) % this.points.length];
+    const low = this.findSegmentIndex(distance);
+    const pointCount = this.points.length;
+    const start = this.points[low % pointCount];
+    const end = this.points[(low + 1) % pointCount];
     const segmentLength = this.distances[low + 1] - this.distances[low];
     const ratio = segmentLength > 0 ? (distance - this.distances[low]) / segmentLength : 0;
-    return {
-      position: { x: start.x + (end.x - start.x) * ratio, z: start.z + (end.z - start.z) * ratio },
-      tangent: normalizePoint({ x: end.x - start.x, z: end.z - start.z }),
-    };
+    target.x = start.x + (end.x - start.x) * ratio;
+    target.z = start.z + (end.z - start.z) * ratio;
+    return target;
   }
 }
 
@@ -123,6 +160,12 @@ class StraightTrack extends BaseTrack {
       position: { x: this.normalizeDistance(distanceMeters) - this.lengthMeters / 2, z: 0 },
       tangent: { x: 1, z: 0 },
     };
+  }
+
+  override samplePositionToRef(distanceMeters: number, target: PlanarPoint): PlanarPoint {
+    target.x = this.normalizeDistance(distanceMeters) - this.lengthMeters / 2;
+    target.z = 0;
+    return target;
   }
 }
 

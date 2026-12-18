@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  DirectionalLight, DynamicTexture, FreeCamera, Material, MeshBuilder, MorphTargetManager, MultiMaterial, NullEngine, PBRMaterial, PointLight,
+  Constants, DirectionalLight, DynamicTexture, FreeCamera, Material, MeshBuilder, MorphTargetManager, MultiMaterial, NullEngine, PBRMaterial, PointLight,
   Scene, Skeleton, SpotLight, SubMesh, TransformNode, Vector3, VertexBuffer,
 } from '@babylonjs/core';
 import { SceneShadowRuntime } from '../../src/runtime/babylon/SceneShadowRuntime.ts';
 import { HybridShadowMeshState } from '../../src/runtime/babylon/HybridShadowCache.ts';
 import { BakedLightingMaterialPlugin, LIGHTING_UV_ATTRIBUTE } from '../../src/runtime/babylon/BakedLightingMaterialPlugin.ts';
+import { markPaintingLineCarrierSourceMeshSuppressed } from '../../src/runtime/babylon/effects/painting-line/paintingLineBatchSuppression.ts';
 
 const settings = {
   enabled: true, mode: 'hybrid' as const, quality: 'balanced' as const,
@@ -340,6 +341,107 @@ test('漫游辅助碰撞网格和带骨骼人物不进入阴影投射集合，�
     assert.equal(after.cacheHits, beforeHit + 1, '人物移动不应使静态阴影缓存失效重绘');
     assert.equal(after.nativeMapRenders, beforeRenders);
   } finally {
+    runtime.dispose();
+    scene.dispose();
+    engine.dispose();
+  }
+});
+
+test('涂装线编辑标记、停止器批次和被薄实例接管的原车网格不进入阴影投射集合，但可见小车批次保留阴影', async () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const camera = new FreeCamera('camera', new Vector3(0, 10, -15), scene);
+  camera.setTarget(Vector3.Zero());
+  const floor = MeshBuilder.CreateGround('floor', { width: 30, height: 30 }, scene);
+  floor.metadata = { editorEnvironmentMesh: true };
+  const staticLine = MeshBuilder.CreateBox('static-line', { size: 2 }, scene);
+  staticLine.position.set(0, 1, 0);
+  const material = new PBRMaterial('physical', scene);
+  floor.material = material;
+  staticLine.material = material;
+
+  const deviceGroup = new TransformNode('map_paintingLineDevices', scene);
+  const devicePin = MeshBuilder.CreateSphere('map_ST1_paintingLineDevice', { diameter: 0.4 }, scene);
+  devicePin.parent = deviceGroup;
+  devicePin.metadata = { editorEntityId: 'map', paintingLineDeviceId: 'ST1', editorOverlay: true };
+
+  const devicePath = MeshBuilder.CreateBox('map_SEG1_paintingLinePath', { size: 0.5 }, scene);
+  devicePath.parent = deviceGroup;
+  devicePath.metadata = { editorEntityId: 'map', paintingLineSegmentId: 'SEG1', editorOverlay: true };
+
+  const stopperBatch = MeshBuilder.CreateSphere('gen_paintingLineStopperPins', { diameter: 0.4 }, scene);
+  stopperBatch.metadata = { paintingLineStopperBatch: true };
+
+  const suppressedSource = MeshBuilder.CreateBox('carrier_source_part', { size: 1 }, scene);
+  suppressedSource.material = material;
+  markPaintingLineCarrierSourceMeshSuppressed(suppressedSource, true);
+
+  const centerlineMesh = MeshBuilder.CreateBox('CL_Lo_ST1', { size: 1 }, scene);
+  centerlineMesh.overrideRenderingFillMode = Constants.MATERIAL_LineListDrawMode;
+  centerlineMesh.material = material;
+
+  const visibleCarrierBatch = MeshBuilder.CreateBox('painting_line_carrier_batch_0_body', { size: 1 }, scene);
+  visibleCarrierBatch.material = material;
+  visibleCarrierBatch.metadata = { paintingLineCarrierBatch: true };
+  visibleCarrierBatch.setEnabled(false);
+
+  const runtime = new SceneShadowRuntime(scene);
+  const sun = new DirectionalLight('sun', new Vector3(-1, -2, 1), scene);
+  const staticOnlyRoles = new Map([
+    [floor, staticRole],
+    [staticLine, staticRole],
+    [suppressedSource, dynamicRole],
+  ]);
+
+  try {
+    runtime.setHybridMeshRoles(staticOnlyRoles);
+    runtime.applySettings(settings);
+    runtime.syncLight('sun', sun);
+    scene.render();
+    await scene.whenReadyAsync();
+    scene.render();
+
+    const renderList = sun.getShadowGenerator()!.getShadowMap()!.renderList!;
+    assert.ok(renderList.includes(floor));
+    assert.ok(renderList.includes(staticLine));
+    for (const excluded of [devicePin, devicePath, stopperBatch, suppressedSource, centerlineMesh]) {
+      assert.equal(renderList.includes(excluded), false, `${excluded.name} 不应进入阴影投射集合`);
+    }
+
+    const beforeHits = runtime.getHybridMetrics().cacheHits;
+    const beforeRenders = runtime.getHybridMetrics().nativeMapRenders;
+    devicePin.position.x += 1;
+    stopperBatch.position.z += 1;
+    suppressedSource.position.x += 2;
+    scene.render();
+    const after = runtime.getHybridMetrics();
+    assert.equal(after.cacheHits, beforeHits + 1, '辅助标记与被隐藏原车网格变动不应破坏全厂静态阴影缓存');
+    assert.equal(after.nativeMapRenders, beforeRenders);
+
+    visibleCarrierBatch.setEnabled(true);
+    const runtimeRoles = new Map([
+      ...staticOnlyRoles,
+      [visibleCarrierBatch, dynamicRole],
+    ]);
+    runtime.setHybridMeshRoles(runtimeRoles);
+    const runtimeList = sun.getShadowGenerator()!.getShadowMap()!.renderList!;
+    assert.ok(runtimeList.includes(visibleCarrierBatch), '可见涂装线小车薄实例批次必须保留真实阴影投射');
+    assert.equal(runtimeList.includes(suppressedSource), false, '已接管原车网格仍被排除');
+
+    markPaintingLineCarrierSourceMeshSuppressed(suppressedSource, false);
+    scene.render();
+    const restoredList = sun.getShadowGenerator()!.getShadowMap()!.renderList!;
+    assert.ok(restoredList.includes(suppressedSource), '仅经由帧循环无需重传 roles，解除薄实例抑制后原网格应自动恢复阴影投射资格');
+
+    markPaintingLineCarrierSourceMeshSuppressed(suppressedSource, true);
+    scene.render();
+    assert.equal(
+      sun.getShadowGenerator()!.getShadowMap()!.renderList!.includes(suppressedSource),
+      false,
+      '运行态中途接管隐藏原车网格时，帧循环应自动将其踢出阴影投射集合',
+    );
+  } finally {
+    markPaintingLineCarrierSourceMeshSuppressed(suppressedSource, false);
     runtime.dispose();
     scene.dispose();
     engine.dispose();

@@ -1,4 +1,5 @@
 import type { Scene } from '@babylonjs/core/scene.js';
+import type { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import type { Observer } from '@babylonjs/core/Misc/observable.js';
 import type { SceneDocument } from '../../model/SceneDocument';
 import { getPaintingLineMapDeclaration, type PaintingLineMapDeclaration } from '../../model/paintingLineMap';
@@ -14,6 +15,7 @@ type DisplayOptions = {
 export class EditorPaintingLineDeviceRuntime {
   private readonly markers: PaintingLineDeviceMarkerRuntime;
   private readonly maps = new Map<string, PaintingLineMapDeclaration>();
+  private readonly cachedMapRoots = new Map<string, TransformNode>();
   private observer: Observer<Scene> | null;
   private display: DisplayOptions = {
     selectedEntityId: null,
@@ -32,6 +34,9 @@ export class EditorPaintingLineDeviceRuntime {
     for (const id of document.entityIds) {
       const declaration = getPaintingLineMapDeclaration(document.entities[id]?.components.modelAsset);
       if (declaration?.version === 2) this.maps.set(id, declaration);
+    }
+    for (const id of [...this.cachedMapRoots.keys()]) {
+      if (!this.maps.has(id)) this.cachedMapRoots.delete(id);
     }
     this.markers.setDocument(document);
     this.applyDisplay();
@@ -55,6 +60,7 @@ export class EditorPaintingLineDeviceRuntime {
     this.observer = null;
     this.markers.dispose();
     this.maps.clear();
+    this.cachedMapRoots.clear();
   }
 
   private applyDisplay(): void {
@@ -67,10 +73,22 @@ export class EditorPaintingLineDeviceRuntime {
     }
   }
 
+  private resolveMapRoot(id: string): TransformNode | null {
+    const cached = this.cachedMapRoots.get(id);
+    if (cached && !cached.isDisposed()) return cached;
+    const root = this.scene.getTransformNodeByName(`${id}_modelRoot`);
+    if (root) this.cachedMapRoots.set(id, root);
+    else this.cachedMapRoots.delete(id);
+    return root;
+  }
+
   private tick(): void {
-    for (const [id, declaration] of this.maps) {
-      const root = this.scene.getTransformNodeByName(`${id}_modelRoot`);
-      if (root) this.markers.tick(candidateId => candidateId === id ? { root, declaration } : null);
-    }
+    if (this.maps.size === 0) return;
+    this.markers.tick(candidateId => {
+      const declaration = this.maps.get(candidateId);
+      if (!declaration) return null;
+      const root = this.resolveMapRoot(candidateId);
+      return root ? { root, declaration } : null;
+    });
   }
 }

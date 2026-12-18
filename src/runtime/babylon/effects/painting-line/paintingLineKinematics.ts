@@ -16,6 +16,25 @@ const SOLVER_DERIVATIVE_STEP_METERS = 1e-5;
 const SOLVER_MAX_STEP_METERS = 0.75;
 const OPEN_TRACK_ENDPOINT_MARGIN_METERS = 0.05;
 
+const TMP_POINTS: [PlanarPoint, PlanarPoint, PlanarPoint, PlanarPoint] = [
+  { x: 0, z: 0 },
+  { x: 0, z: 0 },
+  { x: 0, z: 0 },
+  { x: 0, z: 0 },
+];
+const TMP_RESIDUAL: [number, number, number] = [0, 0, 0];
+const TMP_NEXT_RESIDUAL: [number, number, number] = [0, 0, 0];
+const TMP_FORWARD: [number, number, number] = [0, 0, 0];
+const TMP_BACKWARD: [number, number, number] = [0, 0, 0];
+const TMP_SHIFTED: CarrierDistances = [0, 0, 0, 0];
+const TMP_NEXT: CarrierDistances = [0, 0, 0, 0];
+const TMP_STEP: [number, number, number] = [0, 0, 0];
+const TMP_AUGMENTED: [number[], number[], number[]] = [
+  [0, 0, 0, 0],
+  [0, 0, 0, 0],
+  [0, 0, 0, 0],
+];
+
 export function createRestCarrierDistances(
   leadDistanceMeters: number,
   measurements: PaintingLineRigMeasurements,
@@ -51,7 +70,7 @@ export function solvePaintingLineCarrier(
   previous?: readonly number[],
 ): CarrierKinematicsResult {
   const rest = createRestCarrierDistances(leadDistanceMeters, measurements);
-  let candidate: CarrierDistances = previous?.length === 4 && previous.every(Number.isFinite)
+  const candidate: CarrierDistances = previous?.length === 4 && previous.every(Number.isFinite)
     ? [
       track.normalizeDistance(previous[0] + leadDistanceMeters - previous[0]),
       track.normalizeDistance(previous[1] + leadDistanceMeters - previous[0]),
@@ -62,36 +81,36 @@ export function solvePaintingLineCarrier(
   candidate[0] = track.normalizeDistance(leadDistanceMeters);
   if (!isCandidateValid(track, candidate)) return { ok: false, reason: '初始行程超出四轮组有效范围。' };
 
-  let residual = residualVector(track, candidate, measurements);
-  let residualNorm = vectorLength(residual);
+  let residualNorm = computeResidual(track, candidate, measurements, TMP_RESIDUAL);
   for (let iteration = 0; iteration < SOLVER_MAX_ITERATIONS; iteration += 1) {
     if (residualNorm <= SOLVER_TOLERANCE_METERS) {
       return { ok: true, solution: { distances: candidate, maxResidualMeters: residualNorm } };
     }
-    const jacobian = createJacobian(track, candidate, measurements);
-    const step = solve3x3(jacobian, residual.map(value => -value));
-    if (!step) return { ok: false, reason: '当前曲率下装配约束奇异，无法保持刚性连接。' };
-    const largestStep = Math.max(...step.map(Math.abs));
+    fillJacobianAndRhs(track, candidate, measurements, TMP_RESIDUAL);
+    const solved = solve3x3InPlace(TMP_AUGMENTED, TMP_STEP);
+    if (!solved) return { ok: false, reason: '当前曲率下装配约束奇异，无法保持刚性连接。' };
+    const largestStep = Math.max(Math.abs(TMP_STEP[0]), Math.abs(TMP_STEP[1]), Math.abs(TMP_STEP[2]));
     if (largestStep > SOLVER_MAX_STEP_METERS) {
       const scale = SOLVER_MAX_STEP_METERS / largestStep;
-      step[0] *= scale; step[1] *= scale; step[2] *= scale;
+      TMP_STEP[0] *= scale; TMP_STEP[1] *= scale; TMP_STEP[2] *= scale;
     }
 
     let accepted = false;
     for (let lineSearch = 0; lineSearch < 8; lineSearch += 1) {
       const scale = 1 / 2 ** lineSearch;
-      const next: CarrierDistances = [
-        candidate[0],
-        track.normalizeDistance(candidate[1] + step[0] * scale),
-        track.normalizeDistance(candidate[2] + step[1] * scale),
-        track.normalizeDistance(candidate[3] + step[2] * scale),
-      ];
-      if (!isCandidateValid(track, next)) continue;
-      const nextResidual = residualVector(track, next, measurements);
-      const nextNorm = vectorLength(nextResidual);
+      TMP_NEXT[0] = candidate[0];
+      TMP_NEXT[1] = track.normalizeDistance(candidate[1] + TMP_STEP[0] * scale);
+      TMP_NEXT[2] = track.normalizeDistance(candidate[2] + TMP_STEP[1] * scale);
+      TMP_NEXT[3] = track.normalizeDistance(candidate[3] + TMP_STEP[2] * scale);
+      if (!isCandidateValid(track, TMP_NEXT)) continue;
+      const nextNorm = computeResidual(track, TMP_NEXT, measurements, TMP_NEXT_RESIDUAL);
       if (!Number.isFinite(nextNorm) || nextNorm >= residualNorm) continue;
-      candidate = next;
-      residual = nextResidual;
+      candidate[1] = TMP_NEXT[1];
+      candidate[2] = TMP_NEXT[2];
+      candidate[3] = TMP_NEXT[3];
+      TMP_RESIDUAL[0] = TMP_NEXT_RESIDUAL[0];
+      TMP_RESIDUAL[1] = TMP_NEXT_RESIDUAL[1];
+      TMP_RESIDUAL[2] = TMP_NEXT_RESIDUAL[2];
       residualNorm = nextNorm;
       accepted = true;
       break;
@@ -138,73 +157,111 @@ export function advancePaintingLineDrive(
   };
 }
 
-function residualVector(
+function samplePoint(track: PaintingLineTrack, distanceMeters: number, target: PlanarPoint): void {
+  if (track.samplePositionToRef) {
+    track.samplePositionToRef(distanceMeters, target);
+    return;
+  }
+  const position = track.sampleAtDistance(distanceMeters).position;
+  target.x = position.x;
+  target.z = position.z;
+}
+
+function computeResidual(
   track: PaintingLineTrack,
   distances: CarrierDistances,
   measurements: PaintingLineRigMeasurements,
-): [number, number, number] {
-  const points = distances.map(distance => track.sampleAtDistance(distance).position) as [PlanarPoint, PlanarPoint, PlanarPoint, PlanarPoint];
-  const firstPivot = midpoint(points[0], points[1]);
-  const secondPivot = midpoint(points[2], points[3]);
-  return [
-    distance(points[0], points[1]) - measurements.pairLengthsMeters[0],
-    distance(points[2], points[3]) - measurements.pairLengthsMeters[1],
-    distance(firstPivot, secondPivot) - measurements.baseLengthMeters,
-  ];
+  out: [number, number, number],
+): number {
+  samplePoint(track, distances[0], TMP_POINTS[0]);
+  samplePoint(track, distances[1], TMP_POINTS[1]);
+  samplePoint(track, distances[2], TMP_POINTS[2]);
+  samplePoint(track, distances[3], TMP_POINTS[3]);
+  const p0 = TMP_POINTS[0];
+  const p1 = TMP_POINTS[1];
+  const p2 = TMP_POINTS[2];
+  const p3 = TMP_POINTS[3];
+  const firstPivotX = (p0.x + p1.x) * 0.5;
+  const firstPivotZ = (p0.z + p1.z) * 0.5;
+  const secondPivotX = (p2.x + p3.x) * 0.5;
+  const secondPivotZ = (p2.z + p3.z) * 0.5;
+  const r0 = Math.hypot(p0.x - p1.x, p0.z - p1.z) - measurements.pairLengthsMeters[0];
+  const r1 = Math.hypot(p2.x - p3.x, p2.z - p3.z) - measurements.pairLengthsMeters[1];
+  const r2 = Math.hypot(firstPivotX - secondPivotX, firstPivotZ - secondPivotZ) - measurements.baseLengthMeters;
+  out[0] = r0;
+  out[1] = r1;
+  out[2] = r2;
+  return Math.hypot(r0, r1, r2);
 }
 
-function createJacobian(
+function fillJacobianAndRhs(
   track: PaintingLineTrack,
   distances: CarrierDistances,
   measurements: PaintingLineRigMeasurements,
-): number[][] {
-  const columns = [1, 2, 3].map(index => {
-    const shifted = [...distances] as CarrierDistances;
-    shifted[index] += SOLVER_DERIVATIVE_STEP_METERS;
-    const forward = residualVector(track, shifted, measurements);
-    shifted[index] -= SOLVER_DERIVATIVE_STEP_METERS * 2;
-    const backward = residualVector(track, shifted, measurements);
-    return forward.map((value, row) => (value - backward[row]) / (SOLVER_DERIVATIVE_STEP_METERS * 2));
-  });
-  return [0, 1, 2].map(row => columns.map(column => column[row]));
+  residual: readonly [number, number, number],
+): void {
+  const invTwoStep = 1 / (SOLVER_DERIVATIVE_STEP_METERS * 2);
+  TMP_SHIFTED[0] = distances[0];
+  TMP_SHIFTED[1] = distances[1];
+  TMP_SHIFTED[2] = distances[2];
+  TMP_SHIFTED[3] = distances[3];
+  for (let column = 0; column < 3; column += 1) {
+    const distanceIndex = column + 1;
+    const base = distances[distanceIndex];
+    TMP_SHIFTED[distanceIndex] = base + SOLVER_DERIVATIVE_STEP_METERS;
+    computeResidual(track, TMP_SHIFTED, measurements, TMP_FORWARD);
+    TMP_SHIFTED[distanceIndex] = base - SOLVER_DERIVATIVE_STEP_METERS;
+    computeResidual(track, TMP_SHIFTED, measurements, TMP_BACKWARD);
+    TMP_SHIFTED[distanceIndex] = base;
+    TMP_AUGMENTED[0][column] = (TMP_FORWARD[0] - TMP_BACKWARD[0]) * invTwoStep;
+    TMP_AUGMENTED[1][column] = (TMP_FORWARD[1] - TMP_BACKWARD[1]) * invTwoStep;
+    TMP_AUGMENTED[2][column] = (TMP_FORWARD[2] - TMP_BACKWARD[2]) * invTwoStep;
+  }
+  TMP_AUGMENTED[0][3] = -residual[0];
+  TMP_AUGMENTED[1][3] = -residual[1];
+  TMP_AUGMENTED[2][3] = -residual[2];
 }
 
-function solve3x3(matrix: number[][], values: number[]): [number, number, number] | null {
-  const augmented = matrix.map((row, index) => [...row, values[index]]);
+function solve3x3InPlace(augmented: [number[], number[], number[]], out: [number, number, number]): boolean {
   for (let column = 0; column < 3; column += 1) {
     let pivot = column;
     for (let row = column + 1; row < 3; row += 1) {
       if (Math.abs(augmented[row][column]) > Math.abs(augmented[pivot][column])) pivot = row;
     }
-    if (Math.abs(augmented[pivot][column]) < 1e-10 || !Number.isFinite(augmented[pivot][column])) return null;
-    [augmented[column], augmented[pivot]] = [augmented[pivot], augmented[column]];
-    const divisor = augmented[column][column];
-    for (let entry = column; entry < 4; entry += 1) augmented[column][entry] /= divisor;
+    if (Math.abs(augmented[pivot][column]) < 1e-10 || !Number.isFinite(augmented[pivot][column])) return false;
+    if (pivot !== column) {
+      const swap = augmented[column];
+      augmented[column] = augmented[pivot];
+      augmented[pivot] = swap;
+    }
+    const pivotRow = augmented[column];
+    const divisor = pivotRow[column];
+    for (let entry = column; entry < 4; entry += 1) pivotRow[entry] /= divisor;
     for (let row = 0; row < 3; row += 1) {
       if (row === column) continue;
-      const factor = augmented[row][column];
-      for (let entry = column; entry < 4; entry += 1) augmented[row][entry] -= factor * augmented[column][entry];
+      const targetRow = augmented[row];
+      const factor = targetRow[column];
+      for (let entry = column; entry < 4; entry += 1) targetRow[entry] -= factor * pivotRow[entry];
     }
   }
-  const result = [augmented[0][3], augmented[1][3], augmented[2][3]] as [number, number, number];
-  return result.every(Number.isFinite) ? result : null;
+  const r0 = augmented[0][3];
+  const r1 = augmented[1][3];
+  const r2 = augmented[2][3];
+  if (!Number.isFinite(r0) || !Number.isFinite(r1) || !Number.isFinite(r2)) return false;
+  out[0] = r0;
+  out[1] = r1;
+  out[2] = r2;
+  return true;
 }
 
 function isCandidateValid(track: PaintingLineTrack, distances: CarrierDistances): boolean {
-  if (!distances.every(Number.isFinite)) return false;
+  if (!Number.isFinite(distances[0]) || !Number.isFinite(distances[1])
+    || !Number.isFinite(distances[2]) || !Number.isFinite(distances[3])) return false;
   if (track.closed) return true;
-  return distances.every(distance => distance >= -1e-8 && distance <= track.lengthMeters + 1e-8)
+  const max = track.lengthMeters + 1e-8;
+  return distances[0] >= -1e-8 && distances[0] <= max
+    && distances[1] >= -1e-8 && distances[1] <= max
+    && distances[2] >= -1e-8 && distances[2] <= max
+    && distances[3] >= -1e-8 && distances[3] <= max
     && distances[0] < distances[1] && distances[1] < distances[2] && distances[2] < distances[3];
-}
-
-function midpoint(a: PlanarPoint, b: PlanarPoint): PlanarPoint {
-  return { x: (a.x + b.x) / 2, z: (a.z + b.z) / 2 };
-}
-
-function distance(a: PlanarPoint, b: PlanarPoint): number {
-  return Math.hypot(a.x - b.x, a.z - b.z);
-}
-
-function vectorLength(vector: readonly number[]): number {
-  return Math.hypot(...vector);
 }

@@ -21,7 +21,12 @@ import {
 } from './paintingLineKinematics';
 import { PaintingLineRig } from './PaintingLineRig';
 import { createPaintingLinePolylineTrack, createPaintingLineTrack, type PaintingLineTrack } from './paintingLineTrack';
-import { applyPaintingLineOwnerTransform } from './paintingLineRuntimeTransforms';
+import {
+  applyPaintingLineOwnerTransform,
+  copyMatrixValues,
+  ensureSyncedWorldMatrix,
+  matrixValuesEqual,
+} from './paintingLineRuntimeTransforms';
 import { PaintingLineStopperInteractionRuntime } from './PaintingLineStopperInteractionRuntime';
 import {
   PaintingLineTrafficRuntime,
@@ -45,7 +50,11 @@ export class PaintingLineGeneratorRuntime {
   private config: PaintingLineGeneratorConfig;
   private track: PaintingLineTrack;
   private routeSignature = '';
-  private mapTransformSignature = '';
+  private mapTransformVersion = 0;
+  private hasMapTransformCache = false;
+  private mapTrackIdCache: string | null = null;
+  private readonly lastMapWorldValues = new Float32Array(16);
+  private readonly lastOwnerWorldValues = new Float32Array(16);
   private mapDeclaration: PaintingLineMapDeclaration | null = null;
   private mapConnectionCount = 0;
   private mapError: { state: 'waiting' | 'error'; message: string } | null = null;
@@ -63,7 +72,7 @@ export class PaintingLineGeneratorRuntime {
   private finished = false;
   private simulationRunId = 0;
   private traffic: PaintingLineTrafficRuntime | null = null;
-  private trafficMapSignature = '';
+  private trafficMapVersion = -1;
   private mapToOwnerMatrix = Matrix.Identity();
   private readonly stopperInteraction: PaintingLineStopperInteractionRuntime;
   private stopperClickEnabled = false;
@@ -116,7 +125,8 @@ export class PaintingLineGeneratorRuntime {
     const routeSignature = JSON.stringify(next.route);
     if (routeSignature !== this.routeSignature) {
       this.disposeTraffic();
-      this.mapTransformSignature = '';
+      this.hasMapTransformCache = false;
+      this.mapTrackIdCache = null;
       this.mapError = null;
       if (next.route.kind !== 'model') {
         this.mapConnectionCount = 0;
@@ -335,7 +345,7 @@ export class PaintingLineGeneratorRuntime {
       this.disposeTraffic();
       return { state: 'unbound', message: '请先拖入涂装线小车共享生成模板。' };
     }
-    if (this.trafficMapSignature !== this.mapTransformSignature || !this.traffic) {
+    if (this.trafficMapVersion !== this.mapTransformVersion || !this.traffic) {
       this.disposeTraffic();
       const declaration = transformPaintingLineTrafficDeclaration(this.mapDeclaration, this.mapToOwnerMatrix);
       this.traffic = new PaintingLineTrafficRuntime(
@@ -346,7 +356,7 @@ export class PaintingLineGeneratorRuntime {
         this.config.drive,
         this.config.defaultTarget,
       );
-      this.trafficMapSignature = this.mapTransformSignature;
+      this.trafficMapVersion = this.mapTransformVersion;
     }
     return this.traffic.tick(deltaSeconds);
   }
@@ -354,7 +364,7 @@ export class PaintingLineGeneratorRuntime {
   private disposeTraffic(): void {
     this.traffic?.dispose();
     this.traffic = null;
-    this.trafficMapSignature = '';
+    this.trafficMapVersion = -1;
   }
 
   private syncStopperInteraction(): void {
@@ -432,24 +442,34 @@ export class PaintingLineGeneratorRuntime {
     }
     this.resolvedMap = resolved;
     this.resolvedMapEntityId = mapEntityId;
-    const resolvedTrack = resolvePaintingLineTrackPoints(resolved.declaration, this.config.route.trackId);
+    const mapWorld = ensureSyncedWorldMatrix(resolved.root);
+    const ownerWorld = ensureSyncedWorldMatrix(this.ownerRoot);
+    const requestedTrackId = this.config.route.trackId;
+    if (
+      this.hasMapTransformCache
+      && this.mapDeclaration === resolved.declaration
+      && this.mapTrackIdCache === requestedTrackId
+      && matrixValuesEqual(mapWorld.m, this.lastMapWorldValues)
+      && matrixValuesEqual(ownerWorld.m, this.lastOwnerWorldValues)
+    ) {
+      return;
+    }
+
+    const resolvedTrack = resolvePaintingLineTrackPoints(resolved.declaration, requestedTrackId);
     if (!resolvedTrack) {
+      this.hasMapTransformCache = false;
       this.mapError = { state: 'error', message: '涂装线线体主路线缺少有效的业务线段或几何。' };
       return;
     }
     const declarationTrack = resolvedTrack.track;
-    resolved.root.computeWorldMatrix(true);
-    this.ownerRoot.computeWorldMatrix(true);
-    const mapWorld = resolved.root.getWorldMatrix();
-    const ownerInverse = this.ownerRoot.getWorldMatrix().clone().invert();
-    const transformSignature = JSON.stringify([declarationTrack.id, mapWorld.asArray(), this.ownerRoot.getWorldMatrix().asArray()]);
-    if (transformSignature === this.mapTransformSignature && this.mapDeclaration === resolved.declaration) return;
+    const ownerInverse = Matrix.Invert(ownerWorld);
 
     const scaling = new Vector3();
     const rotation = Quaternion.Identity();
     const position = new Vector3();
     mapWorld.decompose(scaling, rotation, position);
     if (Math.abs(scaling.x - scaling.y) > 1e-6 || Math.abs(scaling.x - scaling.z) > 1e-6) {
+      this.hasMapTransformCache = false;
       this.mapError = { state: 'error', message: '涂装线线体只支持统一缩放，避免真实轨道尺寸失真。' };
       return;
     }
@@ -461,13 +481,18 @@ export class PaintingLineGeneratorRuntime {
     });
     const track = createPaintingLinePolylineTrack(points, declarationTrack.closed);
     if (!Number.isFinite(track.lengthMeters) || track.lengthMeters <= 0.01) {
+      this.hasMapTransformCache = false;
       this.mapError = { state: 'error', message: '涂装线线体主路线长度无效。' };
       return;
     }
     this.track = track;
     this.mapConnectionCount = resolvedTrack.connections.length;
     this.mapDeclaration = resolved.declaration;
-    this.mapTransformSignature = transformSignature;
+    this.mapTrackIdCache = requestedTrackId;
+    copyMatrixValues(mapWorld.m, this.lastMapWorldValues);
+    copyMatrixValues(ownerWorld.m, this.lastOwnerWorldValues);
+    this.hasMapTransformCache = true;
+    this.mapTransformVersion += 1;
     this.mapError = null;
     this.previous = undefined;
     this.distanceMeters = this.normalizeDriveDistance(this.distanceMeters);
@@ -494,11 +519,11 @@ export class PaintingLineGeneratorRuntime {
     this.pathMaterial.disableLighting = true;
     this.pathMaterial.emissiveColor = Color3.FromHexString('#20dfff');
     this.pathMaterial.alpha = 0.75;
+    this.pathMaterial.freeze();
     for (const mesh of [path, arrow]) {
       mesh.parent = this.ownerRoot;
       mesh.material = this.pathMaterial;
       mesh.isPickable = false;
-      mesh.alwaysSelectAsActiveMesh = true;
     }
     this.pathMeshes = [path, arrow];
     this.applyPathVisibility();
