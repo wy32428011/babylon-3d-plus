@@ -437,7 +437,7 @@ appendTravelDistance(deltaDistanceMeters: number): void;
 
 运行态按实际变化更新：距离、路线、父级变换或模型根未变化时不重复执行装配和节点写入；队列内容变化立即同步，内容不变的心跳和其它设备消息不重新调度完整队列。间距检查使用同路线候选及车辆空间网格，避免行驶车辆两两遍历全场。
 
-`PaintingLineCarrierBatchRenderer` 为各 glTF 零部件建立独立 thinInstance 批次，原模型仅承担装配测量和矩阵计算，不参与重复绘制。原网格在接管期间退出启用、绘制和拾取，释放时恢复原状态。每辆车的 Base/R/M 世界矩阵写入对应实例行，可见性按整车世界包围球判断；布局不变时只上传变化实例，静止帧不重复上传或重算包围盒。批次的实例序号映射回原生成物 metadata，点击仍由 `readGeneratedUnitClickTarget` 还原具体小车身份。
+`PaintingLineCarrierBatchRenderer` 为各 glTF 零部件建立独立 thinInstance 批次，原模型仅承担装配测量和矩阵计算，不参与重复绘制。原网格在接管期间退出启用、绘制和拾取，释放时恢复原状态。镜像单面零件使用独立双面材质副本并启用双面光照，源材质保持不变；每个批次复制独立 Geometry，避免共享源 Geometry 的链节互相覆盖薄实例缓冲。每辆车的 Base/R/M 世界矩阵写入对应实例行，可见性按整车世界包围球判断；布局不变时只上传变化实例，静止帧不重复上传或重算包围盒。批次的实例序号映射回原生成物 metadata，点击仍由 `readGeneratedUnitClickTarget` 还原具体小车身份。真实 RTX 5070 Ti WebGL 的 100 辆车对照中，6800 个链节全部保留，帧率由 15.70 提升至 60.01，活动 Mesh 由 7959 降至 138。
 
 停止器交互覆盖层按三类资源合批：橙色标记和透明拾取壳使用 ThinInstance，文字标签把最多 256 个停止器绘制到一张动态图集，再合并为真实四边形几何。标签只在相机或地图世界矩阵变化时更新顶点；命中面片映射到 `generatedUnitInstances`，保留逐停止器身份。
 

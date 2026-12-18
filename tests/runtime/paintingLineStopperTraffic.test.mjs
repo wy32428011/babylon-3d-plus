@@ -548,28 +548,38 @@ test('真实 GLB 多车接收 MQTT 后独立装配、释放并清理', async t =
     assert.ok(baseCenter, `${skidNo} 未建立独立装配枢轴`);
     const rail = root.getDescendants(false).find(node => node.name === 'Rail_01_M');
     assert.equal(rail.parent.name, 'Rail_01_R');
-    const nativeInstance = mesh => mesh.getClassName() === 'InstancedMesh' && mesh.material.backFaceCulling
-      && mesh.getWorldMatrix().determinant() < 0;
-    assert.ok(root.getChildMeshes(false).filter(mesh => mesh.getTotalVertices() > 0 && !nativeInstance(mesh))
+    assert.ok(root.getChildMeshes(false).filter(mesh => mesh.getTotalVertices() > 0)
       .every(mesh => mesh.layerMask === 0 && !mesh.isPickable && !mesh.isEnabled()),
       '已合批原网格必须退出激活评估、绘制和拾取，避免与薄实例重复');
-    const nativeChains = root.getChildMeshes(false).filter(mesh => mesh.name.includes('Link_'));
-    assert.equal(nativeChains.length, 68);
-    assert.ok(nativeChains.every(mesh => mesh.getClassName() === 'InstancedMesh' && mesh.material.backFaceCulling
-      && mesh.getWorldMatrix().determinant() < 0 && mesh.layerMask !== 0 && mesh.isPickable && mesh.isEnabled()),
-      '镜像单面链节必须保留原生实例绘制和拾取');
+    const mirroredChains = root.getChildMeshes(false).filter(mesh => mesh.name.includes('Link_'));
+    assert.equal(mirroredChains.length, 68);
+    assert.ok(mirroredChains.every(mesh => mesh.getClassName() === 'InstancedMesh' && mesh.material.backFaceCulling
+      && mesh.getWorldMatrix().determinant() < 0),
+      '回归前提：链节仍为需要反转绕序的镜像单面实例');
   }
   assert.deepEqual(runtime.getPerformanceMetrics(), {
-    appliedVehicleCount: 2, telemetrySyncCount: 1, batchCount: 54, instanceCount: 2, sourceMeshCount: 108,
+    appliedVehicleCount: 2, telemetrySyncCount: 1, batchCount: 133, instanceCount: 2, sourceMeshCount: 266,
   });
   assert.equal(declarationReads, 2);
   publish(['A', 'B'], 1);
   runtime.tick(0);
   assert.equal(runtime.getPerformanceMetrics().telemetrySyncCount, 1, '重复心跳不得重新调度完整队列');
   const batches = scene.meshes.filter(mesh => mesh.metadata?.paintingLineCarrierBatch === true);
-  assert.equal(batches.length, 54);
+  assert.equal(batches.length, 133);
   assert.ok(batches.every(mesh => mesh.thinInstanceCount === 2));
-  assert.equal(batches.some(mesh => mesh.name.includes('_Link_')), false);
+  const chainBatches = batches.filter(mesh => mesh.name.includes('_Link_'));
+  assert.equal(chainBatches.length, 68);
+  assert.equal(new Set(chainBatches.map(mesh => mesh.geometry?.uniqueId)).size, 68,
+    '共享源 Geometry 的链节批次必须各自持有独立实例缓冲容器');
+  for (const batch of chainBatches) {
+    const source = roots.get('A').getChildMeshes(false).find(mesh => batch.name.endsWith(`_${mesh.name}`));
+    assert.ok(source, `${batch.name} 缺少源链节`);
+    assert.notEqual(batch.material, source.material, '镜像链节必须使用独立材质，不能改写共享源材质');
+    assert.equal(batch.material.backFaceCulling, false);
+    assert.equal(batch.material.separateCullingPass, false, '双面链节必须保持单次绘制');
+    assert.equal(batch.material.twoSidedLighting, true);
+    assert.equal(source.material.backFaceCulling, true, '源链节材质必须保持单面设置');
+  }
   assert.ok(batches.every(mesh => mesh.getChildMeshes(false).length === 0),
     '零件批次不得重复克隆已由其它批次或原生实例承载的子网格');
   assert.equal(batches[0].metadata.generatedUnitInstances[0].sourceAssetCode, 'A');

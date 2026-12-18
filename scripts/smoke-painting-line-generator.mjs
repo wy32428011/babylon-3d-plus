@@ -1,5 +1,6 @@
 /* global window, DataTransfer, DragEvent, location, document */
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createReadStream } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -10,11 +11,29 @@ import mqttPacket from 'mqtt-packet';
 
 const output = path.resolve('output/playwright/painting-line-generator');
 await mkdir(output, { recursive: true });
+const nativeChainBaseline = process.argv.includes('--native-chain-baseline');
+const carrierCountArgument = process.argv.find(argument => argument.startsWith('--cars='));
+const carrierCount = carrierCountArgument ? Number(carrierCountArgument.slice('--cars='.length)) : 2;
+assert.ok(Number.isInteger(carrierCount) && carrierCount >= 2 && carrierCount <= 100);
+const baselineRenderer = nativeChainBaseline ? execFileSync('git', [
+  'show', '373a1fcf:src/runtime/babylon/effects/painting-line/PaintingLineCarrierBatchRenderer.ts',
+], { encoding: 'utf8' }) : null;
 const modelPath = 'Assets/Models/Model-2133117905625784321-涂装物料/ZYF_EQ_TZXC_Optimized_LowPoly_Draco.glb';
 const modelBytes = await readFile(path.resolve('SharedResources', modelPath));
-const mapPath = 'Assets/Models/Model-2129821371589033986-涂装线线体/ZYF_EQ_TZJFX_Babylon_Draco_全高空人行道防坠网_钢构修复版(1).glb';
+const mapPath = 'Assets/Models/Model-2129821371589033986-涂装线线体/ZYF_EQ_TZJFX_optimized.glb';
 const mapAbsolutePath = path.resolve('SharedResources', mapPath);
-const server = await createServer({ server: { host: '127.0.0.1', port: 0, strictPort: false, hmr: false } });
+const server = await createServer({
+  plugins: baselineRenderer ? [{
+    name: 'painting-line-native-chain-baseline',
+    enforce: 'pre',
+    load(id) {
+      if (id.replaceAll('\\', '/').endsWith('/src/runtime/babylon/effects/painting-line/PaintingLineCarrierBatchRenderer.ts')) {
+        return baselineRenderer;
+      }
+    },
+  }] : [],
+  server: { host: '127.0.0.1', port: 0, strictPort: false, hmr: false },
+});
 server.middlewares.use('/__painting_line_map_asset__', (_request, response) => {
   response.setHeader('Content-Type', 'model/gltf-binary');
   createReadStream(mapAbsolutePath).pipe(response);
@@ -200,7 +219,8 @@ try {
     window.paintingLineHarness.scene().getTransformNodeByName(`${id}_modelRoot`).rotation.y = Math.PI / 2;
   }, overlayMapId);
   if (process.argv.includes('--carrier-only')) {
-  await page.evaluate(() => window.paintingLineHarness.publishStopper('ST17', ['SKID-1001', 'SKID-1002'], 3));
+  const skidNos = Array.from({ length: carrierCount }, (_, index) => `SKID-${1001 + index}`);
+  await page.evaluate(skids => window.paintingLineHarness.publishStopper('ST17', skids, 3), skidNos);
   await page.evaluate(() => {
     const harness = window.paintingLineHarness;
     harness.selectGenerator();
@@ -211,7 +231,7 @@ try {
     }, '测试停止器动态小车');
   });
   await startPreview();
-  await page.evaluate(() => window.paintingLineHarness.publishStopper('ST17', ['SKID-1001', 'SKID-1002'], 4));
+  await page.evaluate(skids => window.paintingLineHarness.publishStopper('ST17', skids, 4), skidNos);
   await page.waitForFunction(() => {
     const generatorId = window.paintingLineHarness.generatorId();
     return window.paintingLineHarness.scene()?.meshes.some(mesh => mesh.metadata?.paintingLineStopperBatch
@@ -219,12 +239,12 @@ try {
       && mesh.isEnabled()
       && mesh.name.startsWith(generatorId));
   });
-  await page.waitForFunction(() => {
+  await page.waitForFunction(count => {
     const roots = window.paintingLineHarness.scene()?.transformNodes
       .filter(node => node.name.endsWith('_carrierRoot')) ?? [];
-    return roots.length === 2 && roots.every(root => root.getDescendants(false)
+    return roots.length === count && roots.every(root => root.getDescendants(false)
       .filter(node => node.name.includes('Link_')).length === 68);
-  }, null, { timeout: 120000 });
+  }, carrierCount, { timeout: 120000 });
   await page.evaluate(() => {
     const harness = window.paintingLineHarness;
     harness.selectGenerator();
@@ -235,50 +255,95 @@ try {
     const scene = window.paintingLineHarness.scene();
     const roots = scene?.transformNodes.filter(node => node.name.endsWith('_carrierRoot')) ?? [];
     if (!roots.length || !scene.activeCamera) return;
-    const bounds = roots.map(root => root.getHierarchyBoundingVectors(true));
-    const min = bounds[0].min.clone();
-    const max = bounds[0].max.clone();
-    for (const item of bounds.slice(1)) {
-      min.minimizeInPlace(item.min);
-      max.maximizeInPlace(item.max);
+    const centers = roots.map(root => {
+      const center = root.getDescendants(false).find(node => node.name.endsWith('_paintingLineBaseCenter')) ?? root;
+      center.computeWorldMatrix(true);
+      return center.getWorldMatrix().getTranslation();
+    });
+    const min = centers[0].clone();
+    const max = centers[0].clone();
+    for (const center of centers.slice(1)) {
+      min.minimizeInPlace(center);
+      max.maximizeInPlace(center);
     }
     scene.activeCamera.setTarget(min.add(max).scale(0.5));
-    scene.activeCamera.radius = 6;
+    scene.activeCamera.radius = Math.max(6, min.subtract(max).length() * 0.8);
   });
-  await page.waitForFunction(() => {
+  await page.waitForFunction(({ expectedBatchCount, nativeBaseline }) => {
     const scene = window.paintingLineHarness.scene();
     const roots = scene?.transformNodes.filter(node => node.name.endsWith('_carrierRoot')) ?? [];
     const batches = scene?.meshes.filter(mesh => mesh.metadata?.paintingLineCarrierBatch) ?? [];
-    return batches.length === 54 && roots.every(root => root.getChildMeshes(false)
-      .filter(mesh => mesh.name.includes('Link_'))
-      .every(mesh => mesh.isEnabled() && mesh.layerMask !== 0 && mesh.isPickable));
-  });
+    return batches.length === expectedBatchCount && roots.every(root => {
+      const meshes = root.getChildMeshes(false).filter(mesh => mesh.getTotalVertices() > 0);
+      return nativeBaseline
+        ? meshes.filter(mesh => mesh.name.includes('Link_'))
+          .every(mesh => mesh.isEnabled() && mesh.layerMask !== 0 && mesh.isPickable)
+        : meshes.every(mesh => !mesh.isEnabled() && mesh.layerMask === 0 && !mesh.isPickable);
+    });
+  }, { expectedBatchCount: nativeChainBaseline ? 54 : 133, nativeBaseline: nativeChainBaseline });
   measurements.carrierChains = await page.evaluate(() => {
     const scene = window.paintingLineHarness.scene();
     const roots = scene?.transformNodes.filter(node => node.name.endsWith('_carrierRoot')) ?? [];
     const batches = scene?.meshes.filter(mesh => mesh.metadata?.paintingLineCarrierBatch) ?? [];
     const chains = roots.flatMap(root => root.getChildMeshes(false).filter(mesh => mesh.name.includes('Link_')));
+    const linkBatches = batches.filter(mesh => mesh.name.includes('_Link_'));
     return {
       batchCount: batches.length,
-      nativeLinkCount: chains.length,
-      nativeLinksVisible: chains.every(mesh => mesh.isEnabled() && mesh.layerMask !== 0 && mesh.isPickable),
+      sourceLinkCount: chains.length,
+      sourceLinksSuppressed: chains.every(mesh => !mesh.isEnabled() && mesh.layerMask === 0 && !mesh.isPickable),
+      nativeLinkCount: chains.filter(mesh => mesh.isEnabled() && mesh.layerMask !== 0 && mesh.isPickable).length,
+      linkBatchCount: linkBatches.length,
+      batchedLinkInstances: linkBatches.reduce((sum, mesh) => sum + mesh.thinInstanceCount, 0),
       batchChildren: batches.reduce((sum, mesh) => sum + mesh.getChildMeshes(false).length, 0),
     };
   });
   assert.deepEqual(measurements.carrierChains, {
-    batchCount: 54, nativeLinkCount: 136, nativeLinksVisible: true, batchChildren: 0,
+    batchCount: nativeChainBaseline ? 54 : 133,
+    sourceLinkCount: carrierCount * 68,
+    sourceLinksSuppressed: !nativeChainBaseline,
+    nativeLinkCount: nativeChainBaseline ? carrierCount * 68 : 0,
+    linkBatchCount: nativeChainBaseline ? 0 : 68,
+    batchedLinkInstances: nativeChainBaseline ? 0 : carrierCount * 68,
+    batchChildren: 0,
   });
-  await page.screenshot({ path: path.join(output, 'runtime-carrier-chain.png') });
+  await page.waitForTimeout(1000);
+  await page.screenshot({ path: path.join(output, nativeChainBaseline
+    ? 'runtime-carrier-chain-native.png'
+    : 'runtime-carrier-chain.png') });
+  if (carrierCountArgument) {
+    measurements.performance = await page.evaluate(() => new Promise(resolve => {
+      const scene = window.paintingLineHarness.scene();
+      const engine = scene.getEngine();
+      const startedAt = performance.now();
+      let frameCount = 0;
+      const observer = scene.onAfterRenderObservable.add(() => { frameCount += 1; });
+      setTimeout(() => {
+        scene.onAfterRenderObservable.remove(observer);
+        const elapsedMs = performance.now() - startedAt;
+        resolve({
+          frameCount,
+          elapsedMs,
+          effectiveFps: frameCount * 1000 / elapsedMs,
+          engineFps: engine.getFps(),
+          drawCalls: engine._drawCalls?.current ?? null,
+          activeMeshes: scene.getActiveMeshes().length,
+          renderer: engine.getGlInfo(),
+        });
+      }, 10000);
+    }));
+    console.log('carrier performance', nativeChainBaseline ? 'baseline' : 'optimized', measurements.performance);
+  }
   await page.evaluate(() => {
     const harness = window.paintingLineHarness;
     harness.scene()?.getTransformNodeByName(`${harness.carrierId()}_modelRoot`)?.setEnabled(true);
   });
   assert.deepEqual(errors, []);
-  await writeFile(path.join(output, 'carrier-result.json'), JSON.stringify({
-    ok: true, carrierChains: measurements.carrierChains, errors,
+  await writeFile(path.join(output, nativeChainBaseline ? 'carrier-baseline-result.json' : 'carrier-result.json'), JSON.stringify({
+    ok: true, carrierCount, nativeChainBaseline, carrierChains: measurements.carrierChains,
+    performance: measurements.performance ?? null, errors,
   }, null, 2));
   await page.evaluate(() => window.paintingLineHarness.dispose());
-  console.log('PASS: 两辆动态涂装线小车保留 136 个原生链节实例，54 类零件继续合批。');
+  console.log(`PASS: ${carrierCount} 辆动态涂装线小车，${nativeChainBaseline ? '原生链节基线' : '镜像链节全部合批'}。`);
   } else {
   await startPreview();
   await page.waitForFunction(() => {

@@ -1073,6 +1073,7 @@
 - .github/workflows/release.yml 存在块状 run，CI 可达性需人工复核
 - 动态子进程需复核：scripts/smoke-generated-cargo-preload.mjs（其子测试不计为已覆盖）
 - 动态子进程需复核：scripts/smoke-manual-roam-skeletal.mjs（其子测试不计为已覆盖）
+- 动态子进程需复核：scripts/smoke-painting-line-generator.mjs（其子测试不计为已覆盖）
 - 动态子进程需复核：scripts/smoke-skybox-mosaic.mjs（其子测试不计为已覆盖）
 - 动态子进程需复核：scripts/test-model-download-progress.mjs（其子测试不计为已覆盖）
 - 动态子进程需复核：tests/dataPlatform/environmentBindingAuthority.runner.mjs（其子测试不计为已覆盖）

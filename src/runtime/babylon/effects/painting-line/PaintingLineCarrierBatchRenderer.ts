@@ -1,3 +1,4 @@
+import { Material } from '@babylonjs/core/Materials/material.js';
 import { BoundingSphere } from '@babylonjs/core/Culling/boundingSphere.js';
 import { Frustum } from '@babylonjs/core/Maths/math.frustum.js';
 import { Plane } from '@babylonjs/core/Maths/math.plane.js';
@@ -42,6 +43,8 @@ type BatchEntry = {
 type CarrierBatch = {
   key: string;
   mesh: Mesh;
+  sourceGeometryId: number;
+  sourceMaterial: Material | null;
   matrices: Float32Array;
   capacity: number;
   entries: BatchEntry[];
@@ -78,6 +81,7 @@ export class PaintingLineCarrierBatchRenderer {
   private readonly batches: CarrierBatch[] = [];
   private readonly originalStates = new Map<AbstractMesh, OriginalMeshState>();
   private readonly originalRoots = new Map<string, OriginalRootRecord>();
+  private readonly mirroredMaterials = new Map<Material, Material>();
   private readonly readyEntries: PaintingLineCarrierBatchEntry[] = [];
   private readonly readyByKey = new Map<string, TransformNode>();
   private readonly visibleEntries: PaintingLineCarrierBatchEntry[] = [];
@@ -175,6 +179,8 @@ export class PaintingLineCarrierBatchRenderer {
     for (const batch of this.batches) batch.mesh.dispose(false, false);
     this.batches.length = 0;
     for (const [mesh, state] of this.originalStates) this.restoreOriginalMesh(mesh, state);
+    for (const material of this.mirroredMaterials.values()) material.dispose();
+    this.mirroredMaterials.clear();
     this.originalStates.clear();
     this.originalRoots.clear();
     this.readyEntries.length = 0;
@@ -198,7 +204,8 @@ export class PaintingLineCarrierBatchRenderer {
         if (!cloneSource) continue;
         let batch = previous.get(key);
         if (batch) previous.delete(key);
-        if (batch?.mesh.geometry !== cloneSource.geometry || batch?.mesh.material !== cloneSource.material) {
+        if (batch?.sourceGeometryId !== (cloneSource.geometry?.uniqueId ?? 0)
+          || batch?.sourceMaterial !== cloneSource.material) {
           batch?.mesh.dispose(false, false);
           batch = undefined;
         }
@@ -206,7 +213,12 @@ export class PaintingLineCarrierBatchRenderer {
           batch.entries.length = 0;
           batch.mesh.metadata = { paintingLineCarrierBatch: true, generatedUnitInstances: [] };
         } else {
-          batch = this.createBatch(key, cloneSource, batchEntries.length);
+          batch = this.createBatch(
+            key,
+            cloneSource,
+            batchEntries.length,
+            source.material?.backFaceCulling === true && ensureSyncedWorldMatrix(source).determinant() < 0,
+          );
         }
         const needed = batchEntries.length;
         let resized = false;
@@ -239,8 +251,10 @@ export class PaintingLineCarrierBatchRenderer {
     for (const batch of previous.values()) batch.mesh.dispose(false, false);
   }
 
-  private createBatch(key: string, source: Mesh, instanceCount: number): CarrierBatch {
+  private createBatch(key: string, source: Mesh, instanceCount: number, mirrored: boolean): CarrierBatch {
     const mesh = source.clone(`painting_line_carrier_batch_${key}`, null, false, false);
+    source.geometry?.copy(`${mesh.name}_geometry`)?.applyToMesh(mesh);
+    if (mirrored && source.material) mesh.material = this.getMirroredMaterial(source.material);
     mesh.parent = null;
     mesh.position.setAll(0);
     mesh.scaling.setAll(1);
@@ -256,6 +270,8 @@ export class PaintingLineCarrierBatchRenderer {
     const batch: CarrierBatch = {
       key,
       mesh,
+      sourceGeometryId: source.geometry?.uniqueId ?? 0,
+      sourceMaterial: source.material,
       matrices: new Float32Array(capacity * 16),
       capacity,
       entries: [],
@@ -276,6 +292,20 @@ export class PaintingLineCarrierBatchRenderer {
     };
     mesh.thinInstanceSetBuffer('matrix', batch.matrices, 16, false);
     return batch;
+  }
+
+  private getMirroredMaterial(source: Material): Material {
+    const existing = this.mirroredMaterials.get(source);
+    if (existing) return existing;
+    const material = source.clone(`${source.name}_paintingLineMirrored`);
+    if (!material) throw new Error(`无法为镜像零件复制材质：${source.name}`);
+    material.backFaceCulling = false;
+    material.separateCullingPass = false;
+    if ('twoSidedLighting' in material && typeof material.twoSidedLighting === 'boolean') {
+      material.twoSidedLighting = true;
+    }
+    this.mirroredMaterials.set(source, material);
+    return material;
   }
 
   private updateInstance(batch: CarrierBatch, entry: BatchEntry, force = false): boolean {
@@ -341,7 +371,7 @@ export class PaintingLineCarrierBatchRenderer {
       hasRenderable: childMeshes.some(mesh => mesh.getTotalVertices() > 0),
     });
     for (const mesh of meshes) {
-      if (mesh.getTotalVertices() <= 0 || requiresNativeInstance(mesh)) continue;
+      if (mesh.getTotalVertices() <= 0) continue;
       if (!this.originalStates.has(mesh)) {
         this.originalStates.set(mesh, {
           layerMask: mesh.layerMask,
@@ -384,8 +414,8 @@ export class PaintingLineCarrierBatchRenderer {
       if (
         !batch
         || batch.key !== key
-        || (batch.mesh.geometry?.uniqueId ?? 0) !== (mesh.geometry?.uniqueId ?? 0)
-        || (batch.mesh.material?.uniqueId ?? 0) !== (mesh.material?.uniqueId ?? 0)
+        || batch.sourceGeometryId !== (mesh.geometry?.uniqueId ?? 0)
+        || (batch.sourceMaterial?.uniqueId ?? 0) !== (mesh.material?.uniqueId ?? 0)
       ) {
         return false;
       }
@@ -407,12 +437,7 @@ function meshMap(root: TransformNode): Map<string, AbstractMesh> {
 
 function meshMapFromArray(childMeshes: readonly AbstractMesh[]): Map<string, AbstractMesh> {
   const meshes = childMeshes
-    .filter(mesh => mesh.getTotalVertices() > 0 && !requiresNativeInstance(mesh))
+    .filter(mesh => mesh.getTotalVertices() > 0)
     .sort((left, right) => left.name.localeCompare(right.name));
   return new Map(meshes.map((mesh, index) => [`${index}_${mesh.name}`, mesh]));
-}
-
-function requiresNativeInstance(mesh: AbstractMesh): boolean {
-  return mesh instanceof InstancedMesh && mesh.material?.backFaceCulling === true
-    && mesh.getWorldMatrix().determinant() < 0;
 }
