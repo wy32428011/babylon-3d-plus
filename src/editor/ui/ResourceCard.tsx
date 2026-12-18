@@ -6,6 +6,7 @@ import {
   type ProjectLibraryItem,
 } from '../assets/projectLibrary';
 import styles from './ResourceCard.module.css';
+import { ResourceCardPrismGlyph } from './PrismIcons';
 
 type ResourceCardProps = {
   item: ProjectLibraryItem;
@@ -51,6 +52,7 @@ export function ResourceCard({
         !disabled ? 'resource-card-clickable' : '',
         focused ? 'resource-card-focused' : '',
       ].filter(Boolean).join(' ')}
+      data-library-key={library.key}
       disabled={disabled}
       draggable={draggable && !disabled}
       onClick={onClick}
@@ -63,8 +65,12 @@ export function ResourceCard({
       <span className={`resource-card-preview ${styles.preview}`}>
         {thumbnailUrl ? (
           <img alt="" className="resource-card-thumbnail" draggable={false} src={thumbnailUrl} />
-        ) : (
+        ) : className === 'skybox-resource-card' ? (
           <ResourceIcon icon={item.icon} />
+        ) : (
+          <span className="resource-card-prism-icon" aria-hidden="true">
+            <ResourceCardPrismGlyph icon={item.icon} />
+          </span>
         )}
         {item.hasStatusBadge ? <span aria-hidden="true" className="resource-card-status-badge" /> : null}
         {highDensity ? <span className={styles.densityBadge}>源模型高密度</span> : null}

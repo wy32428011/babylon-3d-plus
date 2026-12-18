@@ -323,7 +323,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
             <div className="group-spatial-transform-row">
               <span>位置</span>
               {axes.map((axis) => (
-                <label className="group-spatial-axis" key={`group-position-${axis}`}>
+                <label className="group-spatial-axis" data-axis={axis} key={`group-position-${axis}`}>
                   <span>{axis.toUpperCase()}</span>
                   <GroupSpatialAxisInput
                     ariaLabel={`群组位置 ${axis.toUpperCase()}`}
@@ -338,7 +338,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
             <div className="group-spatial-transform-row">
               <span>旋转</span>
               {axes.map((axis) => (
-                <label className="group-spatial-axis" key={`group-rotation-${axis}`}>
+                <label className="group-spatial-axis" data-axis={axis} key={`group-rotation-${axis}`}>
                   <span>{axis.toUpperCase()}</span>
                   <GroupSpatialAxisInput
                     ariaLabel={`群组旋转 ${axis.toUpperCase()}`}
@@ -357,7 +357,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
             <div className="group-spatial-transform-row">
               <span>缩放</span>
               {axes.map((axis) => (
-                <label className="group-spatial-axis" key={`group-scale-${axis}`}>
+                <label className="group-spatial-axis" data-axis={axis} key={`group-scale-${axis}`}>
                   <span>{axis.toUpperCase()}</span>
                   <GroupSpatialAxisInput
                     ariaLabel={`群组缩放 ${axis.toUpperCase()}`}
@@ -450,7 +450,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
         <fieldset className="transform-fieldset transform-axis-fieldset" key={field}>
           <legend>{getTransformLegend(field, meshRenderer?.meshKind, light?.lightKind)}</legend>
           {axes.map((axis) => (
-            <label className="number-row" key={`${field}-${axis}`}>
+            <label className="number-row" data-axis={axis} key={`${field}-${axis}`}>
               <span>{axis.toUpperCase()}</span>
               <input
                 type="number"

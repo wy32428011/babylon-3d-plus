@@ -2,6 +2,17 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { version as packageVersion } from '../../../package.json';
 import { useEditorStore } from '../store/editorStore';
 import { APPLICATION_NAME, BrandLogo } from '../ui/BrandLogo';
+import {
+  IconAppUpdate,
+  IconCloudPublish,
+  IconDataPlatform,
+  IconLoadScene,
+  IconNewWindow,
+  IconParametricCube,
+  IconPlusSpark,
+  IconRecentClock,
+  IconWorkspaceDrive,
+} from '../ui/PrismIcons';
 import { createProjectOpenSession } from './projectLoadingCancellation';
 import { beginHomeProjectOpenTrace, beginProjectOpenRequest, finishProjectOpenTrace, finishUnboundProjectOpenTrace } from '../loading/projectOpenTrace';
 import type { ProjectOpenTraceContext } from '../../../electron/shared/projectOpenTrace';
@@ -614,25 +625,26 @@ export function HomePage({
           <p>项目启动台</p>
         </div>
         <div className="home-actions" aria-label="首页操作">
-          {onEnterParametricWorkbench ? <button disabled={isOpeningDataPlatformProject} onClick={onEnterParametricWorkbench} type="button">参数化工作台</button> : null}
-          <button disabled={isOpeningDataPlatformProject} onClick={onNewScene} type="button">新建场景</button>
+          {onEnterParametricWorkbench ? <button disabled={isOpeningDataPlatformProject} onClick={onEnterParametricWorkbench} type="button"><IconParametricCube />参数化工作台</button> : null}
+          <button disabled={isOpeningDataPlatformProject} onClick={onNewScene} type="button"><IconPlusSpark />新建场景</button>
           <button
             disabled={isOpeningDataPlatformProject || busyActionId === 'open-scene-dialog'}
             onClick={() => void handleOpenSceneDialog()}
             type="button"
           >
-            打开场景文件
+            <IconLoadScene />打开场景文件
           </button>
           <button
             disabled={isOpeningDataPlatformProject || busyActionId === 'select-project'}
             onClick={() => void handleSelectProjectDirectory()}
             type="button"
           >
-            打开项目目录
+            <IconWorkspaceDrive />打开项目目录
           </button>
-          <button disabled={isOpeningDataPlatformProject} onClick={openDataPlatformConfigDialog} type="button">数据中台配置</button>
+          <button disabled={isOpeningDataPlatformProject} onClick={openDataPlatformConfigDialog} type="button"><IconDataPlatform />数据中台配置</button>
           {onCheckForUpdate ? (
             <button disabled={isOpeningDataPlatformProject} onClick={onCheckForUpdate} type="button">
+              <IconAppUpdate />
               {appUpdateState?.stage === 'downloaded'
                 ? `重启安装 v${appUpdateState.availableVersion ?? ''}`
                 : appUpdateState?.stage === 'available'
@@ -644,14 +656,14 @@ export function HomePage({
                       : '检查更新'}
             </button>
           ) : null}
-          <button disabled={isOpeningDataPlatformProject} onClick={onEnterBlankEditor} type="button">进入空白编辑器</button>
+          <button disabled={isOpeningDataPlatformProject} onClick={onEnterBlankEditor} type="button"><IconPlusSpark />进入空白编辑器</button>
           {window.editorApi?.openNewEditorInstance ? (
             <button
               disabled={isOpeningDataPlatformProject}
               onClick={() => void handleOpenNewEditorInstance()}
               type="button"
             >
-              新开编辑器窗口
+              <IconNewWindow />新开编辑器窗口
             </button>
           ) : null}
         </div>
@@ -660,6 +672,7 @@ export function HomePage({
       <section className="home-workspace-bar" aria-label="数据中台工作区">
         <div className="home-workspace-summary">
           <div className="home-workspace-heading">
+            <IconWorkspaceDrive />
             <strong>数据中台工作区</strong>
             <span className={dataPlatformConfig.usesDefaultWorkspace ? 'home-workspace-badge' : 'home-workspace-badge home-workspace-badge-custom'}>
               {dataPlatformConfig.usesDefaultWorkspace ? '默认' : '自定义'}
@@ -699,7 +712,7 @@ export function HomePage({
       <section className="home-content">
         <section className="home-panel home-recent-panel home-data-platform-panel" aria-label="数据中台最近项目">
           <div className="home-panel-header">
-            <h2>最近项目</h2>
+            <h2><IconCloudPublish />最近项目</h2>
             <div className="home-panel-header-actions">
               <span>数据中台 · {projectCountLabel}</span>
               <button
@@ -843,7 +856,7 @@ export function HomePage({
 
         <section className="home-panel home-recent-panel" aria-label="最近打开场景">
           <div className="home-panel-header">
-            <h2>最近场景</h2>
+            <h2><IconRecentClock />最近场景</h2>
             <span>{isLoadingRecent ? '加载中' : `${recentWorkspaces.scenes.length} 项`}</span>
           </div>
           <div className="home-recent-list">

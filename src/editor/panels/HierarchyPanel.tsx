@@ -30,6 +30,15 @@ import {
 } from '../model/entityHierarchy';
 import { getCompositionArrayInfo, getEntityArrayIdentifierError } from '../model/modelArray';
 import { EntityArrayDialog, type EntityArrayDialogValue } from '../ui/EntityArrayDialog';
+import {
+  HierarchyCollapseAllIcon,
+  HierarchyEntityIcon,
+  HierarchyExpandAllIcon,
+  HierarchyEyeIcon,
+  HierarchyLockIcon,
+  HierarchySearchIcon,
+  resolveHierarchyEntityKind,
+} from '../ui/PrismIcons';
 import { useEditorStore } from '../store/editorStore';
 
 const HIERARCHY_DRAG_MIME_TYPE = 'application/x-babylon-editor-hierarchy-entities';
@@ -545,7 +554,7 @@ export function HierarchyPanel(props: HierarchyPanelProps) {
       <div className="hierarchy-tab-label">模型树</div>
       <div className="hierarchy-toolbar">
         <label className="hierarchy-search-box">
-          <span className="hierarchy-search-icon" aria-hidden="true">⌕</span>
+          <span className="hierarchy-search-icon" aria-hidden="true"><HierarchySearchIcon /></span>
           <input
             aria-label="搜索模型树对象"
             className="hierarchy-search-input"
@@ -564,7 +573,7 @@ export function HierarchyPanel(props: HierarchyPanelProps) {
             title="全部展开"
             type="button"
           >
-            <span aria-hidden="true">⊞</span>
+            <HierarchyExpandAllIcon />
           </button>
           <button
             aria-label="全部收缩"
@@ -574,7 +583,7 @@ export function HierarchyPanel(props: HierarchyPanelProps) {
             title="全部收缩"
             type="button"
           >
-            <span aria-hidden="true">⊟</span>
+            <HierarchyCollapseAllIcon />
           </button>
         </div>
         <button className="hierarchy-new-folder-button" disabled={props.readOnly} onClick={handleCreateFolder} type="button">
@@ -605,6 +614,7 @@ export function HierarchyPanel(props: HierarchyPanelProps) {
                 const isVisible = isEntityEffectivelyVisible(entities, entity);
                 const isLocked = isEntityEffectivelyLocked(entities, entity);
                 const isCollapsed = isFolder && collapsedFolderIds.has(entity.id) && !searchText.trim();
+                const entityKind = resolveHierarchyEntityKind(entity);
                 const rowClassName = [
                   'entity-tree-row',
                   isSelected ? 'selected' : '',
@@ -617,6 +627,7 @@ export function HierarchyPanel(props: HierarchyPanelProps) {
                 return (
                   <div
                     className={rowClassName}
+                    data-entity-kind={entityKind}
                     draggable={!props.readOnly && !isEntityEffectivelyLocked(entities, entity)}
                     key={entity.id}
                     onClick={(event) => handleRowClick(event, row, rowIndex)}
@@ -635,10 +646,7 @@ export function HierarchyPanel(props: HierarchyPanelProps) {
                       title={isVisible ? '隐藏' : '显示'}
                       type="button"
                     >
-                      <span
-                        className={isVisible ? 'entity-eye-icon' : 'entity-eye-icon entity-eye-icon-hidden'}
-                        aria-hidden="true"
-                      />
+                      <HierarchyEyeIcon visible={isVisible} />
                     </button>
                     <button
                       aria-label={isLocked ? `解锁 ${entity.name}` : `锁定 ${entity.name}`}
@@ -648,10 +656,7 @@ export function HierarchyPanel(props: HierarchyPanelProps) {
                       title={isLocked ? '解锁' : '锁定'}
                       type="button"
                     >
-                      <span
-                        className={isLocked ? 'entity-lock-icon locked' : 'entity-lock-icon'}
-                        aria-hidden="true"
-                      />
+                      <HierarchyLockIcon locked={isLocked} />
                     </button>
                     <span className="entity-tree-indent" aria-hidden="true" />
                     <button
@@ -673,7 +678,7 @@ export function HierarchyPanel(props: HierarchyPanelProps) {
                           : 'entity-type-icon entity-type-object'}
                       aria-hidden="true"
                     >
-                      {isFolder ? '▦' : entity.components.skybox ? '◉' : '◎'}
+                      <HierarchyEntityIcon kind={entityKind} />
                     </span>
                     {renamingEntityId === entity.id ? (
                       <input

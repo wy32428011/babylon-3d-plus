@@ -13,22 +13,25 @@
   gap: 8px;
   width: 100%;
   min-height: 28px;
-  padding: 4px 2px;
+  padding: 4px 6px;
   border: 0;
+  border-radius: 5px;
   color: inherit;
   background: transparent;
   font: inherit;
+  font-weight: 650;
   text-align: left;
   cursor: pointer;
+  transition: color 140ms ease, background-color 140ms ease;
 }
 
 .panel .collapsible-fieldset-toggle:hover {
-  color: #a1d4ff;
-  background: #ffffff08;
+  color: #7dd3fc;
+  background: rgb(56 189 248 / 10%);
 }
 
 .panel .collapsible-fieldset-toggle:focus-visible {
-  outline: 2px solid #5faaff;
+  outline: 2px solid #38bdf8;
   outline-offset: 2px;
 }
 
@@ -37,9 +40,15 @@
   width: 6px;
   height: 6px;
   margin: 0 3px;
-  border-right: 1.5px solid currentColor;
-  border-bottom: 1.5px solid currentColor;
+  border-right: 1.5px solid #38bdf8;
+  border-bottom: 1.5px solid #38bdf8;
   transform: rotate(-45deg);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .collapsible-fieldset-arrow {
+    transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
 }
 
 .collapsible-fieldset-toggle[aria-expanded='true'] .collapsible-fieldset-arrow {

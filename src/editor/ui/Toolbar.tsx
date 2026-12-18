@@ -44,6 +44,33 @@ import { ToolbarTaskProgress } from '../deployment/ToolbarTaskProgress';
 import { APPLICATION_NAME, BrandLogo } from './BrandLogo';
 import { RETURN_TO_HOME_PAGE_LABEL } from '../home/returnToHomePage';
 import { FullscreenGlyph } from '../../shared/ui/FullscreenGlyph';
+import {
+  IconAppUpdate,
+  IconBackHome,
+  IconCadBlueprint,
+  IconCloudPublish,
+  IconDelete,
+  IconDeployBox,
+  IconFetchData,
+  IconGlobalSpace,
+  IconHistoryReplay,
+  IconLightingSun,
+  IconLoadScene,
+  IconLocalSpace,
+  IconMqttSignal,
+  IconNewWindow,
+  IconOrthographic,
+  IconPerfPlay,
+  IconPlay,
+  IconRedo,
+  IconRotate,
+  IconSaveScene,
+  IconScale,
+  IconStop,
+  IconTopView,
+  IconTranslate,
+  IconUndo,
+} from './PrismIcons';
 
 const TRANSFORM_TOOL_LABELS: Record<TransformTool, string> = {
   translate: '移动 (E)',
@@ -55,27 +82,6 @@ const TRANSFORM_SPACE_LABELS: Record<TransformSpace, string> = {
   local: '局部',
   global: '全局',
 };
-
-const TOOLBAR_ICONS = {
-  translate: '↔',
-  rotate: '⟳',
-  scale: '⛶',
-  local: '⌖',
-  global: '◎',
-  topView: '俯',
-  orthographic: '正',
-  delete: '⌫',
-  undo: '↶',
-  redo: '↷',
-  save: '💾',
-  load: '📂',
-  publish: '☁',
-  deployment: '📦',
-  cad: '▧',
-  mqtt: 'MQ',
-  fetch: '⤓',
-  home: '←',
-} as const;
 
 const STACKER_SIMULATION_SCENARIO_LABELS: Record<StackerSimulationScenario, string> = {
   cycle: '循环',
@@ -198,11 +204,14 @@ type ToolbarProps = {
   onCheckForUpdate?: () => void;
 };
 
+type PrismButtonTone = 'spatial' | 'view' | 'light' | 'sim' | 'asset' | 'danger' | 'cyan';
+
 type ToolbarIconButtonProps = {
   active?: boolean;
   disabled?: boolean;
   icon: ReactNode;
   label: string;
+  tone?: PrismButtonTone;
   onClick: () => void;
 };
 
@@ -213,6 +222,7 @@ function ToolbarIconButton(props: ToolbarIconButtonProps) {
       aria-label={props.label}
       aria-pressed={props.active}
       className={props.active ? 'toolbar-button toolbar-icon-button active' : 'toolbar-button toolbar-icon-button'}
+      data-prism-tone={props.tone}
       disabled={props.disabled}
       onClick={(event) => {
         props.onClick();
@@ -559,7 +569,7 @@ export function Toolbar(props: ToolbarProps) {
         title={RETURN_TO_HOME_PAGE_LABEL}
         type="button"
       >
-        <span aria-hidden="true">{TOOLBAR_ICONS.home}</span>
+        <IconBackHome />
         返回
       </button>
       <strong aria-label={APPLICATION_NAME} className="toolbar-title">
@@ -567,54 +577,63 @@ export function Toolbar(props: ToolbarProps) {
         <span className="toolbar-product-name">3D EDITOR</span>
       </strong>
       <div className="toolbar-scroll">
-      <ToolbarIconButton
-        active={props.transformTool === 'translate'}
-        disabled={props.readOnly}
-        icon={TOOLBAR_ICONS.translate}
-        label={TRANSFORM_TOOL_LABELS.translate}
-        onClick={() => props.onSetTransformTool('translate')}
-      />
-      <ToolbarIconButton
-        active={props.transformTool === 'rotate'}
-        disabled={props.readOnly}
-        icon={TOOLBAR_ICONS.rotate}
-        label={TRANSFORM_TOOL_LABELS.rotate}
-        onClick={() => props.onSetTransformTool('rotate')}
-      />
-      <ToolbarIconButton
-        active={props.transformTool === 'scale'}
-        disabled={props.readOnly}
-        icon={TOOLBAR_ICONS.scale}
-        label={TRANSFORM_TOOL_LABELS.scale}
-        onClick={() => props.onSetTransformTool('scale')}
-      />
+      <div className="toolbar-segment" aria-label="空间变换工具">
+        <ToolbarIconButton
+          active={props.transformTool === 'translate'}
+          disabled={props.readOnly}
+          icon={<IconTranslate />}
+          label={TRANSFORM_TOOL_LABELS.translate}
+          tone="spatial"
+          onClick={() => props.onSetTransformTool('translate')}
+        />
+        <ToolbarIconButton
+          active={props.transformTool === 'rotate'}
+          disabled={props.readOnly}
+          icon={<IconRotate />}
+          label={TRANSFORM_TOOL_LABELS.rotate}
+          tone="view"
+          onClick={() => props.onSetTransformTool('rotate')}
+        />
+        <ToolbarIconButton
+          active={props.transformTool === 'scale'}
+          disabled={props.readOnly}
+          icon={<IconScale />}
+          label={TRANSFORM_TOOL_LABELS.scale}
+          tone="cyan"
+          onClick={() => props.onSetTransformTool('scale')}
+        />
+      </div>
       <div className="toolbar-segment" aria-label="变换坐标空间">
         <ToolbarIconButton
           active={props.transformSpace === 'local'}
           disabled={props.readOnly}
-          icon={TOOLBAR_ICONS.local}
+          icon={<IconLocalSpace />}
           label={TRANSFORM_SPACE_LABELS.local}
+          tone="spatial"
           onClick={() => props.onSetTransformSpace('local')}
         />
         <ToolbarIconButton
           active={props.transformSpace === 'global'}
           disabled={props.readOnly}
-          icon={TOOLBAR_ICONS.global}
+          icon={<IconGlobalSpace />}
           label={TRANSFORM_SPACE_LABELS.global}
+          tone="spatial"
           onClick={() => props.onSetTransformSpace('global')}
         />
       </div>
       <div className="toolbar-segment" aria-label="视图模式">
         <ToolbarIconButton
           active={props.cameraOrientation === 'top'}
-          icon={TOOLBAR_ICONS.topView}
+          icon={<IconTopView />}
           label={props.cameraOrientation === 'top' ? '退出俯视视角' : '进入俯视视角'}
+          tone="view"
           onClick={() => props.onToggleCameraStandardView('top')}
         />
         <ToolbarIconButton
           active={props.cameraProjection === 'orthographic'}
-          icon={TOOLBAR_ICONS.orthographic}
+          icon={<IconOrthographic />}
           label={props.cameraProjection === 'orthographic' ? '切换为透视投影' : '切换为正交投影'}
+          tone="view"
           onClick={() => props.onSetCameraProjection(props.cameraProjection === 'orthographic' ? 'perspective' : 'orthographic')}
         />
       </div>
@@ -699,30 +718,36 @@ export function Toolbar(props: ToolbarProps) {
           onChange={(event) => handleSnapSettingChange('scale', event.target.value)}
         />
       </label>
-      <ToolbarIconButton disabled={!props.canDelete} icon={TOOLBAR_ICONS.delete} label="删除" onClick={props.onDeleteSelectedEntity} />
-      <ToolbarIconButton disabled={!props.canUndo} icon={TOOLBAR_ICONS.undo} label="撤销 (Ctrl+Z)" onClick={props.onUndo} />
-      <ToolbarIconButton disabled={!props.canRedo} icon={TOOLBAR_ICONS.redo} label="重做" onClick={props.onRedo} />
-      <ToolbarIconButton
-        disabled={isPreview || Boolean(props.cadImportProgress?.active) || props.deploymentExportBusy}
-        icon="▶"
-        label="运行"
-        onClick={props.onStartRuntimePreview}
-      />
-      <button
-        aria-label="性能运行"
-        aria-pressed={isPreview && props.runtimePerformanceEnabled}
-        className={isPreview && props.runtimePerformanceEnabled ? 'toolbar-button toolbar-performance-run active' : 'toolbar-button toolbar-performance-run'}
-        disabled={isPreview || Boolean(props.cadImportProgress?.active) || props.deploymentExportBusy}
-        onClick={(event) => {
-          props.onStartPerformanceRuntimePreview();
-          event.currentTarget.blur();
-        }}
-        title="在编辑器中运行当前场景并记录性能，停止后可复制本次报告"
-        type="button"
-      >
-        <span aria-hidden="true">▶</span> 性能运行
-      </button>
-      <ToolbarIconButton disabled={!isPreview} icon="■" label="停止" onClick={props.onStopRuntimePreview} />
+      <div className="toolbar-segment" aria-label="编辑操作">
+        <ToolbarIconButton disabled={!props.canDelete} icon={<IconDelete />} label="删除" tone="danger" onClick={props.onDeleteSelectedEntity} />
+        <ToolbarIconButton disabled={!props.canUndo} icon={<IconUndo />} label="撤销 (Ctrl+Z)" tone="spatial" onClick={props.onUndo} />
+        <ToolbarIconButton disabled={!props.canRedo} icon={<IconRedo />} label="重做" tone="spatial" onClick={props.onRedo} />
+      </div>
+      <div className="toolbar-segment" aria-label="运行控制">
+        <ToolbarIconButton
+          disabled={isPreview || Boolean(props.cadImportProgress?.active) || props.deploymentExportBusy}
+          icon={<IconPlay />}
+          label="运行"
+          tone="sim"
+          onClick={props.onStartRuntimePreview}
+        />
+        <button
+          aria-label="性能运行"
+          aria-pressed={isPreview && props.runtimePerformanceEnabled}
+          className={isPreview && props.runtimePerformanceEnabled ? 'toolbar-button toolbar-performance-run active' : 'toolbar-button toolbar-performance-run'}
+          data-prism-tone="spatial"
+          disabled={isPreview || Boolean(props.cadImportProgress?.active) || props.deploymentExportBusy}
+          onClick={(event) => {
+            props.onStartPerformanceRuntimePreview();
+            event.currentTarget.blur();
+          }}
+          title="在编辑器中运行当前场景并记录性能，停止后可复制本次报告"
+          type="button"
+        >
+          <IconPerfPlay /> 性能运行
+        </button>
+        <ToolbarIconButton disabled={!isPreview} icon={<IconStop />} label="停止" tone="danger" onClick={props.onStopRuntimePreview} />
+      </div>
       <span
         aria-live="polite"
         className={isPreview ? `mqtt-runtime-status mqtt-runtime-status-${mqttRuntimeStatus.state}` : 'mqtt-runtime-status'}
@@ -730,47 +755,53 @@ export function Toolbar(props: ToolbarProps) {
       >
         {isPreview ? MQTT_STATUS_LABELS[mqttRuntimeStatus.state] : '编辑中'}
       </span>
-      <ToolbarIconButton
-        active={props.sceneFullscreen}
-        icon={<FullscreenGlyph exit={props.sceneFullscreen} />}
-        label={props.sceneFullscreen ? '退出全屏 (F11)' : '全屏显示场景 (F11)'}
-        onClick={props.onToggleSceneFullscreen}
-      />
-      {props.onOpenLightingManager && <ToolbarIconButton
-        icon={<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
-          <circle cx="12" cy="12" r="4" /><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4.2 4.2l2.1 2.1m11.4 11.4 2.1 2.1m0-15.6-2.1 2.1M6.3 17.7l-2.1 2.1" />
-        </svg>}
-        label="光照与烘焙管理器"
-        onClick={props.onOpenLightingManager}
-      />}
-      <ToolbarIconButton
-        disabled={props.readOnly || Boolean(props.cadImportProgress?.active) || props.deploymentExportBusy}
-        icon={TOOLBAR_ICONS.cad}
-        label="导入CAD参考图"
-        onClick={props.onImportCadReference}
-      />
-      <ToolbarIconButton
-        active={props.mqttConfig.enabled}
-        disabled={props.readOnly}
-        icon={TOOLBAR_ICONS.mqtt}
-        label="配置 MQTT 与本地模拟"
-        onClick={props.onOpenMqttConfig}
-      />
-      <ToolbarIconButton
-        disabled={props.readOnly}
-        icon={TOOLBAR_ICONS.fetch}
-        label="配置 Fetch 请求"
-        onClick={() => {
-          setFetchDraft(props.fetchConfig);
-          setFetchConfigDialogOpen(true);
-        }}
-      />
-      {props.onOpenHistoryReplay && <ToolbarIconButton
-        disabled={props.readOnly}
-        icon={<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2.5 7M3 4v7h7M12 7v5l3 2" /></svg>}
-        label="时光回溯设置"
-        onClick={props.onOpenHistoryReplay}
-      />}
+      <div className="toolbar-segment" aria-label="场景与数据工具">
+        <ToolbarIconButton
+          active={props.sceneFullscreen}
+          icon={<FullscreenGlyph exit={props.sceneFullscreen} />}
+          label={props.sceneFullscreen ? '退出全屏 (F11)' : '全屏显示场景 (F11)'}
+          tone="view"
+          onClick={props.onToggleSceneFullscreen}
+        />
+        {props.onOpenLightingManager && <ToolbarIconButton
+          icon={<IconLightingSun />}
+          label="光照与烘焙管理器"
+          tone="light"
+          onClick={props.onOpenLightingManager}
+        />}
+        <ToolbarIconButton
+          disabled={props.readOnly || Boolean(props.cadImportProgress?.active) || props.deploymentExportBusy}
+          icon={<IconCadBlueprint />}
+          label="导入CAD参考图"
+          tone="asset"
+          onClick={props.onImportCadReference}
+        />
+        <ToolbarIconButton
+          active={props.mqttConfig.enabled}
+          disabled={props.readOnly}
+          icon={<IconMqttSignal />}
+          label="配置 MQTT 与本地模拟"
+          tone="sim"
+          onClick={props.onOpenMqttConfig}
+        />
+        <ToolbarIconButton
+          disabled={props.readOnly}
+          icon={<IconFetchData />}
+          label="配置 Fetch 请求"
+          tone="cyan"
+          onClick={() => {
+            setFetchDraft(props.fetchConfig);
+            setFetchConfigDialogOpen(true);
+          }}
+        />
+        {props.onOpenHistoryReplay && <ToolbarIconButton
+          disabled={props.readOnly}
+          icon={<IconHistoryReplay />}
+          label="时光回溯设置"
+          tone="view"
+          onClick={props.onOpenHistoryReplay}
+        />}
+      </div>
       {props.cadImportProgress ? (
         <ToolbarTaskProgress
           detail={props.cadImportProgress.detail}
@@ -781,57 +812,63 @@ export function Toolbar(props: ToolbarProps) {
           onDismiss={props.cadImportProgress.active ? undefined : props.onDismissCadImportProgress}
         />
       ) : null}
-      <ToolbarIconButton disabled={props.readOnly || props.digitalTwinPublishBusy || Boolean(props.cadImportProgress?.active)} icon={TOOLBAR_ICONS.save} label="保存场景" onClick={props.onSaveScene} />
-      <ToolbarIconButton disabled={props.readOnly || props.digitalTwinPublishBusy || Boolean(props.cadImportProgress?.active)} icon={TOOLBAR_ICONS.load} label="加载场景" onClick={props.onLoadScene} />
-      {props.onOpenNewEditorInstance ? (
+      <div className="toolbar-segment" aria-label="文件与发布">
+        <ToolbarIconButton disabled={props.readOnly || props.digitalTwinPublishBusy || Boolean(props.cadImportProgress?.active)} icon={<IconSaveScene />} label="保存场景" tone="spatial" onClick={props.onSaveScene} />
+        <ToolbarIconButton disabled={props.readOnly || props.digitalTwinPublishBusy || Boolean(props.cadImportProgress?.active)} icon={<IconLoadScene />} label="加载场景" tone="light" onClick={props.onLoadScene} />
+        {props.onOpenNewEditorInstance ? (
+          <ToolbarIconButton
+            icon={<IconNewWindow />}
+            label="新开编辑器窗口（可跨场景复制模型）"
+            tone="asset"
+            onClick={props.onOpenNewEditorInstance}
+          />
+        ) : null}
         <ToolbarIconButton
-          icon="⧉"
-          label="新开编辑器窗口（可跨场景复制模型）"
-          onClick={props.onOpenNewEditorInstance}
+          disabled={isPreview || Boolean(props.cadImportProgress?.active) || props.deploymentExportBusy || props.digitalTwinPublishBusy}
+          icon={<IconCloudPublish />}
+          label="发布到数据中台"
+          tone="spatial"
+          onClick={props.onOpenDigitalTwinPublish}
         />
-      ) : null}
-      <ToolbarIconButton
-        disabled={isPreview || Boolean(props.cadImportProgress?.active) || props.deploymentExportBusy || props.digitalTwinPublishBusy}
-        icon={TOOLBAR_ICONS.publish}
-        label="发布到数据中台"
-        onClick={props.onOpenDigitalTwinPublish}
-      />
-      {props.digitalTwinPublishBusy && props.digitalTwinPublishProgress ? (
-        <ToolbarTaskProgress
-          detail={props.digitalTwinPublishProgress.detail}
-          label="数字孪生发布"
-          percent={props.digitalTwinPublishProgress.percent}
-        />
-      ) : null}
-      <ToolbarIconButton
-        disabled={isPreview || Boolean(props.cadImportProgress?.active) || props.deploymentExportBusy || props.digitalTwinPublishBusy}
-        icon={TOOLBAR_ICONS.deployment}
-        label="导出离线部署包"
-        onClick={props.onOpenDeploymentExport}
-      />
-      {props.deploymentExportBusy && deploymentExportProgress ? (
-        <ToolbarTaskProgress
-          detail={createDeploymentToolbarDetail(deploymentExportProgress)}
-          label={getDeploymentStageLabel(deploymentExportProgress.stage, props.deploymentExportStatus)}
-          percent={deploymentExportProgress.percent}
-        />
-      ) : null}
-      {props.onCheckForUpdate ? (
+        {props.digitalTwinPublishBusy && props.digitalTwinPublishProgress ? (
+          <ToolbarTaskProgress
+            detail={props.digitalTwinPublishProgress.detail}
+            label="数字孪生发布"
+            percent={props.digitalTwinPublishProgress.percent}
+          />
+        ) : null}
         <ToolbarIconButton
-          active={props.appUpdateStage === 'available' || props.appUpdateStage === 'downloaded'}
-          icon={<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" /></svg>}
-          label={
-            props.appUpdateStage === 'downloaded'
-              ? `新版本 v${props.appUpdateVersion ?? ''} 已就绪，点击重启安装`
-              : props.appUpdateStage === 'available'
-                ? `发现新版本 v${props.appUpdateVersion ?? ''}，点击下载`
-                : props.appUpdateStage === 'downloading'
-                  ? '正在下载软件更新，点击查看进度'
-                  : '检查软件更新'
-          }
-          onClick={props.onCheckForUpdate}
+          disabled={isPreview || Boolean(props.cadImportProgress?.active) || props.deploymentExportBusy || props.digitalTwinPublishBusy}
+          icon={<IconDeployBox />}
+          label="导出离线部署包"
+          tone="asset"
+          onClick={props.onOpenDeploymentExport}
         />
-      ) : null}
+        {props.deploymentExportBusy && deploymentExportProgress ? (
+          <ToolbarTaskProgress
+            detail={createDeploymentToolbarDetail(deploymentExportProgress)}
+            label={getDeploymentStageLabel(deploymentExportProgress.stage, props.deploymentExportStatus)}
+            percent={deploymentExportProgress.percent}
+          />
+        ) : null}
+        {props.onCheckForUpdate ? (
+          <ToolbarIconButton
+            active={props.appUpdateStage === 'available' || props.appUpdateStage === 'downloaded'}
+            icon={<IconAppUpdate />}
+            label={
+              props.appUpdateStage === 'downloaded'
+                ? `新版本 v${props.appUpdateVersion ?? ''} 已就绪，点击重启安装`
+                : props.appUpdateStage === 'available'
+                  ? `发现新版本 v${props.appUpdateVersion ?? ''}，点击下载`
+                  : props.appUpdateStage === 'downloading'
+                    ? '正在下载软件更新，点击查看进度'
+                    : '检查软件更新'
+            }
+            tone="sim"
+            onClick={props.onCheckForUpdate}
+          />
+        ) : null}
+      </div>
       </div>
       {props.mqttConfigDialogOpen ? (
         <div

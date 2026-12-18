@@ -53,23 +53,23 @@
 
 .viewport-orientation-face polygon {
   --face-light: 0.5;
-  fill: #344654;
-  opacity: calc(0.5 + var(--face-light) * 0.42);
-  stroke: rgb(174 205 224 / 70%);
+  fill: #243550;
+  opacity: calc(0.56 + var(--face-light) * 0.4);
+  stroke: rgb(148 197 255 / 68%);
   stroke-linejoin: round;
-  stroke-width: 0.8;
-  transition: fill 100ms ease, stroke 100ms ease;
+  stroke-width: 0.9;
+  transition: fill 120ms ease, stroke 120ms ease;
 }
 
 .viewport-orientation-face:hover polygon {
-  fill: #40677e;
-  stroke: #bce9ff;
-  stroke-width: 1.4;
+  fill: #2f4f78;
+  stroke: #7dd3fc;
+  stroke-width: 1.5;
 }
 
 .viewport-orientation-face.active polygon {
-  fill: #276b92;
-  stroke: #8bd5ff;
+  fill: #1f5f8f;
+  stroke: #38bdf8;
   stroke-width: 1.8;
 }
 
@@ -151,14 +151,16 @@
   height: 22px;
   padding: 0;
   transform: translateX(50%);
-  border: 1px solid rgb(143 194 226 / 66%);
-  border-radius: 4px;
-  color: #e8f7ff;
-  background: rgb(20 34 45 / 90%);
+  border: 1px solid rgb(56 189 248 / 55%);
+  border-radius: 6px;
+  color: #e0f2fe;
+  background: rgb(17 28 45 / 88%);
+  backdrop-filter: blur(6px);
   cursor: pointer;
   font-size: 15px;
   line-height: 20px;
   pointer-events: auto;
+  transition: border-color 140ms ease, background-color 140ms ease;
 }
 
 .viewport-orientation-home:hover,

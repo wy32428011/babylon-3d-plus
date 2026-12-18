@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { useEditorStore } from '../store/editorStore';
+import { IconConsoleTerminal } from '../ui/PrismIcons';
 
 type ConsolePanelProps = {
   isOpen: boolean;
@@ -38,6 +39,7 @@ export function ConsolePanel(props: ConsolePanelProps) {
         title="打开 Console 日志"
         type="button"
       >
+        <IconConsoleTerminal />
         <strong>Console</strong>
         <span className="console-dock-count">{logs.length}</span>
         <span className="console-dock-message">{latestLogMessage}</span>
@@ -54,7 +56,10 @@ export function ConsolePanel(props: ConsolePanelProps) {
             role="dialog"
           >
             <div className="console-dialog-header">
-              <h2>Console</h2>
+              <h2 className="console-dialog-title">
+                <IconConsoleTerminal />
+                <span>Console</span>
+              </h2>
               <button
                 aria-label="关闭 Console"
                 className="console-dialog-close-button"
