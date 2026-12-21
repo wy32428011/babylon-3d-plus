@@ -475,3 +475,175 @@ test('手动天空盒同步不依赖业务项目且明确不存在本地场景�
   assert.ok(startSync.includes('syncDataPlatformSkyboxes()'));
   assert.doesNotMatch(startSync, /projectRoot|binding/);
 });
+
+test('内置 POI、模型和主题库卡片全部配置缩略图，且 ResourceCard 对无图天空盒、大屏和模型渲染兜底缩略图', async () => {
+  const { mkdtemp, rm, writeFile } = await import('node:fs/promises');
+  const { pathToFileURL } = await import('node:url');
+  const { build } = await import('vite');
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const temporaryRoot = await mkdtemp(path.resolve('node_modules/.project-library-cards-test-'));
+
+  try {
+    const entry = path.join(temporaryRoot, 'entry.mjs');
+    await writeFile(
+      entry,
+      [
+        "export { BUILT_IN_MODEL_LIBRARY_ITEMS, PROJECT_LIBRARIES, createModelLibraryItems, createSkyboxLibraryItems, getResourceCardThumbnailUrl } from '../../src/editor/assets/projectLibrary.ts';",
+        "export { ResourceCard } from '../../src/editor/ui/ResourceCard.tsx';",
+      ].join('\n'),
+    );
+    await build({
+      configFile: false,
+      publicDir: false,
+      logLevel: 'silent',
+      build: {
+        ssr: entry,
+        outDir: path.join(temporaryRoot, 'ssr'),
+        rolldownOptions: { output: { entryFileNames: 'modules.mjs' } },
+      },
+    });
+    const modules = await import(pathToFileURL(path.join(temporaryRoot, 'ssr/modules.mjs')).href) as (
+      typeof import('../../src/editor/assets/projectLibrary')
+      & typeof import('../../src/editor/ui/ResourceCard')
+    );
+    const {
+      BUILT_IN_MODEL_LIBRARY_ITEMS,
+      PROJECT_LIBRARIES,
+      createModelLibraryItems,
+      createSkyboxLibraryItems,
+      getResourceCardThumbnailUrl,
+      ResourceCard,
+    } = modules;
+
+    const poiLibrary = PROJECT_LIBRARIES.find((library) => library.key === 'poi');
+    assert.ok(poiLibrary, '缺少 POI 库');
+    assert.equal(poiLibrary.items.length, 11);
+    for (const item of poiLibrary.items) {
+      assert.ok(item.thumbnailUrl && item.thumbnailUrl.length > 0, `POI 卡片缺少缩略图：${item.id}`);
+    }
+    assert.equal(new Set(poiLibrary.items.map((item) => item.thumbnailUrl)).size, 11);
+
+    const builtInModelIds = [
+      'builtin-cube',
+      'builtin-sphere',
+      'builtin-plane',
+      'builtin-virtual-conveyor',
+      'builtin-box-wire-locator',
+    ];
+    const builtInModelItems = builtInModelIds.map((id) => {
+      const found = BUILT_IN_MODEL_LIBRARY_ITEMS.find((item) => item.id === id);
+      assert.ok(found, `内置模型库缺少项：${id}`);
+      assert.ok(found.thumbnailUrl && found.thumbnailUrl.length > 0, `内置模型缺少缩略图：${id}`);
+      return found;
+    });
+    assert.equal(new Set(builtInModelItems.map((item) => item.thumbnailUrl)).size, 5);
+
+    const themeLibrary = PROJECT_LIBRARIES.find((library) => library.key === 'theme');
+    assert.ok(themeLibrary, '缺少主题库');
+    assert.equal(themeLibrary.items.length, 8);
+    for (const item of themeLibrary.items) {
+      assert.ok(item.thumbnailUrl && item.thumbnailUrl.length > 0, `主题卡片缺少缩略图：${item.id}`);
+    }
+    assert.equal(new Set(themeLibrary.items.map((item) => item.thumbnailUrl)).size, 8);
+
+    const [skyboxItem] = createSkyboxLibraryItems([
+      {
+        id: 'skybox-test',
+        name: 'studio.hdr',
+        displayName: '测试天空盒',
+        path: 'C:/skybox/studio.hdr',
+        packagePath: 'C:/skybox',
+        sourceUrl: 'editor-asset://local/studio.hdr',
+        assetRevision: 'rev-1',
+        kind: 'skybox',
+        libraryKind: 'skybox',
+        format: 'hdr',
+        fileSizeBytes: 1024,
+        source: 'project',
+        availability: 'active',
+      },
+    ]);
+    assert.equal(skyboxItem.thumbnailUrl, undefined);
+    assert.equal(getResourceCardThumbnailUrl(skyboxItem), undefined);
+
+    const [modelItem] = createModelLibraryItems([
+      {
+        id: 'model-no-thumb',
+        name: 'machine.glb',
+        displayName: '无图设备模型',
+        path: 'C:/models/machine.glb',
+        sourceUrl: 'editor-asset://local/machine.glb',
+        kind: 'model',
+        libraryKind: 'model',
+      },
+    ]);
+    assert.equal(modelItem.thumbnailUrl, undefined);
+    assert.equal(getResourceCardThumbnailUrl(modelItem), undefined);
+
+    const skyboxLibrary = PROJECT_LIBRARIES.find((library) => library.key === 'skybox')!;
+    const chartLibrary = PROJECT_LIBRARIES.find((library) => library.key === 'chart')!;
+    const modelLibrary = PROJECT_LIBRARIES.find((library) => library.key === 'model')!;
+    const environmentLibrary = PROJECT_LIBRARIES.find((library) => library.key === 'environment')!;
+    const compositionLibrary = PROJECT_LIBRARIES.find((library) => library.key === 'composition')!;
+
+    const projectSkyboxHtml = renderToStaticMarkup(createElement(ResourceCard, {
+      item: skyboxItem,
+      library: skyboxLibrary,
+      className: 'skybox-resource-card',
+      title: '测试天空盒',
+    }));
+    assert.match(projectSkyboxHtml, /class="[^"]*\bskybox-resource-card\b/);
+    assert.match(projectSkyboxHtml, /<img[^>]*class="resource-card-thumbnail"[^>]*src="[^"]*skybox-default[^"]*\.svg"/);
+    assert.doesNotMatch(projectSkyboxHtml, /resource-card-prism-icon|resource-card-icon/);
+
+    const dialogSkyboxHtml = renderToStaticMarkup(createElement(ResourceCard, {
+      item: skyboxItem,
+      library: skyboxLibrary,
+      className: 'environment-resource-card skybox-resource-card',
+      title: '选择天空盒',
+    }));
+    assert.match(dialogSkyboxHtml, /class="[^"]*\bskybox-resource-card\b/);
+    assert.match(dialogSkyboxHtml, /<img[^>]*class="resource-card-thumbnail"[^>]*src="[^"]*skybox-default[^"]*\.svg"/);
+    assert.doesNotMatch(dialogSkyboxHtml, /resource-card-prism-icon|resource-card-icon/);
+
+    const chartHtml = renderToStaticMarkup(createElement(ResourceCard, {
+      item: { id: 'chart-no-thumb', name: '能耗总览大屏', icon: 'panel' },
+      library: chartLibrary,
+      title: '能耗总览大屏',
+    }));
+    assert.match(chartHtml, /<img[^>]*class="resource-card-thumbnail"[^>]*src="[^"]*fallback-chart-screen[^"]*\.svg"/);
+    assert.doesNotMatch(chartHtml, /resource-card-prism-icon/);
+
+    const modelHtml = renderToStaticMarkup(createElement(ResourceCard, {
+      item: modelItem,
+      library: modelLibrary,
+      title: '无图设备模型',
+    }));
+    assert.match(modelHtml, /<img[^>]*class="resource-card-thumbnail"[^>]*src="[^"]*fallback-generic-3d[^"]*\.svg"/);
+    assert.doesNotMatch(modelHtml, /resource-card-prism-icon/);
+
+    const environmentHtml = renderToStaticMarkup(createElement(ResourceCard, {
+      item: { id: 'env-no-thumb', name: '无图环境模型', icon: 'cube' },
+      library: environmentLibrary,
+      title: '无图环境模型',
+    }));
+    assert.match(environmentHtml, /<img[^>]*class="resource-card-thumbnail"[^>]*src="[^"]*fallback-generic-3d[^"]*\.svg"/);
+    assert.doesNotMatch(environmentHtml, /resource-card-prism-icon/);
+
+    const compositionHtml = renderToStaticMarkup(createElement(ResourceCard, {
+      item: { id: 'comp-placeholder', name: '占位组合', icon: 'cube' },
+      library: compositionLibrary,
+      title: '占位组合',
+    }));
+    assert.doesNotMatch(compositionHtml, /<img\b/);
+    assert.match(compositionHtml, /resource-card-prism-icon/);
+  } finally {
+    if (
+      path.dirname(temporaryRoot) === path.resolve('node_modules')
+      && path.basename(temporaryRoot).startsWith('.project-library-cards-test-')
+    ) {
+      await rm(temporaryRoot, { recursive: true, force: true });
+    }
+  }
+});

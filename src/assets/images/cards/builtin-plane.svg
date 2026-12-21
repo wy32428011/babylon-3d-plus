@@ -1,0 +1,148 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="320" viewBox="0 0 220 160" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="220" y2="160" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#061221"/>
+      <stop offset="50%" stop-color="#0b1f35"/>
+      <stop offset="100%" stop-color="#092338"/>
+    </linearGradient>
+    <radialGradient id="ambientGlow" cx="50%" cy="54%" r="54%">
+      <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.22"/>
+      <stop offset="52%" stop-color="#38bdf8" stop-opacity="0.1"/>
+      <stop offset="100%" stop-color="#061221" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="planeSurface" x1="40" y1="50" x2="180" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#174a69"/>
+      <stop offset="48%" stop-color="#113652"/>
+      <stop offset="100%" stop-color="#0b2438"/>
+    </linearGradient>
+    <linearGradient id="planeSheen" x1="30" y1="78" x2="150" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67e8f9" stop-opacity="0.2"/>
+      <stop offset="55%" stop-color="#38bdf8" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="planeEdgeLeft" x1="30" y1="78" x2="110" y2="125" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1c4c6b"/>
+      <stop offset="100%" stop-color="#0d263b"/>
+    </linearGradient>
+    <linearGradient id="planeEdgeRight" x1="110" y1="125" x2="190" y2="78" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#286c91"/>
+      <stop offset="100%" stop-color="#153c57"/>
+    </linearGradient>
+    <linearGradient id="normalBeam" x1="110" y1="80" x2="110" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="centerGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#5eead4" stop-opacity="0.52"/>
+      <stop offset="55%" stop-color="#38bdf8" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="glowSoft" x="-45%" y="-45%" width="190%" height="190%">
+      <feGaussianBlur stdDeviation="4.0" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="glowTight" x="-45%" y="-45%" width="190%" height="190%">
+      <feGaussianBlur stdDeviation="1.8" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="shadowBlur" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="4.2"/>
+    </filter>
+  </defs>
+
+  <!-- 1. 背景层 -->
+  <rect width="220" height="160" fill="url(#bgGrad)"/>
+  <rect width="220" height="160" fill="url(#ambientGlow)"/>
+
+  <g fill="#7dd3fc" opacity="0.28">
+    <circle cx="32" cy="26" r="1"/>
+    <circle cx="188" cy="28" r="1.1"/>
+    <circle cx="52" cy="36" r="0.8"/>
+    <circle cx="174" cy="40" r="0.8"/>
+    <circle cx="34" cy="128" r="0.8"/>
+    <circle cx="186" cy="126" r="0.9"/>
+  </g>
+
+  <!-- 2. 四角 HUD 取景角标 -->
+  <g stroke="#2c7a96" stroke-width="1.2" stroke-linecap="round" opacity="0.72">
+    <path d="M10 21 V10 H23"/>
+    <path d="M210 21 V10 H197"/>
+    <path d="M10 139 V150 H23"/>
+    <path d="M210 139 V150 H197"/>
+  </g>
+
+  <!-- 3. 悬浮平面下方的柔和空间阴影与微光反衬 -->
+  <path d="M36 96 L110 59 L184 96 L110 135 Z" fill="#030c18" opacity="0.7" filter="url(#shadowBlur)"/>
+  <path d="M24 85 L110 42 L196 85 L110 128 Z" stroke="#38bdf8" stroke-width="0.75" stroke-dasharray="3 5" opacity="0.24"/>
+
+  <!-- 4. 主角：开阔等轴测多层次科技网格地形平面（带精致薄板侧沿） -->
+  <g>
+    <!-- 薄板左右侧厚边（厚度 7px） -->
+    <path d="M30 80 L110 120 L110 127 L30 87 Z" fill="url(#planeEdgeLeft)" stroke="#2b7194" stroke-width="0.75" stroke-linejoin="round"/>
+    <path d="M110 120 L190 80 L190 87 L110 127 Z" fill="url(#planeEdgeRight)" stroke="#4ea6cf" stroke-width="0.75" stroke-linejoin="round"/>
+
+    <!-- 顶面基准面 -->
+    <path d="M110 40 L190 80 L110 120 L30 80 Z" fill="url(#planeSurface)"/>
+    <path d="M110 40 L190 80 L110 120 L30 80 Z" fill="url(#planeSheen)"/>
+
+    <!-- 次级细密等轴测科技网格（8 等分中隔线，营造多层次地形尺度） -->
+    <g stroke="#2a6b8c" stroke-width="0.5" opacity="0.45">
+      <path d="M40 75 L120 115"/>
+      <path d="M60 65 L140 105"/>
+      <path d="M80 55 L160 95"/>
+      <path d="M100 45 L180 85"/>
+      <path d="M100 115 L180 75"/>
+      <path d="M80 105 L160 65"/>
+      <path d="M60 95 L140 55"/>
+      <path d="M40 85 L120 45"/>
+    </g>
+
+    <!-- 主级等轴测科技网格（4 等分） -->
+    <g stroke="#3c94ba" stroke-width="0.9" opacity="0.72">
+      <path d="M50 70 L130 110"/>
+      <path d="M90 50 L170 90"/>
+      <path d="M50 90 L130 50"/>
+      <path d="M90 110 L170 70"/>
+    </g>
+
+    <!-- 中心纵横基准轴线（亮青/天际蓝高亮） -->
+    <g stroke="#67e8f9" stroke-width="1.35" opacity="0.88" filter="url(#glowTight)">
+      <path d="M70 60 L150 100"/>
+      <path d="M70 100 L150 60"/>
+    </g>
+
+    <!-- 外边界双层发光轮廓 -->
+    <path d="M110 40 L190 80 L110 120 L30 80 Z" stroke="#38bdf8" stroke-width="3" opacity="0.22" filter="url(#glowSoft)"/>
+    <path d="M110 40 L190 80 L110 120 L30 80 Z" stroke="#7dd3fc" stroke-width="1.45" stroke-linejoin="round" opacity="0.95"/>
+
+    <!-- 四角精密定位节点 -->
+    <g fill="#e0f7ff">
+      <circle cx="110" cy="40" r="2.1"/>
+      <circle cx="190" cy="80" r="2.1"/>
+      <circle cx="110" cy="120" r="2.3"/>
+      <circle cx="30" cy="80" r="2.1"/>
+    </g>
+
+    <!-- 5. 中心坐标十字发光基准点与微法线指示 -->
+    <g>
+      <ellipse cx="110" cy="80" rx="28" ry="14" fill="url(#centerGlow)"/>
+      <ellipse cx="110" cy="80" rx="23" ry="11.5" stroke="#2dd4bf" stroke-width="1.15" stroke-dasharray="4 3" opacity="0.78"/>
+      <ellipse cx="110" cy="80" rx="12" ry="6" fill="#2dd4bf" fill-opacity="0.18" stroke="#67e8f9" stroke-width="1.25"/>
+
+      <!-- 向上法线光束示意（极简洁优雅，突出平面朝向） -->
+      <line x1="110" y1="80" x2="110" y2="44" stroke="url(#normalBeam)" stroke-width="2" stroke-linecap="round" filter="url(#glowTight)"/>
+      <path d="M107 49 L110 43 L113 49" stroke="#6ee7b7" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/>
+
+      <!-- 中心亮核 -->
+      <circle cx="110" cy="80" r="4.8" fill="#34d399" opacity="0.4" filter="url(#glowSoft)"/>
+      <circle cx="110" cy="80" r="2.5" fill="#ccfbf1"/>
+      <circle cx="110" cy="80" r="1.2" fill="#ffffff"/>
+    </g>
+  </g>
+</svg>

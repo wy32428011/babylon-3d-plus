@@ -6,6 +6,24 @@ import industrialDaylightThumbnailUrl from '../../assets/images/industrial-dayli
 import graphiteNeutralThumbnailUrl from '../../assets/images/graphite-neutral.svg';
 import tealNightThumbnailUrl from '../../assets/images/teal-night.svg';
 import warmGoldDuskThumbnailUrl from '../../assets/images/warm-gold-dusk.svg';
+import builtinCubeThumbnailUrl from '../../assets/images/cards/builtin-cube.svg';
+import builtinSphereThumbnailUrl from '../../assets/images/cards/builtin-sphere.svg';
+import builtinPlaneThumbnailUrl from '../../assets/images/cards/builtin-plane.svg';
+import builtinVirtualConveyorThumbnailUrl from '../../assets/images/cards/builtin-virtual-conveyor.svg';
+import builtinBoxWireLocatorThumbnailUrl from '../../assets/images/cards/builtin-box-wire-locator.svg';
+import poiModelGeneratorThumbnailUrl from '../../assets/images/cards/poi-model-generator.svg';
+import poiDeviceSpawnerThumbnailUrl from '../../assets/images/cards/poi-device-spawner.svg';
+import poiAgvSpawnerThumbnailUrl from '../../assets/images/cards/poi-agv-spawner.svg';
+import poiPaintingLineGeneratorThumbnailUrl from '../../assets/images/cards/poi-painting-line-generator.svg';
+import poiClickEventBindingThumbnailUrl from '../../assets/images/cards/poi-click-event-binding.svg';
+import poiChartMarkerThumbnailUrl from '../../assets/images/cards/poi-chart-marker.svg';
+import poiDeviceFloatingBoardThumbnailUrl from '../../assets/images/cards/poi-device-floating-board.svg';
+import poiPanelThumbnailUrl from '../../assets/images/cards/poi-panel.svg';
+import poiAlarmThumbnailUrl from '../../assets/images/cards/poi-alarm.svg';
+import poiRoamThumbnailUrl from '../../assets/images/cards/poi-roam.svg';
+import themeDarkCityThumbnailUrl from '../../assets/images/cards/theme-dark-city.svg';
+import themeEnergyThumbnailUrl from '../../assets/images/cards/theme-energy.svg';
+import themeCommandThumbnailUrl from '../../assets/images/cards/theme-command.svg';
 import { SCENE_THEME_PRESETS, isSceneThemePresetId, type SceneThemePresetId } from '../model/sceneTheme';
 import type { BuiltInImageAsset } from '../../assets/imageAssets';
 import autoPatrolThumbnailUrl from '../../assets/images/auto-patrol.png';
@@ -131,12 +149,41 @@ export const BUILT_IN_MODEL_LIBRARY_ITEMS: BuiltInProjectLibraryItem[] = [
     name: '立方体',
     icon: 'cube',
     subtitle: formatBuiltInMeshBaseDimensionsMeters('cube'),
+    thumbnailUrl: builtinCubeThumbnailUrl,
     builtIn: { kind: 'mesh', meshKind: 'cube' },
   },
-  { id: 'builtin-sphere', name: '球体', icon: 'ring', subtitle: formatBuiltInMeshBaseDimensionsMeters('sphere'), builtIn: { kind: 'mesh', meshKind: 'sphere' } },
-  { id: 'builtin-plane', name: '地面', icon: 'panel', subtitle: formatBuiltInMeshBaseDimensionsMeters('plane'), builtIn: { kind: 'mesh', meshKind: 'plane' } },
-  { id: 'builtin-virtual-conveyor', name: '虚拟输送线', icon: 'panel', subtitle: '输送设备 · 内置', builtIn: { kind: 'virtual-conveyor' } },
-  { id: 'builtin-box-wire-locator', name: '虚拟定位线框', icon: 'cube', subtitle: '基础对象', builtIn: { kind: 'locator', locatorKind: 'box-wire' } },
+  {
+    id: 'builtin-sphere',
+    name: '球体',
+    icon: 'ring',
+    subtitle: formatBuiltInMeshBaseDimensionsMeters('sphere'),
+    thumbnailUrl: builtinSphereThumbnailUrl,
+    builtIn: { kind: 'mesh', meshKind: 'sphere' },
+  },
+  {
+    id: 'builtin-plane',
+    name: '地面',
+    icon: 'panel',
+    subtitle: formatBuiltInMeshBaseDimensionsMeters('plane'),
+    thumbnailUrl: builtinPlaneThumbnailUrl,
+    builtIn: { kind: 'mesh', meshKind: 'plane' },
+  },
+  {
+    id: 'builtin-virtual-conveyor',
+    name: '虚拟输送线',
+    icon: 'panel',
+    subtitle: '输送设备 · 内置',
+    thumbnailUrl: builtinVirtualConveyorThumbnailUrl,
+    builtIn: { kind: 'virtual-conveyor' },
+  },
+  {
+    id: 'builtin-box-wire-locator',
+    name: '虚拟定位线框',
+    icon: 'cube',
+    subtitle: '基础对象',
+    thumbnailUrl: builtinBoxWireLocatorThumbnailUrl,
+    builtIn: { kind: 'locator', locatorKind: 'box-wire' },
+  },
   ...BUILT_IN_LIGHT_LIBRARY_ITEMS,
 ];
 
@@ -177,16 +224,16 @@ export const PROJECT_LIBRARIES: ProjectLibrary[] = [
     searchPlaceholder: '请输入POI名称...',
     items: [
       { id: 'poi-auto-patrol', name: '自动巡检', icon: 'ring', subtitle: '内置POI', thumbnailUrl: autoPatrolThumbnailUrl, builtIn: { kind: 'auto-patrol' } },
-      { id: 'poi-model-generator', name: '模型生成器', icon: 'ring', subtitle: '内置POI', builtIn: { kind: 'model-generator' } },
-      { id: 'poi-device-spawner', name: '设备产生器', icon: 'ring', subtitle: '内置POI', builtIn: { kind: 'device-spawner' } },
-      { id: 'poi-agv-spawner', name: 'AGV产生器', icon: 'ring', subtitle: '内置POI · 地图轨迹', builtIn: { kind: 'agv-spawner' } },
-      { id: 'poi-painting-line-generator', name: '涂装线产生器', icon: 'ring', subtitle: '内置POI · 被动铰接小车', builtIn: { kind: 'painting-line-generator' } },
-      { id: 'poi-click-event-binding', name: '点击事件绑定', icon: 'marker', subtitle: '内置POI', builtIn: { kind: 'click-event-binding' } },
-      { id: 'poi-chart-marker', name: '图表立标', icon: 'marker', subtitle: '拖入大屏实时展示', builtIn: { kind: 'chart-marker' } },
-      { id: 'poi-device-floating-board', name: '设备跟随立标', icon: 'marker', subtitle: '按设备类型悬浮同步', builtIn: { kind: 'device-floating-board' } },
-      { id: 'poi-panel', name: '图表面板', icon: 'panel' },
-      { id: 'poi-alarm', name: '报警管理器', icon: 'cube', subtitle: '设备 / 火警监听', builtIn: { kind: 'alarm-manager' } },
-      { id: 'poi-roam', name: '手动漫游', icon: 'person', subtitle: '初始位置', builtIn: { kind: 'manual-roam-spawn' } },
+      { id: 'poi-model-generator', name: '模型生成器', icon: 'ring', subtitle: '内置POI', thumbnailUrl: poiModelGeneratorThumbnailUrl, builtIn: { kind: 'model-generator' } },
+      { id: 'poi-device-spawner', name: '设备产生器', icon: 'ring', subtitle: '内置POI', thumbnailUrl: poiDeviceSpawnerThumbnailUrl, builtIn: { kind: 'device-spawner' } },
+      { id: 'poi-agv-spawner', name: 'AGV产生器', icon: 'ring', subtitle: '内置POI · 地图轨迹', thumbnailUrl: poiAgvSpawnerThumbnailUrl, builtIn: { kind: 'agv-spawner' } },
+      { id: 'poi-painting-line-generator', name: '涂装线产生器', icon: 'ring', subtitle: '内置POI · 被动铰接小车', thumbnailUrl: poiPaintingLineGeneratorThumbnailUrl, builtIn: { kind: 'painting-line-generator' } },
+      { id: 'poi-click-event-binding', name: '点击事件绑定', icon: 'marker', subtitle: '内置POI', thumbnailUrl: poiClickEventBindingThumbnailUrl, builtIn: { kind: 'click-event-binding' } },
+      { id: 'poi-chart-marker', name: '图表立标', icon: 'marker', subtitle: '拖入大屏实时展示', thumbnailUrl: poiChartMarkerThumbnailUrl, builtIn: { kind: 'chart-marker' } },
+      { id: 'poi-device-floating-board', name: '设备跟随立标', icon: 'marker', subtitle: '按设备类型悬浮同步', thumbnailUrl: poiDeviceFloatingBoardThumbnailUrl, builtIn: { kind: 'device-floating-board' } },
+      { id: 'poi-panel', name: '图表面板', icon: 'panel', thumbnailUrl: poiPanelThumbnailUrl },
+      { id: 'poi-alarm', name: '报警管理器', icon: 'cube', subtitle: '设备 / 火警监听', thumbnailUrl: poiAlarmThumbnailUrl, builtIn: { kind: 'alarm-manager' } },
+      { id: 'poi-roam', name: '手动漫游', icon: 'person', subtitle: '初始位置', thumbnailUrl: poiRoamThumbnailUrl, builtIn: { kind: 'manual-roam-spawn' } },
     ],
   },
   {
@@ -210,9 +257,9 @@ export const PROJECT_LIBRARIES: ProjectLibrary[] = [
         thumbnailUrl: SCENE_THEME_THUMBNAILS[preset.id],
         sceneThemePresetId: preset.id,
       })),
-      { id: 'theme-dark-city', name: '暗色城市', icon: 'ring' },
-      { id: 'theme-energy', name: '能源监控', icon: 'marker' },
-      { id: 'theme-command', name: '指挥中心', icon: 'panel' },
+      { id: 'theme-dark-city', name: '暗色城市', icon: 'ring', thumbnailUrl: themeDarkCityThumbnailUrl },
+      { id: 'theme-energy', name: '能源监控', icon: 'marker', thumbnailUrl: themeEnergyThumbnailUrl },
+      { id: 'theme-command', name: '指挥中心', icon: 'panel', thumbnailUrl: themeCommandThumbnailUrl },
     ],
   },
   {

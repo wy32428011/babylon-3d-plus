@@ -1,0 +1,226 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="320" viewBox="0 0 220 160" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="220" y2="160" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#061221"/>
+      <stop offset="50%" stop-color="#0b1f35"/>
+      <stop offset="100%" stop-color="#092338"/>
+    </linearGradient>
+
+    <radialGradient id="ambientGlow" cx="50%" cy="54%" r="54%">
+      <stop offset="0%" stop-color="#1fd8c0" stop-opacity="0.24"/>
+      <stop offset="48%" stop-color="#1982b8" stop-opacity="0.1"/>
+      <stop offset="100%" stop-color="#061221" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="holoDiscGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.34"/>
+      <stop offset="56%" stop-color="#14b8a6" stop-opacity="0.13"/>
+      <stop offset="100%" stop-color="#0ea5e9" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="floorFill" x1="110" y1="76" x2="110" y2="154" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0e2940" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#143a52" stop-opacity="0.92"/>
+    </linearGradient>
+
+    <!-- 底部向上全息投影光幕 -->
+    <linearGradient id="upBeam" x1="110" y1="120" x2="110" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.26"/>
+      <stop offset="48%" stop-color="#38bdf8" stop-opacity="0.1"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- 实体化下半部立方体面渐变 -->
+    <linearGradient id="solidLeft" x1="76" y1="70" x2="110" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#295270"/>
+      <stop offset="100%" stop-color="#11263a"/>
+    </linearGradient>
+    <linearGradient id="solidRight" x1="110" y1="70" x2="144" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b7599"/>
+      <stop offset="100%" stop-color="#193b54"/>
+    </linearGradient>
+    <linearGradient id="sliceFill" x1="76" y1="56" x2="144" y2="84" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.46"/>
+      <stop offset="50%" stop-color="#2dd4bf" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.46"/>
+    </linearGradient>
+
+    <!-- 扫描光环主渐变 -->
+    <linearGradient id="scanGrad" x1="62" y1="70" x2="158" y2="70" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="50%" stop-color="#2dd4bf"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="scanCore" x1="62" y1="70" x2="158" y2="70" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#d1fae5"/>
+      <stop offset="50%" stop-color="#ecfeff"/>
+      <stop offset="100%" stop-color="#e0f2fe"/>
+    </linearGradient>
+
+    <!-- 上半部参数线框微透明玻璃面 -->
+    <linearGradient id="wireGlass" x1="110" y1="30" x2="110" y2="83" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67e8f9" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#2dd4bf" stop-opacity="0.04"/>
+    </linearGradient>
+
+    <filter id="glowSoft" x="-45%" y="-45%" width="190%" height="190%">
+      <feGaussianBlur stdDeviation="4.2" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="glowTight" x="-45%" y="-45%" width="190%" height="190%">
+      <feGaussianBlur stdDeviation="2.0" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="glowWide" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="6.0"/>
+    </filter>
+  </defs>
+
+  <!-- 1. 背景层 -->
+  <rect width="220" height="160" fill="url(#bgGrad)"/>
+  <rect width="220" height="160" fill="url(#ambientGlow)"/>
+
+  <!-- 微尘星点 -->
+  <g fill="#7dd3fc" opacity="0.32">
+    <circle cx="31" cy="28" r="1"/>
+    <circle cx="190" cy="25" r="1.1"/>
+    <circle cx="42" cy="54" r="0.8"/>
+    <circle cx="184" cy="60" r="0.9"/>
+  </g>
+
+  <!-- 2. 四角 HUD 取景角标 -->
+  <g stroke="#2c7a96" stroke-width="1.2" stroke-linecap="round" opacity="0.72">
+    <path d="M10 21 V10 H23"/>
+    <path d="M210 21 V10 H197"/>
+    <path d="M10 139 V150 H23"/>
+    <path d="M210 139 V150 H197"/>
+  </g>
+
+  <!-- 3. 等轴测 3D 地板网格舞台 -->
+  <g>
+    <path d="M12 115 L110 77 L208 115 L110 153 Z" fill="url(#floorFill)" stroke="#29647d" stroke-width="0.9"/>
+    <g stroke="#295f78" stroke-width="0.65" opacity="0.62">
+      <path d="M36.5 124.5 L134.5 86.5"/>
+      <path d="M61 134 L159 96"/>
+      <path d="M85.5 143.5 L183.5 105.5"/>
+      <path d="M36.5 105.5 L134.5 143.5"/>
+      <path d="M61 96 L159 134"/>
+      <path d="M85.5 86.5 L183.5 124.5"/>
+    </g>
+  </g>
+
+  <!-- 4. 全息生成底座环与向上投影光束 -->
+  <g>
+    <ellipse cx="110" cy="117" rx="64" ry="22.5" fill="url(#holoDiscGlow)"/>
+    <ellipse cx="110" cy="117" rx="60" ry="21" stroke="#2dd4bf" stroke-width="1" stroke-dasharray="3 4" opacity="0.48"/>
+    <path d="M56 112 A56 19.5 0 0 1 138 99" stroke="#38bdf8" stroke-width="1.8" stroke-linecap="round" opacity="0.8" filter="url(#glowTight)"/>
+    <path d="M164 122 A56 19.5 0 0 1 82 135" stroke="#34d399" stroke-width="1.8" stroke-linecap="round" opacity="0.84" filter="url(#glowTight)"/>
+    <ellipse cx="110" cy="117" rx="39" ry="13.5" stroke="#5eead4" stroke-width="1.2" opacity="0.65"/>
+
+    <!-- 柔和向上生成光束 -->
+    <path d="M72 112 L68 38 L152 38 L148 112 Z" fill="url(#upBeam)"/>
+  </g>
+
+  <!-- 5. 下半部已具象化的实体 3D 模型 -->
+  <g>
+    <!-- 底座投影 -->
+    <path d="M110 120 L74 106 L110 92 L146 106 Z" fill="#04101d" opacity="0.58"/>
+
+    <!-- 左侧实体面 -->
+    <path d="M76 70 L110 83.2 L110 112 L76 98.8 Z" fill="url(#solidLeft)" stroke="#67e8f9" stroke-width="1.25" stroke-linejoin="round"/>
+    <!-- 右侧实体面 -->
+    <path d="M110 83.2 L144 70 L144 98.8 L110 112 Z" fill="url(#solidRight)" stroke="#7dd3fc" stroke-width="1.25" stroke-linejoin="round"/>
+
+    <!-- 精工工业表面凹槽与发光拼缝纹理 -->
+    <path d="M84 82 L102 89 M84 89 L102 96 M84 96 L97 101" stroke="#5eead4" stroke-width="1.15" stroke-linecap="round" opacity="0.72"/>
+    <path d="M118 89 L136 82 M118 96 L136 89 M123 101 L136 96" stroke="#bae6fd" stroke-width="1.15" stroke-linecap="round" opacity="0.78"/>
+    <!-- 中轴棱边高亮 -->
+    <line x1="110" y1="83.2" x2="110" y2="112" stroke="#ccfbf1" stroke-width="1.4" opacity="0.9"/>
+
+    <!-- 扫描剖切全息横截面 -->
+    <path d="M76 70 L110 56.8 L144 70 L110 83.2 Z" fill="url(#sliceFill)" stroke="#99f6e4" stroke-width="1.1" stroke-linejoin="round"/>
+    <!-- 剖面内部微细参数网格 -->
+    <path d="M93 63.4 L127 76.6 M93 76.6 L127 63.4" stroke="#ccfbf1" stroke-width="0.7" opacity="0.55"/>
+  </g>
+
+  <!-- 6. 上半部参数化线框模具（正在被扫描实体化） -->
+  <g>
+    <!-- 半透明玻璃体氛围 -->
+    <path d="M76 42 L110 28.8 L144 42 L144 70 L110 83.2 L76 70 Z" fill="url(#wireGlass)"/>
+
+    <!-- 后方隐棱（虚线） -->
+    <g stroke="#38bdf8" stroke-width="1.1" stroke-dasharray="3 3" opacity="0.62" stroke-linecap="round">
+      <line x1="110" y1="28.8" x2="110" y2="56.8"/>
+      <line x1="76" y1="70" x2="110" y2="56.8"/>
+      <line x1="144" y1="70" x2="110" y2="56.8"/>
+    </g>
+
+    <!-- 参数化细分辅助网格线 -->
+    <g stroke="#2dd4bf" stroke-width="0.8" opacity="0.52">
+      <path d="M93 35.4 L127 48.6"/>
+      <path d="M93 48.6 L127 35.4"/>
+      <path d="M93 48.6 V76.6"/>
+      <path d="M127 48.6 V76.6"/>
+      <path d="M76 56 L110 69.2 L144 56"/>
+    </g>
+
+    <!-- 外轮廓参数主线框（发光实线） -->
+    <g stroke="#67e8f9" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round" filter="url(#glowTight)">
+      <path d="M76 42 L110 28.8 L144 42 L110 55.2 Z"/>
+      <line x1="76" y1="42" x2="76" y2="70"/>
+      <line x1="144" y1="42" x2="144" y2="70"/>
+      <line x1="110" y1="55.2" x2="110" y2="83.2"/>
+    </g>
+
+    <!-- 参数化顶点锚点 -->
+    <g>
+      <circle cx="110" cy="28.8" r="2.7" fill="#071e2e" stroke="#38bdf8" stroke-width="1.4"/>
+      <circle cx="76" cy="42" r="2.7" fill="#071e2e" stroke="#34d399" stroke-width="1.4"/>
+      <circle cx="144" cy="42" r="2.7" fill="#071e2e" stroke="#38bdf8" stroke-width="1.4"/>
+      <circle cx="110" cy="42" r="1.9" fill="#ccfbf1" opacity="0.85"/>
+      <!-- 前顶角点睛琥珀金参数锚点 -->
+      <circle cx="110" cy="55.2" r="5.5" fill="#fbbf24" opacity="0.28" filter="url(#glowSoft)"/>
+      <circle cx="110" cy="55.2" r="3.1" fill="#091f30" stroke="#fbbf24" stroke-width="1.6"/>
+      <circle cx="110" cy="55.2" r="1.3" fill="#fef3c7"/>
+    </g>
+  </g>
+
+  <!-- 7. 外扩发光扫描光束框（具象化核心光环） -->
+  <g>
+    <!-- 宽柔光晕 -->
+    <path d="M62 70 L110 51.4 L158 70 L110 88.6 Z" stroke="url(#scanGrad)" stroke-width="7.5" stroke-linejoin="round" opacity="0.32" filter="url(#glowWide)"/>
+    <!-- 后半扫描光环（略柔） -->
+    <path d="M62 70 L110 51.4 L158 70" stroke="url(#scanGrad)" stroke-width="2.2" stroke-linejoin="round" opacity="0.72"/>
+    <!-- 前半高亮主扫描光环 -->
+    <path d="M62 70 L110 88.6 L158 70" stroke="url(#scanGrad)" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round" filter="url(#glowTight)"/>
+    <path d="M62 70 L110 88.6 L158 70" stroke="url(#scanCore)" stroke-width="1.35" stroke-linejoin="round" stroke-linecap="round"/>
+
+    <!-- 左右扫描激光发射端节点 -->
+    <g transform="translate(62, 70)">
+      <circle r="5.8" fill="#34d399" opacity="0.28" filter="url(#glowSoft)"/>
+      <circle r="3.2" fill="#07202b" stroke="#34d399" stroke-width="1.5"/>
+      <circle r="1.3" fill="#ecfdf5"/>
+    </g>
+    <g transform="translate(158, 70)">
+      <circle r="5.8" fill="#38bdf8" opacity="0.28" filter="url(#glowSoft)"/>
+      <circle r="3.2" fill="#071e30" stroke="#38bdf8" stroke-width="1.5"/>
+      <circle r="1.3" fill="#e0f2fe"/>
+    </g>
+  </g>
+
+  <!-- 8. 上浮具象化微光粒子 -->
+  <g fill="#a7f3d0">
+    <circle cx="64" cy="49" r="1.4" opacity="0.8"/>
+    <circle cx="155" cy="45" r="1.5" fill="#7dd3fc" opacity="0.82"/>
+    <circle cx="88" cy="24" r="1.2" opacity="0.7"/>
+    <circle cx="134" cy="23" r="1.3" fill="#fde68a" opacity="0.8"/>
+    <circle cx="56" cy="87" r="1.1" opacity="0.6"/>
+    <circle cx="164" cy="86" r="1.2" fill="#7dd3fc" opacity="0.65"/>
+  </g>
+</svg>

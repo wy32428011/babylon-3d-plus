@@ -456,9 +456,6 @@ export class PaintingLineCarrierBatchRenderer {
     const worldMatrix = ensureSyncedWorldMatrix(source);
     const offset = entry.instanceIndex * 16;
     worldMatrix.copyToArray(batch.matrices, offset);
-    if (batch.orientation < 0) {
-      applyNegativeOrientationCarrierToBuffer(batch.matrices, offset);
-    }
     const cachedChunk = entry.record.cachedMatricesByKey.get(batch.key);
     if (cachedChunk) {
       const cacheOffset = entry.partIndexInGroup * 16;

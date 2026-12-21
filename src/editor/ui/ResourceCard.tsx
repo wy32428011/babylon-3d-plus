@@ -1,4 +1,7 @@
 import type { DragEventHandler } from 'react';
+import fallbackChartScreenThumbnailUrl from '../../assets/images/cards/fallback-chart-screen.svg';
+import fallbackGeneric3dThumbnailUrl from '../../assets/images/cards/fallback-generic-3d.svg';
+import skyboxDefaultThumbnailUrl from '../../assets/images/cards/skybox-default.svg';
 import {
   getResourceCardSubtitle,
   getResourceCardThumbnailUrl,
@@ -7,6 +10,22 @@ import {
 } from '../assets/projectLibrary';
 import styles from './ResourceCard.module.css';
 import { ResourceCardPrismGlyph } from './PrismIcons';
+
+function getFallbackResourceCardThumbnailUrl(
+  library: ProjectLibrary,
+  className?: string,
+): string | undefined {
+  if (library.key === 'skybox' || className?.includes('skybox-resource-card')) {
+    return skyboxDefaultThumbnailUrl;
+  }
+  if (library.key === 'chart') {
+    return fallbackChartScreenThumbnailUrl;
+  }
+  if (library.key === 'model' || library.key === 'environment') {
+    return fallbackGeneric3dThumbnailUrl;
+  }
+  return undefined;
+}
 
 type ResourceCardProps = {
   item: ProjectLibraryItem;
@@ -36,6 +55,8 @@ export function ResourceCard({
 }: ResourceCardProps) {
   const subtitle = getResourceCardSubtitle(item, library);
   const thumbnailUrl = getResourceCardThumbnailUrl(item);
+  const resolvedThumbnailUrl =
+    thumbnailUrl || getFallbackResourceCardThumbnailUrl(library, className);
   const density = 'asset' in item && item.asset.kind === 'model' ? item.asset.sourceModelDensity : undefined;
   const densityDetails = density ? [
     density.triangles === null ? '源模型面数未知。' : `源 GLB JSON 估计 ${density.triangles.toLocaleString('zh-CN')} 个三角面。`,
@@ -63,10 +84,13 @@ export function ResourceCard({
       type="button"
     >
       <span className={`resource-card-preview ${styles.preview}`}>
-        {thumbnailUrl ? (
-          <img alt="" className="resource-card-thumbnail" draggable={false} src={thumbnailUrl} />
-        ) : className === 'skybox-resource-card' ? (
-          <ResourceIcon icon={item.icon} />
+        {resolvedThumbnailUrl ? (
+          <img
+            alt=""
+            className="resource-card-thumbnail"
+            draggable={false}
+            src={resolvedThumbnailUrl}
+          />
         ) : (
           <span className="resource-card-prism-icon" aria-hidden="true">
             <ResourceCardPrismGlyph icon={item.icon} />
@@ -81,9 +105,4 @@ export function ResourceCard({
       </span>
     </button>
   );
-}
-
-/** 渲染资源库轻量图标，占位逻辑与旧 Project 面板保持一致。 */
-function ResourceIcon({ icon }: { icon: ProjectLibraryItem['icon'] }) {
-  return <span className={`resource-card-icon resource-card-icon-${icon}`} aria-hidden="true" />;
 }

@@ -1,0 +1,167 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="320" viewBox="0 0 220 160" fill="none">
+  <defs>
+    <!-- 深靛紫蓝科技指挥夜幕 -->
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="160" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#070b21"/>
+      <stop offset="50%" stop-color="#13193d"/>
+      <stop offset="100%" stop-color="#172d54"/>
+    </linearGradient>
+    <radialGradient id="cmdHalo" cx="50%" cy="46%" r="54%">
+      <stop offset="0%" stop-color="#818cf8" stop-opacity="0.28"/>
+      <stop offset="48%" stop-color="#38bdf8" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#070b21" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="starOrb" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#e0e7ff" stop-opacity="0.8"/>
+      <stop offset="42%" stop-color="#a78bfa" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#818cf8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="groundGrad" x1="110" y1="84" x2="110" y2="160" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#141e42"/>
+      <stop offset="100%" stop-color="#090f24"/>
+    </linearGradient>
+    <linearGradient id="radarSweep" x1="110" y1="122" x2="165" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.58"/>
+      <stop offset="55%" stop-color="#a78bfa" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#818cf8" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="holoScreen" x1="42" y1="22" x2="178" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818cf8" stop-opacity="0.28"/>
+      <stop offset="50%" stop-color="#38bdf8" stop-opacity="0.2"/>
+      <stop offset="100%" stop-color="#a78bfa" stop-opacity="0.28"/>
+    </linearGradient>
+    <linearGradient id="holoBorder" x1="40" y1="30" x2="180" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a78bfa"/>
+      <stop offset="50%" stop-color="#67e8f9"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+    <linearGradient id="hqLeft" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2e3d75"/>
+      <stop offset="100%" stop-color="#172047"/>
+    </linearGradient>
+    <linearGradient id="hqRight" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#233061"/>
+      <stop offset="100%" stop-color="#101838"/>
+    </linearGradient>
+    <linearGradient id="hqTop" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6a85c9"/>
+      <stop offset="100%" stop-color="#374c8c"/>
+    </linearGradient>
+    <linearGradient id="fenceWall" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="glowTight" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="1.8" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="glowSoft" x="-45%" y="-45%" width="190%" height="190%">
+      <feGaussianBlur stdDeviation="3.6" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- 1. 深靛紫蓝夜空与天体微光 -->
+  <rect width="220" height="160" fill="url(#sky)"/>
+  <rect width="220" height="160" fill="url(#cmdHalo)"/>
+
+  <g fill="#c7d2fe" opacity="0.45">
+    <circle cx="24" cy="22" r="0.8"/>
+    <circle cx="60" cy="14" r="0.7"/>
+    <circle cx="152" cy="14" r="0.8"/>
+    <circle cx="202" cy="38" r="0.9"/>
+  </g>
+  <circle cx="188" cy="22" r="16" fill="url(#starOrb)"/>
+  <circle cx="188" cy="22" r="4.8" fill="#e0e7ff" opacity="0.78"/>
+
+  <!-- 2. 等轴测指挥广场地面 -->
+  <path d="M0 130 L108 86 L220 126 V160 H0 Z" fill="url(#groundGrad)"/>
+  <g stroke="#2a3970" stroke-width="0.7" opacity="0.62">
+    <path d="M18 138 L124 94"/>
+    <path d="M54 152 L162 107"/>
+    <path d="M36 116 L146 156"/>
+    <path d="M78 98 L194 140"/>
+  </g>
+
+  <!-- 3. 地面全景雷达扫描光盘（前景核心视觉锚点） -->
+  <g>
+    <ellipse cx="110" cy="121" rx="68" ry="23.5" stroke="#818cf8" stroke-width="1.1" stroke-dasharray="4 3.5" opacity="0.65"/>
+    <ellipse cx="110" cy="121" rx="49" ry="17" stroke="#38bdf8" stroke-width="1.35" opacity="0.82"/>
+    <ellipse cx="110" cy="121" rx="28" ry="9.6" stroke="#a78bfa" stroke-width="1.05" opacity="0.76"/>
+    <!-- 雷达扫描扇形光束（清晰扫过右前广场） -->
+    <path d="M110 121 L166 107 A68 23.5 0 0 1 174 131 Z" fill="url(#radarSweep)"/>
+    <line x1="110" y1="121" x2="166" y2="107" stroke="#67e8f9" stroke-width="1.8" stroke-linecap="round" filter="url(#glowTight)"/>
+    <!-- 广场雷达目标点 -->
+    <circle cx="152" cy="117" r="2.6" fill="#67e8f9" filter="url(#glowTight)"/>
+    <circle cx="152" cy="117" r="1.1" fill="#ffffff"/>
+    <circle cx="160" cy="126" r="2" fill="#c4b5fd"/>
+    <circle cx="72" cy="125" r="2" fill="#38bdf8" opacity="0.85"/>
+  </g>
+
+  <!-- 4. 中央等轴测科技调度大楼（对称双翼 + 控制主穹顶） -->
+  <g>
+    <!-- 底座双翼大厅 -->
+    <path d="M52 84 L110 61 L168 84 L110 107 Z" fill="url(#hqTop)"/>
+    <path d="M52 84 L110 107 V121 L52 98 Z" fill="url(#hqLeft)"/>
+    <path d="M110 107 L168 84 V98 L110 121 Z" fill="url(#hqRight)"/>
+    <!-- 双翼外沿紫青发光条 -->
+    <path d="M52 84 L110 107 L168 84" stroke="#67e8f9" stroke-width="1.35" stroke-linejoin="round" filter="url(#glowTight)"/>
+    <path d="M58 93 L106 112 M114 112 L162 93" stroke="#a78bfa" stroke-width="2" stroke-linecap="round" opacity="0.82"/>
+
+    <!-- 中央阶梯式控制核心塔 -->
+    <path d="M78 74 L110 61 L142 74 L110 87 Z" fill="#7c96db"/>
+    <path d="M78 74 L110 87 V101 L78 88 Z" fill="#293d7a"/>
+    <path d="M110 87 L142 74 V88 L110 101 Z" fill="#1e2d61"/>
+    <path d="M78 74 L110 61 L142 74 L110 87 Z" stroke="#c4b5fd" stroke-width="1" stroke-linejoin="round"/>
+    <!-- 玻璃控制窗带 -->
+    <path d="M84 82 L106 91 M114 91 L136 82" stroke="#67e8f9" stroke-width="2.2" stroke-linecap="round" filter="url(#glowTight)"/>
+
+    <!-- 屋顶全息信号发射核心 -->
+    <ellipse cx="110" cy="73" rx="13" ry="5.5" fill="#101a40" stroke="#67e8f9" stroke-width="1.2"/>
+    <ellipse cx="110" cy="73" rx="6" ry="2.5" fill="#a78bfa" filter="url(#glowTight)"/>
+  </g>
+
+  <!-- 5. 凌空展开的弧形发光态势光幕（严格零文字纯图形态势） -->
+  <g>
+    <!-- 建筑到光幕的上行全息投影光丝 -->
+    <path d="M98 71 L62 56 M110 71 V53 M122 71 L158 56" stroke="#67e8f9" stroke-width="0.9" stroke-dasharray="2.5 2.5" opacity="0.58"/>
+
+    <!-- 曲面环绕全息态势主光幕 -->
+    <path d="M38 28 Q110 14 182 28 L174 58 Q110 47 46 58 Z" fill="url(#holoScreen)" stroke="url(#holoBorder)" stroke-width="1.35" stroke-linejoin="round" filter="url(#glowTight)"/>
+    <!-- 内侧细光幕分割线（三分区态势架构） -->
+    <path d="M78 22.5 L76 53.5 M142 22.5 L144 53.5" stroke="#818cf8" stroke-width="0.85" opacity="0.55"/>
+
+    <!-- 左区：抽象双环态势指示（无数字） -->
+    <circle cx="59" cy="40" r="8.5" stroke="#818cf8" stroke-width="1.2" opacity="0.5"/>
+    <path d="M59 31.5 A8.5 8.5 0 1 1 52 44.5" stroke="#67e8f9" stroke-width="2" stroke-linecap="round" filter="url(#glowTight)"/>
+    <circle cx="59" cy="40" r="3" fill="#c4b5fd" opacity="0.85"/>
+
+    <!-- 中区：发光实时态势波形折线 + 基准网格 -->
+    <line x1="83" y1="34" x2="137" y2="34" stroke="#67e8f9" stroke-width="0.5" opacity="0.32"/>
+    <line x1="83" y1="43" x2="137" y2="43" stroke="#67e8f9" stroke-width="0.5" opacity="0.32"/>
+    <path d="M84 44 L95 36 L105 40 L116 28 L127 35 L136 29" stroke="#67e8f9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" filter="url(#glowTight)"/>
+    <path d="M84 44 L95 36 L105 40 L116 28 L127 35 L136 29" stroke="#f0fdff" stroke-width="0.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="116" cy="28" r="2.2" fill="#e0e7ff"/>
+
+    <!-- 右区：抽象能源/通道状态柱状矩阵（无文字） -->
+    <g stroke-linecap="round">
+      <line x1="150" y1="32" x2="168" y2="33.5" stroke="#a78bfa" stroke-width="2.3" opacity="0.9"/>
+      <line x1="150" y1="39" x2="164" y2="40" stroke="#38bdf8" stroke-width="2.3" opacity="0.9"/>
+      <line x1="150" y1="46" x2="170" y2="47.5" stroke="#67e8f9" stroke-width="2.3" opacity="0.9"/>
+    </g>
+
+    <!-- 光幕顶部辉光沿线 -->
+    <path d="M44 27 Q110 13.5 176 27" stroke="#e0f2fe" stroke-width="0.9" opacity="0.72"/>
+  </g>
+
+  <!-- 6. 前景紫青双色围栏光幕 -->
+  <path d="M15 114 L108 151 L205 112 V97 L108 136 L15 99 Z" fill="url(#fenceWall)"/>
+  <path d="M15 114 L108 151 L205 112" stroke="url(#holoBorder)" stroke-width="2.1" stroke-linejoin="round" filter="url(#glowTight)"/>
+  <path d="M15 109.5 L108 146.5 L205 107.5" stroke="#c4b5fd" stroke-width="0.9" opacity="0.6"/>
+</svg>

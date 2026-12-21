@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="320" viewBox="0 0 220 160" fill="none">
+  <defs>
+    <!-- 与 fallback-generic-3d 配套的低调克制深海暗背景（不抢有图大屏风头） -->
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="220" y2="160" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#08121f"/>
+      <stop offset="50%" stop-color="#0b1b29"/>
+      <stop offset="100%" stop-color="#091824"/>
+    </linearGradient>
+    <radialGradient id="ambientGlow" cx="50%" cy="46%" r="52%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.1"/>
+      <stop offset="52%" stop-color="#2dd4bf" stop-opacity="0.045"/>
+      <stop offset="100%" stop-color="#08121f" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="floorFill" x1="110" y1="76" x2="110" y2="154" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0c2030" stop-opacity="0.56"/>
+      <stop offset="100%" stop-color="#10293b" stop-opacity="0.74"/>
+    </linearGradient>
+    <linearGradient id="screenGlass" x1="42" y1="34" x2="178" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#193c4f" stop-opacity="0.34"/>
+      <stop offset="50%" stop-color="#0f2838" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#0b1f2e" stop-opacity="0.38"/>
+    </linearGradient>
+    <linearGradient id="lineArea" x1="110" y1="54" x2="110" y2="94" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#2dd4bf" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="screenBorder" x1="42" y1="34" x2="178" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#58b8a8"/>
+      <stop offset="50%" stop-color="#4e9cb8"/>
+      <stop offset="100%" stop-color="#3d8c80"/>
+    </linearGradient>
+    <filter id="glowSubtle" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="1.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="shadowBlur" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="3.4"/>
+    </filter>
+  </defs>
+
+  <!-- 1. 低调克制暗背景 -->
+  <rect width="220" height="160" fill="url(#bgGrad)"/>
+  <rect width="220" height="160" fill="url(#ambientGlow)"/>
+
+  <!-- 2. 四角克制 HUD 取景角标 -->
+  <g stroke="#295963" stroke-width="1.1" stroke-linecap="round" opacity="0.5">
+    <path d="M10 21 V10 H23"/>
+    <path d="M210 21 V10 H197"/>
+    <path d="M10 139 V150 H23"/>
+    <path d="M210 139 V150 H197"/>
+  </g>
+
+  <!-- 3. 低饱和深海等轴测暗网格舞台 -->
+  <g>
+    <path d="M12 115 L110 77 L208 115 L110 153 Z" fill="url(#floorFill)" stroke="#1e4959" stroke-width="0.8"/>
+    <g stroke="#1c4454" stroke-width="0.6" opacity="0.52">
+      <path d="M36.5 124.5 L134.5 86.5"/>
+      <path d="M61 134 L159 96"/>
+      <path d="M85.5 143.5 L183.5 105.5"/>
+      <path d="M36.5 105.5 L134.5 143.5"/>
+      <path d="M61 96 L159 134"/>
+      <path d="M85.5 86.5 L183.5 124.5"/>
+    </g>
+  </g>
+
+  <!-- 4. 克制底座投影与轻支撑线 -->
+  <ellipse cx="110" cy="120" rx="52" ry="13" stroke="#2c6b6b" stroke-width="0.85" stroke-dasharray="3 4" opacity="0.44"/>
+  <ellipse cx="110" cy="120" rx="34" ry="8" fill="#040b14" opacity="0.64" filter="url(#shadowBlur)"/>
+  <line x1="110" y1="103" x2="110" y2="117" stroke="#3c8280" stroke-width="1.1" stroke-dasharray="2 2.5" opacity="0.55"/>
+  <ellipse cx="110" cy="118.5" rx="14" ry="3.8" fill="#2dd4bf" fill-opacity="0.1" stroke="#4da69c" stroke-width="0.9" opacity="0.58"/>
+
+  <!-- 5. 半透明微光大屏线框骨架（16:9 宽屏，克制低饱和翡翠绿/光学青点缀） -->
+  <g>
+    <!-- 外部虚线辅助框角（强化兜底骨架占位语义） -->
+    <g stroke="#4aa89c" stroke-width="1.15" stroke-linecap="round" opacity="0.58">
+      <path d="M38 41 V31 H48"/>
+      <path d="M182 41 V31 H172"/>
+      <path d="M38 96 V106 H48"/>
+      <path d="M182 96 V106 H172"/>
+    </g>
+
+    <!-- 主大屏玻璃骨架背板 -->
+    <rect x="42" y="34" width="136" height="69" rx="5" fill="url(#screenGlass)" stroke="url(#screenBorder)" stroke-width="1.25" opacity="0.85" filter="url(#glowSubtle)"/>
+
+    <!-- 顶部极简标题栏骨架线（3 颗状态圆点 + 居中装饰短条，零文字） -->
+    <line x1="42" y1="45" x2="178" y2="45" stroke="#3c7d88" stroke-width="0.8" opacity="0.58"/>
+    <circle cx="50" cy="39.5" r="1.4" fill="#34d399" opacity="0.65"/>
+    <circle cx="56" cy="39.5" r="1.4" fill="#2dd4bf" opacity="0.55"/>
+    <circle cx="62" cy="39.5" r="1.4" fill="#6499b5" opacity="0.45"/>
+    <rect x="92" y="38.2" width="36" height="2.6" rx="1.3" fill="#4aa89c" opacity="0.35"/>
+
+    <!-- 左区子面板骨架：环形指标轮廓 -->
+    <rect x="48" y="50" width="34" height="47" rx="3" fill="#102a3b" fill-opacity="0.36" stroke="#2c6678" stroke-width="0.8" opacity="0.72"/>
+    <circle cx="65" cy="70" r="10.5" stroke="#285d6b" stroke-width="2" opacity="0.65"/>
+    <path d="M65 59.5 A10.5 10.5 0 1 1 55.6 74.8" stroke="#34d399" stroke-width="2.1" stroke-linecap="round" opacity="0.72"/>
+    <circle cx="65" cy="70" r="3" fill="#2dd4bf" opacity="0.32"/>
+    <rect x="55" y="87" width="20" height="2.5" rx="1.2" fill="#4c8c9c" opacity="0.4"/>
+
+    <!-- 中区子面板骨架：极简折线趋势轮廓 -->
+    <rect x="86" y="50" width="50" height="47" rx="3" fill="#102a3b" fill-opacity="0.36" stroke="#2c6678" stroke-width="0.8" opacity="0.72"/>
+    <g stroke="#285869" stroke-width="0.6" stroke-dasharray="2 2.5" opacity="0.55">
+      <line x1="91" y1="62" x2="131" y2="62"/>
+      <line x1="91" y1="74" x2="131" y2="74"/>
+      <line x1="91" y1="86" x2="131" y2="86"/>
+    </g>
+    <path d="M91 84 L101 73 L111 78 L121 63 L131 68 L131 90 L91 90 Z" fill="url(#lineArea)"/>
+    <path d="M91 84 L101 73 L111 78 L121 63 L131 68" stroke="#5ed4b6" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" opacity="0.78"/>
+    <circle cx="101" cy="73" r="1.7" fill="#a7f3d0" opacity="0.78"/>
+    <circle cx="121" cy="63" r="1.9" fill="#a7f3d0" opacity="0.85"/>
+    <circle cx="131" cy="68" r="1.6" fill="#5eead4" opacity="0.72"/>
+
+    <!-- 右区子面板骨架：极简柱状图轮廓 -->
+    <rect x="140" y="50" width="32" height="47" rx="3" fill="#102a3b" fill-opacity="0.36" stroke="#2c6678" stroke-width="0.8" opacity="0.72"/>
+    <line x1="144" y1="88" x2="168" y2="88" stroke="#2c6878" stroke-width="0.8" opacity="0.65"/>
+    <g>
+      <rect x="146" y="75" width="4.2" height="13" rx="1" fill="#2dd4bf" fill-opacity="0.22" stroke="#48b0a6" stroke-width="0.85" opacity="0.78"/>
+      <rect x="153.8" y="65" width="4.2" height="23" rx="1" fill="#34d399" fill-opacity="0.26" stroke="#5ed4b0" stroke-width="0.85" opacity="0.82"/>
+      <rect x="161.6" y="70" width="4.2" height="18" rx="1" fill="#38bdf8" fill-opacity="0.2" stroke="#5aa5cc" stroke-width="0.85" opacity="0.76"/>
+    </g>
+  </g>
+</svg>
