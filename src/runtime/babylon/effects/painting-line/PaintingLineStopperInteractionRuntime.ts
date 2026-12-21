@@ -39,6 +39,7 @@ type LabelBatch = {
   texture: DynamicTexture;
   entries: StopperEntry[];
   positions: Float32Array;
+  worldCenters: Float32Array;
 };
 
 const LABEL_TEXTURE_WIDTH = 256;
@@ -53,6 +54,8 @@ const IDENTITY_MATRIX = Matrix.Identity();
 const TMP_RIGHT = new Vector3();
 const TMP_UP = new Vector3();
 const TMP_CENTER = new Vector3();
+const TMP_LABEL_BOUNDS_MIN = new Vector3();
+const TMP_LABEL_BOUNDS_MAX = new Vector3();
 
 export class PaintingLineStopperInteractionRuntime {
   private mapRoot: TransformNode | null = null;
@@ -216,7 +219,14 @@ export class PaintingLineStopperInteractionRuntime {
       ...this.createBatchMetadata(entries),
       paintingLineStopperFaceMapped: true,
     };
-    return { mesh, material, texture, entries, positions };
+    return {
+      mesh,
+      material,
+      texture,
+      entries,
+      positions,
+      worldCenters: new Float32Array(entries.length * 3),
+    };
   }
 
   private syncLabels(): void {
@@ -224,17 +234,22 @@ export class PaintingLineStopperInteractionRuntime {
     const worldMatrix = ensureSyncedWorldMatrix(this.mapRoot);
     const cameraMatrix = this.scene.activeCamera?.getWorldMatrix() ?? IDENTITY_MATRIX;
     const enabled = this.mapRoot.isEnabled();
-    if (
-      this.hasSyncedLabels
-      && this.lastEnabled === enabled
-      && matrixValuesEqual(worldMatrix.m, this.lastWorldMatrixValues)
-      && matrixValuesEqual(cameraMatrix.m, this.lastCameraMatrixValues)
-    ) {
+    const worldChanged = !this.hasSyncedLabels || !matrixValuesEqual(worldMatrix.m, this.lastWorldMatrixValues);
+    const cameraChanged = !this.hasSyncedLabels || !matrixValuesEqual(cameraMatrix.m, this.lastCameraMatrixValues);
+    if (!worldChanged && !cameraChanged && this.lastEnabled === enabled) {
+      return;
+    }
+    this.pinMesh?.setEnabled(enabled);
+    this.pickMesh?.setEnabled(enabled);
+    if (!enabled) {
+      for (const batch of this.labelBatches) batch.mesh.setEnabled(false);
+      copyMatrixValues(worldMatrix.m, this.lastWorldMatrixValues);
+      copyMatrixValues(cameraMatrix.m, this.lastCameraMatrixValues);
+      this.hasSyncedLabels = true;
+      this.lastEnabled = false;
       return;
     }
     const worldScaling = this.mapRoot.absoluteScaling;
-    this.pinMesh?.setEnabled(enabled);
-    this.pickMesh?.setEnabled(enabled);
 
     Vector3.TransformNormalToRef(Vector3.RightReadOnly, cameraMatrix, TMP_RIGHT);
     TMP_RIGHT.normalize();
@@ -248,14 +263,47 @@ export class PaintingLineStopperInteractionRuntime {
     const ux = TMP_UP.x * halfHeight;
     const uy = TMP_UP.y * halfHeight;
     const uz = TMP_UP.z * halfHeight;
+    const boundsPad = Math.hypot(halfWidth, halfHeight);
+
     for (const batch of this.labelBatches) {
-      batch.mesh.setEnabled(enabled);
+      batch.mesh.setEnabled(true);
       const positions = batch.positions;
+      const worldCenters = batch.worldCenters;
+      if (worldChanged) {
+        let minX = Number.POSITIVE_INFINITY;
+        let minY = Number.POSITIVE_INFINITY;
+        let minZ = Number.POSITIVE_INFINITY;
+        let maxX = Number.NEGATIVE_INFINITY;
+        let maxY = Number.NEGATIVE_INFINITY;
+        let maxZ = Number.NEGATIVE_INFINITY;
+        for (let index = 0; index < batch.entries.length; index += 1) {
+          Vector3.TransformCoordinatesToRef(batch.entries[index].labelPosition, worldMatrix, TMP_CENTER);
+          const c3 = index * 3;
+          worldCenters[c3] = TMP_CENTER.x;
+          worldCenters[c3 + 1] = TMP_CENTER.y;
+          worldCenters[c3 + 2] = TMP_CENTER.z;
+          if (TMP_CENTER.x < minX) minX = TMP_CENTER.x;
+          if (TMP_CENTER.x > maxX) maxX = TMP_CENTER.x;
+          if (TMP_CENTER.y < minY) minY = TMP_CENTER.y;
+          if (TMP_CENTER.y > maxY) maxY = TMP_CENTER.y;
+          if (TMP_CENTER.z < minZ) minZ = TMP_CENTER.z;
+          if (TMP_CENTER.z > maxZ) maxZ = TMP_CENTER.z;
+        }
+        if (Number.isFinite(minX)) {
+          TMP_LABEL_BOUNDS_MIN.set(minX - boundsPad, minY - boundsPad, minZ - boundsPad);
+          TMP_LABEL_BOUNDS_MAX.set(maxX + boundsPad, maxY + boundsPad, maxZ + boundsPad);
+          batch.mesh.getBoundingInfo().reConstruct(
+            TMP_LABEL_BOUNDS_MIN,
+            TMP_LABEL_BOUNDS_MAX,
+            batch.mesh.getWorldMatrix(),
+          );
+        }
+      }
       for (let index = 0; index < batch.entries.length; index += 1) {
-        Vector3.TransformCoordinatesToRef(batch.entries[index].labelPosition, worldMatrix, TMP_CENTER);
-        const cx = TMP_CENTER.x;
-        const cy = TMP_CENTER.y;
-        const cz = TMP_CENTER.z;
+        const c3 = index * 3;
+        const cx = worldCenters[c3];
+        const cy = worldCenters[c3 + 1];
+        const cz = worldCenters[c3 + 2];
         const base = index * 12;
         for (let vertex = 0; vertex < 4; vertex += 1) {
           const sx = QUAD_CORNER_X[vertex];
@@ -267,7 +315,6 @@ export class PaintingLineStopperInteractionRuntime {
         }
       }
       batch.mesh.updateVerticesData('position', positions);
-      batch.mesh.refreshBoundingInfo();
     }
     copyMatrixValues(worldMatrix.m, this.lastWorldMatrixValues);
     copyMatrixValues(cameraMatrix.m, this.lastCameraMatrixValues);

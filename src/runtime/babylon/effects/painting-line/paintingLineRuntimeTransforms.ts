@@ -7,14 +7,15 @@ const TMP_SCALING = new Vector3();
 const TMP_POSITION = new Vector3();
 const TMP_ROTATION = Quaternion.Identity();
 
-/** 仅在自身或祖先变换脏时重算世界矩阵，避免静止帧强制递增 _childUpdateId 导致整棵子树失效。 */
+/** 仅在自身或祖先变换脏时自顶向下增量同步世界矩阵，避免 force=true 递归强算祖先并误杀同级 _childUpdateId。 */
 export function ensureSyncedWorldMatrix(node: TransformNode): Matrix {
-  if (node.isSynchronized()) return node.getWorldMatrix();
+  if (node.isWorldMatrixFrozen || node.isSynchronized()) return node.getWorldMatrix();
   const parent = node.parent;
   if (parent instanceof TransformNode && !parent.isSynchronized()) {
     ensureSyncedWorldMatrix(parent);
   }
-  return node.computeWorldMatrix(true);
+  node.markAsDirty();
+  return node.computeWorldMatrix(false);
 }
 
 /** 零分配比较两个 4x4 矩阵数组，避免每帧 JSON.stringify / join 构造字符串。 */
