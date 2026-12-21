@@ -37,7 +37,8 @@ type Candidate = {
 };
 type Entry = {
   root: TransformNode;
-  pins: Map<string, Mesh>;
+  pins: Map<string, AbstractMesh>;
+  pinSources: Mesh[];
   labels: Array<{ mesh: Mesh; localPosition: Vector3 }>;
   paths: Map<string, Mesh>;
   pathMaterial: StandardMaterial | null;
@@ -193,7 +194,8 @@ export class PaintingLineDeviceMarkerRuntime {
     root.metadata = { editorOverlay: true };
     const materials: StandardMaterial[] = [];
     const textures: DynamicTexture[] = [];
-    const pins = new Map<string, Mesh>();
+    const pins = new Map<string, AbstractMesh>();
+    const pinSources: Mesh[] = [];
     const labels: Entry['labels'] = [];
     const candidate = this.candidates.get(entityId);
     const markersVisible = candidate?.markersVisible ?? true;
@@ -203,17 +205,32 @@ export class PaintingLineDeviceMarkerRuntime {
       const switchMaterial = this.createMaterial(`${entityId}_paintingLineSwitch`, '#35d0ff');
       const issueMaterial = this.createMaterial(`${entityId}_paintingLineIssue`, '#ff5c7a');
       materials.push(stopperMaterial, switchMaterial, issueMaterial);
+      const pinSourceMap = new Map<string, Mesh>();
+      const getPinSource = (kind: 'switch' | 'stopper', hasIssue: boolean): Mesh => {
+        const key = `${kind}_${hasIssue ? 'issue' : 'ok'}`;
+        let source = pinSourceMap.get(key);
+        if (!source) {
+          source = MeshBuilder.CreateSphere(`${entityId}_paintingLinePinSource_${key}`, {
+            diameter: kind === 'switch' ? 0.48 : 0.38,
+            segments: 8,
+          }, this.scene);
+          source.material = hasIssue ? issueMaterial : kind === 'switch' ? switchMaterial : stopperMaterial;
+          source.receiveShadows = false;
+          source.renderingGroupId = 0;
+          source.isPickable = false;
+          source.setEnabled(false);
+          pinSourceMap.set(key, source);
+          pinSources.push(source);
+        }
+        return source;
+      };
+      let sharedLabelGeometry: Mesh['geometry'] = null;
       for (const device of analysis.devices) {
-        const pin = MeshBuilder.CreateSphere(`${entityId}_${device.id}_paintingLineDevice`, {
-          diameter: device.kind === 'switch' ? 0.48 : 0.38,
-          segments: 8,
-        }, this.scene);
+        const pinSource = getPinSource(device.kind === 'switch' ? 'switch' : 'stopper', device.issueCodes.length > 0);
+        const pin = pinSource.createInstance(`${entityId}_${device.id}_paintingLineDevice`);
         pin.parent = root;
         pin.position.set(device.position.x, device.position.y + 0.7, device.position.z);
-        pin.material = device.issueCodes.length ? issueMaterial : device.kind === 'switch' ? switchMaterial : stopperMaterial;
         pin.isPickable = true;
-        pin.receiveShadows = false;
-        pin.renderingGroupId = 0;
         pin.metadata = { editorOverlay: true, editorEntityId: entityId, paintingLineDeviceId: device.id };
         pins.set(device.id, pin);
         const stem = MeshBuilder.CreateLines(`${entityId}_${device.id}_paintingLineDeviceStem`, {
@@ -225,9 +242,13 @@ export class PaintingLineDeviceMarkerRuntime {
         stem.parent = root;
         stem.color = device.kind === 'switch' ? Color3.FromHexString('#35d0ff') : Color3.FromHexString('#ff9f43');
         stem.isPickable = false;
+        stem.receiveShadows = false;
         stem.renderingGroupId = 0;
         if (this.labels) {
-          const label = this.createLabel(entityId, device, textures, materials);
+          const label = this.createLabel(entityId, device, textures, materials, sharedLabelGeometry);
+          if (!sharedLabelGeometry && label.geometry) {
+            sharedLabelGeometry = label.geometry;
+          }
           labels.push({
             mesh: label,
             localPosition: new Vector3(device.position.x, device.position.y + 1.2, device.position.z),
@@ -269,7 +290,7 @@ export class PaintingLineDeviceMarkerRuntime {
     const sourceHighlight = createSceneSelectionHighlightLayer(this.scene, `${entityId}_paintingLineSourceSelection`);
     sourceHighlight.isEnabled = !this.hidden;
     return {
-      root, pins, labels, paths, pathMaterial, selectedPathMaterial, sourceHighlight, pathCount,
+      root, pins, pinSources, labels, paths, pathMaterial, selectedPathMaterial, sourceHighlight, pathCount,
       markersVisible, pathsVisible, materials, textures, declaration, mapRoot,
       hasSyncedLabels: false, lastEnabled: false, lastWorldMatrixValues: new Float32Array(16),
     };
@@ -310,6 +331,7 @@ export class PaintingLineDeviceMarkerRuntime {
     device: PaintingLineDevice,
     textures: DynamicTexture[],
     materials: StandardMaterial[],
+    sharedGeometry: Mesh['geometry'],
   ): Mesh {
     const texture = new DynamicTexture(`${entityId}_${device.id}_paintingLineDeviceLabel`, {
       width: 256, height: 80,
@@ -337,9 +359,15 @@ export class PaintingLineDeviceMarkerRuntime {
     material.backFaceCulling = false;
     material.freeze();
     materials.push(material);
-    const label = MeshBuilder.CreatePlane(`${entityId}_${device.id}_paintingLineDeviceLabel`, {
-      width: 1.8, height: 0.56,
-    }, this.scene);
+    let label: Mesh;
+    if (sharedGeometry) {
+      label = new Mesh(`${entityId}_${device.id}_paintingLineDeviceLabel`, this.scene);
+      sharedGeometry.applyToMesh(label);
+    } else {
+      label = MeshBuilder.CreatePlane(`${entityId}_${device.id}_paintingLineDeviceLabel`, {
+        width: 1.8, height: 0.56,
+      }, this.scene);
+    }
     label.material = material;
     label.billboardMode = Mesh.BILLBOARDMODE_ALL;
     label.isPickable = true;
@@ -353,6 +381,7 @@ export class PaintingLineDeviceMarkerRuntime {
     setPaintingLineStaticHighlightOverride(entry.mapRoot, []);
     entry.sourceHighlight.dispose();
     entry.root.dispose(false, false);
+    for (const pinSource of entry.pinSources) pinSource.dispose(false, false);
     for (const label of entry.labels) label.mesh.dispose();
     for (const material of entry.materials) material.dispose();
     for (const texture of entry.textures) texture.dispose();

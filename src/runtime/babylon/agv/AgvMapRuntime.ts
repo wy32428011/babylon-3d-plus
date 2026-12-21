@@ -15,6 +15,8 @@ const TRACK_COLOR = Color3.FromHexString('#20d9ff');
 const NODE_COLOR = '#ffb020';
 const MAP_HEIGHT_OFFSET_METERS = 0.035;
 const MAX_LINE_BATCH_POINTS = 32_000;
+const SPATIAL_PARTITION_MIN_NODES = 256;
+const NODE_SPATIAL_CELL_METERS = 48;
 
 /** AGV 地图只持有运行时几何；地图选择、映射与比例尺的权威数据仍在 SceneDocument。 */
 export class AgvMapRuntime {
@@ -43,6 +45,8 @@ export class AgvMapRuntime {
     this.nodeMaterial = new StandardMaterial(`${map.id}_businessNodeMaterial`, scene);
     this.nodeMaterial.disableLighting = true;
     this.nodeMaterial.emissiveColor = Color3.FromHexString(NODE_COLOR);
+    this.nodeMaterial.diffuseColor = Color3.Black();
+    this.nodeMaterial.freeze();
     if (map === component.importedMap) {
       this.buildImportedMap(map, component, this.nodeMaterial);
       return;
@@ -93,6 +97,7 @@ export class AgvMapRuntime {
       mesh.parent = this.root;
       mesh.color = TRACK_COLOR;
       mesh.isPickable = false;
+      mesh.receiveShadows = false;
       mesh.checkCollisions = false;
       mesh.metadata = { editorOverlay: true };
       lines = [];
@@ -109,10 +114,64 @@ export class AgvMapRuntime {
     }
     drawLines();
 
-    const markers = MeshBuilder.CreateSphere(`${map.id}_businessNodes`, { diameter: 0.28, segments: 2 }, scene);
-    const matrices = new Float32Array(map.nodes.length * 16);
-    for (const [index, node] of map.nodes.entries()) {
-      const { x, y, z } = toVector(node, nodeOffset);
+    if (map.nodes.length === 0) return;
+    if (map.nodes.length < SPATIAL_PARTITION_MIN_NODES) {
+      this.createBusinessNodeBatch(`${map.id}_businessNodes`, map.nodes, nodeOffset, toVector, material, scene);
+      return;
+    }
+
+    // 大规模导入地图（如 3,000+ 点位）按 48m 空间网格分块，使局部视角下视野外 80%+ 的点位球被 Babylon 原生视锥剔除。
+    const cells = new Map<string, Array<{ x: number; y: number; z: number }>>();
+    for (let index = 0; index < map.nodes.length; index += 1) {
+      const pos = toVector(map.nodes[index], nodeOffset);
+      const cellX = Math.floor(pos.x / NODE_SPATIAL_CELL_METERS);
+      const cellZ = Math.floor(pos.z / NODE_SPATIAL_CELL_METERS);
+      const key = `${cellX},${cellZ}`;
+      const list = cells.get(key);
+      if (list) list.push({ x: pos.x, y: pos.y, z: pos.z });
+      else cells.set(key, [{ x: pos.x, y: pos.y, z: pos.z }]);
+    }
+
+    if (cells.size <= 1) {
+      this.createBusinessNodeBatch(`${map.id}_businessNodes`, map.nodes, nodeOffset, toVector, material, scene);
+      return;
+    }
+
+    let cellOrdinal = 0;
+    for (const positions of cells.values()) {
+      const markers = MeshBuilder.CreateSphere(`${map.id}_businessNodes_${cellOrdinal++}`, { diameter: 0.28, segments: 2 }, scene);
+      const matrices = new Float32Array(positions.length * 16);
+      for (let index = 0; index < positions.length; index += 1) {
+        const p = positions[index];
+        const offset = index * 16;
+        matrices[offset] = matrices[offset + 5] = matrices[offset + 10] = matrices[offset + 15] = 1;
+        matrices[offset + 12] = p.x;
+        matrices[offset + 13] = p.y;
+        matrices[offset + 14] = p.z;
+      }
+      markers.parent = this.root;
+      markers.material = material;
+      markers.isPickable = false;
+      markers.receiveShadows = false;
+      markers.checkCollisions = false;
+      markers.metadata = { editorOverlay: true };
+      markers.thinInstanceSetBuffer('matrix', matrices, 16, true);
+      markers.thinInstanceRefreshBoundingInfo(true);
+    }
+  }
+
+  private createBusinessNodeBatch(
+    name: string,
+    nodes: readonly AgvMapPoint[],
+    nodeOffset: Vector3,
+    toVector: (point: AgvMapPoint, offset: Vector3) => Vector3,
+    material: StandardMaterial,
+    scene: Scene,
+  ): void {
+    const markers = MeshBuilder.CreateSphere(name, { diameter: 0.28, segments: 2 }, scene);
+    const matrices = new Float32Array(nodes.length * 16);
+    for (let index = 0; index < nodes.length; index += 1) {
+      const { x, y, z } = toVector(nodes[index], nodeOffset);
       const offset = index * 16;
       matrices[offset] = matrices[offset + 5] = matrices[offset + 10] = matrices[offset + 15] = 1;
       matrices[offset + 12] = x;
@@ -122,9 +181,11 @@ export class AgvMapRuntime {
     markers.parent = this.root;
     markers.material = material;
     markers.isPickable = false;
+    markers.receiveShadows = false;
     markers.checkCollisions = false;
     markers.metadata = { editorOverlay: true };
     markers.thinInstanceSetBuffer('matrix', matrices, 16, true);
+    markers.thinInstanceRefreshBoundingInfo(true);
   }
 
   private clearGeometry(): void {

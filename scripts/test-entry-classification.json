@@ -13870,14 +13870,14 @@
       "prerequisites": [
         "安装锁定依赖，使用独立 Node 进程和 Babylon NullEngine（合成几何，不依赖本机 SharedResources 资产）。"
       ],
-      "sha256": "af056c932fd1818c1ede10661f06508f12c35e347111550359dab8e3fe34cb6b",
+      "sha256": "e56d34cefa001f20b71538bbace136e72f34cebc2d165e942b9f7a27758f9f8a",
       "evidence": [
         {
           "line": 1,
           "text": "import assert from 'node:assert/strict';"
         },
         {
-          "line": 256,
+          "line": 271,
           "text": "test('PolylineTrack 邻域缓存、samplePositionToRef 与四轮运动学求解保持 1e-7m 精度等价', () => {"
         }
       ]

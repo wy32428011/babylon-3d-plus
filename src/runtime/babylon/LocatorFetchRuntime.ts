@@ -45,13 +45,23 @@ type LoadModelTemplate = (target: ModelGeneratorTarget) => Promise<{ meshes: Mes
 
 type EffectInstanceEntry = { target: EffectRuntimeTarget; matrix: Matrix | null; batch?: ThinInstanceBatch; localBounds?: { minimum: Vector3; maximum: Vector3 } };
 
+type PartMeshGroup = {
+  primaryMesh: Mesh;
+  partitionMeshes: Mesh[];
+};
+
 type ThinInstanceBatch = {
   meshes: Mesh[];
+  partGroups: PartMeshGroup[];
   materials: Material[];
   instances: CargoInstance[];
   /** 已提交的有效格口矩阵数量；零实例不会按源几何补计一份。 */
   instanceCount: number;
 };
+
+const FETCH_SPATIAL_PARTITION_MIN_INSTANCES = 64;
+const FETCH_SPATIAL_PARTITION_MIN_SPAN_METERS = 24;
+const FETCH_SPATIAL_CELL_METERS = 20;
 
 type ApplyRecordsContext = {
   records: FetchContainerRecord[];
@@ -127,7 +137,9 @@ export class LocatorFetchRuntime {
     if (this.disposed || this.modelEntranceHidden === hidden) return;
     this.modelEntranceHidden = hidden;
     for (const batch of this.batches.values()) {
-      for (const mesh of batch.meshes) mesh.setEnabled(!hidden && batch.instanceCount > 0);
+      for (const mesh of batch.meshes) {
+        mesh.setEnabled(!hidden && batch.instanceCount > 0 && mesh.thinInstanceCount > 0);
+      }
     }
   }
 
@@ -313,6 +325,7 @@ export class LocatorFetchRuntime {
       }
 
       const meshes: Mesh[] = [];
+      const partGroups: PartMeshGroup[] = [];
       const materials: Material[] = [];
       for (const [index, part] of parts.entries()) {
         const batchMesh = new Mesh(`fetch_batch_${this.locatorEntityId}_${signature.slice(0, 8)}_${index}`, this.scene);
@@ -331,11 +344,13 @@ export class LocatorFetchRuntime {
         // thinInstance 矩阵是世界矩阵，Babylon 渲染时会再乘 mesh 自身世界矩阵，
         // 因此 batchMesh 必须保持单位变换，不能挂到 locator.root 下（否则双重变换）
         meshes.push(batchMesh);
+        partGroups.push({ primaryMesh: batchMesh, partitionMeshes: [batchMesh] });
       }
       template.dispose();
 
       const batch: ThinInstanceBatch = {
         meshes,
+        partGroups,
         materials,
         instances: [...instances],
         instanceCount: 0,
@@ -497,8 +512,8 @@ export class LocatorFetchRuntime {
 
     const matrices: Matrix[] = [];
     let localBounds: { minimum: Vector3; maximum: Vector3 } | undefined;
-    for (const mesh of batch.meshes) {
-      const bounds = mesh.geometry?.extend; if (!bounds) continue;
+    for (const group of batch.partGroups) {
+      const bounds = group.primaryMesh.geometry?.extend; if (!bounds) continue;
       localBounds = localBounds ? { minimum: Vector3.Minimize(localBounds.minimum, bounds.minimum), maximum: Vector3.Maximize(localBounds.maximum, bounds.maximum) } : { minimum: bounds.minimum.clone(), maximum: bounds.maximum.clone() };
     }
     for (const instance of instances) {
@@ -517,20 +532,50 @@ export class LocatorFetchRuntime {
 
     batch.instanceCount = matrices.length;
     const enabled = matrices.length > 0;
-    const buffer = new Float32Array(matrices.length * 16);
-    for (let index = 0; index < matrices.length; index += 1) {
-      matrices[index].copyToArray(buffer, index * 16);
-    }
-    for (const mesh of batch.meshes) {
-      mesh.setEnabled(enabled && !this.modelEntranceHidden);
+    const partitionBuffers = enabled ? partitionFetchMatrices(matrices) : [];
+    const activeMeshes: Mesh[] = [];
+
+    for (const group of batch.partGroups) {
       if (!enabled) {
-        mesh.thinInstanceCount = 0;
+        while (group.partitionMeshes.length > 1) {
+          group.partitionMeshes.pop()?.dispose(false, false);
+        }
+        group.primaryMesh.setEnabled(false);
+        group.primaryMesh.thinInstanceCount = 0;
+        activeMeshes.push(group.primaryMesh);
         continue;
       }
-      mesh.thinInstanceSetBuffer('matrix', buffer, 16, true);
-      mesh.thinInstanceEnablePicking = true;
-      mesh.thinInstanceRefreshBoundingInfo?.(true);
+
+      while (group.partitionMeshes.length > partitionBuffers.length) {
+        group.partitionMeshes.pop()?.dispose(false, false);
+      }
+      while (group.partitionMeshes.length < partitionBuffers.length) {
+        const pIndex = group.partitionMeshes.length;
+        const partitionMesh = group.primaryMesh.clone(`${group.primaryMesh.name}_p${pIndex}`, null, true, false);
+        partitionMesh.makeGeometryUnique();
+        const sharedMaterial = group.primaryMesh.material;
+        const savedSide = sharedMaterial?.sideOrientation;
+        partitionMesh.sideOrientation = group.primaryMesh.sideOrientation;
+        partitionMesh.material = sharedMaterial;
+        if (sharedMaterial && sharedMaterial.sideOrientation !== savedSide) {
+          sharedMaterial.sideOrientation = savedSide ?? null;
+        }
+        partitionMesh.doNotSerialize = true;
+        group.partitionMeshes.push(partitionMesh);
+      }
+
+      for (let pIndex = 0; pIndex < partitionBuffers.length; pIndex += 1) {
+        const mesh = group.partitionMeshes[pIndex];
+        const buffer = partitionBuffers[pIndex];
+        mesh.setEnabled(!this.modelEntranceHidden);
+        mesh.thinInstanceSetBuffer('matrix', buffer, 16, true);
+        mesh.thinInstanceEnablePicking = true;
+        mesh.thinInstanceRefreshBoundingInfo?.(true);
+        activeMeshes.push(mesh);
+      }
     }
+
+    batch.meshes = activeMeshes;
     this.queueStatisticsChanged();
   }
 
@@ -575,8 +620,8 @@ export class LocatorFetchRuntime {
     let triangleCount = 0;
     for (const batch of this.batches.values()) {
       if (batch.instanceCount === 0) continue;
-      for (const mesh of batch.meshes) {
-        triangleCount += countModelMeshTriangles(mesh, { includeThinInstances: false }) * batch.instanceCount;
+      for (const group of batch.partGroups) {
+        triangleCount += countModelMeshTriangles(group.primaryMesh, { includeThinInstances: false }) * batch.instanceCount;
       }
     }
     return { triangleCount, phase: this.statisticsPhase };
@@ -699,7 +744,9 @@ export class LocatorFetchRuntime {
   private disposeBatch(signature: string): void {
     const batch = this.batches.get(signature);
     if (!batch) return;
-    for (const mesh of batch.meshes) mesh.dispose();
+    for (const group of batch.partGroups) {
+      for (const mesh of group.partitionMeshes) mesh.dispose(false, false);
+    }
     for (const material of batch.materials) material.dispose();
     this.batches.delete(signature);
     this.queueStatisticsChanged();
@@ -765,4 +812,59 @@ function mergeExtractedVertexData(items: readonly VertexData[]): VertexData {
   if (colors) merged.colors = colors;
   if (tangents) merged.tangents = tangents;
   return merged;
+}
+
+/**
+ * 长货架排（如 90m 长、数百个货箱）静态空间分片：仅当实例数 >= 64 且水平跨度 >= 24m 时按主轴每 20m 分桶，
+ * 运行期 0 每帧 CPU/重传开销即可由 Babylon 原生包围盒视锥裁剪跳过视野外 75%+ 货箱；小样本保持单缓冲不变。
+ */
+function partitionFetchMatrices(matrices: readonly Matrix[]): Float32Array[] {
+  const count = matrices.length;
+  if (count < FETCH_SPATIAL_PARTITION_MIN_INSTANCES) {
+    return [packMatrices(matrices)];
+  }
+  let minX = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let minZ = Number.POSITIVE_INFINITY;
+  let maxZ = Number.NEGATIVE_INFINITY;
+  for (let index = 0; index < count; index += 1) {
+    const m = matrices[index].m;
+    const x = m[12];
+    const z = m[14];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  }
+  const spanX = maxX - minX;
+  const spanZ = maxZ - minZ;
+  const primarySpan = Math.max(spanX, spanZ);
+  if (!Number.isFinite(primarySpan) || primarySpan < FETCH_SPATIAL_PARTITION_MIN_SPAN_METERS) {
+    return [packMatrices(matrices)];
+  }
+
+  const useX = spanX >= spanZ;
+  const origin = useX ? minX : minZ;
+  const buckets = new Map<number, Matrix[]>();
+  for (let index = 0; index < count; index += 1) {
+    const matrix = matrices[index];
+    const coord = useX ? matrix.m[12] : matrix.m[14];
+    const cell = Math.floor((coord - origin) / FETCH_SPATIAL_CELL_METERS);
+    const list = buckets.get(cell);
+    if (list) list.push(matrix);
+    else buckets.set(cell, [matrix]);
+  }
+  if (buckets.size <= 1) {
+    return [packMatrices(matrices)];
+  }
+  const sortedCells = [...buckets.keys()].sort((a, b) => a - b);
+  return sortedCells.map(cell => packMatrices(buckets.get(cell)!));
+}
+
+function packMatrices(matrices: readonly Matrix[]): Float32Array {
+  const buffer = new Float32Array(matrices.length * 16);
+  for (let index = 0; index < matrices.length; index += 1) {
+    matrices[index].copyToArray(buffer, index * 16);
+  }
+  return buffer;
 }

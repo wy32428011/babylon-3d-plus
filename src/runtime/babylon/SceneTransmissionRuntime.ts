@@ -1,6 +1,7 @@
 import { Frustum } from '@babylonjs/core/Maths/math.frustum.js';
 import { Matrix } from '@babylonjs/core/Maths/math.vector.js';
 import { Plane } from '@babylonjs/core/Maths/math.plane.js';
+import { PBRMaterial } from '@babylonjs/core/Materials/PBR/pbrMaterial.js';
 import type { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh.js';
 import { RenderTargetTexture } from '@babylonjs/core/Materials/Textures/renderTargetTexture.js';
 import type { Nullable, Observer } from '@babylonjs/core';
@@ -29,6 +30,7 @@ export type SceneTransmissionMetrics = {
   visibleTransmissiveCount: number;
   opaqueRenderListCount: number;
   lastActiveOpaqueCount: number;
+  screenBoundsCulledOpaqueCount: number;
 };
 
 type CustomRenderListCallback = RenderTargetTexture['getCustomRenderList'];
@@ -42,6 +44,10 @@ const TMP_FRUSTUM_PLANES: [Plane, Plane, Plane, Plane, Plane, Plane] = [
   new Plane(0, 0, 0, 0),
   new Plane(0, 0, 0, 0),
 ];
+const NEAR_CLIP_W_EPSILON = 1e-4;
+/** 基础 NDC 外扩安全裕量（±0.25 NDC = 四周各留 12.5% 屏幕宽高），叠加粗糙度/厚度裕量后 100% 覆盖折射采样与 Mip 模糊核。 */
+const BASE_NDC_MARGIN = 0.25;
+const MAX_TIGHT_RECT_NDC_AREA_RATIO = 0.85;
 
 /**
  * 为 glTF `KHR_materials_transmission` 自动创建的 `opaqueSceneTexture` 提供零画质损失优化：
@@ -67,6 +73,12 @@ export class SceneTransmissionRuntime {
   private opaqueTargetSkippedFrames = 0;
   private visibleTransmissiveCount = 0;
   private lastActiveOpaqueCount = 0;
+  private screenBoundsCulledOpaqueCount = 0;
+  private hasTightGlassNdcRect = false;
+  private glassNdcMinX = -1;
+  private glassNdcMaxX = 1;
+  private glassNdcMinY = -1;
+  private glassNdcMaxY = 1;
 
   private readonly customRenderListHandler: NonNullable<CustomRenderListCallback> = (
     _layerOrFace,
@@ -89,6 +101,7 @@ export class SceneTransmissionRuntime {
       visibleTransmissiveCount: this.visibleTransmissiveCount,
       opaqueRenderListCount: target?.renderList?.length ?? 0,
       lastActiveOpaqueCount: this.lastActiveOpaqueCount,
+      screenBoundsCulledOpaqueCount: this.screenBoundsCulledOpaqueCount,
     };
   }
 
@@ -102,19 +115,22 @@ export class SceneTransmissionRuntime {
       this.paused = false;
       this.visibleTransmissiveCount = 0;
       this.lastActiveOpaqueCount = 0;
+      this.screenBoundsCulledOpaqueCount = 0;
+      this.hasTightGlassNdcRect = false;
       return;
     }
 
     this.syncOpaqueRenderList(helper, opaqueTarget);
     this.bindCustomRenderList(opaqueTarget);
 
-    const visibleCount = this.countVisibleTransmissiveMeshes(helper._transparentMeshesCache ?? []);
+    const visibleCount = this.evaluateVisibleTransmissiveScreenBounds(helper._transparentMeshesCache ?? []);
     this.visibleTransmissiveCount = visibleCount;
 
     if (visibleCount === 0) {
       this.pauseOpaqueTarget(opaqueTarget);
       this.opaqueTargetSkippedFrames += 1;
       this.lastActiveOpaqueCount = 0;
+      this.screenBoundsCulledOpaqueCount = 0;
       return;
     }
 
@@ -183,10 +199,19 @@ export class SceneTransmissionRuntime {
     // 尚未经过主相机 _evaluateActiveMeshes（例如离屏单测直接调用）时回退至已过滤的完整列表。
     if (activeMeshes.length === 0 && this.filteredOpaqueMeshes.length > 0 && !this.scene.activeCamera) {
       this.lastActiveOpaqueCount = this.filteredOpaqueMeshes.length;
+      this.screenBoundsCulledOpaqueCount = 0;
       return this.filteredOpaqueMeshes;
     }
+    const useTightRect = this.hasTightGlassNdcRect && Boolean(this.scene.activeCamera);
+    const vp = TMP_VIEW_PROJ.m;
+    const gMinX = this.glassNdcMinX;
+    const gMaxX = this.glassNdcMaxX;
+    const gMinY = this.glassNdcMinY;
+    const gMaxY = this.glassNdcMaxY;
+
     const output = this.activeOpaqueMeshes;
     output.length = 0;
+    let culledByScreenRect = 0;
     const opaqueSet = this.opaqueMeshSet;
     const data = activeMeshes.data;
     const length = activeMeshes.length;
@@ -195,9 +220,19 @@ export class SceneTransmissionRuntime {
       if (!mesh || mesh.isDisposed() || !opaqueSet.has(mesh) || isPaintingLineCarrierSourceMeshSuppressed(mesh)) {
         continue;
       }
+      if (
+        useTightRect
+        && !mesh.alwaysSelectAsActiveMesh
+        && !mesh.infiniteDistance
+        && !doesMeshOverlapNdcRect(mesh, vp, gMinX, gMaxX, gMinY, gMaxY)
+      ) {
+        culledByScreenRect += 1;
+        continue;
+      }
       output.push(mesh);
     }
     this.lastActiveOpaqueCount = output.length;
+    this.screenBoundsCulledOpaqueCount = culledByScreenRect;
     return output;
   }
 
@@ -242,7 +277,8 @@ export class SceneTransmissionRuntime {
     opaqueTarget.renderList = filtered;
   }
 
-  private countVisibleTransmissiveMeshes(transparentMeshes: readonly AbstractMesh[]): number {
+  private evaluateVisibleTransmissiveScreenBounds(transparentMeshes: readonly AbstractMesh[]): number {
+    this.hasTightGlassNdcRect = false;
     if (transparentMeshes.length === 0) return 0;
     const camera = this.scene.activeCamera;
     let frustum: Plane[] | null = null;
@@ -252,6 +288,14 @@ export class SceneTransmissionRuntime {
       frustum = TMP_FRUSTUM_PLANES;
     }
     let count = 0;
+    let canUseScreenRect = Boolean(camera);
+    let minX = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    let maxExtraMargin = 0;
+    const vp = TMP_VIEW_PROJ.m;
+
     for (let index = 0; index < transparentMeshes.length; index += 1) {
       const mesh = transparentMeshes[index];
       if (!mesh || mesh.isDisposed() || !mesh.isEnabled() || !mesh.isVisible || mesh.visibility <= 0) {
@@ -261,6 +305,58 @@ export class SceneTransmissionRuntime {
         continue;
       }
       count += 1;
+      if (!canUseScreenRect) continue;
+      if (mesh.alwaysSelectAsActiveMesh || mesh.infiniteDistance) {
+        canUseScreenRect = false;
+        continue;
+      }
+      const mat = mesh.material;
+      if (mat instanceof PBRMaterial) {
+        const roughnessMargin = (mat.roughness ?? 0.2) * 0.25;
+        const thicknessMargin = Math.min(0.25, Math.max(0, mat.subSurface.maximumThickness ?? 0) * 0.05);
+        const extra = roughnessMargin + thicknessMargin;
+        if (extra > maxExtraMargin) maxExtraMargin = extra;
+      } else {
+        maxExtraMargin = Math.max(maxExtraMargin, 0.2);
+      }
+
+      const box = mesh.getBoundingInfo().boundingBox;
+      const bMin = box.minimumWorld;
+      const bMax = box.maximumWorld;
+      for (let corner = 0; corner < 8; corner += 1) {
+        const x = (corner & 1) ? bMax.x : bMin.x;
+        const y = (corner & 2) ? bMax.y : bMin.y;
+        const z = (corner & 4) ? bMax.z : bMin.z;
+        const w = x * vp[3] + y * vp[7] + z * vp[11] + vp[15];
+        if (w <= NEAR_CLIP_W_EPSILON) {
+          // 折射玻璃跨过相机近裁剪面时放弃 2D 框裁剪，保守渲染全部视锥活跃不透明网格。
+          canUseScreenRect = false;
+          break;
+        }
+        const invW = 1 / w;
+        const ndcX = (x * vp[0] + y * vp[4] + z * vp[8] + vp[12]) * invW;
+        const ndcY = (x * vp[1] + y * vp[5] + z * vp[9] + vp[13]) * invW;
+        if (ndcX < minX) minX = ndcX;
+        if (ndcX > maxX) maxX = ndcX;
+        if (ndcY < minY) minY = ndcY;
+        if (ndcY > maxY) maxY = ndcY;
+      }
+    }
+
+    if (count > 0 && canUseScreenRect && minX <= maxX && minY <= maxY) {
+      const margin = BASE_NDC_MARGIN + maxExtraMargin;
+      const clampedMinX = Math.max(-1, minX - margin);
+      const clampedMaxX = Math.min(1, maxX + margin);
+      const clampedMinY = Math.max(-1, minY - margin);
+      const clampedMaxY = Math.min(1, maxY + margin);
+      const areaRatio = ((clampedMaxX - clampedMinX) * (clampedMaxY - clampedMinY)) / 4;
+      if (areaRatio > 0 && areaRatio < MAX_TIGHT_RECT_NDC_AREA_RATIO) {
+        this.glassNdcMinX = clampedMinX;
+        this.glassNdcMaxX = clampedMaxX;
+        this.glassNdcMinY = clampedMinY;
+        this.glassNdcMaxY = clampedMaxY;
+        this.hasTightGlassNdcRect = true;
+      }
     }
     return count;
   }
@@ -285,3 +381,41 @@ export class SceneTransmissionRuntime {
     this.paused = false;
   }
 }
+
+/**
+ * 保守判定不透明网格的世界 AABB 投影是否与折射网格的外扩 NDC 矩形重叠；
+ * 任一角点位于相机近平面后方（w <= eps）时保守返回 true，确保零漏裁。
+ */
+function doesMeshOverlapNdcRect(
+  mesh: AbstractMesh,
+  vp: DeepImmutableArrayLike,
+  rectMinX: number,
+  rectMaxX: number,
+  rectMinY: number,
+  rectMaxY: number,
+): boolean {
+  const box = mesh.getBoundingInfo().boundingBox;
+  const bMin = box.minimumWorld;
+  const bMax = box.maximumWorld;
+  let minX = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (let corner = 0; corner < 8; corner += 1) {
+    const x = (corner & 1) ? bMax.x : bMin.x;
+    const y = (corner & 2) ? bMax.y : bMin.y;
+    const z = (corner & 4) ? bMax.z : bMin.z;
+    const w = x * vp[3] + y * vp[7] + z * vp[11] + vp[15];
+    if (w <= NEAR_CLIP_W_EPSILON) return true;
+    const invW = 1 / w;
+    const ndcX = (x * vp[0] + y * vp[4] + z * vp[8] + vp[12]) * invW;
+    const ndcY = (x * vp[1] + y * vp[5] + z * vp[9] + vp[13]) * invW;
+    if (ndcX < minX) minX = ndcX;
+    if (ndcX > maxX) maxX = ndcX;
+    if (ndcY < minY) minY = ndcY;
+    if (ndcY > maxY) maxY = ndcY;
+  }
+  return !(maxX < rectMinX || minX > rectMaxX || maxY < rectMinY || minY > rectMaxY);
+}
+
+type DeepImmutableArrayLike = { readonly [index: number]: number };

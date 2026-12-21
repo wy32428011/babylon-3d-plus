@@ -20,6 +20,7 @@ import { ensureSyncedWorldMatrix } from './paintingLineRuntimeTransforms';
 
 const MIN_BATCH_CAPACITY = 16;
 const SPARSE_UPLOAD_MIN_INSTANCES = 16;
+const FAST_BOUNDS_MIN_INSTANCES = 65;
 const DETERMINANT_EPSILON = 1e-9;
 const TMP_VIEW_PROJ = new Matrix();
 const TMP_FRUSTUM_PLANES: [Plane, Plane, Plane, Plane, Plane, Plane] = [
@@ -31,6 +32,8 @@ const TMP_FRUSTUM_PLANES: [Plane, Plane, Plane, Plane, Plane, Plane] = [
   new Plane(0, 0, 0, 0),
 ];
 const TMP_SPHERE = new BoundingSphere(Vector3.Zero(), Vector3.Zero());
+const TMP_BOUNDS_MIN = new Vector3();
+const TMP_BOUNDS_MAX = new Vector3();
 
 export type PaintingLineCarrierBatchEntry = {
   key: string;
@@ -51,7 +54,9 @@ type CarrierPartTemplate = {
 
 type BatchEntry = {
   owner: PaintingLineCarrierBatchEntry;
+  record: OriginalRootRecord;
   source: AbstractMesh;
+  partIndexInGroup: number;
   instanceIndex: number;
 };
 
@@ -92,6 +97,8 @@ type OriginalRootRecord = {
   meshes: Set<AbstractMesh>;
   groupedMeshes: Map<string, AbstractMesh[]>;
   templates: Map<string, CarrierPartTemplate>;
+  cachedMatricesByKey: Map<string, Float32Array>;
+  cacheDirty: boolean;
   hasRenderable: boolean;
 };
 
@@ -102,7 +109,9 @@ export class PaintingLineCarrierBatchRenderer {
   private readonly readyEntries: PaintingLineCarrierBatchEntry[] = [];
   private readonly readyByKey = new Map<string, TransformNode>();
   private readonly visibleEntries: PaintingLineCarrierBatchEntry[] = [];
-  private layoutSignature = '';
+  private readonly visibleRootIds: number[] = [];
+  private readonly lastVisibleRootIds: number[] = [];
+  private hasLayoutCache = false;
   private batchOrdinal = 0;
 
   constructor(private readonly scene: Scene) {}
@@ -139,6 +148,12 @@ export class PaintingLineCarrierBatchRenderer {
         if (state) state.removedFromScene = true;
       }
     }
+    for (let index = 0; index < ready.length; index += 1) {
+      const entry = ready[index];
+      if (!entry.dirty) continue;
+      const record = this.originalRoots.get(entry.key);
+      if (record) record.cacheDirty = true;
+    }
     const camera = this.scene.activeCamera;
     let frustum: Plane[] | null = null;
     if (camera) {
@@ -147,8 +162,9 @@ export class PaintingLineCarrierBatchRenderer {
       frustum = TMP_FRUSTUM_PLANES;
     }
     const visible = this.visibleEntries;
+    const visibleIds = this.visibleRootIds;
     visible.length = 0;
-    let layoutSignature = '';
+    visibleIds.length = 0;
     for (let index = 0; index < ready.length; index += 1) {
       const entry = ready[index];
       if (frustum) {
@@ -156,11 +172,24 @@ export class PaintingLineCarrierBatchRenderer {
         if (!TMP_SPHERE.isInFrustum(frustum)) continue;
       }
       visible.push(entry);
-      layoutSignature += (layoutSignature ? '|' : '') + `${entry.key}:${entry.root!.uniqueId}`;
+      visibleIds.push(entry.root!.uniqueId);
     }
-    if (layoutSignature !== this.layoutSignature || !this.matchesTemplate(visible)) {
+    let sameLayout = this.hasLayoutCache && visibleIds.length === this.lastVisibleRootIds.length;
+    if (sameLayout) {
+      for (let index = 0; index < visibleIds.length; index += 1) {
+        if (visibleIds[index] !== this.lastVisibleRootIds[index]) {
+          sameLayout = false;
+          break;
+        }
+      }
+    }
+    if (!sameLayout || !this.matchesTemplate(visible)) {
       this.rebuild(visible);
-      this.layoutSignature = layoutSignature;
+      this.lastVisibleRootIds.length = visibleIds.length;
+      for (let index = 0; index < visibleIds.length; index += 1) {
+        this.lastVisibleRootIds[index] = visibleIds[index];
+      }
+      this.hasLayoutCache = true;
     } else {
       for (let batchIndex = 0; batchIndex < this.batches.length; batchIndex += 1) {
         const batch = this.batches[batchIndex];
@@ -185,6 +214,10 @@ export class PaintingLineCarrierBatchRenderer {
         if (boundsExceeded) {
           this.refreshBatchBounds(batch);
         }
+      }
+      for (let index = 0; index < visible.length; index += 1) {
+        const record = this.originalRoots.get(visible[index].key);
+        if (record) record.cacheDirty = false;
       }
     }
     for (let index = 0; index < entries.length; index += 1) entries[index].dirty = false;
@@ -218,7 +251,9 @@ export class PaintingLineCarrierBatchRenderer {
     this.readyEntries.length = 0;
     this.readyByKey.clear();
     this.visibleEntries.length = 0;
-    this.layoutSignature = '';
+    this.visibleRootIds.length = 0;
+    this.lastVisibleRootIds.length = 0;
+    this.hasLayoutCache = false;
   }
 
   private rebuild(entries: readonly PaintingLineCarrierBatchEntry[]): void {
@@ -266,18 +301,41 @@ export class PaintingLineCarrierBatchRenderer {
           batch.matrices = new Float32Array(batch.capacity * 16);
           resized = true;
         }
+        const metadata = batch.mesh.metadata as { generatedUnitInstances?: unknown[] };
+        const instancesMeta = metadata.generatedUnitInstances!;
         for (let index = 0; index < records.length; index += 1) {
           const { owner, record } = records[index];
           const sources = record.groupedMeshes.get(key);
           if (!sources) continue;
-          for (let partIndex = 0; partIndex < sources.length; partIndex += 1) {
+          const partCount = sources.length;
+          const startInstance = batch.entries.length;
+          let cachedChunk = record.cachedMatricesByKey.get(key);
+          if (!cachedChunk || cachedChunk.length < partCount * 16) {
+            cachedChunk = new Float32Array(partCount * 16);
+            record.cachedMatricesByKey.set(key, cachedChunk);
+            record.cacheDirty = true;
+          }
+          const canReuseCache = !owner.dirty && !record.cacheDirty;
+          if (canReuseCache) {
+            // 边缘车辆进出视锥触发 rebuild 时，静止车辆直接整块复用缓存矩阵，零世界矩阵重算。
+            batch.matrices.set(cachedChunk.subarray(0, partCount * 16), startInstance * 16);
+          }
+          for (let partIndex = 0; partIndex < partCount; partIndex += 1) {
+            const source = sources[partIndex];
+            const instanceIndex = batch.entries.length;
             const instanceEntry: BatchEntry = {
               owner,
-              source: sources[partIndex],
-              instanceIndex: batch.entries.length,
+              record,
+              source,
+              partIndexInGroup: partIndex,
+              instanceIndex,
             };
             batch.entries.push(instanceEntry);
-            this.updateInstance(batch, instanceEntry, true);
+            if (canReuseCache) {
+              instancesMeta[instanceIndex] = source.metadata;
+            } else {
+              this.updateInstance(batch, instanceEntry, true);
+            }
           }
         }
         if (resized) {
@@ -288,6 +346,9 @@ export class PaintingLineCarrierBatchRenderer {
         batch.mesh.thinInstanceCount = batch.entries.length;
         this.refreshBatchBounds(batch);
         this.batches.push(batch);
+      }
+      for (let index = 0; index < records.length; index += 1) {
+        records[index].record.cacheDirty = false;
       }
     }
     for (const batch of previous.values()) batch.mesh.dispose(false, false);
@@ -363,7 +424,7 @@ export class PaintingLineCarrierBatchRenderer {
   }
 
   private updateInstance(batch: CarrierBatch, entry: BatchEntry, force = false): boolean {
-    if (!force && !entry.owner.dirty) return false;
+    if (!force && !entry.owner.dirty && !entry.record.cacheDirty) return false;
     const source = entry.source;
     if (!source || source.isDisposed()) return false;
     const worldMatrix = ensureSyncedWorldMatrix(source);
@@ -371,6 +432,13 @@ export class PaintingLineCarrierBatchRenderer {
     worldMatrix.copyToArray(batch.matrices, offset);
     if (batch.orientation < 0) {
       applyNegativeOrientationCarrierToBuffer(batch.matrices, offset);
+    }
+    const cachedChunk = entry.record.cachedMatricesByKey.get(batch.key);
+    if (cachedChunk) {
+      const cacheOffset = entry.partIndexInGroup * 16;
+      if (cacheOffset + 16 <= cachedChunk.length) {
+        cachedChunk.set(batch.matrices.subarray(offset, offset + 16), cacheOffset);
+      }
     }
     const metadata = batch.mesh.metadata as { generatedUnitInstances?: unknown[] };
     metadata.generatedUnitInstances![entry.instanceIndex] = source.metadata;
@@ -399,17 +467,67 @@ export class PaintingLineCarrierBatchRenderer {
   }
 
   private refreshBatchBounds(batch: CarrierBatch): void {
-    batch.mesh.thinInstanceRefreshBoundingInfo(false);
-    const box = batch.mesh.getBoundingInfo().boundingBox;
-    const min = box.minimum;
-    const max = box.maximum;
-    batch.boundsMinX = min.x;
-    batch.boundsMinY = min.y;
-    batch.boundsMinZ = min.z;
-    batch.boundsMaxX = max.x;
-    batch.boundsMaxY = max.y;
-    batch.boundsMaxZ = max.z;
-    batch.hasBounds = Number.isFinite(min.x) && Number.isFinite(max.x);
+    const count = batch.entries.length;
+    // 小批次保留原生调用以兼容方法钩子观测；大批次（如 18,000+ 链节薄实例）用零分配标量 Arvo 归约避免 14 万次角点函数调用。
+    if (count < FAST_BOUNDS_MIN_INSTANCES) {
+      batch.mesh.thinInstanceRefreshBoundingInfo(false);
+      const box = batch.mesh.getBoundingInfo().boundingBox;
+      const min = box.minimum;
+      const max = box.maximum;
+      batch.boundsMinX = min.x;
+      batch.boundsMinY = min.y;
+      batch.boundsMinZ = min.z;
+      batch.boundsMaxX = max.x;
+      batch.boundsMaxY = max.y;
+      batch.boundsMaxZ = max.z;
+      batch.hasBounds = Number.isFinite(min.x) && Number.isFinite(max.x);
+      return;
+    }
+
+    const m = batch.matrices;
+    const cx = batch.localCenterX;
+    const cy = batch.localCenterY;
+    const cz = batch.localCenterZ;
+    const ex = batch.localExtentX;
+    const ey = batch.localExtentY;
+    const ez = batch.localExtentZ;
+    let minX = Number.POSITIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let minZ = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    let maxZ = Number.NEGATIVE_INFINITY;
+
+    for (let index = 0; index < count; index += 1) {
+      const o = index * 16;
+      const x = cx * m[o] + cy * m[o + 4] + cz * m[o + 8] + m[o + 12];
+      const y = cx * m[o + 1] + cy * m[o + 5] + cz * m[o + 9] + m[o + 13];
+      const z = cx * m[o + 2] + cy * m[o + 6] + cz * m[o + 10] + m[o + 14];
+      const rx = Math.abs(m[o]) * ex + Math.abs(m[o + 4]) * ey + Math.abs(m[o + 8]) * ez;
+      const ry = Math.abs(m[o + 1]) * ex + Math.abs(m[o + 5]) * ey + Math.abs(m[o + 9]) * ez;
+      const rz = Math.abs(m[o + 2]) * ex + Math.abs(m[o + 6]) * ey + Math.abs(m[o + 10]) * ez;
+      if (x - rx < minX) minX = x - rx;
+      if (x + rx > maxX) maxX = x + rx;
+      if (y - ry < minY) minY = y - ry;
+      if (y + ry > maxY) maxY = y + ry;
+      if (z - rz < minZ) minZ = z - rz;
+      if (z + rz > maxZ) maxZ = z + rz;
+    }
+
+    if (!Number.isFinite(minX) || !Number.isFinite(maxX)) {
+      batch.hasBounds = false;
+      return;
+    }
+    TMP_BOUNDS_MIN.set(minX, minY, minZ);
+    TMP_BOUNDS_MAX.set(maxX, maxY, maxZ);
+    batch.mesh.getBoundingInfo().reConstruct(TMP_BOUNDS_MIN, TMP_BOUNDS_MAX, batch.mesh.getWorldMatrix());
+    batch.boundsMinX = minX;
+    batch.boundsMinY = minY;
+    batch.boundsMinZ = minZ;
+    batch.boundsMaxX = maxX;
+    batch.boundsMaxY = maxY;
+    batch.boundsMaxZ = maxZ;
+    batch.hasBounds = true;
   }
 
   private getRootRecord(entry: PaintingLineCarrierBatchEntry): OriginalRootRecord {
@@ -592,6 +710,8 @@ function buildRootRecord(root: TransformNode): OriginalRootRecord {
     meshes,
     groupedMeshes,
     templates,
+    cachedMatricesByKey: new Map(),
+    cacheDirty: true,
     hasRenderable,
   };
 }

@@ -67,6 +67,9 @@ let resolvePaintingLineSourceSegmentId;
 let collectPaintingLineSourceMeshes;
 let SceneTransmissionRuntime;
 let LocatorFetchRuntime;
+let SceneLocatorFetchController;
+let AgvMapRuntime;
+let createDefaultAgvMapComponent;
 let createDefaultPaintingLineGeneratorConfig;
 let deviceTelemetryStore;
 let ingestDeviceTelemetryMessage;
@@ -94,6 +97,18 @@ try {
   ).href));
   ({ LocatorFetchRuntime } = await import(new URL(
     'runtime/babylon/LocatorFetchRuntime.ts',
+    SOURCE_ROOT,
+  ).href));
+  ({ SceneLocatorFetchController } = await import(new URL(
+    'runtime/babylon/scene-runtime/SceneLocatorFetchController.ts',
+    SOURCE_ROOT,
+  ).href));
+  ({ AgvMapRuntime } = await import(new URL(
+    'runtime/babylon/agv/AgvMapRuntime.ts',
+    SOURCE_ROOT,
+  ).href));
+  ({ createDefaultAgvMapComponent } = await import(new URL(
+    'editor/model/agvMap.ts',
     SOURCE_ROOT,
   ).href));
   ({ ensureSyncedWorldMatrix } = await import(new URL(
@@ -1302,5 +1317,348 @@ test('LocatorFetchRuntime 无损合并同材质同属性模板子网格，大幅
     runtime.dispose();
     scene.dispose();
     engine.dispose();
+  }
+});
+
+test('PaintingLineCarrierBatchRenderer 视锥边缘增减车时静止车整块复用矩阵缓存，且 >=65 实例内联 Arvo 包围盒与原生精确等价', () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const camera = new FreeCamera('cam', new Vector3(15, 10, -40), scene);
+  camera.setTarget(new Vector3(15, 0, 0));
+  scene.render();
+
+  const mat = new PBRMaterial('Mat_Chain_Fast', scene);
+  mat.backFaceCulling = true;
+  const linkTemplate = MeshBuilder.CreateBox('Fast_Link', { width: 0.3, height: 0.2, depth: 0.4 }, scene);
+  linkTemplate.bakeTransformIntoVertices(Matrix.Translation(0.4, -0.15, 0.25));
+  linkTemplate.material = mat;
+  linkTemplate.sideOrientation = Material.ClockWiseSideOrientation;
+  linkTemplate.setEnabled(false);
+
+  const entries = [];
+  const carParts = [];
+  for (let car = 0; car < 10; car += 1) {
+    const root = new TransformNode(`fast_car_${car}`, scene);
+    root.position.set(car * 3, (car % 3) * 0.5, 0);
+    root.rotation.y = car * 0.17;
+    const gltfRoot = new TransformNode('__root__', scene);
+    gltfRoot.scaling.set(1, 1, -1);
+    gltfRoot.parent = root;
+    const parts = [];
+    for (let p = 0; p < 10; p += 1) {
+      const inst = linkTemplate.createInstance(`Link_${p}`);
+      inst.parent = gltfRoot;
+      inst.position.set(p * 0.2, 0.1 * p, -0.05 * p);
+      inst.metadata = { sourceAssetCode: `CAR_${car}` };
+      parts.push(inst);
+    }
+    root.computeWorldMatrix(true);
+    carParts.push(parts);
+    entries.push({
+      key: `CAR_${car}`,
+      root,
+      dirty: true,
+      minimumWorld: new Vector3(car * 3 - 2, -2, -2),
+      maximumWorld: new Vector3(car * 3 + 4, 3, 3),
+    });
+  }
+
+  const renderer = new PaintingLineCarrierBatchRenderer(scene);
+  try {
+    // 1. 10 车 × 10 链节 = 100 实例（>=65），验证内联 Arvo 极速包围盒与 Babylon 原生完全一致
+    renderer.sync(entries);
+    const batchMesh = scene.meshes.find(m => m.metadata?.paintingLineCarrierBatch === true);
+    assert.ok(batchMesh);
+    assert.equal(batchMesh.thinInstanceCount, 100);
+    const fastMinWorld = batchMesh.getBoundingInfo().boundingBox.minimumWorld.clone();
+    const fastMaxWorld = batchMesh.getBoundingInfo().boundingBox.maximumWorld.clone();
+
+    batchMesh.thinInstanceRefreshBoundingInfo(false);
+    const nativeMinWorld = batchMesh.getBoundingInfo().boundingBox.minimumWorld;
+    const nativeMaxWorld = batchMesh.getBoundingInfo().boundingBox.maximumWorld;
+    assert.ok(Vector3.Distance(fastMinWorld, nativeMinWorld) < 1e-5, '内联 Arvo 世界包围盒下界必须与原生精确一致');
+    assert.ok(Vector3.Distance(fastMaxWorld, nativeMaxWorld) < 1e-5, '内联 Arvo 世界包围盒上界必须与原生精确一致');
+
+    // 2. 拦截静止车辆（第 0 辆车）零件的 computeWorldMatrix / getWorldMatrix：第 9 辆车移出视锥触发 rebuild 时静止车应 0 次矩阵重算
+    let stationaryMatrixReads = 0;
+    for (const part of carParts[0]) {
+      const origGetWorld = part.getWorldMatrix.bind(part);
+      part.getWorldMatrix = (...args) => {
+        stationaryMatrixReads += 1;
+        return origGetWorld(...args);
+      };
+    }
+
+    entries[9].minimumWorld.set(999, 999, 999);
+    entries[9].maximumWorld.set(1001, 1001, 1001);
+    renderer.sync(entries);
+    assert.equal(batchMesh.thinInstanceCount, 90);
+    assert.equal(stationaryMatrixReads, 0, '边缘车进出视锥触发 rebuild 时，静止车必须整块复用缓存矩阵，零世界矩阵读取');
+  } finally {
+    renderer.dispose();
+    linkTemplate.dispose();
+    scene.dispose();
+    engine.dispose();
+  }
+});
+
+test('SceneTransmissionRuntime 屏幕空间 2D 折射投影框保守裁剪掉远离玻璃的同视锥不透明网格，近平面交叉时安全回退', () => {
+  const engine = new NullEngine();
+  engine.setSize(1280, 720);
+  const scene = new Scene(engine);
+  const camera = new FreeCamera('main_cam', new Vector3(0, 0, -30), scene);
+  camera.setTarget(new Vector3(0, 0, 0));
+
+  const glassMat = new PBRMaterial('Mat_Room_Glass', scene);
+  glassMat.roughness = 0.06;
+  glassMat.subSurface.isRefractionEnabled = true;
+
+  // 玻璃放在视野最左侧小区域（约 NDC x < -0.55）
+  const glass = MeshBuilder.CreateBox('Room_03_Green_GrindSeal_Glass', { width: 1.5, height: 1.5, depth: 0.2 }, scene);
+  glass.material = glassMat;
+  glass.position.set(-16, 0, 0);
+
+  // 位于玻璃正后方（屏幕投影重叠）的不透明物体：必须保留
+  const behindGlass = MeshBuilder.CreateBox('opaque_behind_glass', { size: 1.5 }, scene);
+  behindGlass.position.set(-17, 0, 4);
+
+  // 同样在主相机视锥内，但位于视野最右侧（约 NDC x > +0.55，远离玻璃外扩安全框）的 3 个不透明物体：必须被屏幕框裁掉
+  const farRightMeshes = [];
+  for (let i = 0; i < 3; i += 1) {
+    const m = MeshBuilder.CreateBox(`opaque_far_right_${i}`, { size: 1.2 }, scene);
+    m.position.set(16 + i * 1.5, 0, 2);
+    farRightMeshes.push(m);
+  }
+
+  const opaqueTarget = new RenderTargetTexture('opaqueSceneTexture', 256, scene, true);
+  opaqueTarget.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONEVERYFRAME;
+  const opaqueCache = [behindGlass, ...farRightMeshes];
+  opaqueTarget.renderList = opaqueCache;
+  scene._transmissionHelper = {
+    getOpaqueTarget: () => opaqueTarget,
+    _opaqueMeshesCache: opaqueCache,
+    _transparentMeshesCache: [glass],
+  };
+
+  const transmissionRuntime = new SceneTransmissionRuntime(scene);
+  try {
+    scene.render();
+    // 确认主相机视锥同时看到了左侧与右侧的全部不透明物体
+    const mainActiveNames = [];
+    for (let i = 0; i < scene.getActiveMeshes().length; i += 1) {
+      mainActiveNames.push(scene.getActiveMeshes().data[i].name);
+    }
+    assert.equal(mainActiveNames.includes('opaque_behind_glass'), true);
+    assert.equal(mainActiveNames.includes('opaque_far_right_0'), true);
+
+    const customList = opaqueTarget.getCustomRenderList(0, opaqueCache, opaqueCache.length);
+    assert.deepEqual(
+      customList.map(m => m.name),
+      ['opaque_behind_glass'],
+      '屏幕投影远离玻璃外扩安全框的右侧不透明物体不应进入 opaqueSceneTexture 重绘',
+    );
+    assert.equal(transmissionRuntime.getMetrics().screenBoundsCulledOpaqueCount, 3);
+
+    // 将相机移到紧贴并跨过玻璃近裁剪面：必须自动放弃 2D 框裁剪，保守保留全部活跃不透明物体
+    camera.position.set(-16, 0, -0.05);
+    camera.setTarget(new Vector3(0, 0, 10));
+    scene.render();
+    const fallbackList = opaqueTarget.getCustomRenderList(0, opaqueCache, opaqueCache.length);
+    assert.equal(transmissionRuntime.getMetrics().screenBoundsCulledOpaqueCount, 0, '玻璃跨过近平面时必须零漏裁回退');
+    assert.ok(fallbackList.length >= 1);
+  } finally {
+    transmissionRuntime.dispose();
+    opaqueTarget.dispose();
+    scene.dispose();
+    engine.dispose();
+  }
+});
+
+test('LocatorFetchRuntime 长货架排自动静态 20m 空间分块裁剪，且 SceneLocatorFetchController 跨排并发合并模板解码', async () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const camera = new FreeCamera('cam', new Vector3(5, 4, -18), scene);
+  camera.setTarget(new Vector3(5, 0, 0));
+
+  const runtime = new LocatorFetchRuntime(scene, 'long_row');
+  try {
+    // 1. 100 个货箱沿 X 轴 0..99m 排布（>=64 实例且跨度 99m >= 24m）：自动静态切分为 5 个 ~20m 分片，共享同 1 份材质
+    const records = Array.from({ length: 100 }, (_, index) => ({
+      containerCode: `BOX_${index}`,
+      containerType: 'box',
+      isEmpty: false,
+      locType: '',
+      row: '1',
+      column: index + 1,
+      layer: 1,
+      tier: 0,
+      stackingRow: '1',
+      stackingColumn: index + 1,
+      stackingLayer: 1,
+    }));
+    const cargoMat = new PBRMaterial('SuLiao_D', scene);
+    const modelTarget = {
+      kind: 'model',
+      assetId: 'suliao',
+      displayName: '塑料箱',
+      modelAsset: { sourcePath: 'suliao.glb', sourceUrl: 'suliao.glb', assetRevision: null },
+    };
+    await runtime.applyRecords(
+      records,
+      { entityId: 'long_row' },
+      { rowNumber: 1, assetId: 'L_LONG' },
+      { defaultTarget: modelTarget, rules: [] },
+      (_loc, col) => Matrix.Translation((col - 1) * 1.0, 0, 0),
+      async () => {
+        const box = MeshBuilder.CreateBox('tmpl_box', { size: 0.8 }, scene);
+        box.material = cargoMat;
+        return { meshes: [box], dispose: () => box.dispose() };
+      },
+    );
+
+    const partitionMeshes = scene.meshes.filter(m => m.name.startsWith('fetch_batch_long_row_'));
+    assert.equal(partitionMeshes.length, 5, `100m 长货架排应静态划分为 5 个 20m 分片，实际 ${partitionMeshes.length}`);
+    const uniqueMaterials = new Set(partitionMeshes.map(m => m.material));
+    assert.equal(uniqueMaterials.size, 1, '同一部件的所有空间分片必须共享同 1 份克隆材质');
+    const totalInstances = partitionMeshes.reduce((sum, m) => sum + m.thinInstanceCount, 0);
+    assert.equal(totalInstances, 100);
+    assert.equal(runtime.getTriangleStatistics().triangleCount, 100 * 12, '空间分片不得改变逻辑总面数统计');
+
+    // 相机仅看排头 X≈5m 时，远处 X>=40m 的分片必须被 Babylon 原生视锥剔除
+    scene.render();
+    const activePartitions = partitionMeshes.filter(m => scene.getActiveMeshes().contains(m));
+    assert.ok(
+      activePartitions.length < partitionMeshes.length,
+      `局部视角下远处货架分片必须被视锥裁掉: active=${activePartitions.length}/${partitionMeshes.length}`,
+    );
+
+    // 2. 验证 SceneLocatorFetchController.loadCachedModelTemplateForFetch 跨多排并发仅解码 1 次且移出 scene.meshes
+    let underlyingLoads = 0;
+    let underlyingDisposes = 0;
+    const controller = new SceneLocatorFetchController(
+      { scene, pushLog: () => undefined, callbackReceiver: null },
+      {
+        assets: {},
+        outputs: { modelGenerators: new Map(), defaultCargoGeneratorId: null },
+        presentation: {},
+        document: { disposed: false, syncedEntities: new Map() },
+        locators: { locators: new Map(), getLocatorBoxWorldMatrix: () => Matrix.Identity() },
+        telemetry: {},
+        readiness: { invalidateModelStatistics: () => undefined },
+      },
+    );
+    controller.loadModelTemplateForFetch = async () => {
+      underlyingLoads += 1;
+      await new Promise(resolve => setTimeout(resolve, 5));
+      const m = MeshBuilder.CreateBox(`cached_tmpl_${underlyingLoads}`, { size: 1 }, scene);
+      return {
+        meshes: [m],
+        dispose: () => {
+          underlyingDisposes += 1;
+          m.dispose();
+        },
+      };
+    };
+
+    const concurrent = await Promise.all(
+      Array.from({ length: 8 }, () => controller.loadCachedModelTemplateForFetch(modelTarget)),
+    );
+    assert.equal(underlyingLoads, 1, '8 排并发请求同一货物模板必须合并为 1 次底层加载解码');
+    for (const lease of concurrent) {
+      assert.ok(lease);
+      assert.equal(scene.meshes.includes(lease.meshes[0]), false, '缓存模板网格必须移出 scene.meshes');
+      lease.dispose();
+    }
+    assert.equal(underlyingDisposes, 0, '单排提取完毕调用 lease.dispose 不得提前销毁跨排共享模板');
+    controller.resetPreview();
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(underlyingDisposes, 1, '退出预览 resetPreview 时必须统一释放缓存模板');
+    controller.dispose();
+  } finally {
+    runtime.dispose();
+    scene.dispose();
+    engine.dispose();
+  }
+});
+
+test('AgvMapRuntime >256 点位自动 48m 空间分块视锥剔除，且 PaintingLineDeviceMarkerRuntime 球标实例化共享几何', () => {
+  const previousOffscreenCanvas = globalThis.OffscreenCanvas;
+  globalThis.OffscreenCanvas = class {
+    constructor(width, height) {
+      this.width = width;
+      this.height = height;
+      this.context = { clearRect() {}, fillRect() {}, strokeRect() {}, fillText() {} };
+    }
+    getContext() { return this.context; }
+  };
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const camera = new FreeCamera('cam', new Vector3(10, 8, -20), scene);
+  camera.setTarget(new Vector3(10, 0, 10));
+
+  const agv = new AgvMapRuntime(scene, 'agv_large');
+  const markerRuntime = new PaintingLineDeviceMarkerRuntime(scene, true);
+  try {
+    // 1. 400 个 AGV 点位分布在 200m x 200m（20x20 间距 12m）：自动切分为多个 48m 空间块并冻结材质
+    const nodes = [];
+    for (let ix = 0; ix < 20; ix += 1) {
+      for (let iz = 0; iz < 20; iz += 1) {
+        nodes.push({ id: `N_${ix}_${iz}`, name: `N_${ix}_${iz}`, x: ix * 12, y: iz * 12 });
+      }
+    }
+    agv.sync({
+      ...createDefaultAgvMapComponent(),
+      mapId: 'large-imported',
+      importedMap: {
+        schemaVersion: 1,
+        id: 'large-imported',
+        name: 'LargeImported',
+        nodes,
+        tracks: [{ id: 'T1', fromNodeId: 'N_0_0', toNodeId: 'N_1_0' }],
+      },
+      showTrajectories: true,
+    }, true);
+
+    const nodeBatches = scene.meshes.filter(m => m.name.startsWith('large-imported_businessNodes_'));
+    assert.ok(nodeBatches.length > 4, `400 个大跨度 AGV 点位应拆分为多个 48m 空间块，实际 ${nodeBatches.length}`);
+    assert.equal(nodeBatches[0].material.isFrozen, true, 'AGV 点位纯色材质必须冻结');
+    const totalAgvInstances = nodeBatches.reduce((sum, m) => sum + m.thinInstanceCount, 0);
+    assert.equal(totalAgvInstances, 400);
+    scene.render();
+    const activeNodeBatches = nodeBatches.filter(m => scene.getActiveMeshes().contains(m));
+    assert.ok(activeNodeBatches.length < nodeBatches.length, '局部相机视角下远处 AGV 点位分块必须被视锥剔除');
+
+    // 2. PaintingLineDeviceMarkerRuntime 球标采用 InstancedMesh 且文字牌共享同 1 个平面 Geometry
+    const decl = createSyntheticDeclaration();
+    markerRuntime.setDocument({
+      entityIds: ['map1'],
+      entities: {
+        map1: { id: 'map1', visible: true, components: { modelAsset: { metaExtensions: { paintingLineMap: decl } } } },
+      },
+    });
+    const mapRoot = new TransformNode('map1_modelRoot', scene);
+    markerRuntime.tick(id => id === 'map1' ? { root: mapRoot, declaration: decl } : null);
+
+    const pinST1 = scene.getMeshByName('map1_ST1_paintingLineDevice');
+    const pinST2 = scene.getMeshByName('map1_ST2_paintingLineDevice');
+    assert.ok(pinST1 && pinST2);
+    assert.equal(pinST1.getClassName(), 'InstancedMesh', '设备球标应使用硬件实例化 InstancedMesh');
+    assert.equal(pinST1.sourceMesh, pinST2.sourceMesh, '同类设备球标必须共享隐藏源模板球');
+    assert.deepEqual(markerRuntime.readPick(pinST1), { entityId: 'map1', deviceId: 'ST1' });
+    markerRuntime.setSelected({ entityId: 'map1', deviceId: 'ST1' });
+    assert.ok(pinST1.scaling.x > 1.5);
+    assert.equal(pinST2.scaling.x, 1);
+
+    const labelST1 = scene.getMeshByName('map1_ST1_paintingLineDeviceLabel');
+    const labelST2 = scene.getMeshByName('map1_ST2_paintingLineDeviceLabel');
+    assert.ok(labelST1 && labelST2);
+    assert.equal(labelST1.geometry, labelST2.geometry, '多个设备文字牌必须共享同 1 份平面 Geometry VBO');
+  } finally {
+    markerRuntime.dispose();
+    agv.dispose();
+    scene.dispose();
+    engine.dispose();
+    if (previousOffscreenCanvas === undefined) delete globalThis.OffscreenCanvas;
+    else globalThis.OffscreenCanvas = previousOffscreenCanvas;
   }
 });

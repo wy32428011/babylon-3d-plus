@@ -7,7 +7,12 @@ import type { LocatorComponent, ModelGeneratorTarget } from '../../../editor/mod
 import { sanitizeFetchSyncIntervalSeconds, type FetchConfig } from '../../../editor/model/SceneDocument';
 import { LocatorFetchRuntime, type FetchContainerRecord } from '../LocatorFetchRuntime';
 import { readUtf8ResponseText } from '../../../shared/text/strictUtf8';
-import { createRuntimeModelAssetFromTarget, sanitizeModelAssetTemplate } from '../../../editor/model/modelGenerator';
+import {
+  createModelGeneratorTargetSignature,
+  createRuntimeModelAssetFromTarget,
+  sanitizeModelAssetTemplate,
+} from '../../../editor/model/modelGenerator';
+import { removeMeshesFromSceneFast } from '../effects/painting-line/paintingLineBatchSuppression';
 import { buildCompositionNodeTree, readCompositionNodeArraySourceId, readCompositionNodeMeshRenderer } from '../composition/compositionCargoBuilder';
 import { getCompositionLibraryEntry } from '../composition/compositionCargoCache';
 import { sanitizeBabylonName } from '../runtimeValueUtils';
@@ -103,6 +108,8 @@ export class SceneLocatorFetchController {
   /** 已放货到 fetch 驱动定位线框、等待单排同步响应后再销毁的 MQTT 货箱（按排号分组）。 */
   public readonly fetchKeptCargoByRow = new Map<number, Set<string>>();
   private readonly pendingRequests = new Set<AbortController>();
+  private readonly cachedFetchTemplates = new Map<string, Promise<{ meshes: Mesh[]; release: () => void } | null>>();
+  private templateCacheGeneration = 0;
   private operationGeneration = 0;
   private disposed = false;
   private replayMode = false;
@@ -150,13 +157,14 @@ export class SceneLocatorFetchController {
     this.pendingRequests.clear();
   }
 
-  /** 退出预览只释放库存批次；定位线框和可重用的 Fetch 运行时留给下一次预览。 */
+  /** 退出预览只释放库存批次与共享模板缓存；定位线框和可重用的 Fetch 运行时留给下一次预览。 */
   resetPreview(): void {
     this.stopPreviewRequests();
     this.fetchKeptCargoByRow.clear();
     for (const [entityId, runtime] of this.locatorFetchRuntimes) {
       runSceneRuntimeCleanup(this.context, `Fetch 批次 ${entityId}`, () => runtime.clearAllBatches());
     }
+    this.clearFetchTemplateCache();
   }
 
   dispose(): void {
@@ -167,6 +175,63 @@ export class SceneLocatorFetchController {
     for (const entityId of [...this.locatorFetchRuntimes.keys()]) {
       runSceneRuntimeCleanup(this.context, `Fetch 运行时 ${entityId}`, () => this.disposeLocatorFetchRuntime(entityId));
     }
+    this.clearFetchTemplateCache();
+  }
+
+  private clearFetchTemplateCache(): void {
+    this.templateCacheGeneration += 1;
+    for (const pending of this.cachedFetchTemplates.values()) {
+      void pending.then((entry) => {
+        if (!entry) return;
+        runSceneRuntimeCleanup(this.context, 'Fetch 共享模板缓存', () => entry.release());
+      });
+    }
+    this.cachedFetchTemplates.clear();
+  }
+
+  /**
+   * 预览会话内跨定位线框复用已解码与底面锚定的货物模板，并发请求自动合并为单次 GLB IO/Draco 解码；
+   * 模板源网格移出 scene.meshes 避免参与每帧激活评估，退出预览或销毁时由 clearFetchTemplateCache 统一释放。
+   */
+  public async loadCachedModelTemplateForFetch(
+    target: ModelGeneratorTarget,
+  ): Promise<{ meshes: Mesh[]; dispose: () => void } | null> {
+    if (target.kind === 'mesh') return this.loadModelTemplateForFetch(target);
+    const cacheKey = createModelGeneratorTargetSignature(target);
+    let pending = this.cachedFetchTemplates.get(cacheKey);
+    if (!pending) {
+      const generation = this.templateCacheGeneration;
+      pending = this.loadModelTemplateForFetch(target).then((loaded) => {
+        if (!loaded) {
+          if (this.cachedFetchTemplates.get(cacheKey) === pending) {
+            this.cachedFetchTemplates.delete(cacheKey);
+          }
+          return null;
+        }
+        if (this.disposed || this.dependencies.document.disposed || generation !== this.templateCacheGeneration) {
+          loaded.dispose();
+          return null;
+        }
+        for (const mesh of loaded.meshes) {
+          mesh.computeWorldMatrix(true);
+          mesh.isVisible = false;
+          mesh.isPickable = false;
+          mesh.setEnabled(false);
+        }
+        removeMeshesFromSceneFast(this.context.scene, new Set(loaded.meshes));
+        return {
+          meshes: loaded.meshes,
+          release: loaded.dispose,
+        };
+      });
+      this.cachedFetchTemplates.set(cacheKey, pending);
+    }
+    const cached = await pending;
+    if (!cached) return null;
+    return {
+      meshes: cached.meshes,
+      dispose: () => undefined,
+    };
   }
 
   /** 为 fetch thinInstance 加载模型模板：走完整资产加载管线并应用单位换算。 */
@@ -556,7 +621,7 @@ export class SceneLocatorFetchController {
       target.locatorComponent,
       generatorComponent,
       (locator, column, layer) => this.dependencies.locators.getLocatorBoxWorldMatrix(locator, column, layer),
-      (modelTarget) => this.loadModelTemplateForFetch(modelTarget),
+      (modelTarget) => this.loadCachedModelTemplateForFetch(modelTarget),
       { releaseAbsentSuppressedCells, generatorId: generatorId ?? null },
     );
   }
