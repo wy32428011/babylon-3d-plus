@@ -570,8 +570,11 @@ test('真实 GLB 多车接收 MQTT 后独立装配、释放并清理', async t =
   assert.equal(runtime.getPerformanceMetrics().telemetrySyncCount, 1, '重复心跳不得重新调度完整队列');
   const batches = scene.meshes.filter(mesh => mesh.metadata?.paintingLineCarrierBatch === true);
   assert.equal(batches.length, perfMetrics.batchCount);
-  assert.ok(batches.some(mesh => mesh.scaling.x === -1 && mesh.thinInstanceCount === 68 * 2),
-    '镜像单面链节必须收编进 scaling=(-1,1,1) 的负方向薄实例批次');
+  const chainBatches = batches.filter(mesh => mesh.name.includes('_Link_'));
+  assert.ok(chainBatches.length > 0 && chainBatches.every(mesh => mesh.material.backFaceCulling === false
+    && mesh.material.separateCullingPass === false && mesh.material.twoSidedLighting === true));
+  assert.equal(chainBatches.reduce((sum, mesh) => sum + mesh.thinInstanceCount, 0), 68 * 2,
+    '两种链节 Geometry 的负方向批次必须保留全部实例');
   assert.ok(batches.every(mesh => mesh.getChildMeshes(false).length === 0),
     '零件批次不得重复克隆已由其它批次承载的子网格');
   const singlePartBatch = batches.find(mesh => mesh.thinInstanceCount === 2) ?? batches[0];

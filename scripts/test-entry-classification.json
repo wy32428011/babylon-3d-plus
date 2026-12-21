@@ -13866,11 +13866,11 @@
       "disposition": "node-contract",
       "domain": "effects",
       "command": "node --test --test-concurrency=1 tests/runtime/paintingLinePerformanceOptimization.test.mjs",
-      "purpose": "校验涂装线与抓取批次无损性能优化（静止帧零强算、原地VBO更新、薄实例负方向载体收编与稀疏上传、静态线体含负行列式无损合批、折射视锥活跃集裁剪、定位抓取同材质合并及运动学精度等价）",
+      "purpose": "校验涂装线与抓取批次无损性能优化（静止帧零强算、原地VBO更新、镜像链节独立双面材质与同几何归并、稀疏上传、静态线体含负行列式无损合批、折射视锥活跃集裁剪、定位抓取同材质合并及运动学精度等价）",
       "prerequisites": [
         "安装锁定依赖，使用独立 Node 进程和 Babylon NullEngine（合成几何，不依赖本机 SharedResources 资产）。"
       ],
-      "sha256": "e56d34cefa001f20b71538bbace136e72f34cebc2d165e942b9f7a27758f9f8a",
+      "sha256": "fd25019c481276618e8ebb917c1dd1f07a79ff4d0ad8ce5ceb82d84d17cd38e8",
       "evidence": [
         {
           "line": 1,

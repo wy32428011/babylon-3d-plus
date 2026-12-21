@@ -1,4 +1,5 @@
 import { BoundingSphere } from '@babylonjs/core/Culling/boundingSphere.js';
+import { Material } from '@babylonjs/core/Materials/material.js';
 import { MultiMaterial } from '@babylonjs/core/Materials/multiMaterial.js';
 import { Frustum } from '@babylonjs/core/Maths/math.frustum.js';
 import { Plane } from '@babylonjs/core/Maths/math.plane.js';
@@ -9,7 +10,6 @@ import { Mesh } from '@babylonjs/core/Meshes/mesh.js';
 import '@babylonjs/core/Meshes/thinInstanceMesh.js';
 import type { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import type { Scene } from '@babylonjs/core/scene.js';
-import { applyNegativeOrientationCarrierToBuffer } from '../../thinInstanceMatrixBuilder';
 import { matrixUploadRangesForRows, uploadMatrixRanges } from '../../thinInstanceSparseUpdates';
 import {
   markPaintingLineCarrierSourceMeshSuppressed,
@@ -50,6 +50,13 @@ type CarrierPartTemplate = {
   orientation: 1 | -1;
   geometryId: number;
   materialId: number;
+  layerMask: number;
+  renderingGroupId: number;
+  alphaIndex: number;
+  receiveShadows: boolean;
+  hasVertexAlpha: boolean;
+  useVertexColors: boolean;
+  applyFog: boolean;
 };
 
 type BatchEntry = {
@@ -106,6 +113,7 @@ export class PaintingLineCarrierBatchRenderer {
   private readonly batches: CarrierBatch[] = [];
   private readonly originalStates = new Map<AbstractMesh, OriginalMeshState>();
   private readonly originalRoots = new Map<string, OriginalRootRecord>();
+  private readonly mirroredMaterials = new Map<Material, Material>();
   private readonly readyEntries: PaintingLineCarrierBatchEntry[] = [];
   private readonly readyByKey = new Map<string, TransformNode>();
   private readonly visibleEntries: PaintingLineCarrierBatchEntry[] = [];
@@ -246,6 +254,8 @@ export class PaintingLineCarrierBatchRenderer {
     if (toRestore.length > 0) {
       restoreMeshesToScene(this.scene, toRestore);
     }
+    for (const material of this.mirroredMaterials.values()) material.dispose();
+    this.mirroredMaterials.clear();
     this.originalStates.clear();
     this.originalRoots.clear();
     this.readyEntries.length = 0;
@@ -358,12 +368,15 @@ export class PaintingLineCarrierBatchRenderer {
     const { key, cloneSource: source, sample, orientation, geometryId, materialId } = template;
     const ordinal = this.batchOrdinal++;
     const mesh = source.clone(`painting_line_carrier_batch_${ordinal}_${source.name}`, null, true, false);
-    // 独立几何避免 thinInstance world0-world3 顶点缓冲污染同源模型或其它批次；材质继续零拷贝共享。
-    mesh.makeGeometryUnique();
+    // 独立几何避免 thinInstance world0-world3 顶点缓冲污染同源模型或其它批次。
+    source.geometry?.copy(`${mesh.name}_geometry`)?.applyToMesh(mesh);
     const sourceMaterial = sample.material ?? source.material;
     const materialSideOrientation = sourceMaterial?.sideOrientation;
     mesh.sideOrientation = source.sideOrientation;
-    if (mesh.material !== sourceMaterial) mesh.material = sourceMaterial;
+    const batchMaterial = orientation < 0 && sourceMaterial
+      ? this.getMirroredMaterial(sourceMaterial)
+      : sourceMaterial;
+    if (mesh.material !== batchMaterial) mesh.material = batchMaterial;
     if (sourceMaterial && sourceMaterial.sideOrientation !== materialSideOrientation) {
       sourceMaterial.sideOrientation = materialSideOrientation ?? null;
     }
@@ -372,21 +385,20 @@ export class PaintingLineCarrierBatchRenderer {
     mesh.position.setAll(0);
     mesh.rotationQuaternion = null;
     mesh.rotation.setAll(0);
-    // 与 thinInstanceMatrixBuilder 保持一致：负行列式单面零件通过载体 X 镜像 + 实例矩阵右乘逆镜像保留原正反面裁剪。
-    mesh.scaling.set(orientation, 1, 1);
+    mesh.scaling.setAll(1);
     mesh.setPivotMatrix(Matrix.Identity());
     mesh.setPreTransformMatrix(Matrix.Identity());
     mesh.freezeWorldMatrix(mesh.computeWorldMatrix(true));
     if (source.overrideRenderingFillMode !== null && source.overrideRenderingFillMode !== undefined) {
       mesh.overrideRenderingFillMode = source.overrideRenderingFillMode;
     }
-    mesh.layerMask = sample.layerMask;
-    mesh.renderingGroupId = sample.renderingGroupId;
-    mesh.alphaIndex = sample.alphaIndex;
-    mesh.receiveShadows = sample.receiveShadows;
-    mesh.hasVertexAlpha = sample.hasVertexAlpha;
-    mesh.useVertexColors = sample.useVertexColors;
-    mesh.applyFog = sample.applyFog;
+    mesh.layerMask = template.layerMask;
+    mesh.renderingGroupId = template.renderingGroupId;
+    mesh.alphaIndex = template.alphaIndex;
+    mesh.receiveShadows = template.receiveShadows;
+    mesh.hasVertexAlpha = template.hasVertexAlpha;
+    mesh.useVertexColors = template.useVertexColors;
+    mesh.applyFog = template.applyFog;
     mesh.isVisible = true;
     mesh.setEnabled(true);
     mesh.isPickable = true;
@@ -421,6 +433,20 @@ export class PaintingLineCarrierBatchRenderer {
     };
     mesh.thinInstanceSetBuffer('matrix', batch.matrices, 16, false);
     return batch;
+  }
+
+  private getMirroredMaterial(source: Material): Material {
+    const existing = this.mirroredMaterials.get(source);
+    if (existing) return existing;
+    const material = source.clone(`${source.name}_paintingLineMirrored`);
+    if (!material) throw new Error(`无法为镜像零件复制材质：${source.name}`);
+    material.backFaceCulling = false;
+    material.separateCullingPass = false;
+    if ('twoSidedLighting' in material && typeof material.twoSidedLighting === 'boolean') {
+      material.twoSidedLighting = true;
+    }
+    this.mirroredMaterials.set(source, material);
+    return material;
   }
 
   private updateInstance(batch: CarrierBatch, entry: BatchEntry, force = false): boolean {
@@ -701,6 +727,13 @@ function buildRootRecord(root: TransformNode): OriginalRootRecord {
         orientation,
         geometryId,
         materialId,
+        layerMask: mesh.layerMask,
+        renderingGroupId: mesh.renderingGroupId,
+        alphaIndex: mesh.alphaIndex,
+        receiveShadows: mesh.receiveShadows,
+        hasVertexAlpha: mesh.hasVertexAlpha,
+        useVertexColors: mesh.useVertexColors,
+        applyFog: mesh.applyFog,
       });
     }
   }

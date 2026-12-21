@@ -1058,7 +1058,7 @@ test('PaintingLineStaticMeshBatcher 支持真实 glTF __root__ 负行列式镜�
   }
 });
 
-test('PaintingLineCarrierBatchRenderer 负方向载体收编镜像单面链节、同几何同材质归并并移出隐藏源网格', () => {
+test('PaintingLineCarrierBatchRenderer 双面材质收编镜像链节、同几何归并并移出隐藏源网格', () => {
   const engine = new NullEngine();
   const scene = new Scene(engine);
   const singleSidedMat = new PBRMaterial('Mat_Link_Single', scene);
@@ -1119,7 +1119,7 @@ test('PaintingLineCarrierBatchRenderer 负方向载体收编镜像单面链节�
     });
   }
 
-  // 记录第 5 辆车第 3 节链节的精确原始世界矩阵，稍后与负方向薄实例最终世界变换比对
+  // 记录第 5 辆车第 3 节链节的精确原始世界矩阵，稍后与薄实例最终世界变换比对
   const probeLink = allCarMeshes[5 * (linksPerCar + wheelsPerCar) + 3];
   probeLink.computeWorldMatrix(true);
   const expectedWorldBefore = probeLink.getWorldMatrix().clone();
@@ -1129,7 +1129,7 @@ test('PaintingLineCarrierBatchRenderer 负方向载体收编镜像单面链节�
   try {
     renderer.sync(entries);
 
-    // 1. 12 车 × (10 节链节 + 4 车轮) = 168 个源网格应合并成仅 2 个薄实例批次（1 个负方向链节 + 1 个正方向车轮）
+    // 1. 12 车 × (10 节链节 + 4 车轮) = 168 个源网格应合并成仅 2 个薄实例批次
     const metrics = renderer.getMetrics();
     assert.equal(metrics.batchCount, 2, `同几何同材质应归并为 2 个批次，实际 ${metrics.batchCount}`);
     assert.equal(metrics.instanceCount, vehicleCount);
@@ -1137,13 +1137,17 @@ test('PaintingLineCarrierBatchRenderer 负方向载体收编镜像单面链节�
 
     const batchMeshes = scene.meshes.filter(m => m.metadata?.paintingLineCarrierBatch === true);
     assert.equal(batchMeshes.length, 2);
-    const linkBatch = batchMeshes.find(m => m.scaling.x === -1);
-    const wheelBatch = batchMeshes.find(m => m.scaling.x === 1);
-    assert.ok(linkBatch, '镜像单面链节必须创建 scaling=(-1,1,1) 的负方向薄实例载体');
-    assert.ok(wheelBatch, '双面车轮必须创建 scaling=(1,1,1) 的正方向薄实例载体');
+    const linkBatch = batchMeshes.find(m => m.name.includes('_Link_'));
+    const wheelBatch = batchMeshes.find(m => m.name.includes('_Wheel_'));
+    assert.ok(linkBatch, '镜像单面链节必须创建独立双面材质薄实例载体');
+    assert.ok(wheelBatch, '双面车轮必须创建原材料薄实例载体');
     assert.equal(linkBatch.thinInstanceCount, vehicleCount * linksPerCar);
     assert.equal(wheelBatch.thinInstanceCount, vehicleCount * wheelsPerCar);
-    assert.equal(linkBatch.sideOrientation, Material.ClockWiseSideOrientation);
+    assert.notEqual(linkBatch.material, singleSidedMat);
+    assert.equal(linkBatch.material.backFaceCulling, false);
+    assert.equal(linkBatch.material.separateCullingPass, false);
+    assert.equal(linkBatch.material.twoSidedLighting, true);
+    assert.equal(singleSidedMat.backFaceCulling, true, '共享源材质必须保持单面设置');
     assert.equal(singleSidedMat.sideOrientation, origMatSide, '共享材质的 sideOrientation 不得被篡改');
 
     // 2. 所有被薄实例接管的 168 个源网格（含全部镜像单面链节）必须从 scene.meshes 移出
@@ -1153,14 +1157,14 @@ test('PaintingLineCarrierBatchRenderer 负方向载体收编镜像单面链节�
       assert.equal(isPaintingLineCarrierSourceMeshSuppressed(src), true);
     }
 
-    // 3. 验证负方向薄实例最终世界矩阵 M_inst * W_batch 与原源网格世界矩阵比特级一致
+    // 3. 验证镜像链节薄实例最终世界矩阵 M_inst * W_batch 与原源网格世界矩阵一致
     const probeIndex = 5 * linksPerCar + 3;
     const instMatrix = Matrix.FromArray(linkBatch._thinInstanceDataStorage.matrixData, probeIndex * 16);
     const effectiveWorld = instMatrix.multiply(linkBatch.getWorldMatrix());
     for (let i = 0; i < 16; i += 1) {
       assert.ok(
         Math.abs(effectiveWorld.m[i] - expectedWorldBefore.m[i]) < 1e-5,
-        `负方向薄实例世界矩阵第 ${i} 项偏差过大: ${effectiveWorld.m[i]} vs ${expectedWorldBefore.m[i]}`,
+        `镜像链节薄实例世界矩阵第 ${i} 项偏差过大: ${effectiveWorld.m[i]} vs ${expectedWorldBefore.m[i]}`,
       );
     }
     assert.equal(linkBatch.metadata.generatedUnitInstances[probeIndex].sourceAssetCode, 'SKID_5');
