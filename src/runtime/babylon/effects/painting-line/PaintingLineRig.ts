@@ -39,6 +39,7 @@ export class PaintingLineRig {
   private snapshots: NodeSnapshot[] = [];
   private mNodes: TransformNode[] = [];
   private rNodes: TransformNode[] = [];
+  private dynamicJoints: TransformNode[] = [];
   private wheelOffsets: Vector3[] = [];
   private mLocalPositions: Vector3[] = [];
   private measurements: PaintingLineRigMeasurements | null = null;
@@ -51,6 +52,7 @@ export class PaintingLineRig {
   getBaseCenter(): TransformNode | null { return this.baseCenter; }
   getMNodes(): readonly TransformNode[] { return this.mNodes; }
   getRNodes(): readonly TransformNode[] { return this.rNodes; }
+  getDynamicJoints(): readonly TransformNode[] { return this.dynamicJoints; }
   getMeasurements(): PaintingLineRigMeasurements | null { return this.measurements; }
 
   attach(root: TransformNode, declaration: PaintingLineRigDeclaration): PaintingLineRigStatus {
@@ -139,6 +141,7 @@ export class PaintingLineRig {
         applyLocalMatrix(mNodes[index]!, mRest[index].multiply(rRest[rIndex].clone().invert()));
         mNodes[index]!.parent = rNodes[rIndex]!;
       }
+      this.dynamicJoints = [root, this.baseCenter, ...this.rNodes, ...this.mNodes];
       this.status = { state: 'ready', message: '涂装线小车装配已就绪。' };
     } catch (error) {
       this.detach();
@@ -201,9 +204,14 @@ export class PaintingLineRig {
       (TMP_R_POS[0].z + TMP_R_POS[1].z) * 0.5,
     );
     setYaw(this.baseCenter, baseYaw);
-    for (let index = 0; index < 2; index += 1) setYaw(this.rNodes[index], TMP_R_YAWS[index] - baseYaw);
+    this.baseCenter.markAsDirty();
+    for (let index = 0; index < 2; index += 1) {
+      setYaw(this.rNodes[index], TMP_R_YAWS[index] - baseYaw);
+      this.rNodes[index].markAsDirty();
+    }
     for (let index = 0; index < 4; index += 1) {
       setYaw(this.mNodes[index], TMP_YAWS[index] - TMP_R_YAWS[index < 2 ? 0 : 1]);
+      this.mNodes[index].markAsDirty();
     }
   }
 
@@ -218,6 +226,7 @@ export class PaintingLineRig {
     this.snapshots = [];
     this.mNodes = [];
     this.rNodes = [];
+    this.dynamicJoints = [];
     this.wheelOffsets = [];
     this.mLocalPositions = [];
     this.measurements = null;

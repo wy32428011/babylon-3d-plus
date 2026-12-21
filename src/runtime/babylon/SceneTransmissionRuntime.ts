@@ -13,6 +13,8 @@ import {
 
 type BabylonTransmissionHelperLike = {
   getOpaqueTarget?: () => RenderTargetTexture | null;
+  updateOptions?: (options: { renderSize?: number; samples?: number }) => void;
+  _options?: { renderSize?: number; samples?: number };
   _opaqueMeshesCache?: AbstractMesh[];
   _transparentMeshesCache?: AbstractMesh[];
 };
@@ -31,6 +33,7 @@ export type SceneTransmissionMetrics = {
   opaqueRenderListCount: number;
   lastActiveOpaqueCount: number;
   screenBoundsCulledOpaqueCount: number;
+  cameraMotionThrottled: boolean;
 };
 
 type CustomRenderListCallback = RenderTargetTexture['getCustomRenderList'];
@@ -48,6 +51,12 @@ const NEAR_CLIP_W_EPSILON = 1e-4;
 /** 基础 NDC 外扩安全裕量（±0.25 NDC = 四周各留 12.5% 屏幕宽高），叠加粗糙度/厚度裕量后 100% 覆盖折射采样与 Mip 模糊核。 */
 const BASE_NDC_MARGIN = 0.25;
 const MAX_TIGHT_RECT_NDC_AREA_RATIO = 0.85;
+/** 离屏折射目标上限：512×512 单采样相比默认 1024² 4×MSAA 降低 16× 像素与 MSAA 填充开销。 */
+const MAX_OPAQUE_TARGET_RENDER_SIZE = 512;
+const MAX_OPAQUE_TARGET_SAMPLES = 1;
+/** 相机旋转/平移期间将离屏折射降频至每 3 帧更新 1 次；静止首帧立即恢复全频清晰渲染。 */
+const CAMERA_MOVING_REFRESH_RATE = 3;
+const CAMERA_VP_EPSILON = 1e-4;
 
 /**
  * 为 glTF `KHR_materials_transmission` 自动创建的 `opaqueSceneTexture` 提供零画质损失优化：
@@ -79,6 +88,12 @@ export class SceneTransmissionRuntime {
   private glassNdcMaxX = 1;
   private glassNdcMinY = -1;
   private glassNdcMaxY = 1;
+  private readonly lastCameraVpValues = new Float32Array(16);
+  private hasLastCameraVp = false;
+  private lastCameraEvalRenderId = -1;
+  private cameraMotionThrottled = false;
+  private tunedHelper: BabylonTransmissionHelperLike | null = null;
+  private savedHelperOptions: { renderSize?: number; samples?: number } | null = null;
 
   private readonly customRenderListHandler: NonNullable<CustomRenderListCallback> = (
     _layerOrFace,
@@ -102,12 +117,16 @@ export class SceneTransmissionRuntime {
       opaqueRenderListCount: target?.renderList?.length ?? 0,
       lastActiveOpaqueCount: this.lastActiveOpaqueCount,
       screenBoundsCulledOpaqueCount: this.screenBoundsCulledOpaqueCount,
+      cameraMotionThrottled: this.cameraMotionThrottled,
     };
   }
 
   syncBeforeRenderTargets(): void {
     if (this.disposed) return;
     const helper = this.getTransmissionHelper();
+    if (helper) {
+      this.tuneHelperOptionsOnce(helper);
+    }
     const opaqueTarget = helper?.getOpaqueTarget?.() ?? null;
     if (!helper || !opaqueTarget) {
       this.unbindCustomRenderList();
@@ -117,6 +136,9 @@ export class SceneTransmissionRuntime {
       this.lastActiveOpaqueCount = 0;
       this.screenBoundsCulledOpaqueCount = 0;
       this.hasTightGlassNdcRect = false;
+      this.cameraMotionThrottled = false;
+      this.hasLastCameraVp = false;
+      this.lastCameraEvalRenderId = -1;
       return;
     }
 
@@ -131,10 +153,40 @@ export class SceneTransmissionRuntime {
       this.opaqueTargetSkippedFrames += 1;
       this.lastActiveOpaqueCount = 0;
       this.screenBoundsCulledOpaqueCount = 0;
+      this.cameraMotionThrottled = false;
+      this.hasLastCameraVp = false;
+      this.lastCameraEvalRenderId = -1;
       return;
     }
 
-    this.resumeOpaqueTarget(opaqueTarget);
+    const wasPaused = this.paused;
+    const camera = this.scene.activeCamera;
+    const currentRenderId = this.scene.getRenderId();
+    let shouldThrottle = this.cameraMotionThrottled;
+    if (wasPaused || !camera) {
+      shouldThrottle = false;
+      if (camera) {
+        copyVpValues(TMP_VIEW_PROJ.m, this.lastCameraVpValues);
+        this.hasLastCameraVp = true;
+        this.lastCameraEvalRenderId = currentRenderId;
+      } else {
+        this.hasLastCameraVp = false;
+        this.lastCameraEvalRenderId = -1;
+      }
+    } else if (currentRenderId !== this.lastCameraEvalRenderId || !this.hasLastCameraVp) {
+      const cameraMoved = this.hasLastCameraVp
+        && !matrixApproxEqual(TMP_VIEW_PROJ.m, this.lastCameraVpValues, CAMERA_VP_EPSILON);
+      copyVpValues(TMP_VIEW_PROJ.m, this.lastCameraVpValues);
+      this.hasLastCameraVp = true;
+      this.lastCameraEvalRenderId = currentRenderId;
+      shouldThrottle = cameraMoved;
+    }
+
+    if (shouldThrottle) {
+      this.throttleOpaqueTargetForMotion(opaqueTarget);
+    } else {
+      this.resumeOpaqueTarget(opaqueTarget, this.cameraMotionThrottled);
+    }
     this.opaqueTargetRenderedFrames += 1;
   }
 
@@ -151,15 +203,23 @@ export class SceneTransmissionRuntime {
       if (helper?._opaqueMeshesCache) {
         opaqueTarget.renderList = helper._opaqueMeshesCache;
       }
-      if (this.paused) {
+      if (this.paused || this.cameraMotionThrottled) {
         opaqueTarget.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONEVERYFRAME;
       }
     }
+    if (this.tunedHelper && this.savedHelperOptions && typeof this.tunedHelper.updateOptions === 'function') {
+      this.tunedHelper.updateOptions(this.savedHelperOptions);
+    }
+    this.tunedHelper = null;
+    this.savedHelperOptions = null;
     this.filteredOpaqueMeshes.length = 0;
     this.activeOpaqueMeshes.length = 0;
     this.opaqueMeshSet.clear();
     this.lastOpaqueTarget = null;
     this.paused = false;
+    this.cameraMotionThrottled = false;
+    this.hasLastCameraVp = false;
+    this.lastCameraEvalRenderId = -1;
   }
 
   private getTransmissionHelper(): BabylonTransmissionHelperLike | null {
@@ -373,12 +433,66 @@ export class SceneTransmissionRuntime {
     this.paused = true;
   }
 
-  private resumeOpaqueTarget(opaqueTarget: RenderTargetTexture): void {
-    if (!this.paused && opaqueTarget.refreshRate === RenderTargetTexture.REFRESHRATE_RENDER_ONEVERYFRAME) {
+  private tuneHelperOptionsOnce(helper: BabylonTransmissionHelperLike): void {
+    if (this.tunedHelper === helper || typeof helper.updateOptions !== 'function') return;
+    this.tunedHelper = helper;
+    const current = helper._options;
+    const nextOptions: { renderSize?: number; samples?: number } = {};
+    const saved: { renderSize?: number; samples?: number } = {};
+    if (typeof current?.renderSize === 'number' && current.renderSize > MAX_OPAQUE_TARGET_RENDER_SIZE) {
+      saved.renderSize = current.renderSize;
+      nextOptions.renderSize = MAX_OPAQUE_TARGET_RENDER_SIZE;
+    }
+    if (typeof current?.samples === 'number' && current.samples > MAX_OPAQUE_TARGET_SAMPLES) {
+      saved.samples = current.samples;
+      nextOptions.samples = MAX_OPAQUE_TARGET_SAMPLES;
+    }
+    if (nextOptions.renderSize !== undefined || nextOptions.samples !== undefined) {
+      this.savedHelperOptions = saved;
+      helper.updateOptions(nextOptions);
+    }
+  }
+
+  private throttleOpaqueTargetForMotion(opaqueTarget: RenderTargetTexture): void {
+    if (opaqueTarget.refreshRate !== CAMERA_MOVING_REFRESH_RATE) {
+      opaqueTarget.refreshRate = CAMERA_MOVING_REFRESH_RATE;
+    }
+    this.paused = false;
+    this.cameraMotionThrottled = true;
+  }
+
+  private resumeOpaqueTarget(opaqueTarget: RenderTargetTexture, forceImmediateRefresh = false): void {
+    const target = opaqueTarget as RenderTargetWithObjectRenderer;
+    if (
+      !this.paused
+      && !this.cameraMotionThrottled
+      && opaqueTarget.refreshRate === RenderTargetTexture.REFRESHRATE_RENDER_ONEVERYFRAME
+    ) {
       return;
     }
     opaqueTarget.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONEVERYFRAME;
+    if (forceImmediateRefresh && target._objectRenderer) {
+      target._objectRenderer._currentRefreshId = -1;
+    }
     this.paused = false;
+    this.cameraMotionThrottled = false;
+  }
+}
+
+function matrixApproxEqual(
+  left: DeepImmutableArrayLike,
+  right: Float32Array,
+  epsilon: number,
+): boolean {
+  for (let index = 0; index < 16; index += 1) {
+    if (Math.abs(left[index] - right[index]) > epsilon) return false;
+  }
+  return true;
+}
+
+function copyVpValues(source: DeepImmutableArrayLike, target: Float32Array): void {
+  for (let index = 0; index < 16; index += 1) {
+    target[index] = source[index];
   }
 }
 

@@ -62,6 +62,8 @@ let EditorPaintingLineDeviceRuntime;
 let PaintingLineStopperInteractionRuntime;
 let PaintingLineGeneratorRuntime;
 let PaintingLineTrafficRuntime;
+let PaintingLineTrafficGraph;
+let PaintingLineStopperTrafficController;
 let createPaintingLineStaticMeshBatch;
 let resolvePaintingLineSourceSegmentId;
 let collectPaintingLineSourceMeshes;
@@ -141,6 +143,10 @@ try {
   ).href));
   ({ PaintingLineGeneratorRuntime } = await import(new URL(
     'runtime/babylon/effects/painting-line/PaintingLineGeneratorRuntime.ts',
+    SOURCE_ROOT,
+  ).href));
+  ({ PaintingLineTrafficGraph, PaintingLineStopperTrafficController } = await import(new URL(
+    'runtime/babylon/effects/painting-line/paintingLineStopperTraffic.ts',
     SOURCE_ROOT,
   ).href));
   ({ PaintingLineTrafficRuntime } = await import(new URL(
@@ -1058,7 +1064,7 @@ test('PaintingLineStaticMeshBatcher 支持真实 glTF __root__ 负行列式镜�
   }
 });
 
-test('PaintingLineCarrierBatchRenderer 双面材质收编镜像链节、同几何归并并移出隐藏源网格', () => {
+test('PaintingLineCarrierBatchRenderer 绕序翻转保留单面背面剔除、零材质克隆归并并移出隐藏源网格', () => {
   const engine = new NullEngine();
   const scene = new Scene(engine);
   const singleSidedMat = new PBRMaterial('Mat_Link_Single', scene);
@@ -1119,7 +1125,8 @@ test('PaintingLineCarrierBatchRenderer 双面材质收编镜像链节、同几�
     });
   }
 
-  // 记录第 5 辆车第 3 节链节的精确原始世界矩阵，稍后与薄实例最终世界变换比对
+  // 记录第 5 辆车第 3 节链节的精确原始世界矩阵与原始索引绕序
+  const origLinkIndices = [...linkTemplate.getIndices()];
   const probeLink = allCarMeshes[5 * (linksPerCar + wheelsPerCar) + 3];
   probeLink.computeWorldMatrix(true);
   const expectedWorldBefore = probeLink.getWorldMatrix().clone();
@@ -1139,16 +1146,19 @@ test('PaintingLineCarrierBatchRenderer 双面材质收编镜像链节、同几�
     assert.equal(batchMeshes.length, 2);
     const linkBatch = batchMeshes.find(m => m.name.includes('_Link_'));
     const wheelBatch = batchMeshes.find(m => m.name.includes('_Wheel_'));
-    assert.ok(linkBatch, '镜像单面链节必须创建独立双面材质薄实例载体');
+    assert.ok(linkBatch, '镜像单面链节必须创建独立薄实例批次');
     assert.ok(wheelBatch, '双面车轮必须创建原材料薄实例载体');
     assert.equal(linkBatch.thinInstanceCount, vehicleCount * linksPerCar);
     assert.equal(wheelBatch.thinInstanceCount, vehicleCount * wheelsPerCar);
-    assert.notEqual(linkBatch.material, singleSidedMat);
-    assert.equal(linkBatch.material.backFaceCulling, false);
-    assert.equal(linkBatch.material.separateCullingPass, false);
-    assert.equal(linkBatch.material.twoSidedLighting, true);
-    assert.equal(singleSidedMat.backFaceCulling, true, '共享源材质必须保持单面设置');
+    assert.equal(linkBatch.material, singleSidedMat, '镜像单面零件应直接复用共享单面材质，无需克隆双面材质');
+    assert.equal(linkBatch.material.backFaceCulling, true, '镜像单面批次必须保留硬件背面剔除');
     assert.equal(singleSidedMat.sideOrientation, origMatSide, '共享材质的 sideOrientation 不得被篡改');
+    const mergedLinkIndices = linkBatch.getIndices();
+    assert.ok(mergedLinkIndices && mergedLinkIndices.length === origLinkIndices.length);
+    assert.equal(mergedLinkIndices[0], origLinkIndices[0]);
+    assert.equal(mergedLinkIndices[1], origLinkIndices[2], '负行列式批次必须交换三角形 (i1, i2) 绕序');
+    assert.equal(mergedLinkIndices[2], origLinkIndices[1], '负行列式批次必须交换三角形 (i1, i2) 绕序');
+    assert.deepEqual([...linkTemplate.getIndices()], origLinkIndices, '独立几何翻转不得篡改共享模板源索引');
 
     // 2. 所有被薄实例接管的 168 个源网格（含全部镜像单面链节）必须从 scene.meshes 移出
     for (const src of allCarMeshes) {
@@ -1665,4 +1675,286 @@ test('AgvMapRuntime >256 点位自动 48m 空间分块视锥剔除，且 Paintin
     if (previousOffscreenCanvas === undefined) delete globalThis.OffscreenCanvas;
     else globalThis.OffscreenCanvas = previousOffscreenCanvas;
   }
+});
+
+test('ensureSyncedWorldMatrix 自顶向下增量同步不触发祖先强算、不误杀同级节点，且支持同 renderId 连续修改', () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const root = new TransformNode('root', scene);
+  const parent = new TransformNode('parent', scene);
+  parent.parent = root;
+  const children = [];
+  for (let i = 0; i < 8; i += 1) {
+    const child = new TransformNode(`child_${i}`, scene);
+    child.parent = parent;
+    child.position.set(i, 0, 0);
+    children.push(child);
+  }
+  try {
+    root.position.set(10, 0, 0);
+    // 依次同步所有兄弟节点：parent._childUpdateId 仅递增 1 次，且全部兄弟最终均处于 synchronized 状态
+    ensureSyncedWorldMatrix(children[0]);
+    const parentUpdateIdAfterFirst = parent._childUpdateId;
+    for (let i = 1; i < children.length; i += 1) {
+      ensureSyncedWorldMatrix(children[i]);
+    }
+    assert.equal(
+      parent._childUpdateId,
+      parentUpdateIdAfterFirst,
+      '同步后续兄弟节点时不得强制递增父节点 _childUpdateId',
+    );
+    assert.ok(
+      children.every(c => c.isSynchronized()),
+      '同步全部兄弟节点后所有节点均应保持 isSynchronized() === true',
+    );
+    assert.ok(Math.abs(children[5].getWorldMatrix().m[12] - 15) < 1e-5);
+
+    // 同一 renderId 内再次平移 root，所有子节点必须精确跟随更新
+    root.position.set(25, 0, 0);
+    for (const child of children) ensureSyncedWorldMatrix(child);
+    assert.ok(Math.abs(children[5].getWorldMatrix().m[12] - 30) < 1e-5);
+    assert.ok(children.every(c => c.isSynchronized()));
+  } finally {
+    scene.dispose();
+    engine.dispose();
+  }
+});
+
+test('PaintingLineCarrierBatchRenderer 大车队启用刚性关节几何合并与空间分块，大幅压缩批次并支持玻璃 2D 屏幕框剔除', () => {
+  const engine = new NullEngine();
+  engine.setSize(1280, 720);
+  const scene = new Scene(engine);
+  const camera = new FreeCamera('cam', new Vector3(0, 60, -180), scene);
+  camera.setTarget(new Vector3(0, 0, 0));
+  camera.maxZ = 2000;
+
+  const chainMat = new PBRMaterial('Mat_Chain_Merge', scene);
+  chainMat.backFaceCulling = true;
+  const frameMat = new PBRMaterial('Mat_Frame_Merge', scene);
+  frameMat.backFaceCulling = false;
+
+  const linkTpl = MeshBuilder.CreateBox('Merge_Link', { width: 0.2, height: 0.15, depth: 0.25 }, scene);
+  linkTpl.material = chainMat;
+  linkTpl.sideOrientation = Material.ClockWiseSideOrientation;
+  linkTpl.setEnabled(false);
+
+  const wheelTpl = MeshBuilder.CreateBox('Merge_Wheel', { width: 0.3, height: 0.3, depth: 0.3 }, scene);
+  wheelTpl.material = frameMat;
+  wheelTpl.sideOrientation = Material.ClockWiseSideOrientation;
+  wheelTpl.setEnabled(false);
+
+  // 28 辆车分布于 X ∈ [-130, +140]（跨度 270m >= 90m），每车 Base 下 6 节刚性链节 + WheelJoint 下 1 车轮
+  const carCount = 28;
+  const linksPerCar = 6;
+  const entries = [];
+  const sampleLinkBeforeList = [];
+  for (let i = 0; i < carCount; i += 1) {
+    const x = -130 + i * 10;
+    const root = new TransformNode(`fleet_car_${i}`, scene);
+    root.position.set(x, 0, 0);
+    const gltfRoot = new TransformNode('__root__', scene);
+    gltfRoot.scaling.set(1, 1, -1);
+    gltfRoot.parent = root;
+    const baseJoint = new TransformNode('baseCenter', scene);
+    baseJoint.parent = gltfRoot;
+    baseJoint.rotation.y = (i % 5) * 0.2;
+    const wheelJoint = new TransformNode('wheelJoint', scene);
+    wheelJoint.parent = baseJoint;
+    wheelJoint.position.set(0, 0.5, 0);
+
+    const meta = { sourceAssetCode: `FLEET_${i}` };
+    for (let l = 0; l < linksPerCar; l += 1) {
+      const link = linkTpl.createInstance(`Link_${l}`);
+      link.parent = baseJoint;
+      link.position.set(l * 0.25, 0.2, 0.1);
+      link.metadata = meta;
+      if (i === 10 && l === 3) {
+        link.computeWorldMatrix(true);
+        sampleLinkBeforeList.push({
+          vertex: Vector3.TransformCoordinates(
+            new Vector3(
+              linkTpl.getVerticesData('position')[0],
+              linkTpl.getVerticesData('position')[1],
+              linkTpl.getVerticesData('position')[2],
+            ),
+            link.getWorldMatrix(),
+          ),
+          baseJoint,
+          root,
+        });
+      }
+    }
+    const wheel = wheelTpl.createInstance('Wheel_0');
+    wheel.parent = wheelJoint;
+    wheel.metadata = meta;
+    root.computeWorldMatrix(true);
+    entries.push({
+      key: `FLEET_${i}`,
+      root,
+      dirty: true,
+      minimumWorld: new Vector3(x - 2, -1, -2),
+      maximumWorld: new Vector3(x + 3, 2, 2),
+      dynamicJoints: [root, baseJoint, wheelJoint],
+    });
+  }
+
+  const renderer = new PaintingLineCarrierBatchRenderer(scene);
+  try {
+    renderer.sync(entries);
+    const batches = scene.meshes.filter(m => m.metadata?.paintingLineCarrierBatch === true);
+    const totalThinInstances = batches.reduce((sum, m) => sum + m.thinInstanceCount, 0);
+    const totalTriangles = batches.reduce((sum, m) => sum + (m.getTotalIndices() / 3) * m.thinInstanceCount, 0);
+    const expectedTriangles = carCount * (linksPerCar * (linkTpl.getTotalIndices() / 3) + (wheelTpl.getTotalIndices() / 3));
+
+    // 1. 刚性 Base 下 6 节链节合并为 1 实例 + 1 车轮 = 每车仅 2 个薄实例（原为 7 个），总三角面 100% 守恒
+    assert.equal(totalThinInstances, carCount * 2, `28 车刚性合并后总薄实例应为 56，实际 ${totalThinInstances}`);
+    assert.equal(totalTriangles, expectedTriangles, '刚性合并后总三角面数必须精确守恒');
+    // 2. 跨度 270m 自动空间分块：批次数应大于 2（2 模板 × 3~4 空间块）
+    assert.ok(batches.length >= 6 && batches.length <= 12, `270m 车队应拆分为 3~6 个空间块，实际批次 ${batches.length}`);
+
+    // 3. 验证移动关节后 7 关节快路径更新精确（无需遍历原链节网格）
+    const probe = sampleLinkBeforeList[0];
+    probe.root.position.x += 5;
+    entries[10].dirty = true;
+    renderer.sync(entries);
+    const mergedLinkBatches = batches.filter(m => m.name.includes('rigid_template'));
+    assert.ok(mergedLinkBatches.length >= 3, '空间分块后每个空间块应共享刚性合并模板');
+    let foundCar10 = false;
+    for (const mb of mergedLinkBatches) {
+      const idx = mb.metadata.generatedUnitInstances.findIndex(item => item?.sourceAssetCode === 'FLEET_10');
+      if (idx >= 0) {
+        foundCar10 = true;
+        const instMat = Matrix.FromArray(mb._thinInstanceDataStorage.matrixData, idx * 16);
+        assert.ok(Math.abs(instMat.m[12] - (-30 + 5)) < 1e-4, '关节快路径平移后实例矩阵世界 X 必须精确更新');
+      }
+    }
+    assert.equal(foundCar10, true);
+
+    // 4. 在最左侧 X=-130 放一块小玻璃，验证右侧空间块被 SceneTransmissionRuntime 2D NDC 框精准裁掉
+    const glassMat = new PBRMaterial('Glass_Spatial', scene);
+    glassMat.roughness = 0.05;
+    glassMat.subSurface.isRefractionEnabled = true;
+    const glass = MeshBuilder.CreateBox('Spatial_Glass', { width: 8, height: 6, depth: 1 }, scene);
+    glass.material = glassMat;
+    glass.position.set(-130, 0, -5);
+    const opaqueTarget = new RenderTargetTexture('opaqueSceneTexture', 256, scene, true);
+    opaqueTarget.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONEVERYFRAME;
+    opaqueTarget.renderList = [...batches];
+    scene._transmissionHelper = {
+      getOpaqueTarget: () => opaqueTarget,
+      _opaqueMeshesCache: [...batches],
+      _transparentMeshesCache: [glass],
+    };
+    const transmissionRuntime = new SceneTransmissionRuntime(scene);
+    try {
+      scene.render();
+      const rttList = opaqueTarget.getCustomRenderList(0, batches, batches.length);
+      assert.ok(
+        rttList.length < batches.length,
+        `空间分块后远离玻璃的小车批次必须被 2D NDC 框裁掉: rtt=${rttList.length}/${batches.length}`,
+      );
+      assert.ok(transmissionRuntime.getMetrics().screenBoundsCulledOpaqueCount > 0);
+    } finally {
+      transmissionRuntime.dispose();
+      opaqueTarget.dispose();
+    }
+  } finally {
+    renderer.dispose();
+    linkTpl.dispose();
+    wheelTpl.dispose();
+    scene.dispose();
+    engine.dispose();
+  }
+});
+
+test('SceneTransmissionRuntime 自动压降默认离屏规格，相机运动期间降频节流且静止首帧立即恢复', () => {
+  const engine = new NullEngine();
+  engine.setSize(1280, 720);
+  const scene = new Scene(engine);
+  const camera = new FreeCamera('motion_cam', new Vector3(0, 5, -25), scene);
+  camera.setTarget(new Vector3(0, 0, 0));
+
+  const glass = MeshBuilder.CreateBox('Motion_Glass', { size: 3 }, scene);
+  const box = MeshBuilder.CreateBox('Motion_Opaque', { size: 2 }, scene);
+  box.position.set(0, 0, 4);
+
+  const opaqueTarget = new RenderTargetTexture('opaqueSceneTexture', 1024, scene, true);
+  opaqueTarget.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONEVERYFRAME;
+  const opaqueCache = [box];
+  opaqueTarget.renderList = opaqueCache;
+
+  const updatedHistory = [];
+  const helperMock = {
+    _options: { renderSize: 1024, samples: 4 },
+    updateOptions(opts) {
+      updatedHistory.push({ ...opts });
+      this._options = { ...this._options, ...opts };
+    },
+    getOpaqueTarget: () => opaqueTarget,
+    _opaqueMeshesCache: opaqueCache,
+    _transparentMeshesCache: [glass],
+  };
+  scene._transmissionHelper = helperMock;
+
+  const transmissionRuntime = new SceneTransmissionRuntime(scene);
+  try {
+    // 1. 首帧自动压降默认 1024²/4xMSAA 至 512²/1x，且全频渲染
+    scene.render();
+    assert.equal(updatedHistory.length, 1);
+    assert.equal(helperMock._options.renderSize, 512);
+    assert.equal(helperMock._options.samples, 1);
+    assert.equal(opaqueTarget.refreshRate, RenderTargetTexture.REFRESHRATE_RENDER_ONEVERYFRAME);
+    assert.equal(transmissionRuntime.getMetrics().cameraMotionThrottled, false);
+
+    // 2. 相机旋转/平移期间自动降频（refreshRate > 1）
+    camera.position.set(6, 5, -25);
+    camera.setTarget(new Vector3(0, 0, 0));
+    scene.render();
+    assert.ok(opaqueTarget.refreshRate > 1, '相机运动期间离屏折射应降频节流');
+    assert.equal(transmissionRuntime.getMetrics().cameraMotionThrottled, true);
+
+    // 3. 相机停止移动后首帧立即恢复逐帧全频渲染
+    scene.render();
+    assert.equal(opaqueTarget.refreshRate, RenderTargetTexture.REFRESHRATE_RENDER_ONEVERYFRAME);
+    assert.equal(transmissionRuntime.getMetrics().cameraMotionThrottled, false);
+
+    // 4. dispose 还原原始 helper 选项与刷新率
+    transmissionRuntime.dispose();
+    assert.equal(helperMock._options.renderSize, 1024);
+    assert.equal(helperMock._options.samples, 4);
+  } finally {
+    transmissionRuntime.dispose();
+    opaqueTarget.dispose();
+    scene.dispose();
+    engine.dispose();
+  }
+});
+
+test('PaintingLineStopperTrafficController 离站路线缓存与 replanMovingVehicles 复用原 route 对象引用', () => {
+  const declaration = createSyntheticDeclaration();
+  const graph = new PaintingLineTrafficGraph(declaration);
+  const controller = new PaintingLineStopperTrafficController(
+    graph,
+    { createVehicle: () => undefined, disposeVehicle: () => undefined },
+    { speedMetersPerSecond: 1, gapMeters: 0.5 },
+  );
+
+  // ST1 初始有车 A，随后释放 A 进入行驶态
+  controller.sync([{ assetCode: 'ST1', occupiedSkidNos: ['A'] }]);
+  controller.sync([{ assetCode: 'ST1', occupiedSkidNos: [] }]);
+  const vehicle = controller.getVehicles().find(v => v.skidNo === 'A');
+  assert.ok(vehicle && vehicle.state === 'moving');
+  const initialRoute = vehicle.route;
+
+  // ST2 新增另一辆车 B（不改变 A 的起终点）：replanMovingVehicles 必须复用原 route 引用，不重建折线对象
+  controller.sync([
+    { assetCode: 'ST1', occupiedSkidNos: [] },
+    { assetCode: 'ST2', occupiedSkidNos: ['B'] },
+  ]);
+  assert.equal(vehicle.route, initialRoute, '起终点未变时应直接复用原 route 引用');
+
+  // 同一 (origin, destination) 再次查询图缓存也必须返回相同实例
+  const cachedRoute = graph.createDepartureRoute('ST1', 'A', controller.getStates());
+  assert.equal(cachedRoute, initialRoute, 'PaintingLineTrafficGraph 应对同起终点离站路线复用缓存');
+  controller.dispose();
 });

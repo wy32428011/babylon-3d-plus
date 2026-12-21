@@ -571,8 +571,7 @@ test('真实 GLB 多车接收 MQTT 后独立装配、释放并清理', async t =
   const batches = scene.meshes.filter(mesh => mesh.metadata?.paintingLineCarrierBatch === true);
   assert.equal(batches.length, perfMetrics.batchCount);
   const chainBatches = batches.filter(mesh => mesh.name.includes('_Link_'));
-  assert.ok(chainBatches.length > 0 && chainBatches.every(mesh => mesh.material.backFaceCulling === false
-    && mesh.material.separateCullingPass === false && mesh.material.twoSidedLighting === true));
+  assert.ok(chainBatches.length > 0 && chainBatches.every(mesh => mesh.material.backFaceCulling === true));
   assert.equal(chainBatches.reduce((sum, mesh) => sum + mesh.thinInstanceCount, 0), 68 * 2,
     '两种链节 Geometry 的负方向批次必须保留全部实例');
   assert.ok(batches.every(mesh => mesh.getChildMeshes(false).length === 0),

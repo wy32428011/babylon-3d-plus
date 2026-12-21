@@ -84,6 +84,7 @@ export class PaintingLineTrafficGraph {
   private readonly incoming = new Map<string, PaintingLineMapSegment[]>();
   private readonly junctions = new Map<string, PaintingLineMapSegment>();
   private readonly downstreamStoppers = new Map<string, ReadonlyMap<string, number>>();
+  private readonly departureRouteCache = new Map<string, PaintingLineTrafficRoute | null>();
   private readonly declaration: PaintingLineMapDeclaration;
 
   constructor(declaration: PaintingLineMapDeclaration) {
@@ -158,6 +159,10 @@ export class PaintingLineTrafficGraph {
           && state.occupiedSkidNos.includes(skidNo) ? [stopperId] : []
       )),
     );
+    const cacheKey = `${originStopperId}=>${destinationStopperId ?? ''}`;
+    if (this.departureRouteCache.has(cacheKey)) {
+      return this.departureRouteCache.get(cacheKey) ?? null;
+    }
     const queue: RouteSearchEntry[] = [{ nodeId: originStopperId, segmentIds: [], distanceMeters: 0 }];
     const visited = new Set<string>();
     let fallback: RouteSearchEntry | null = null;
@@ -168,12 +173,14 @@ export class PaintingLineTrafficGraph {
       visited.add(current.nodeId);
       if (current.nodeId !== originStopperId && /^ST\d+$/.test(current.nodeId)) {
         if (current.nodeId === destinationStopperId) {
-          return this.createRoute(
+          const resolved = this.createRoute(
             withJunctionSuffix(current.segmentIds, this.junctions.get(current.nodeId)),
             originStopperId,
             current.nodeId,
             true,
           );
+          this.departureRouteCache.set(cacheKey, resolved);
+          return resolved;
         }
         fallback ??= current;
         if (!destinationStopperId) continue;
@@ -193,7 +200,7 @@ export class PaintingLineTrafficGraph {
         });
       }
     }
-    return fallback
+    const resolved = fallback
       ? this.createRoute(
         withJunctionSuffix(fallback.segmentIds, this.junctions.get(fallback.nodeId)),
         originStopperId,
@@ -201,6 +208,8 @@ export class PaintingLineTrafficGraph {
         false,
       )
       : null;
+    this.departureRouteCache.set(cacheKey, resolved);
+    return resolved;
   }
 
   createArrivalRoute(stopperId: string, requiredLengthMeters = 24): PaintingLineTrafficRoute | null {
@@ -491,8 +500,12 @@ export class PaintingLineStopperTrafficController {
       if (vehicle.state !== 'moving' || !vehicle.originStopperId) continue;
       if (vehicle.route.switchDistances.some(distance => distance <= vehicle.distanceMeters + 0.1)) continue;
       const route = this.graph.createDepartureRoute(vehicle.originStopperId, vehicle.skidNo, this.states);
-      if (!route || route.key === vehicle.route.key) {
-        if (route) vehicle.route = route;
+      if (!route || route === vehicle.route) continue;
+      if (route.key === vehicle.route.key) {
+        if (route.destinationReported !== vehicle.route.destinationReported
+          || route.destinationStopperId !== vehicle.route.destinationStopperId) {
+          vehicle.route = route;
+        }
         continue;
       }
       vehicle.route = route;

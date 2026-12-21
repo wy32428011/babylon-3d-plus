@@ -225,6 +225,7 @@ export class PaintingLineTrafficRuntime {
         dirty: true,
         minimumWorld: Vector3.Zero(),
         maximumWorld: Vector3.Zero(),
+        dynamicJoints: undefined,
         previous: undefined,
         appliedDistance: vehicle.distanceMeters,
         appliedRoute: null,
@@ -262,6 +263,7 @@ export class PaintingLineTrafficRuntime {
     }
     visual.rig.detach();
     visual.root = null;
+    visual.dynamicJoints = undefined;
     visual.previous = undefined;
     const transformError = applyPaintingLineOwnerTransform(this.ownerRoot, root);
     if (transformError) {
@@ -291,6 +293,7 @@ export class PaintingLineTrafficRuntime {
     visual.minimumWorld.copyFrom(initialBounds.min);
     visual.maximumWorld.copyFrom(initialBounds.max);
     visual.root = root;
+    visual.dynamicJoints = visual.rig.getDynamicJoints();
     visual.appliedDistance = vehicle.distanceMeters;
     visual.appliedRoute = null;
     visual.appliedOwnerVersion = ownerVersion;

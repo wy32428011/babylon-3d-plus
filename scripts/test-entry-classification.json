@@ -13866,18 +13866,18 @@
       "disposition": "node-contract",
       "domain": "effects",
       "command": "node --test --test-concurrency=1 tests/runtime/paintingLinePerformanceOptimization.test.mjs",
-      "purpose": "校验涂装线与抓取批次无损性能优化（静止帧零强算、原地VBO更新、镜像链节独立双面材质与同几何归并、稀疏上传、静态线体含负行列式无损合批、折射视锥活跃集裁剪、定位抓取同材质合并及运动学精度等价）",
+      "purpose": "校验涂装线与抓取批次性能优化（自顶向下矩阵同步、刚性关节几何合并与空间分块、静止帧零强算、原地VBO更新、镜像单面零件绕序翻转保留背面剔除与零材质克隆归并、稀疏上传、静态线体含负行列式无损合批、折射视锥/2D屏幕框裁剪与运动期自适应降频、离站路线缓存及运动学精度等价）",
       "prerequisites": [
         "安装锁定依赖，使用独立 Node 进程和 Babylon NullEngine（合成几何，不依赖本机 SharedResources 资产）。"
       ],
-      "sha256": "fd25019c481276618e8ebb917c1dd1f07a79ff4d0ad8ce5ceb82d84d17cd38e8",
+      "sha256": "d8ede660228f35d31933c9cd96111949326505b384b6695d7eb4b3ce47b26973",
       "evidence": [
         {
           "line": 1,
           "text": "import assert from 'node:assert/strict';"
         },
         {
-          "line": 271,
+          "line": 277,
           "text": "test('PolylineTrack 邻域缓存、samplePositionToRef 与四轮运动学求解保持 1e-7m 精度等价', () => {"
         }
       ]
