@@ -297,14 +297,25 @@ export class PaintingLineStopperInteractionRuntime {
     const positions = new Float32Array(entries.length * 12);
     const uv = new Float32Array(entries.length * 8);
     const indices: number[] = [];
-    const localUv = [0, 0, 1, 0, 1, 1, 0, 1];
+    const textureSize = texture.getSize();
+    const atlasWidth = textureSize.width || columns * LABEL_TEXTURE_WIDTH;
+    const atlasHeight = textureSize.height || rows * LABEL_TEXTURE_HEIGHT;
     for (let index = 0; index < entries.length; index += 1) {
       const column = index % columns;
       const row = Math.floor(index / columns);
-      for (let vertex = 0; vertex < 4; vertex += 1) {
-        uv[(index * 4 + vertex) * 2] = (column + localUv[vertex * 2]) / columns;
-        uv[(index * 4 + vertex) * 2 + 1] = (row + localUv[vertex * 2 + 1]) / rows;
-      }
+      const uMin = (column * LABEL_TEXTURE_WIDTH) / atlasWidth;
+      const uMax = ((column + 1) * LABEL_TEXTURE_WIDTH) / atlasWidth;
+      // DynamicTexture.update() 默认 invertY=true，Canvas y=0（第 0 行）位于 UV V=1 顶部。
+      const vTop = 1 - (row * LABEL_TEXTURE_HEIGHT) / atlasHeight;
+      const vBottom = 1 - ((row + 1) * LABEL_TEXTURE_HEIGHT) / atlasHeight;
+      uv[(index * 4) * 2] = uMin;
+      uv[(index * 4) * 2 + 1] = vBottom;
+      uv[(index * 4 + 1) * 2] = uMax;
+      uv[(index * 4 + 1) * 2 + 1] = vBottom;
+      uv[(index * 4 + 2) * 2] = uMax;
+      uv[(index * 4 + 2) * 2 + 1] = vTop;
+      uv[(index * 4 + 3) * 2] = uMin;
+      uv[(index * 4 + 3) * 2 + 1] = vTop;
       const first = index * 4;
       indices.push(first, first + 1, first + 2, first, first + 2, first + 3);
     }

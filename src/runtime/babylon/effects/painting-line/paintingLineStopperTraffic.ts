@@ -6,12 +6,19 @@ import {
   type PaintingLineMapPoint,
   type PaintingLineMapSegment,
 } from '../../../../../electron/shared/paintingLineMapContract';
-import { resolvePaintingLineTrackPoints } from '../../../../editor/model/paintingLineMap';
+import type { PaintingLineRigMeasurements } from '../../../../editor/model/paintingLineRig';
+import { solvePaintingLineCarrier } from './paintingLineKinematics';
 import { createPaintingLinePolylineTrack, type PaintingLineTrack, type PaintingLineTrackSample } from './paintingLineTrack';
 
 export const PAINTING_LINE_STOPPER_DEVICE_TYPE = 'stopper_tz';
 const STOPPER_END_MARGIN_METERS = 0.05;
 const MAX_ROUTE_NODES = 512;
+const VERTICAL_LAYER_SEPARATION_METERS = 2.0;
+const MICRO_STUB_MAX_LENGTH_METERS = 0.05;
+const MICRO_STUB_DOT_THRESHOLD = 0.2;
+const JUNCTION_SLICE_GAP_THRESHOLD_METERS = 1.5;
+const ROUTE_BACKOFF_STEP_METERS = 0.02;
+const ROUTE_BACKOFF_MAX_METERS = 1.5;
 
 export type PaintingLineStopperState = {
   assetCode: string;
@@ -37,11 +44,26 @@ type PaintingLineVehicleAppearance = {
 export type PaintingLineTrafficRoute = {
   key: string;
   segmentIds: readonly string[];
+  segmentIdSet: ReadonlySet<string>;
+  nodeIdSet: ReadonlySet<string>;
+  heightMeters: number;
   track: PaintingLineTrack;
   originStopperId: string | null;
   destinationStopperId: string | null;
   destinationReported: boolean;
   switchDistances: readonly number[];
+  prefixSegmentCount: number;
+  prefixLengthMeters: number;
+};
+
+export type PaintingLineResolvedDepartureRoute = {
+  route: PaintingLineTrafficRoute;
+  prefixLengthMeters: number;
+};
+
+export type PaintingLineExtendedRoute = {
+  route: PaintingLineTrafficRoute;
+  addedLengthMeters: number;
 };
 
 export type PaintingLineTrafficVehicle = {
@@ -68,10 +90,19 @@ type RouteSearchEntry = {
   distanceMeters: number;
 };
 
+type VehiclePose = {
+  distance: number;
+  center: { x: number; z: number };
+  tangent: { x: number; z: number };
+  y: number;
+  cellX: number;
+  cellZ: number;
+};
+
 type VehicleSpacingContext = {
   routeVehicles: Map<string, PaintingLineTrafficVehicle[]>;
-  samples: Map<PaintingLineTrafficVehicle, PaintingLineTrackSample>;
-  grid: Map<string, PaintingLineTrafficVehicle[]>;
+  poses: Map<PaintingLineTrafficVehicle, VehiclePose>;
+  grid: Map<string, Set<PaintingLineTrafficVehicle>>;
   cellSize: number;
 };
 
@@ -128,14 +159,16 @@ export class PaintingLineTrafficGraph {
   private readonly junctions = new Map<string, PaintingLineMapSegment>();
   private readonly downstreamStoppers = new Map<string, ReadonlyMap<string, number>>();
   private readonly departureRouteCache = new Map<string, PaintingLineTrafficRoute | null>();
-  private readonly declaration: PaintingLineMapDeclaration;
+  private readonly extendedDepartureRouteCache = new Map<string, PaintingLineResolvedDepartureRoute>();
+  private readonly decodedPaths = new Map<string, readonly PaintingLineMapPoint[]>();
 
   constructor(declaration: PaintingLineMapDeclaration) {
     if (declaration.version !== 2) throw new Error('停止器调度需要 paintingLineMap v2 业务图。');
     const geometry = resolvePaintingLineBusinessGeometry(declaration.segments);
-    this.declaration = { ...declaration, segments: geometry.segments };
     for (const segment of geometry.segments) {
       this.segments.set(segment.id, segment);
+      const rawPoints = decodePaintingLinePath(segment.geometry.path) ?? [];
+      this.decodedPaths.set(segment.id, stripEndpointMicroStubs(rawPoints, segment.geometry.kind));
       if (segment.kind === 'junction') {
         this.junctions.set(segment.from, segment);
         continue;
@@ -149,6 +182,24 @@ export class PaintingLineTrafficGraph {
     return this.outgoing.has(stopperId) || this.incoming.has(stopperId) || this.junctions.has(stopperId);
   }
 
+  hasNearMerge(route: PaintingLineTrafficRoute, withinMeters: number): boolean {
+    if (!Number.isFinite(withinMeters) || withinMeters <= 0) return false;
+    let dist = 0;
+    for (const segId of route.segmentIds) {
+      const seg = this.segments.get(segId);
+      if (!seg) continue;
+      const len = segmentLength(seg);
+      if (seg.kind !== 'junction'
+        && (this.incoming.get(seg.to)?.length ?? 0) >= 2
+        && dist + len <= withinMeters) {
+        return true;
+      }
+      dist += len;
+      if (dist > withinMeters) break;
+    }
+    return false;
+  }
+
   resolveDownstreamOwner(stopperIds: readonly string[]): string | null {
     const candidates = [...new Set(stopperIds)]
       .filter(stopperId => this.hasStopper(stopperId))
@@ -158,7 +209,18 @@ export class PaintingLineTrafficGraph {
       if (!selected || candidate === selected) continue;
       const selectedToCandidate = this.getDownstreamStoppers(selected).get(candidate) ?? Infinity;
       const candidateToSelected = this.getDownstreamStoppers(candidate).get(selected) ?? Infinity;
-      if (selectedToCandidate < candidateToSelected) selected = candidate;
+      if (selectedToCandidate < candidateToSelected) {
+        selected = candidate;
+      } else if (selectedToCandidate === Infinity && candidateToSelected === Infinity) {
+        const selectedHasOut = (this.outgoing.get(selected)?.length ?? 0) > 0;
+        const candidateHasOut = (this.outgoing.get(candidate)?.length ?? 0) > 0;
+        if (candidateHasOut && !selectedHasOut) {
+          selected = candidate;
+        } else if (candidateHasOut === selectedHasOut
+          && candidate.localeCompare(selected, undefined, { numeric: true }) > 0) {
+          selected = candidate;
+        }
+      }
     }
     return selected;
   }
@@ -255,6 +317,186 @@ export class PaintingLineTrafficGraph {
     return resolved;
   }
 
+  createDepartureRouteForVehicle(
+    originStopperId: string,
+    skidNo: string,
+    states: ReadonlyMap<string, PaintingLineStopperState>,
+    minLengthMeters: number,
+    preferredPrefixSegmentIds?: readonly string[],
+    minPrefixLengthMeters = 0,
+  ): PaintingLineResolvedDepartureRoute | null {
+    const baseRoute = this.createDepartureRoute(originStopperId, skidNo, states);
+    if (!baseRoute) return null;
+    if (baseRoute.track.lengthMeters >= minLengthMeters && minPrefixLengthMeters <= 0) {
+      return { route: baseRoute, prefixLengthMeters: 0 };
+    }
+    const targetLength = Math.max(minLengthMeters + 4, 8);
+    const prefixIds: string[] = [];
+    const usedSegments = new Set<string>(baseRoute.segmentIds);
+    const visitedNodes = new Set<string>();
+    for (const segmentId of baseRoute.segmentIds) {
+      const seg = this.segments.get(segmentId);
+      if (seg) visitedNodes.add(seg.to);
+    }
+    const originJunction = this.junctions.get(originStopperId);
+    if (originJunction && !usedSegments.has(originJunction.id)) {
+      prefixIds.unshift(originJunction.id);
+      usedSegments.add(originJunction.id);
+    }
+    let currentNodeId = originStopperId;
+    visitedNodes.add(currentNodeId);
+    let prefixLength = this.computeSegmentIdsLength(prefixIds);
+    let length = prefixLength + baseRoute.track.lengthMeters;
+
+    if (preferredPrefixSegmentIds && preferredPrefixSegmentIds.length > 0) {
+      let endIdx = -1;
+      for (let i = preferredPrefixSegmentIds.length - 1; i >= 0; i -= 1) {
+        const seg = this.segments.get(preferredPrefixSegmentIds[i]);
+        if (!seg) continue;
+        if (seg.kind !== 'junction' && seg.to === originStopperId) {
+          endIdx = i;
+          break;
+        }
+      }
+      for (
+        let i = endIdx;
+        i >= 0 && (length < targetLength || prefixLength < minPrefixLengthMeters) && prefixIds.length < MAX_ROUTE_NODES;
+        i -= 1
+      ) {
+        const segId = preferredPrefixSegmentIds[i];
+        const seg = this.segments.get(segId);
+        if (!seg || usedSegments.has(segId)) break;
+        const segLen = segmentLength(seg);
+        if (seg.kind === 'junction') {
+          if (seg.from !== currentNodeId) break;
+          prefixIds.unshift(segId);
+          usedSegments.add(segId);
+          prefixLength += segLen;
+          length += segLen;
+          continue;
+        }
+        if (seg.to !== currentNodeId || visitedNodes.has(seg.from)) break;
+        prefixIds.unshift(segId);
+        usedSegments.add(segId);
+        prefixLength += segLen;
+        length += segLen;
+        currentNodeId = seg.from;
+        visitedNodes.add(currentNodeId);
+      }
+    }
+
+    const prependJunction = (nodeId: string): void => {
+      const junction = this.junctions.get(nodeId);
+      if (!junction || usedSegments.has(junction.id)) return;
+      const segLen = segmentLength(junction);
+      prefixIds.unshift(junction.id);
+      usedSegments.add(junction.id);
+      prefixLength += segLen;
+      length += segLen;
+    };
+    prependJunction(currentNodeId);
+    while ((length < targetLength || prefixLength < minPrefixLengthMeters) && prefixIds.length < MAX_ROUTE_NODES) {
+      const candidates = (this.incoming.get(currentNodeId) ?? [])
+        .filter(segment => !usedSegments.has(segment.id) && !visitedNodes.has(segment.from))
+        .sort((left, right) => segmentLength(right) - segmentLength(left));
+      const segment = candidates[0];
+      if (!segment) break;
+      const segLen = segmentLength(segment);
+      prefixIds.unshift(segment.id);
+      usedSegments.add(segment.id);
+      prefixLength += segLen;
+      length += segLen;
+      currentNodeId = segment.from;
+      visitedNodes.add(currentNodeId);
+      prependJunction(currentNodeId);
+    }
+    if (prefixIds.length === 0) return { route: baseRoute, prefixLengthMeters: 0 };
+    const cacheKey = `${prefixIds.join('|')}=>${baseRoute.key}|${baseRoute.destinationStopperId ?? ''}|${baseRoute.destinationReported ? 1 : 0}`;
+    const cached = this.extendedDepartureRouteCache.get(cacheKey);
+    if (cached) return cached;
+    const rawCombined = this.createRoute(
+      [...prefixIds, ...baseRoute.segmentIds],
+      originStopperId,
+      baseRoute.destinationStopperId,
+      baseRoute.destinationReported,
+      prefixIds.length,
+      0,
+    );
+    if (!rawCombined) return { route: baseRoute, prefixLengthMeters: 0 };
+    const prefixLengthMeters = Math.max(0, rawCombined.track.lengthMeters - baseRoute.track.lengthMeters);
+    const combinedRoute: PaintingLineTrafficRoute = {
+      ...rawCombined,
+      prefixLengthMeters,
+    };
+    const resolved: PaintingLineResolvedDepartureRoute = {
+      route: combinedRoute,
+      prefixLengthMeters,
+    };
+    this.extendedDepartureRouteCache.set(cacheKey, resolved);
+    return resolved;
+  }
+
+  extendRouteUpstream(
+    route: PaintingLineTrafficRoute,
+    requiredLengthMeters: number,
+  ): PaintingLineExtendedRoute | null {
+    const firstSeg = this.segments.get(route.segmentIds[0]);
+    if (!firstSeg) return null;
+    const prefixIds: string[] = [];
+    const usedSegments = new Set<string>(route.segmentIds);
+    const visitedNodes = new Set<string>();
+    for (const segId of route.segmentIds) {
+      const seg = this.segments.get(segId);
+      if (!seg) continue;
+      if (seg.kind !== 'junction') visitedNodes.add(seg.to);
+    }
+    let currentNodeId = firstSeg.from;
+    visitedNodes.add(currentNodeId);
+    let length = route.track.lengthMeters;
+    const targetLength = Math.max(8, requiredLengthMeters);
+    const prependJunction = (nodeId: string): void => {
+      const junction = this.junctions.get(nodeId);
+      if (!junction || usedSegments.has(junction.id)) return;
+      prefixIds.unshift(junction.id);
+      usedSegments.add(junction.id);
+      length += segmentLength(junction);
+    };
+    if (firstSeg.kind !== 'junction') prependJunction(currentNodeId);
+    while (length < targetLength && prefixIds.length + route.segmentIds.length < MAX_ROUTE_NODES) {
+      const candidates = (this.incoming.get(currentNodeId) ?? [])
+        .filter(segment => !usedSegments.has(segment.id) && !visitedNodes.has(segment.from))
+        .sort((left, right) => segmentLength(right) - segmentLength(left));
+      const segment = candidates[0];
+      if (!segment) break;
+      prefixIds.unshift(segment.id);
+      usedSegments.add(segment.id);
+      length += segmentLength(segment);
+      currentNodeId = segment.from;
+      visitedNodes.add(currentNodeId);
+      prependJunction(currentNodeId);
+    }
+    if (prefixIds.length === 0) return null;
+    const nextPrefixSegmentCount = route.originStopperId ? prefixIds.length + route.prefixSegmentCount : 0;
+    const rawCombined = this.createRoute(
+      [...prefixIds, ...route.segmentIds],
+      route.originStopperId,
+      route.destinationStopperId,
+      route.destinationReported,
+      nextPrefixSegmentCount,
+      0,
+    );
+    if (!rawCombined) return null;
+    const addedLengthMeters = Math.max(0, rawCombined.track.lengthMeters - route.track.lengthMeters);
+    const combinedRoute: PaintingLineTrafficRoute = {
+      ...rawCombined,
+      prefixLengthMeters: route.originStopperId ? route.prefixLengthMeters + addedLengthMeters : 0,
+    };
+    return {
+      route: combinedRoute,
+      addedLengthMeters,
+    };
+  }
+
   createArrivalRoute(stopperId: string, requiredLengthMeters = 24): PaintingLineTrafficRoute | null {
     const segmentIds: string[] = [];
     const visitedNodes = new Set<string>([stopperId]);
@@ -282,36 +524,105 @@ export class PaintingLineTrafficGraph {
     return segmentIds.length > 0 ? this.createRoute(segmentIds, null, stopperId, true) : null;
   }
 
+  private computeSegmentIdsLength(segmentIds: readonly string[]): number {
+    let total = 0;
+    for (const segId of segmentIds) {
+      const seg = this.segments.get(segId);
+      if (seg) total += segmentLength(seg);
+    }
+    return total;
+  }
+
+  private resolveTrafficRoutePoints(
+    segmentIds: readonly string[],
+    switchStartIndex: number,
+  ): { points: PaintingLineMapPoint[]; switchDistances: number[] } | null {
+    const points: PaintingLineMapPoint[] = [];
+    const switchDistances: number[] = [];
+    let planarArc = 0;
+    for (let index = 0; index < segmentIds.length; index += 1) {
+      const segmentId = segmentIds[index];
+      const segment = this.segments.get(segmentId);
+      if (!segment) return null;
+      const rawPoints = this.decodedPaths.get(segmentId);
+      if (!rawPoints || rawPoints.length < 2) return null;
+      let segPts: readonly PaintingLineMapPoint[] = rawPoints;
+      const previous = points[points.length - 1];
+      if (previous && segment.kind === 'junction' && segPts.length >= 3) {
+        const gapToStart = pointDistance(previous, segPts[0]);
+        if (gapToStart > JUNCTION_SLICE_GAP_THRESHOLD_METERS) {
+          let bestIdx = 0;
+          let bestDist = gapToStart;
+          for (let pIdx = 1; pIdx < segPts.length - 1; pIdx += 1) {
+            const candidateDist = pointDistance(previous, segPts[pIdx]);
+            if (candidateDist < bestDist) {
+              bestDist = candidateDist;
+              bestIdx = pIdx;
+            }
+          }
+          if (bestIdx > 0 && bestDist < gapToStart * 0.5) {
+            segPts = segPts.slice(bestIdx);
+          }
+        }
+      }
+      const start = segPts[0];
+      const gapMeters = previous ? pointDistance(previous, start) : 0;
+      const added: PaintingLineMapPoint[] = [];
+      if (previous && gapMeters > 0.1) {
+        added.push(...createBusinessTransition(points, segPts));
+      }
+      const append = previous && gapMeters <= 0.1 ? segPts.slice(1) : segPts;
+      for (const pt of append) added.push({ x: pt.x, y: pt.y, z: pt.z });
+      for (const pt of added) {
+        const prev = points[points.length - 1];
+        if (prev) planarArc += Math.hypot(pt.x - prev.x, pt.z - prev.z);
+        points.push(pt);
+      }
+      if (index >= switchStartIndex && segment.kind !== 'junction' && segment.from.startsWith('DC')
+        && (this.outgoing.get(segment.from)?.length ?? 0) > 1) {
+        const segStartDistance = index === 0 ? 0 : Math.max(0, planarArc - polylinePlanarLength(segPts));
+        switchDistances.push(segStartDistance);
+      }
+    }
+    return points.length >= 2 ? { points, switchDistances } : null;
+  }
+
   private createRoute(
     segmentIds: readonly string[],
     originStopperId: string | null,
     destinationStopperId: string | null,
     destinationReported: boolean,
+    prefixSegmentCount = 0,
+    prefixLengthMeters = 0,
   ): PaintingLineTrafficRoute | null {
     if (segmentIds.length === 0) return null;
-    const resolved = resolvePaintingLineTrackPoints({
-      ...this.declaration,
-      tracks: [{ id: 'runtime', name: '运行时路线', closed: false, segmentIds: [...segmentIds] }],
-    }, 'runtime');
+    const resolved = this.resolveTrafficRoutePoints(segmentIds, prefixSegmentCount);
     if (!resolved) return null;
     const track = createPaintingLinePolylineTrack(resolved.points, false);
     if (!Number.isFinite(track.lengthMeters) || track.lengthMeters <= STOPPER_END_MARGIN_METERS * 2) return null;
-    const switchDistances: number[] = [];
-    let distance = 0;
+    const segmentIdSet = new Set<string>(segmentIds);
+    const nodeIdSet = new Set<string>();
     for (const segmentId of segmentIds) {
-      const segment = this.segments.get(segmentId)!;
-      if (segment.kind !== 'junction' && segment.from.startsWith('DC')
-        && (this.outgoing.get(segment.from)?.length ?? 0) > 1) switchDistances.push(distance);
-      distance += segmentLength(segment);
+      const segment = this.segments.get(segmentId);
+      if (!segment) continue;
+      nodeIdSet.add(segment.from);
+      nodeIdSet.add(segment.to);
     }
+    if (originStopperId) nodeIdSet.add(originStopperId);
+    if (destinationStopperId) nodeIdSet.add(destinationStopperId);
     return {
       key: segmentIds.join('|'),
       segmentIds: [...segmentIds],
+      segmentIdSet,
+      nodeIdSet,
+      heightMeters: track.heightMeters ?? 0,
       track,
       originStopperId,
       destinationStopperId,
       destinationReported,
-      switchDistances,
+      switchDistances: resolved.switchDistances,
+      prefixSegmentCount,
+      prefixLengthMeters,
     };
   }
 }
@@ -320,11 +631,14 @@ export class PaintingLineStopperTrafficController {
   private readonly vehicles = new Map<string, PaintingLineTrafficVehicle>();
   private readonly states = new Map<string, NormalizedPaintingLineStopperState>();
   private readonly owners = new Map<string, string>();
+  private readonly staleReports = new Map<string, Set<string>>();
   private readonly issues = new Set<string>();
   private speedMetersPerSecond: number;
   private gapMeters: number;
   private vehicleEnvelopeMeters = 0;
   private vehicleRestSpanMeters = 0;
+  private measurements: PaintingLineRigMeasurements | null = null;
+  private solvableEndCache = new WeakMap<PaintingLineTrafficRoute, number>();
 
   constructor(
     private readonly graph: PaintingLineTrafficGraph,
@@ -351,6 +665,16 @@ export class PaintingLineStopperTrafficController {
     const restSpan = baseLengthMeters + (pairLengthsMeters[0] + pairLengthsMeters[1]) / 2;
     if (Number.isFinite(envelope) && envelope > 0) this.vehicleEnvelopeMeters = envelope;
     if (Number.isFinite(restSpan) && restSpan > 0) this.vehicleRestSpanMeters = restSpan;
+    if (pairLengthsMeters.length >= 2
+      && Number.isFinite(pairLengthsMeters[0]) && pairLengthsMeters[0] > 0
+      && Number.isFinite(pairLengthsMeters[1]) && pairLengthsMeters[1] > 0
+      && Number.isFinite(baseLengthMeters) && baseLengthMeters > 0) {
+      this.measurements = {
+        pairLengthsMeters: [pairLengthsMeters[0], pairLengthsMeters[1]],
+        baseLengthMeters,
+      };
+      this.solvableEndCache = new WeakMap();
+    }
   }
 
   sync(states: readonly PaintingLineStopperState[]): void {
@@ -365,33 +689,69 @@ export class PaintingLineStopperTrafficController {
       });
     }
 
-    let queuesChanged = nextStates.size !== this.states.size;
-    for (const [stopperId, previous] of this.states) {
+    // 1. 清理已经从对应停止器报文中消失的历史滞后标记，确保未来真实回环再次入站时可重新持有。
+    for (const [stopperId, staleSkids] of [...this.staleReports]) {
       const next = nextStates.get(stopperId);
       if (!next) {
-        queuesChanged = true;
-        for (const vehicle of this.vehicles.values()) {
-          if (vehicle.state === 'queued' && vehicle.stopperId === stopperId) this.removeVehicle(vehicle);
-        }
+        this.staleReports.delete(stopperId);
         continue;
       }
-      if (sameQueue(previous.occupiedSkidNos, next.occupiedSkidNos)) continue;
-      queuesChanged = true;
-      const frontSkidNo = previous.occupiedSkidNos[0];
-      const vehicle = frontSkidNo ? this.vehicles.get(frontSkidNo) : null;
-      if (vehicle?.state === 'queued' && vehicle.stopperId === stopperId) {
-        this.releaseVehicle(vehicle, nextStates);
+      for (const skidNo of [...staleSkids]) {
+        if (!next.occupiedSkidNos.includes(skidNo)) staleSkids.delete(skidNo);
+      }
+      if (staleSkids.size === 0) this.staleReports.delete(stopperId);
+    }
+
+    // 2. 排除历史滞后上报后按最下游优先计算所有权，并将同车号的其他上游停止器标记为滞后。
+    const nextOwners = this.computeOwnershipAndMarkStale(nextStates);
+
+    // 3. 检测队列内容或所有权是否变化。
+    let queuesChanged = nextStates.size !== this.states.size || nextOwners.size !== this.owners.size;
+    if (!queuesChanged) {
+      for (const [stopperId, previous] of this.states) {
+        const next = nextStates.get(stopperId);
+        if (!next || !sameQueue(previous.occupiedSkidNos, next.occupiedSkidNos)) {
+          queuesChanged = true;
+          break;
+        }
       }
     }
+    if (!queuesChanged) {
+      for (const [skidNo, owner] of nextOwners) {
+        if (this.owners.get(skidNo) !== owner) {
+          queuesChanged = true;
+          break;
+        }
+      }
+    }
+
+    // 4. 构造过滤滞后上报后的有效状态图（仅用于出站寻路与改路，避免滞后上游劫持回环路线）。
+    const effectiveStates = this.buildEffectiveStates(nextStates);
 
     for (const [stopperId] of this.states) {
       if (!nextStates.has(stopperId)) this.states.delete(stopperId);
     }
     for (const [stopperId, state] of nextStates) this.states.set(stopperId, state);
-    this.updateOwnership();
+    this.owners.clear();
+    for (const [skidNo, owner] of nextOwners) this.owners.set(skidNo, owner);
+
+    // 5. 逐车校验排队车辆是否真正离开所属停止器：支持任意下标及多车同时离开，队尾新增不误放行队首。
+    for (const vehicle of [...this.vehicles.values()]) {
+      if (vehicle.state !== 'queued' || !vehicle.stopperId) continue;
+      const nextState = this.states.get(vehicle.stopperId);
+      if (!nextState) {
+        this.removeVehicle(vehicle);
+        continue;
+      }
+      if (!nextState.occupiedSkidNos.includes(vehicle.skidNo)) {
+        this.releaseVehicle(vehicle, effectiveStates);
+      }
+    }
+
     if (queuesChanged) {
-      this.replanMovingVehicles();
+      this.replanMovingVehicles(effectiveStates);
       this.reassignQueuedVehicles();
+      this.ensureQueuedRoutesLongEnough();
     }
     const appearances = this.resolveVehicleAppearances(nextStates);
     for (const vehicle of this.vehicles.values()) {
@@ -410,7 +770,7 @@ export class PaintingLineStopperTrafficController {
         const queueIndex = this.effectiveQueue(state.assetCode).indexOf(skidNo);
         const route = this.graph.createArrivalRoute(
           state.assetCode,
-          (queueIndex + 1) * this.getSpacingMeters() + 8,
+          (Math.max(0, queueIndex) + 1) * this.getSpacingMeters() + this.vehicleRestSpanMeters + 8,
         );
         if (!route) {
           this.issues.add(`${state.assetCode} 缺少可供 ${skidNo} 排队的上游路线。`);
@@ -439,26 +799,62 @@ export class PaintingLineStopperTrafficController {
     if (!Number.isFinite(deltaSeconds) || deltaSeconds < 0) return;
     const travel = Math.max(0, this.speedMetersPerSecond) * Math.min(deltaSeconds, 0.25);
     const spacingContext = this.createSpacingContext();
-    const candidates = new Map<PaintingLineTrafficVehicle, number>();
+
+    type TickEntry = {
+      vehicle: PaintingLineTrafficVehicle;
+      target: number;
+      queueIndex: number;
+      remaining: number;
+      willAdvance: boolean;
+      tier: number;
+    };
+    const entries: TickEntry[] = [];
     for (const vehicle of this.vehicles.values()) {
       const target = vehicle.state === 'queued'
         ? this.queueTargetDistance(vehicle)
         : this.movingTargetDistance(vehicle);
-      if (!vehicle.positionInitialized) {
-        candidates.set(vehicle, target);
-        continue;
-      }
-      const desired = Math.min(target, vehicle.distanceMeters + travel);
-      candidates.set(vehicle, this.applySpacingConstraints(
-        vehicle,
-        Math.max(vehicle.distanceMeters, desired),
-        spacingContext,
-      ));
+      const stopperId = vehicle.state === 'queued' ? vehicle.stopperId : vehicle.route.destinationStopperId;
+      const queue = stopperId ? this.effectiveQueue(stopperId) : [];
+      const queueIndex = Math.max(0, queue.indexOf(vehicle.skidNo));
+      const remaining = Math.max(0, target - vehicle.distanceMeters);
+      const willAdvance = !vehicle.positionInitialized || target > vehicle.distanceMeters + 1e-7;
+      const tier = !willAdvance ? 0 : vehicle.state === 'moving' ? 1 : 2;
+      entries.push({ vehicle, target, queueIndex, remaining, willAdvance, tier });
     }
 
+    entries.sort((left, right) => {
+      if (left.tier !== right.tier) return left.tier - right.tier;
+      if (left.tier === 1) {
+        if (Math.abs(left.remaining - right.remaining) > 1e-6) return left.remaining - right.remaining;
+        if (left.queueIndex !== right.queueIndex) return left.queueIndex - right.queueIndex;
+      } else if (left.tier === 2) {
+        if (left.queueIndex !== right.queueIndex) return left.queueIndex - right.queueIndex;
+      }
+      return left.vehicle.skidNo.localeCompare(right.vehicle.skidNo, undefined, { numeric: true });
+    });
+
+    const positioned = new Set<PaintingLineTrafficVehicle>();
+    for (const vehicle of this.vehicles.values()) {
+      if (vehicle.positionInitialized) positioned.add(vehicle);
+    }
     const arrivals: PaintingLineTrafficVehicle[] = [];
-    for (const [vehicle, candidate] of candidates) {
+    for (const entry of entries) {
+      const { vehicle, target } = entry;
+      let candidate: number;
+      if (!vehicle.positionInitialized) {
+        candidate = this.findSpawnDistance(vehicle, target, spacingContext, positioned);
+      } else {
+        const desired = Math.min(target, vehicle.distanceMeters + travel);
+        candidate = this.applySpacingConstraints(
+          vehicle,
+          Math.max(vehicle.distanceMeters, desired),
+          spacingContext,
+        );
+      }
       vehicle.distanceMeters = candidate;
+      this.commitVehiclePose(spacingContext, vehicle, candidate);
+      positioned.add(vehicle);
+
       if (vehicle.state !== 'moving' || candidate + 1e-7 < this.movingTargetDistance(vehicle)) continue;
       const destination = vehicle.route.destinationStopperId;
       const reported = destination !== null
@@ -468,6 +864,7 @@ export class PaintingLineStopperTrafficController {
         vehicle.state = 'queued';
         vehicle.stopperId = destination;
         vehicle.originStopperId = null;
+        this.ensureVehicleQueuedRouteLongEnough(vehicle);
       } else if (candidate >= this.routeEndDistance(vehicle) - 1e-7) {
         arrivals.push(vehicle);
       }
@@ -489,16 +886,33 @@ export class PaintingLineStopperTrafficController {
     for (const vehicle of [...this.vehicles.values()]) this.removeVehicle(vehicle);
     this.states.clear();
     this.owners.clear();
+    this.staleReports.clear();
     this.issues.clear();
   }
 
   dispose(): void { this.reset(); }
 
-  private updateOwnership(): void {
-    this.owners.clear();
+  private isStaleReport(stopperId: string, skidNo: string): boolean {
+    return this.staleReports.get(stopperId)?.has(skidNo) === true;
+  }
+
+  private markStaleReport(stopperId: string, skidNo: string): void {
+    let set = this.staleReports.get(stopperId);
+    if (!set) {
+      set = new Set<string>();
+      this.staleReports.set(stopperId, set);
+    }
+    set.add(skidNo);
+  }
+
+  private computeOwnershipAndMarkStale(
+    nextStates: ReadonlyMap<string, NormalizedPaintingLineStopperState>,
+  ): Map<string, string> {
+    const nextOwners = new Map<string, string>();
     const candidates = new Map<string, string[]>();
-    for (const [stopperId, state] of this.states) {
+    for (const [stopperId, state] of nextStates) {
       for (const skidNo of state.occupiedSkidNos) {
+        if (this.isStaleReport(stopperId, skidNo)) continue;
         const stoppers = candidates.get(skidNo) ?? [];
         stoppers.push(stopperId);
         candidates.set(skidNo, stoppers);
@@ -506,8 +920,33 @@ export class PaintingLineStopperTrafficController {
     }
     for (const [skidNo, stoppers] of candidates) {
       const owner = this.graph.resolveDownstreamOwner(stoppers);
-      if (owner) this.owners.set(skidNo, owner);
+      if (!owner) continue;
+      nextOwners.set(skidNo, owner);
+      if (stoppers.length > 1) {
+        for (const stopperId of stoppers) {
+          if (stopperId !== owner) this.markStaleReport(stopperId, skidNo);
+        }
+      }
     }
+    return nextOwners;
+  }
+
+  private buildEffectiveStates(
+    nextStates: ReadonlyMap<string, NormalizedPaintingLineStopperState>,
+  ): Map<string, PaintingLineStopperState> {
+    const effective = new Map<string, PaintingLineStopperState>();
+    for (const [stopperId, state] of nextStates) {
+      const stale = this.staleReports.get(stopperId);
+      if (!stale || stale.size === 0) {
+        effective.set(stopperId, state);
+        continue;
+      }
+      effective.set(stopperId, {
+        ...state,
+        occupiedSkidNos: state.occupiedSkidNos.filter(skidNo => !stale.has(skidNo)),
+      });
+    }
+    return effective;
   }
 
   private resolveVehicleAppearances(
@@ -553,7 +992,7 @@ export class PaintingLineStopperTrafficController {
       const queueIndex = this.effectiveQueue(owner).indexOf(vehicle.skidNo);
       const route = this.graph.createArrivalRoute(
         owner,
-        (Math.max(0, queueIndex) + 1) * this.getSpacingMeters() + 8,
+        (Math.max(0, queueIndex) + 1) * this.getSpacingMeters() + this.vehicleRestSpanMeters + 8,
       );
       if (!route) {
         this.issues.add(`${owner} 缺少可供 ${vehicle.skidNo} 排队的上游路线。`);
@@ -567,39 +1006,163 @@ export class PaintingLineStopperTrafficController {
     }
   }
 
+  private ensureQueuedRoutesLongEnough(): void {
+    for (const vehicle of this.vehicles.values()) {
+      if (vehicle.state !== 'queued') continue;
+      this.ensureVehicleQueuedRouteLongEnough(vehicle);
+    }
+  }
+
+  private ensureVehicleQueuedRouteLongEnough(vehicle: PaintingLineTrafficVehicle): void {
+    const stopperId = vehicle.stopperId;
+    if (!stopperId) return;
+    const queue = this.effectiveQueue(stopperId);
+    const queueIndex = Math.max(0, queue.indexOf(vehicle.skidNo));
+    const spacing = this.getSpacingMeters();
+    const target = this.routeEndDistance(vehicle) - queueIndex * spacing;
+    if (target >= STOPPER_END_MARGIN_METERS) return;
+    const extended = this.graph.extendRouteUpstream(
+      vehicle.route,
+      (queueIndex + 1) * spacing + this.vehicleRestSpanMeters + 6,
+    );
+    if (!extended) return;
+    vehicle.route = extended.route;
+    vehicle.distanceMeters += extended.addedLengthMeters;
+  }
+
+  private hasBlockingVehicleNearDepartureStart(
+    vehicle: PaintingLineTrafficVehicle,
+    baseRoute: PaintingLineTrafficRoute,
+  ): boolean {
+    const startCenter = baseRoute.track.sampleAtDistance(
+      Math.min(baseRoute.track.lengthMeters, STOPPER_END_MARGIN_METERS + this.vehicleRestSpanMeters * 0.5),
+    ).position;
+    const minDist = this.getSpacingMeters();
+    for (const other of this.vehicles.values()) {
+      if (other === vehicle || !other.positionInitialized) continue;
+      if (other.route.key === baseRoute.key) continue;
+      if (Math.abs(baseRoute.heightMeters - other.route.heightMeters) >= VERTICAL_LAYER_SEPARATION_METERS) continue;
+      const otherCenter = this.sampleVehicleCenter(other, other.distanceMeters).position;
+      if (Math.hypot(startCenter.x - otherCenter.x, startCenter.z - otherCenter.z) < minDist) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private releaseVehicle(
     vehicle: PaintingLineTrafficVehicle,
     states: ReadonlyMap<string, PaintingLineStopperState>,
   ): void {
     const originStopperId = vehicle.stopperId!;
-    const route = this.graph.createDepartureRoute(originStopperId, vehicle.skidNo, states);
-    if (!route) {
+    const oldRoute = vehicle.route;
+    const oldDistance = vehicle.distanceMeters;
+    const distBeforeOrigin = Math.max(
+      this.vehicleRestSpanMeters + STOPPER_END_MARGIN_METERS,
+      oldRoute.track.lengthMeters - oldDistance,
+    );
+    const minLength = this.computeRequiredDepartureLength(originStopperId, vehicle.skidNo, states);
+    const baseRoute = this.graph.createDepartureRoute(originStopperId, vehicle.skidNo, states);
+    const nearMergeDistance = this.vehicleRestSpanMeters + this.getSpacingMeters() + 0.5;
+    const requirePrefix = baseRoute !== null && (
+      baseRoute.track.lengthMeters < minLength
+      || this.graph.hasNearMerge(baseRoute, nearMergeDistance)
+      || this.hasBlockingVehicleNearDepartureStart(vehicle, baseRoute)
+    );
+    const minPrefixLength = requirePrefix
+      ? Math.max(distBeforeOrigin + 1.0, this.vehicleRestSpanMeters + 1.0)
+      : 0;
+    const resolved = this.graph.createDepartureRouteForVehicle(
+      originStopperId,
+      vehicle.skidNo,
+      states,
+      minLength,
+      oldRoute.segmentIds,
+      minPrefixLength,
+    );
+    if (!resolved) {
       this.issues.add(`${originStopperId} 没有可供 ${vehicle.skidNo} 释放的出口路线。`);
       this.removeVehicle(vehicle);
       return;
     }
-    vehicle.route = route;
-    vehicle.distanceMeters = STOPPER_END_MARGIN_METERS;
+    vehicle.route = resolved.route;
+    vehicle.distanceMeters = resolved.prefixLengthMeters > 0
+      ? Math.max(
+        STOPPER_END_MARGIN_METERS,
+        Math.min(this.routeEndDistance(vehicle), resolved.prefixLengthMeters - distBeforeOrigin),
+      )
+      : STOPPER_END_MARGIN_METERS;
     vehicle.state = 'moving';
     vehicle.stopperId = null;
     vehicle.originStopperId = originStopperId;
   }
 
-  private replanMovingVehicles(): void {
+  private computeRequiredDepartureLength(
+    originStopperId: string,
+    skidNo: string,
+    states: ReadonlyMap<string, PaintingLineStopperState>,
+  ): number {
+    const baseMin = this.vehicleRestSpanMeters > 0 ? this.vehicleRestSpanMeters + 0.5 : 0;
+    const baseRoute = this.graph.createDepartureRoute(originStopperId, skidNo, states);
+    const destination = baseRoute?.destinationStopperId ?? null;
+    if (!destination) return baseMin;
+    const reported = this.owners.get(skidNo) === destination
+      && states.get(destination)?.occupiedSkidNos.includes(skidNo) === true;
+    if (!reported) return baseMin;
+    const queueIndex = Math.max(0, this.effectiveQueue(destination).indexOf(skidNo));
+    if (queueIndex === 0) return baseMin;
+    return Math.max(
+      baseMin,
+      (queueIndex + 1) * this.getSpacingMeters() + this.vehicleRestSpanMeters + 0.5,
+    );
+  }
+
+  private replanMovingVehicles(states: ReadonlyMap<string, PaintingLineStopperState>): void {
+    const nearMergeDistance = this.vehicleRestSpanMeters + this.getSpacingMeters() + 0.5;
     for (const vehicle of this.vehicles.values()) {
       if (vehicle.state !== 'moving' || !vehicle.originStopperId) continue;
       if (vehicle.route.switchDistances.some(distance => distance <= vehicle.distanceMeters + 0.1)) continue;
-      const route = this.graph.createDepartureRoute(vehicle.originStopperId, vehicle.skidNo, this.states);
-      if (!route || route === vehicle.route) continue;
-      if (route.key === vehicle.route.key) {
-        if (route.destinationReported !== vehicle.route.destinationReported
-          || route.destinationStopperId !== vehicle.route.destinationStopperId) {
+      const oldRoute = vehicle.route;
+      const minLength = this.computeRequiredDepartureLength(vehicle.originStopperId, vehicle.skidNo, states);
+      const baseRoute = this.graph.createDepartureRoute(vehicle.originStopperId, vehicle.skidNo, states);
+      const minPrefixLength = Math.max(
+        oldRoute.prefixLengthMeters,
+        baseRoute && this.graph.hasNearMerge(baseRoute, nearMergeDistance)
+          ? this.vehicleRestSpanMeters + 1.0
+          : 0,
+      );
+      const resolved = this.graph.createDepartureRouteForVehicle(
+        vehicle.originStopperId,
+        vehicle.skidNo,
+        states,
+        minLength,
+        oldRoute.segmentIds,
+        minPrefixLength,
+      );
+      if (!resolved) continue;
+      const route = resolved.route;
+      if (route === oldRoute) continue;
+      if (route.key === oldRoute.key) {
+        if (route.destinationReported !== oldRoute.destinationReported
+          || route.destinationStopperId !== oldRoute.destinationStopperId) {
           vehicle.route = route;
         }
         continue;
       }
+      // 已前拼上游段的短出发路线在终点未变时保持不变，避免退回短段导致起步求解失败。
+      if (oldRoute.track.lengthMeters >= minLength
+        && route.destinationStopperId === oldRoute.destinationStopperId
+        && route.destinationReported === oldRoute.destinationReported
+        && oldRoute.segmentIds.length > route.segmentIds.length
+        && oldRoute.key.endsWith(`|${route.key}`)) {
+        continue;
+      }
+      const distPastOrigin = vehicle.distanceMeters - oldRoute.prefixLengthMeters;
       vehicle.route = route;
-      vehicle.distanceMeters = Math.min(vehicle.distanceMeters, this.routeEndDistance(vehicle));
+      vehicle.distanceMeters = Math.max(
+        STOPPER_END_MARGIN_METERS,
+        Math.min(this.routeEndDistance(vehicle), route.prefixLengthMeters + distPastOrigin),
+      );
     }
   }
 
@@ -627,27 +1190,128 @@ export class PaintingLineStopperTrafficController {
   }
 
   private routeEndDistance(vehicle: PaintingLineTrafficVehicle): number {
-    return Math.max(
+    const nominal = Math.max(
       STOPPER_END_MARGIN_METERS,
       vehicle.route.track.lengthMeters - this.vehicleRestSpanMeters - STOPPER_END_MARGIN_METERS,
     );
+    if (!this.measurements || vehicle.route.track.lengthMeters <= this.vehicleRestSpanMeters + STOPPER_END_MARGIN_METERS * 2) {
+      return nominal;
+    }
+    const cached = this.solvableEndCache.get(vehicle.route);
+    if (cached !== undefined) return cached;
+    if (solvePaintingLineCarrier(vehicle.route.track, nominal, this.measurements).ok) {
+      this.solvableEndCache.set(vehicle.route, nominal);
+      return nominal;
+    }
+    const minSearch = Math.max(STOPPER_END_MARGIN_METERS, nominal - ROUTE_BACKOFF_MAX_METERS);
+    let foundLow = -1;
+    for (let probe = nominal - ROUTE_BACKOFF_STEP_METERS; probe >= minSearch; probe -= ROUTE_BACKOFF_STEP_METERS) {
+      if (solvePaintingLineCarrier(vehicle.route.track, probe, this.measurements).ok) {
+        foundLow = probe;
+        break;
+      }
+    }
+    if (foundLow < 0) {
+      if (minSearch < nominal && solvePaintingLineCarrier(vehicle.route.track, minSearch, this.measurements).ok) {
+        foundLow = minSearch;
+      } else {
+        this.solvableEndCache.set(vehicle.route, nominal);
+        return nominal;
+      }
+    }
+    let low = foundLow;
+    let high = Math.min(nominal, foundLow + ROUTE_BACKOFF_STEP_METERS);
+    for (let i = 0; i < 6; i += 1) {
+      const mid = (low + high) * 0.5;
+      if (solvePaintingLineCarrier(vehicle.route.track, mid, this.measurements).ok) low = mid;
+      else high = mid;
+    }
+    this.solvableEndCache.set(vehicle.route, low);
+    return low;
+  }
+
+  private sampleVehicleCenter(
+    vehicle: PaintingLineTrafficVehicle,
+    distanceMeters: number,
+  ): PaintingLineTrackSample & { y: number } {
+    const centerDistance = Math.min(
+      vehicle.route.track.lengthMeters,
+      Math.max(0, distanceMeters + this.vehicleRestSpanMeters * 0.5),
+    );
+    const sample = vehicle.route.track.sampleAtDistance(centerDistance);
+    return {
+      position: sample.position,
+      tangent: sample.tangent,
+      y: vehicle.route.heightMeters,
+    };
   }
 
   private createSpacingContext(): VehicleSpacingContext {
+    const cellSize = Math.max(this.getSpacingMeters(), this.vehicleRestSpanMeters + 1);
     const context: VehicleSpacingContext = {
       routeVehicles: new Map(),
-      samples: new Map(),
+      poses: new Map(),
       grid: new Map(),
-      cellSize: this.getSpacingMeters(),
+      cellSize,
     };
     for (const vehicle of this.vehicles.values()) {
       appendMapValue(context.routeVehicles, vehicle.route.key, vehicle);
-      const sample = vehicle.route.track.sampleAtDistance(vehicle.distanceMeters);
-      context.samples.set(vehicle, sample);
-      const key = this.spatialKey(sample.position.x, sample.position.z, context.cellSize);
-      appendMapValue(context.grid, key, vehicle);
+      if (!vehicle.positionInitialized) continue;
+      const sample = this.sampleVehicleCenter(vehicle, vehicle.distanceMeters);
+      const cellX = Math.floor(sample.position.x / cellSize);
+      const cellZ = Math.floor(sample.position.z / cellSize);
+      context.poses.set(vehicle, {
+        distance: vehicle.distanceMeters,
+        center: sample.position,
+        tangent: sample.tangent,
+        y: sample.y,
+        cellX,
+        cellZ,
+      });
+      this.addToGrid(context.grid, cellX, cellZ, vehicle);
     }
     return context;
+  }
+
+  private addToGrid(
+    grid: Map<string, Set<PaintingLineTrafficVehicle>>,
+    cellX: number,
+    cellZ: number,
+    vehicle: PaintingLineTrafficVehicle,
+  ): void {
+    const key = `${cellX}:${cellZ}`;
+    let bucket = grid.get(key);
+    if (!bucket) {
+      bucket = new Set();
+      grid.set(key, bucket);
+    }
+    bucket.add(vehicle);
+  }
+
+  private commitVehiclePose(
+    context: VehicleSpacingContext,
+    vehicle: PaintingLineTrafficVehicle,
+    distanceMeters: number,
+  ): void {
+    const prev = context.poses.get(vehicle);
+    const sample = this.sampleVehicleCenter(vehicle, distanceMeters);
+    const cellX = Math.floor(sample.position.x / context.cellSize);
+    const cellZ = Math.floor(sample.position.z / context.cellSize);
+    if (prev && (prev.cellX !== cellX || prev.cellZ !== cellZ)) {
+      const oldKey = `${prev.cellX}:${prev.cellZ}`;
+      context.grid.get(oldKey)?.delete(vehicle);
+      this.addToGrid(context.grid, cellX, cellZ, vehicle);
+    } else if (!prev) {
+      this.addToGrid(context.grid, cellX, cellZ, vehicle);
+    }
+    context.poses.set(vehicle, {
+      distance: distanceMeters,
+      center: sample.position,
+      tangent: sample.tangent,
+      y: sample.y,
+      cellX,
+      cellZ,
+    });
   }
 
   private applySpacingConstraints(
@@ -658,64 +1322,157 @@ export class PaintingLineStopperTrafficController {
     let candidate = requested;
     const spacing = this.getSpacingMeters();
     for (const other of context.routeVehicles.get(vehicle.route.key) ?? []) {
-      if (other !== vehicle && other.distanceMeters > vehicle.distanceMeters) {
-        candidate = Math.min(candidate, other.distanceMeters - spacing);
+      if (other === vehicle) continue;
+      const otherPose = context.poses.get(other);
+      if (!otherPose) continue;
+      if (otherPose.distance > vehicle.distanceMeters + 1e-7) {
+        candidate = Math.min(candidate, otherPose.distance - spacing);
       }
     }
     if (candidate <= vehicle.distanceMeters + 1e-7) return vehicle.distanceMeters;
-    const current = context.samples.get(vehicle)!;
-    const cellX = Math.floor(current.position.x / context.cellSize);
-    const cellZ = Math.floor(current.position.z / context.cellSize);
-    for (let x = cellX - 1; x <= cellX + 1; x += 1) {
-      for (let z = cellZ - 1; z <= cellZ + 1; z += 1) {
-        for (const other of context.grid.get(`${x}:${z}`) ?? []) {
-          if (other === vehicle) continue;
-          if (this.wouldViolateSpatialSpacing(vehicle, candidate, other, spacing, context)) {
-            return vehicle.distanceMeters;
+
+    const current = context.poses.get(vehicle)!;
+    const candSample = this.sampleVehicleCenter(vehicle, candidate);
+    const candCellX = Math.floor(candSample.position.x / context.cellSize);
+    const candCellZ = Math.floor(candSample.position.z / context.cellSize);
+
+    const neighbors = new Set<PaintingLineTrafficVehicle>();
+    const collectNeighbors = (centerX: number, centerZ: number): void => {
+      for (let x = centerX - 1; x <= centerX + 1; x += 1) {
+        for (let z = centerZ - 1; z <= centerZ + 1; z += 1) {
+          const bucket = context.grid.get(`${x}:${z}`);
+          if (!bucket) continue;
+          for (const other of bucket) {
+            if (other !== vehicle) neighbors.add(other);
           }
         }
       }
+    };
+    collectNeighbors(current.cellX, current.cellZ);
+    if (candCellX !== current.cellX || candCellZ !== current.cellZ) {
+      collectNeighbors(candCellX, candCellZ);
+    }
+
+    const basePhysicalMin = Math.max(0.2, this.vehicleEnvelopeMeters * 0.55);
+    for (const other of neighbors) {
+      const otherPose = context.poses.get(other)!;
+      if (Math.abs(vehicle.route.heightMeters - otherPose.y) >= VERTICAL_LAYER_SEPARATION_METERS) continue;
+
+      let requiredSpacing = spacing;
+      if (vehicle.state === 'queued' && other.state === 'queued'
+        && vehicle.stopperId !== null && other.stopperId !== null
+        && vehicle.stopperId !== other.stopperId) {
+        requiredSpacing = Math.min(spacing, Math.max(0.2, this.vehicleEnvelopeMeters + 0.15));
+      }
+      const physicalMin = Math.min(requiredSpacing, basePhysicalMin);
+      const currDist = Math.hypot(current.center.x - otherPose.center.x, current.center.z - otherPose.center.z);
+      const candidateCenter = this.sampleVehicleCenter(vehicle, candidate).position;
+      const candDist = Math.hypot(candidateCenter.x - otherPose.center.x, candidateCenter.z - otherPose.center.z);
+      // 正在拉开距离时放行，确保前车能顺利驶离并解开短暂重叠或同时放行。
+      if (candDist > currDist + 1e-6) continue;
+
+      const related = routesShareTopology(vehicle, other);
+      let conflicts = false;
+      if (related) {
+        conflicts = candDist < requiredSpacing && (candDist < currDist - 1e-6 || currDist < requiredSpacing);
+      } else {
+        if (candDist < physicalMin) {
+          conflicts = true;
+        } else {
+          const dx = otherPose.center.x - current.center.x;
+          const dz = otherPose.center.z - current.center.z;
+          const longitudinal = dx * current.tangent.x + dz * current.tangent.z;
+          if (longitudinal > 0 && longitudinal <= requiredSpacing * 1.5) {
+            const lateralSquared = Math.max(0, dx * dx + dz * dz - longitudinal * longitudinal);
+            if (lateralSquared <= Math.min(1, requiredSpacing * 0.25) ** 2 && candDist < requiredSpacing) {
+              conflicts = true;
+            }
+          }
+        }
+      }
+      if (!conflicts) continue;
+
+      const threshold = related
+        ? requiredSpacing
+        : candDist < physicalMin ? physicalMin : requiredSpacing;
+      if (currDist < threshold) {
+        return vehicle.distanceMeters;
+      }
+      let low = vehicle.distanceMeters;
+      let high = candidate;
+      for (let i = 0; i < 8; i += 1) {
+        const mid = (low + high) * 0.5;
+        const midCenter = this.sampleVehicleCenter(vehicle, mid).position;
+        const midDist = Math.hypot(midCenter.x - otherPose.center.x, midCenter.z - otherPose.center.z);
+        if (midDist >= threshold) low = mid;
+        else high = mid;
+      }
+      candidate = Math.min(candidate, low);
+      if (candidate <= vehicle.distanceMeters + 1e-7) return vehicle.distanceMeters;
     }
     return Math.max(vehicle.distanceMeters, candidate);
   }
 
-  private spatialKey(x: number, z: number, cellSize: number): string {
-    return `${Math.floor(x / cellSize)}:${Math.floor(z / cellSize)}`;
-  }
-
-  private wouldViolateSpatialSpacing(
+  private findSpawnDistance(
     vehicle: PaintingLineTrafficVehicle,
-    candidateDistance: number,
-    other: PaintingLineTrafficVehicle,
-    spacing: number,
-    context: VehicleSpacingContext,
-  ): boolean {
-    const current = context.samples.get(vehicle)!;
-    const otherPosition = context.samples.get(other)!.position;
-    const dx = otherPosition.x - current.position.x;
-    const dz = otherPosition.z - current.position.z;
-    const longitudinal = dx * current.tangent.x + dz * current.tangent.z;
-    if (longitudinal <= 0 || longitudinal > spacing * 1.5) return false;
-    const lateralSquared = Math.max(0, dx * dx + dz * dz - longitudinal * longitudinal);
-    if (lateralSquared > Math.min(1, spacing * 0.25) ** 2) return false;
-    const candidate = vehicle.route.track.sampleAtDistance(candidateDistance).position;
-    return Math.hypot(candidate.x - otherPosition.x, candidate.z - otherPosition.z) < spacing;
-  }
-
-  private findSpawnDistance(vehicle: PaintingLineTrafficVehicle, requested: number): number {
+    requested: number,
+    context?: VehicleSpacingContext,
+    positioned?: ReadonlySet<PaintingLineTrafficVehicle>,
+  ): number {
     const spacing = this.getSpacingMeters();
+    const relatedMin = spacing * 0.9;
+    const physicalMin = Math.min(relatedMin, Math.max(0.2, this.vehicleEnvelopeMeters * 0.55));
+    const isOccupied = (candidate: number): boolean => {
+      const center = this.sampleVehicleCenter(vehicle, candidate).position;
+      for (const other of this.vehicles.values()) {
+        if (other === vehicle) continue;
+        if (positioned && !positioned.has(other)) continue;
+        const otherPose = context?.poses.get(other);
+        const otherCenter = otherPose
+          ? otherPose.center
+          : this.sampleVehicleCenter(other, other.distanceMeters).position;
+        const otherY = otherPose ? otherPose.y : other.route.heightMeters;
+        if (Math.abs(vehicle.route.heightMeters - otherY) >= VERTICAL_LAYER_SEPARATION_METERS) continue;
+        const minDist = routesShareTopology(vehicle, other) ? relatedMin : physicalMin;
+        if (Math.hypot(center.x - otherCenter.x, center.z - otherCenter.z) < minDist) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     let candidate = requested;
-    while (candidate > STOPPER_END_MARGIN_METERS) {
-      const position = vehicle.route.track.sampleAtDistance(candidate).position;
-      const occupied = [...this.vehicles.values()].some(other => {
-        if (other === vehicle) return false;
-        const otherPosition = other.route.track.sampleAtDistance(other.distanceMeters).position;
-        return Math.hypot(position.x - otherPosition.x, position.z - otherPosition.z) < spacing * 0.9;
-      });
-      if (!occupied) return candidate;
-      candidate -= spacing;
+    let extensionsLeft = 3;
+    while (true) {
+      while (candidate > STOPPER_END_MARGIN_METERS) {
+        if (!isOccupied(candidate)) return candidate;
+        candidate -= spacing;
+      }
+      if (extensionsLeft > 0) {
+        const extended = this.graph.extendRouteUpstream(
+          vehicle.route,
+          vehicle.route.track.lengthMeters + spacing * 3,
+        );
+        if (extended) {
+          extensionsLeft -= 1;
+          const oldRouteKey = vehicle.route.key;
+          vehicle.route = extended.route;
+          if (context && oldRouteKey !== extended.route.key) {
+            const oldBucket = context.routeVehicles.get(oldRouteKey);
+            if (oldBucket) {
+              const index = oldBucket.indexOf(vehicle);
+              if (index >= 0) oldBucket.splice(index, 1);
+            }
+            appendMapValue(context.routeVehicles, extended.route.key, vehicle);
+          }
+          requested += extended.addedLengthMeters;
+          candidate += extended.addedLengthMeters;
+          continue;
+        }
+      }
+      if (!isOccupied(STOPPER_END_MARGIN_METERS)) return STOPPER_END_MARGIN_METERS;
+      return requested;
     }
-    return requested;
   }
 
   private removeVehicle(vehicle: PaintingLineTrafficVehicle): void {
@@ -766,4 +1523,106 @@ function pointDistance(left: PaintingLineMapPoint, right: PaintingLineMapPoint):
 
 function sameQueue(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function routesShareTopology(
+  left: PaintingLineTrafficVehicle,
+  right: PaintingLineTrafficVehicle,
+): boolean {
+  if (left.route.key === right.route.key) return true;
+  if (left.stopperId !== null && left.stopperId === right.stopperId) return true;
+  if (left.route.destinationStopperId !== null
+    && left.route.destinationStopperId === right.route.destinationStopperId) return true;
+  for (const segmentId of left.route.segmentIdSet) {
+    if (right.route.segmentIdSet.has(segmentId)) return true;
+  }
+  for (const nodeId of left.route.nodeIdSet) {
+    if (right.route.nodeIdSet.has(nodeId)) return true;
+  }
+  return false;
+}
+
+function stripEndpointMicroStubs(
+  points: readonly PaintingLineMapPoint[],
+  kind: PaintingLineMapSegment['geometry']['kind'],
+): readonly PaintingLineMapPoint[] {
+  if (kind !== 'composite' || points.length < 3) return points;
+  let start = 0;
+  let end = points.length - 1;
+  while (end - start >= 2) {
+    const segLen = pointDistance(points[start], points[start + 1]);
+    if (segLen > MICRO_STUB_MAX_LENGTH_METERS) break;
+    const nextLen = pointDistance(points[start + 1], points[start + 2]);
+    if (segLen <= 1e-6 || nextLen <= 1e-6) {
+      start += 1;
+      continue;
+    }
+    const dot = (
+      (points[start + 1].x - points[start].x) * (points[start + 2].x - points[start + 1].x)
+      + (points[start + 1].z - points[start].z) * (points[start + 2].z - points[start + 1].z)
+    ) / (segLen * nextLen);
+    if (dot < MICRO_STUB_DOT_THRESHOLD) {
+      start += 1;
+      continue;
+    }
+    break;
+  }
+  while (end - start >= 2) {
+    const segLen = pointDistance(points[end - 1], points[end]);
+    if (segLen > MICRO_STUB_MAX_LENGTH_METERS) break;
+    const prevLen = pointDistance(points[end - 2], points[end - 1]);
+    if (segLen <= 1e-6 || prevLen <= 1e-6) {
+      end -= 1;
+      continue;
+    }
+    const dot = (
+      (points[end - 1].x - points[end - 2].x) * (points[end].x - points[end - 1].x)
+      + (points[end - 1].z - points[end - 2].z) * (points[end].z - points[end - 1].z)
+    ) / (segLen * prevLen);
+    if (dot < MICRO_STUB_DOT_THRESHOLD) {
+      end -= 1;
+      continue;
+    }
+    break;
+  }
+  return start === 0 && end === points.length - 1 ? points : points.slice(start, end + 1);
+}
+
+function polylinePlanarLength(points: readonly PaintingLineMapPoint[]): number {
+  let length = 0;
+  for (let index = 1; index < points.length; index += 1) {
+    length += Math.hypot(points[index].x - points[index - 1].x, points[index].z - points[index - 1].z);
+  }
+  return length;
+}
+
+function createBusinessTransition(
+  points: readonly PaintingLineMapPoint[],
+  next: readonly PaintingLineMapPoint[],
+): PaintingLineMapPoint[] {
+  const start = points[points.length - 1];
+  const end = next[0];
+  const before = points[points.length - 2] ?? start;
+  const after = next[1] ?? end;
+  const gap = pointDistance(start, end);
+  const startVector = [start.x - before.x, start.y - before.y, start.z - before.z];
+  const endVector = [after.x - end.x, after.y - end.y, after.z - end.z];
+  const startLength = Math.hypot(...startVector) || 1;
+  const endLength = Math.hypot(...endVector) || 1;
+  const result: PaintingLineMapPoint[] = [];
+  for (let index = 1; index < 16; index += 1) {
+    const t = index / 16;
+    const t2 = t * t;
+    const t3 = t2 * t;
+    const h00 = 2 * t3 - 3 * t2 + 1;
+    const h10 = t3 - 2 * t2 + t;
+    const h01 = -2 * t3 + 3 * t2;
+    const h11 = t3 - t2;
+    result.push({
+      x: h00 * start.x + h10 * startVector[0] / startLength * gap + h01 * end.x + h11 * endVector[0] / endLength * gap,
+      y: h00 * start.y + h10 * startVector[1] / startLength * gap + h01 * end.y + h11 * endVector[1] / endLength * gap,
+      z: h00 * start.z + h10 * startVector[2] / startLength * gap + h01 * end.z + h11 * endVector[2] / endLength * gap,
+    });
+  }
+  return result;
 }

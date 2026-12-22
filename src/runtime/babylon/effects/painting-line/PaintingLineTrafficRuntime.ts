@@ -187,7 +187,7 @@ export class PaintingLineTrafficRuntime {
     for (const [vehicle, visual] of this.visuals) {
       this.applyCargoAppearance(vehicle, visual);
       this.applyVehicle(vehicle, visual, ownerVersion);
-      visualList.push(visual);
+      if (vehicle.positionInitialized) visualList.push(visual);
     }
     this.batchRenderer.sync(visualList);
     if (this.errors.size > 0) {

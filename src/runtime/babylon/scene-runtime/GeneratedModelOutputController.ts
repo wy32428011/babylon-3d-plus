@@ -31,6 +31,7 @@ import { STACKER_CARGO_COLOR, STACKER_CARGO_EMISSIVE_COLOR, STACKER_CARGO_SIZE, 
 import type { GeneratedCargoKind, GeneratedCargoRuntimeEntry } from '../telemetry/specialized/types';
 import type { SceneRuntimeContext } from './SceneRuntimeContext';
 import { runSceneRuntimeCleanup } from './sceneRuntimeCleanup';
+import { isPaintingLineCarrierSourceMeshSuppressed } from '../effects/painting-line/paintingLineBatchSuppression';
 import type { SceneTelemetryController } from './SceneTelemetryController';
 import type { SceneMeshPresentationController } from './SceneMeshPresentationController';
 import type { SceneTriangleAndReadinessController } from './SceneTriangleAndReadinessController';
@@ -1629,8 +1630,14 @@ export class GeneratedModelOutputController {
     if (runtimeEntry.output?.kind === 'model') {
       runtimeEntry.output.model.root.setEnabled(true);
       this.dependencies.selection.applyModelSelection(runtimeEntry.output.model, false);
+      const isCarrier = runtimeEntry.metadata.carrier === true;
       for (const mesh of runtimeEntry.output.model.meshes) {
-        mesh.isPickable = true;
+        if (isCarrier) {
+          mesh.isVisible = false;
+          if (!isPaintingLineCarrierSourceMeshSuppressed(mesh)) mesh.isPickable = true;
+        } else {
+          mesh.isPickable = true;
+        }
       }
       this.updateModelGeneratorOutputRuntimeContext(runtimeEntry);
       return;
