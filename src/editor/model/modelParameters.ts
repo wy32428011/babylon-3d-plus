@@ -18,6 +18,7 @@ type BaseModelParameterDefinition = {
   key: string;
   label: string;
   unit?: string;
+  placeholder?: string;
 };
 
 export type ModelNumberParameterDefinition = BaseModelParameterDefinition & {
@@ -317,7 +318,13 @@ function normalizeParameterDefinition(value: unknown): ModelParameterDefinition 
   const type = value.type;
   if (!key || !label) return null;
 
-  const base = { key, label, unit: readString(value, 'unit') ?? undefined };
+  const placeholder = readString(value, 'placeholder');
+  const base = {
+    key,
+    label,
+    unit: readString(value, 'unit') ?? undefined,
+    ...(placeholder ? { placeholder } : {}),
+  };
   const min = readFiniteNumber(value, 'min');
   const max = readFiniteNumber(value, 'max');
   const step = readFiniteNumber(value, 'step');

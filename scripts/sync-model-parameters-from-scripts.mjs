@@ -64,7 +64,8 @@ function createParameterDefinition(field) {
   const configuration = isPlainObject(field.configuration) ? field.configuration : {};
   const type = typeof field.type === 'string' ? field.type : configuration.type;
   const defaultValue = field.defaultValue;
-  const base = { key, label };
+  const placeholder = readString(field, configuration, 'placeholder');
+  const base = { key, label, ...(placeholder ? { placeholder } : {}) };
 
   if (type === 'number' && typeof defaultValue === 'number' && Number.isFinite(defaultValue)) {
     const unit = readString(field, configuration, 'unit');
