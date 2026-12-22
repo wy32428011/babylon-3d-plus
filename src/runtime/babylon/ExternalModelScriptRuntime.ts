@@ -9,6 +9,7 @@ import { resolveModelTextureAssetUrl } from '../assets/modelTextureAssetUrl';
 import { resolveRuntimeAssetUrl } from '../assets/editorAssetUrl';
 import { readUtf8ResponseText } from '../../shared/text/strictUtf8';
 import { modelInitializationScheduler } from './modelInitializationScheduler';
+import { withNewMaterialDirtyGuard } from './withNewMaterialDirtyGuard';
 import type { LedScreenController } from './led/LedDisplayRuntime';
 
 type ExternalModelScriptInstance = {
@@ -35,6 +36,8 @@ type ExternalModelScriptRuntimeOptions = {
   expectedScriptHashes?: Readonly<Record<string, string>>;
   /** 阵列 LED 运行时独立文字代理，跳过 Box009 几何检查与 shared-geometry 告警退避。 */
   ledOverlayProxy?: boolean;
+  /** 宿主确认仍处于加载准备蒙版期间时返回 true，供默认关闭的准备期材质脏检查保护使用。 */
+  isScenePreparing?: () => boolean;
   onInitializationTiming?: (timing: ExternalModelScriptInitializationTiming) => void;
   /** 同步真实边界观察；返回的结束回调不等待脚本 Promise，也不改变旧计时回调。 */
   onInitializationStageStart?: (stage: ExternalModelScriptInitializationTiming['stage'], context: InitializationContext) => ((failed: boolean) => void) | undefined;
@@ -75,6 +78,32 @@ const compiledScriptRequests = new Map<string, Promise<CompiledExternalModelScri
 const scriptLoadDiagnostics = { readRequests: 0, sharedReads: 0, compileRequests: 0, sharedCompiles: 0,
   precompiledHits: 0, compilerFallbacks: 0, compiledCacheHits: 0, compileElapsedMs: 0, initializationCount: 0, initializationQueueMs: 0,
   initializationMs: 0, maxInitializationMs: 0, cancelledInitializations: 0, diagnosticFailures: 0 };
+let scriptStartMaterialDirtyGuardEnabled = false;
+let scriptStartGuardedStarts = 0;
+let scriptStartFlushedMaterialCount = 0;
+
+/** 控制准备期内单脚本构造/onStart 是否启用同步材质脏检查保护（默认关闭）。 */
+export function setScriptStartMaterialDirtyGuardEnabled(enabled: boolean): void {
+  scriptStartMaterialDirtyGuardEnabled = Boolean(enabled);
+}
+
+/** 读取准备期单脚本材质脏检查保护开关状态。 */
+export function isScriptStartMaterialDirtyGuardEnabled(): boolean {
+  return scriptStartMaterialDirtyGuardEnabled;
+}
+
+/** 读取准备期单脚本材质脏检查保护累计指标。 */
+export function getScriptStartMaterialDirtyGuardMetrics(): Readonly<{
+  enabled: boolean;
+  guardedStarts: number;
+  flushedMaterialCount: number;
+}> {
+  return Object.freeze({
+    enabled: scriptStartMaterialDirtyGuardEnabled,
+    guardedStarts: scriptStartGuardedStarts,
+    flushedMaterialCount: scriptStartFlushedMaterialCount,
+  });
+}
 let typescriptModulePromise: Promise<typeof TypeScriptModule> | null = null;
 let ledDisplayRuntimeModulePromise: Promise<typeof import('./led/LedDisplayRuntime')> | null = null;
 
@@ -248,30 +277,56 @@ export class ExternalModelScriptRuntime {
             if (!ScriptClass) continue;
 
             const timingContext = { scriptAsset, className };
-            const finishTrace = this.beginInitializationStage('scriptConstructor', timingContext);
-            const constructorStartedAt = this.options.onInitializationTiming ? performance.now() : null;
-            let instance: ExternalModelScriptInstance, failed = true;
-            try {
-              instance = new ScriptClass(this.node);
-              failed = false;
-            } finally {
-              const endedAt = constructorStartedAt === null ? undefined : performance.now();
-              finishTrace?.(failed);
-              this.reportInitializationTiming('scriptConstructor', timingContext, constructorStartedAt, failed, endedAt);
-            }
-            const ledController = ledRuntimeModule?.attachOptimizedLedRuntime(
-              instance,
-              this.node,
-              this.modelAsset,
-              { overlayProxy: this.options.ledOverlayProxy },
+            const scene = scriptStartMaterialDirtyGuardEnabled && this.options.isScenePreparing?.() === true
+              && typeof this.node?.getScene === 'function'
+              ? this.node.getScene()
+              : null;
+            const shouldGuardDirty = Boolean(
+              scene && typeof scene._forceBlockMaterialDirtyMechanism === 'function',
             );
-            if (ledController) {
-              this.ledControllers.push(ledController);
-              if (this.ledDisplaySuspended) ledController.setSuspended(true);
+            const runSingleClassStart = (): void => {
+              const finishTrace = this.beginInitializationStage('scriptConstructor', timingContext);
+              const constructorStartedAt = this.options.onInitializationTiming ? performance.now() : null;
+              let instance: ExternalModelScriptInstance, failed = true;
+              try {
+                instance = new ScriptClass(this.node);
+                failed = false;
+              } finally {
+                const endedAt = constructorStartedAt === null ? undefined : performance.now();
+                finishTrace?.(failed);
+                this.reportInitializationTiming('scriptConstructor', timingContext, constructorStartedAt, failed, endedAt);
+              }
+              const ledController = ledRuntimeModule?.attachOptimizedLedRuntime(
+                instance,
+                this.node,
+                this.modelAsset,
+                { overlayProxy: this.options.ledOverlayProxy },
+              );
+              if (ledController) {
+                this.ledControllers.push(ledController);
+                if (this.ledDisplaySuspended) ledController.setSuspended(true);
+              }
+              this.assignParameterValues(instance);
+              this.instances.push(instance);
+              this.callLifecycle(instance, 'onStart', timingContext);
+            };
+            if (shouldGuardDirty && scene) {
+              const materialsBefore = new Set(scene.materials);
+              try {
+                withNewMaterialDirtyGuard(scene, () => {
+                  runSingleClassStart();
+                });
+              } finally {
+                scriptStartGuardedStarts += 1;
+                for (const material of scene.materials) {
+                  if (materialsBefore.has(material)) continue;
+                  material.markDirty(true);
+                  scriptStartFlushedMaterialCount += 1;
+                }
+              }
+            } else {
+              runSingleClassStart();
             }
-            this.assignParameterValues(instance);
-            this.instances.push(instance);
-            this.callLifecycle(instance, 'onStart', timingContext);
           }
         } finally {
           const elapsed = performance.now() - startedAt;

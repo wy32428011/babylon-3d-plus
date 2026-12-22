@@ -19,6 +19,7 @@
     "refresh:model-assets": "node scripts/refresh-model-asset-index.mjs",
     "parse:painting-line": "node --experimental-strip-types scripts/parse-painting-line-map.mjs",
     "optimize:environment-glb": "node scripts/optimize-environment-glb.mjs",
+    "preprocess:asset": "node scripts/preprocess-digital-twin-asset.mjs",
     "wait:renderer": "node scripts/wait-for-vite-renderer.mjs",
     "build": "node scripts/build-typescript.mjs && vite build && npm run build:viewer",
     "build:viewer": "vite build --config vite.viewer.config.ts",
@@ -204,7 +205,10 @@
     "smoke:phase2-gi-receiver-roi": "node scripts/phase2-gi-receiver-roi.mjs",
     "smoke:phase2-classification": "node scripts/phase2-lighting-classification-abba.mjs",
     "smoke:phase2-gamma-embedded": "node --experimental-transform-types scripts/phase2-gamma-embedded.mjs",
-    "test:phase2-open-protocol": "node --max-old-space-size=2048 --experimental-transform-types --test --test-concurrency=1 tests/runtime/sceneOpenPairedPlan.test.mjs tests/runtime/sceneOpenReadOnlyGuard.test.mjs tests/runtime/sceneOpenManifestPrepare.test.mjs tests/runtime/phase2ProjectOpenTrace.test.ts tests/runtime/phase2ProjectOpenTraceStore.test.ts tests/runtime/phase2ProjectOpenTraceIpc.test.mjs tests/runtime/phase2ProjectOpenRuntimeTrace.test.ts tests/runtime/phase2ProjectOpenCacheTrace.test.ts tests/runtime/phase2ProjectOpenRendererTrace.test.mjs tests/runtime/sceneOpenLogicalImages.test.mjs"
+    "test:phase2-open-protocol": "node --max-old-space-size=2048 --experimental-transform-types --test --test-concurrency=1 tests/runtime/sceneOpenPairedPlan.test.mjs tests/runtime/sceneOpenReadOnlyGuard.test.mjs tests/runtime/sceneOpenManifestPrepare.test.mjs tests/runtime/phase2ProjectOpenTrace.test.ts tests/runtime/phase2ProjectOpenTraceStore.test.ts tests/runtime/phase2ProjectOpenTraceIpc.test.mjs tests/runtime/phase2ProjectOpenRuntimeTrace.test.ts tests/runtime/phase2ProjectOpenCacheTrace.test.ts tests/runtime/phase2ProjectOpenRendererTrace.test.mjs tests/runtime/sceneOpenLogicalImages.test.mjs",
+    "test:large-scene-p0": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/largeSceneP0Optimization.test.mjs",
+    "test:large-scene-p1": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/largeSceneP1Optimization.test.mjs",
+    "test:large-scene-p2": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/largeSceneP2Optimization.test.mjs"
   },
   "engines": {
     "node": "^22.15.0 || >=24.0.0"

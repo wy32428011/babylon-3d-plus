@@ -30,6 +30,15 @@ import type {
 } from '../../editor/model/environmentRuntime';
 import { resolveRuntimeAssetUrl } from '../assets/editorAssetUrl';
 import { ControlledEnvironmentTransforms } from './ControlledEnvironmentTransforms';
+import {
+  EnvironmentSelectionOctreeController,
+  type EnvironmentSelectionOctreeMetrics,
+} from './EnvironmentSelectionOctreeController';
+import {
+  EnvironmentOcclusionCullingController,
+  type EnvironmentOcclusionCullingMetrics,
+} from './EnvironmentOcclusionCullingController';
+import { withNewMaterialDirtyGuard } from './withNewMaterialDirtyGuard';
 import { countModelMeshTriangles } from './modelTriangleStatistics';
 import {
   calculateEnvironmentOriginLeftOffset,
@@ -171,34 +180,49 @@ export function applyEnvironmentMaterialAntiAliasing(
 ): void {
   const targetAnisotropy = resolveEnvironmentAnisotropicFilteringLevel(maxAnisotropy);
   const visitedTextures = new Set<BaseTexture>();
+  const collected = collectEnvironmentMaterials(materials);
+  const scene = collected[0]?.getScene?.() ?? null;
+  const dirtyFrozenMaterials: Material[] = [];
 
-  for (const material of collectEnvironmentMaterials(materials)) {
-    const wasFrozen = material.isFrozen;
-    let shaderDefinesChanged = false;
+  const applyAll = (): void => {
+    for (const material of collected) {
+      const wasFrozen = material.isFrozen;
+      let shaderDefinesChanged = false;
 
-    if (material instanceof PBRMaterial && material.enableSpecularAntiAliasing !== true) {
-      if (wasFrozen) material.unfreeze();
-      // Babylon SPECULARAA 仅在片元阶段按几何法线导数提升有效粗糙度，不改动 alphaTest/depthWrite 语义。
-      material.enableSpecularAntiAliasing = true;
-      shaderDefinesChanged = true;
-    }
+      if (material instanceof PBRMaterial && material.enableSpecularAntiAliasing !== true) {
+        if (wasFrozen) material.unfreeze();
+        // Babylon SPECULARAA 仅在片元阶段按几何法线导数提升有效粗糙度，不改动 alphaTest/depthWrite 语义。
+        material.enableSpecularAntiAliasing = true;
+        shaderDefinesChanged = true;
+      }
 
-    if (targetAnisotropy !== null) {
-      const excluded = collectExcludedAnisotropicTextures(material);
-      for (const texture of material.getActiveTextures()) {
-        if (visitedTextures.has(texture) || excluded.has(texture)) continue;
-        visitedTextures.add(texture);
-        if (!isEnvironmentAnisotropicTextureEligible(texture)) continue;
-        if (texture.anisotropicFilteringLevel < targetAnisotropy) {
-          texture.anisotropicFilteringLevel = targetAnisotropy;
+      if (targetAnisotropy !== null) {
+        const excluded = collectExcludedAnisotropicTextures(material);
+        for (const texture of material.getActiveTextures()) {
+          if (visitedTextures.has(texture) || excluded.has(texture)) continue;
+          visitedTextures.add(texture);
+          if (!isEnvironmentAnisotropicTextureEligible(texture)) continue;
+          if (texture.anisotropicFilteringLevel < targetAnisotropy) {
+            texture.anisotropicFilteringLevel = targetAnisotropy;
+          }
         }
       }
-    }
 
-    if (shaderDefinesChanged && wasFrozen) {
-      material.freeze();
-      material.markDirty(true);
+      if (shaderDefinesChanged && wasFrozen) {
+        material.freeze();
+        dirtyFrozenMaterials.push(material);
+      }
     }
+  };
+
+  if (scene && typeof scene._forceBlockMaterialDirtyMechanism === 'function') {
+    withNewMaterialDirtyGuard(scene, applyAll);
+  } else {
+    applyAll();
+  }
+  // markDirty 必须在退出 dirty guard 后执行，否则被屏蔽而不会刷新冻结材质。
+  for (const material of dirtyFrozenMaterials) {
+    material.markDirty(true);
   }
 }
 
@@ -260,6 +284,10 @@ export class SceneEnvironmentRuntime {
   private shadowsEnabled = true;
   private shadowSequence = 0;
   private shadowKey = 'original';
+  private selectionOctreeEnabled = false;
+  private readonly selectionOctree: EnvironmentSelectionOctreeController;
+  private occlusionCullingEnabled = false;
+  private readonly occlusionCulling: EnvironmentOcclusionCullingController;
   private snapshot: EnvironmentRuntimeSnapshot = {
     phase: 'idle',
     requestId: null,
@@ -272,7 +300,46 @@ export class SceneEnvironmentRuntime {
   constructor(
     private readonly scene: Scene,
     private readonly options: SceneEnvironmentRuntimeOptions,
-  ) {}
+  ) {
+    this.selectionOctree = new EnvironmentSelectionOctreeController(scene);
+    this.occlusionCulling = new EnvironmentOcclusionCullingController(scene);
+  }
+
+  /** 控制静态环境 Selection Octree 是否启用（默认关闭，不写入场景文件）。 */
+  setSelectionOctreeEnabled(enabled: boolean): void {
+    const nextEnabled = Boolean(enabled);
+    if (this.selectionOctreeEnabled === nextEnabled) return;
+    this.selectionOctreeEnabled = nextEnabled;
+    if (!nextEnabled) {
+      this.selectionOctree.disable();
+      return;
+    }
+    if (this.current && !this.current.disposed && !this.adjustmentActive) {
+      void this.selectionOctree.activate(this.current.renderMeshes);
+    }
+  }
+
+  getSelectionOctreeMetrics(): Readonly<EnvironmentSelectionOctreeMetrics> {
+    return this.selectionOctree.getMetrics();
+  }
+
+  /** 控制静态环境硬件遮挡剔除是否启用（默认关闭，不写入场景文件）。 */
+  setOcclusionCullingEnabled(enabled: boolean): void {
+    const nextEnabled = Boolean(enabled);
+    if (this.occlusionCullingEnabled === nextEnabled) return;
+    this.occlusionCullingEnabled = nextEnabled;
+    if (!nextEnabled) {
+      this.occlusionCulling.disable();
+      return;
+    }
+    if (this.current && !this.current.disposed && !this.adjustmentActive) {
+      this.occlusionCulling.activate(this.current.renderMeshes);
+    }
+  }
+
+  getOcclusionCullingMetrics(): Readonly<EnvironmentOcclusionCullingMetrics> {
+    return this.occlusionCulling.getMetrics();
+  }
 
   getLightingSurfaces(): LightingEnvironmentSurface[] { return this.current?.shadowSurfaces ?? []; }
 
@@ -428,8 +495,19 @@ export class SceneEnvironmentRuntime {
     );
     if (this.adjustmentActive === nextActive) return;
     this.adjustmentActive = nextActive;
-    if (nextActive) this.unfreezeEntry(this.current);
-    else this.freezeEntry(this.current);
+    if (nextActive) {
+      this.selectionOctree.disable(false);
+      this.occlusionCulling.disable(false);
+      this.unfreezeEntry(this.current);
+    } else {
+      this.freezeEntry(this.current);
+      if (this.selectionOctreeEnabled && this.current && !this.current.disposed) {
+        void this.selectionOctree.activate(this.current.renderMeshes);
+      }
+      if (this.occlusionCullingEnabled && this.current && !this.current.disposed) {
+        this.occlusionCulling.activate(this.current.renderMeshes);
+      }
+    }
     this.refreshAdjustmentBounds();
   }
 
@@ -525,6 +603,8 @@ export class SceneEnvironmentRuntime {
 
   clear(): void {
     this.cancelPendingLoad();
+    this.selectionOctree.disable(false);
+    this.occlusionCulling.disable(false);
     this.withBuildingEffectMutation(() => {
       this.disposeEntry(this.current);
       this.current = null;
@@ -542,6 +622,8 @@ export class SceneEnvironmentRuntime {
   }
 
   dispose(): void {
+    this.selectionOctree.dispose();
+    this.occlusionCulling.dispose();
     this.clear();
   }
 
@@ -575,12 +657,20 @@ export class SceneEnvironmentRuntime {
       this.freezeEntry(candidate);
       const previous = this.current;
       const next = candidate;
+      this.selectionOctree?.disable(false);
+      this.occlusionCulling?.disable(false);
       this.withBuildingEffectMutation(() => {
         this.current = next;
         candidate = null;
         this.disposeEntry(previous);
         this.applyEntryEnabledState(next);
       });
+      if (this.selectionOctreeEnabled && !this.adjustmentActive) {
+        void this.selectionOctree?.activate(next.renderMeshes);
+      }
+      if (this.occlusionCullingEnabled && !this.adjustmentActive) {
+        this.occlusionCulling?.activate(next.renderMeshes);
+      }
       this.refreshAdjustmentBounds();
 
       const snapshot = this.createReadySnapshot(next, applyOptions.requestId);
@@ -748,6 +838,8 @@ export class SceneEnvironmentRuntime {
       || !areEnvironmentTransformsEqual(current.settings.transform, environment.transform);
 
     if (transformChanged) {
+      this.selectionOctree.disable(false);
+      this.occlusionCulling.disable(false);
       this.unfreezeEntry(current);
       const runtimeTransform = environment.placementMode === 'legacy-left'
         ? {
@@ -768,7 +860,15 @@ export class SceneEnvironmentRuntime {
     if (current.statistics.fileSizeBytes !== fileSizeBytes) {
       current.statistics = { ...current.statistics, fileSizeBytes };
     }
-    if (transformChanged && !this.adjustmentActive) this.freezeEntry(current);
+    if (transformChanged && !this.adjustmentActive) {
+      this.freezeEntry(current);
+      if (this.selectionOctreeEnabled && !current.disposed) {
+        void this.selectionOctree.activate(current.renderMeshes);
+      }
+      if (this.occlusionCullingEnabled && !current.disposed) {
+        this.occlusionCulling.activate(current.renderMeshes);
+      }
+    }
     this.refreshAdjustmentBounds();
     const snapshot = this.createReadySnapshot(current, requestId);
     this.emitSnapshot(snapshot);
@@ -794,17 +894,26 @@ export class SceneEnvironmentRuntime {
 
   private applyEntryMaterialOpacity(entry: EnvironmentRuntimeEntry, opacity: number): void {
     const ghostMode = opacity < 1;
+    const mutateOpacity = (): void => {
+      for (const baseline of entry.materialBaselines) {
+        baseline.material.unfreeze();
+        baseline.material.alpha = baseline.alpha * opacity;
+        baseline.material.transparencyMode = ghostMode
+          ? Material.MATERIAL_ALPHABLEND
+          : baseline.transparencyMode;
+        baseline.material.disableDepthWrite = ghostMode ? true : baseline.disableDepthWrite;
+        baseline.material.forceDepthWrite = ghostMode ? false : baseline.forceDepthWrite;
+        baseline.material.needDepthPrePass = ghostMode ? false : baseline.needDepthPrePass;
+        baseline.material.freeze();
+      }
+    };
+    if (entry.materialBaselines.length > 0 && typeof this.scene._forceBlockMaterialDirtyMechanism === 'function') {
+      withNewMaterialDirtyGuard(this.scene, mutateOpacity);
+    } else {
+      mutateOpacity();
+    }
+    // 退出 dirty guard 后统一标记脏状态，避免冻结材质 UBO 继续使用上一次透明度。
     for (const baseline of entry.materialBaselines) {
-      baseline.material.unfreeze();
-      baseline.material.alpha = baseline.alpha * opacity;
-      baseline.material.transparencyMode = ghostMode
-        ? Material.MATERIAL_ALPHABLEND
-        : baseline.transparencyMode;
-      baseline.material.disableDepthWrite = ghostMode ? true : baseline.disableDepthWrite;
-      baseline.material.forceDepthWrite = ghostMode ? false : baseline.forceDepthWrite;
-      baseline.material.needDepthPrePass = ghostMode ? false : baseline.needDepthPrePass;
-      baseline.material.freeze();
-      // 重新冻结后强制刷新材质 UBO，避免透明度继续使用上一次的 GPU 数据。
       baseline.material.markDirty(true);
     }
   }

@@ -47,7 +47,18 @@ import type { DataPlatformScreenOverlayItem, LocatorRuntimeEntry, SceneRuntimeSy
 export type { DataPlatformScreenOverlayItem, ModelRuntimeEntry, GeneratedOutputOwnerRuntimeEntry, ModelGeneratorRuntimeEntry, LocatorRuntimeEntry, SceneRuntimeModelArrayIdentityMode, SceneRuntimeSyncOptions, SceneRuntimeModelLoadProgress, SceneRuntimePerformanceMetrics } from './scene-runtime/sceneRuntimeTypes';
 
 import type { ProjectOpenTraceRecorder, ProjectOpenSpanOutcome, ProjectOpenTraceCode } from '../../../electron/shared/projectOpenTrace.ts';
-import { getDetachedMaterialCloneMetrics } from './cloneDetachedModelMaterial';
+import {
+  getDetachedMaterialCloneMetrics,
+} from './cloneDetachedModelMaterial';
+import {
+  getScriptStartMaterialDirtyGuardMetrics,
+  isScriptStartMaterialDirtyGuardEnabled,
+  setScriptStartMaterialDirtyGuardEnabled,
+} from './ExternalModelScriptRuntime';
+import { ClusteredLightingController } from './ClusteredLightingController';
+import { SceneFrameGraphController } from './SceneFrameGraphController';
+import { WebGpuSnapshotRenderingController } from './WebGpuSnapshotRenderingController';
+import type { WebGpuSnapshotRenderingMode } from './viewportBackend';
 
 configureLocalBabylonDecoders();
 
@@ -76,6 +87,9 @@ export class SceneRuntime {
   private readonly patrol: ScenePatrolAndRoamController;
   private readonly readiness: SceneTriangleAndReadinessController;
   private readonly presentation: SceneMeshPresentationController;
+  private readonly webGpuSnapshotController: WebGpuSnapshotRenderingController;
+  private readonly clusteredLightingController: ClusteredLightingController;
+  private readonly frameGraphController: SceneFrameGraphController;
 
   constructor(
     private readonly scene: Scene,
@@ -90,6 +104,7 @@ export class SceneRuntime {
       callbackReceiver: owner(),
       canDeferPreparationClassification: () => this.preparationClassificationEnabled
         && !this.preparationClassificationReleased && this.preparationClassificationGate?.() === true,
+      isScenePreparing: () => !this.preparationClassificationReleased && this.preparationClassificationGate?.() === true,
       notifyEnvironmentSnapshot: snapshot => onEnvironmentSnapshot(snapshot),
       get onModelStatisticsChanged() { return owner().onModelStatisticsChanged; },
       set onModelStatisticsChanged(callback) { owner().onModelStatisticsChanged = callback; },
@@ -331,11 +346,16 @@ export class SceneRuntime {
     this.telemetry.initializeMotionStaticBatchRuntime();
     this.environment.initializeLightingRuntime();
     this.telemetry.captureControlledSceneObservers();
+    this.webGpuSnapshotController = new WebGpuSnapshotRenderingController(scene);
+    this.clusteredLightingController = new ClusteredLightingController(scene);
+    this.frameGraphController = new SceneFrameGraphController(scene);
   }
 
   isAlarmActive(managerId: string, targetId: string): boolean { return this.effects.isAlarmActive(managerId, targetId); }
 
   setMotionStaticBatchingEnabled(enabled: boolean): void { return this.telemetry.setMotionStaticBatchingEnabled(enabled); }
+
+  setMotionCrossGeometryBatchingEnabled(enabled: boolean): void { return this.telemetry.setMotionCrossGeometryBatchingEnabled(enabled); }
 
   beginSceneSession(sessionId: string, recorder?: ProjectOpenTraceRecorder | null): void {
     if (this.document.disposed) return;
@@ -405,6 +425,87 @@ export class SceneRuntime {
   setPreparationClassificationEnabled(enabled: boolean): void { this.preparationClassificationEnabled = enabled; }
   getPreparationClassificationMetrics() { return { enabled: this.preparationClassificationEnabled,
     released: this.preparationClassificationReleased, deferredFrames: this.environment.lightingRuntime?.getPreparationDeferredFrames() ?? 0 }; }
+
+  setScriptStartMaterialDirtyGuardEnabled(enabled: boolean): void {
+    setScriptStartMaterialDirtyGuardEnabled(enabled);
+  }
+
+  isScriptStartMaterialDirtyGuardEnabled(): boolean {
+    return isScriptStartMaterialDirtyGuardEnabled();
+  }
+
+  setEnvironmentSelectionOctreeEnabled(enabled: boolean): void {
+    this.environment.environmentRuntime?.setSelectionOctreeEnabled(enabled);
+  }
+
+  setOcclusionCullingEnabled(enabled: boolean): void {
+    this.environment.environmentRuntime?.setOcclusionCullingEnabled(enabled);
+  }
+
+  setViewportPriorityLoadingEnabled(enabled: boolean): void {
+    this.assets.setViewportPriorityLoadingEnabled(enabled);
+  }
+
+  setWebGpuSnapshotRenderingMode(mode: WebGpuSnapshotRenderingMode): boolean {
+    return this.webGpuSnapshotController.setMode(mode);
+  }
+
+  invalidateWebGpuSnapshot(reason?: string): void {
+    this.webGpuSnapshotController.invalidateSnapshot(reason);
+  }
+
+  setClusteredLightingEnabled(enabled: boolean): Promise<boolean> {
+    return this.clusteredLightingController.setEnabled(enabled);
+  }
+
+  syncClusteredLighting(): Promise<boolean> {
+    return this.clusteredLightingController.sync();
+  }
+
+  setHybridGpuPickingEnabled(enabled: boolean): void {
+    this.selection.setHybridGpuPickingEnabled(enabled);
+  }
+
+  pickEntityIdAtCanvasPointAsync(
+    clientX: number,
+    clientY: number,
+    canvas: HTMLCanvasElement,
+    mode: 'editable' | 'runtime-model' = 'editable',
+  ): Promise<string | null> {
+    return this.selection.pickEntityIdAtCanvasPointAsync(clientX, clientY, canvas, mode);
+  }
+
+  evaluateFrameGraphCompatibility() {
+    return this.frameGraphController.evaluateCompatibility();
+  }
+
+  setExperimentalFrameGraphEnabled(
+    enabled: boolean,
+    options?: { force?: boolean },
+  ): Promise<{ active: boolean; reasons: string[] }> {
+    if (!enabled) {
+      this.frameGraphController.disable();
+      return Promise.resolve({ active: false, reasons: [] });
+    }
+    return this.frameGraphController.activate(options);
+  }
+
+  getLargeSceneOptimizationMetrics() {
+    return {
+      environmentOctree: this.environment.environmentRuntime?.getSelectionOctreeMetrics() ?? null,
+      occlusionCulling: this.environment.environmentRuntime?.getOcclusionCullingMetrics() ?? null,
+      viewportPriorityLoadingEnabled: this.assets.isViewportPriorityLoadingEnabled(),
+      assetLoadScheduler: {
+        pending: this.assets.assetLoadScheduler.getPendingCount(),
+        active: this.assets.assetLoadScheduler.getActiveCount(),
+      },
+      scriptStartMaterialDirtyGuard: getScriptStartMaterialDirtyGuardMetrics(),
+      webGpuSnapshotRendering: this.webGpuSnapshotController.getMetrics(),
+      clusteredLighting: this.clusteredLightingController.getMetrics(),
+      hybridGpuPicking: this.selection.getHybridGpuPickingMetrics(),
+      frameGraph: this.frameGraphController.getMetrics(),
+    };
+  }
 
   beginTelemetryPreview(): void { return this.telemetry.beginTelemetryPreview(); }
 
@@ -756,6 +857,9 @@ export class SceneRuntime {
     cleanup('停止 CAD 加载', () => this.cad.stopUpdates());
     cleanup('停止环境任务', () => this.environment.stopUpdates());
     cleanup('遥测预览复位', () => this.telemetry.endTelemetryPreview());
+    cleanup('实验性 FrameGraph 管线', () => this.frameGraphController.dispose());
+    cleanup('WebGPU 快照渲染', () => this.webGpuSnapshotController.dispose());
+    cleanup('多光源聚类容器', () => this.clusteredLightingController.dispose());
     cleanup('Fetch 运行时', () => this.fetch.dispose());
     cleanup('就绪统计', () => this.readiness.dispose());
     cleanup('货格高亮', () => this.selection.clearSlotHighlights());

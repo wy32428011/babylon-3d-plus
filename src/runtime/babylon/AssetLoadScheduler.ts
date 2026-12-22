@@ -1,6 +1,12 @@
 /** 默认资产加载并发数，避免首屏或批量导入时同时发起过多加载请求。 */
 export const DEFAULT_ASSET_LOAD_CONCURRENCY = 4;
 
+/** 单个资产加载任务的调度选项。 */
+export type AssetLoadTaskOptions = {
+  /** 数值越大越优先出队；同优先级严格保持 FIFO 提交顺序。默认 0。 */
+  priority?: number;
+};
+
 /** 排队等待执行的资产加载任务。 */
 type QueuedAssetLoadTask<T> = {
   task: () => Promise<T>;
@@ -8,16 +14,20 @@ type QueuedAssetLoadTask<T> = {
   reject: (reason?: unknown) => void;
   signal: AbortSignal | null;
   abortListener: (() => void) | null;
+  priority: number;
+  sequence: number;
 };
 
 /**
  * 无依赖的资产加载并发调度器。
- * 调度器保证同一时刻最多只有 maxConcurrency 个任务处于运行态，并按提交顺序启动排队任务。
+ * 调度器保证同一时刻最多只有 maxConcurrency 个任务处于运行态，
+ * 优先启动 priority 最高的任务；同优先级严格按提交顺序 FIFO 启动。
  */
 export class AssetLoadScheduler {
   private maxConcurrency: number;
   private readonly queue: Array<QueuedAssetLoadTask<unknown>> = [];
   private activeCount = 0;
+  private nextSequence = 0;
   private disposed = false;
 
   /** 创建资产加载调度器，并校验并发上限必须是正整数。 */
@@ -37,17 +47,31 @@ export class AssetLoadScheduler {
     this.drainQueue();
   }
 
+  /** 返回当前等待出队的排队任务数量。 */
+  getPendingCount(): number {
+    return this.queue.length;
+  }
+
+  /** 返回当前正在执行的任务数量。 */
+  getActiveCount(): number {
+    return this.activeCount;
+  }
+
   /**
    * 提交一个异步资产加载任务。
-   * 任务会在并发窗口可用时按 FIFO 顺序启动；调度器释放或排队期间 signal 取消后会直接拒绝。
+   * 任务会在并发窗口可用时按 priority 降序、同优先级 FIFO 顺序启动；
+   * 调度器释放或排队期间 signal 取消后会直接拒绝。
    */
-  run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  run<T>(task: () => Promise<T>, signal?: AbortSignal, options?: AssetLoadTaskOptions): Promise<T> {
     if (this.disposed) {
       return Promise.reject(this.createDisposedError());
     }
     if (signal?.aborted) {
       return Promise.reject(this.createCanceledError());
     }
+
+    const rawPriority = options?.priority;
+    const priority = typeof rawPriority === 'number' && Number.isFinite(rawPriority) ? rawPriority : 0;
 
     return new Promise<T>((resolve, reject) => {
       const queuedTask: QueuedAssetLoadTask<T> = {
@@ -56,6 +80,8 @@ export class AssetLoadScheduler {
         reject,
         signal: signal ?? null,
         abortListener: null,
+        priority,
+        sequence: this.nextSequence++,
       };
 
       if (signal) {
@@ -95,10 +121,22 @@ export class AssetLoadScheduler {
     queuedTask.reject(this.createCanceledError());
   }
 
-  /** 在并发窗口允许时按提交顺序启动排队任务。 */
+  /** 在并发窗口允许时按优先级降序、同优先级 FIFO 顺序启动排队任务。 */
   private drainQueue(): void {
     while (!this.disposed && this.activeCount < this.maxConcurrency && this.queue.length > 0) {
-      const queuedTask = this.queue.shift();
+      let bestIndex = 0;
+      let best = this.queue[0];
+      for (let index = 1; index < this.queue.length; index += 1) {
+        const candidate = this.queue[index];
+        if (
+          candidate.priority > best.priority
+          || (candidate.priority === best.priority && candidate.sequence < best.sequence)
+        ) {
+          best = candidate;
+          bestIndex = index;
+        }
+      }
+      const [queuedTask] = this.queue.splice(bestIndex, 1);
       if (!queuedTask) return;
       this.detachAbortListener(queuedTask);
       this.startTask(queuedTask);

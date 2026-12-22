@@ -15,11 +15,17 @@ export const RULES = {
   'per-frame-force-world-matrix': '逐帧强制重算世界矩阵或求逆',
   'per-frame-texture-update': '逐帧重绘/上传动态纹理',
   'getter-side-effect': 'getter 内含写入、自增或集合修改，行为依赖被读取的次数',
+  'onstart-repeated-material-clone': '初始化阶段（constructor/onStart）直接调用材质 .clone()，可能触发全场 SubMesh dirty 扫描，建议改用 cloneDetachedModelMaterial 或声明只读材质',
+  'onstart-material-creation-in-loop': '循环内创建或克隆材质，大场景重复实例化会放大初始化卡顿，建议提取到循环外或复用只读材质',
 };
 
 const FRAME_OBSERVABLES = new Set(['onBeforeRenderObservable', 'onAfterRenderObservable', 'onBeforeActiveMeshesEvaluationObservable']);
 const FRAME_REGISTRARS = new Set(['registerBeforeRender', 'registerAfterRender']);
 const FRAME_METHODS = new Set(['onUpdate']);
+const INIT_METHODS = new Set(['onStart']);
+const LOOP_CALLBACK_METHODS = new Set(['forEach', 'map']);
+const MATERIAL_NAME_PATTERN = /(?:^|_|-)(?:mat|material|pbr|std)|(?:mat|material|pbr|std)(?:$|[A-Z0-9_])/i;
+const MATERIAL_CONSTRUCTOR_NAMES = new Set(['PBRMaterial', 'StandardMaterial']);
 const SCENE_COLLECTIONS = new Set(['meshes', 'transformNodes', 'rootNodes', 'lights', 'materials']);
 const TRAVERSAL_CALLS = new Set(['getChildMeshes', 'getDescendants', 'isDescendantOf', 'getChildTransformNodes']);
 const MUTATING_METHODS = new Set(['push', 'add', 'set', 'delete', 'splice', 'pop', 'shift', 'unshift', 'clear']);
@@ -105,15 +111,84 @@ function pushFinding(findings, sourceFile, fileName, rule, node, detail) {
   findings.push({ file: fileName, rule, line: lineOf(sourceFile, node), message: RULES[rule], detail });
 }
 
+function collectInitRoots(sourceFile, functions) {
+  const roots = new Set();
+  for (const name of INIT_METHODS) for (const node of functions.get(name) ?? []) roots.add(node);
+  const visit = (node) => {
+    if (ts.isConstructorDeclaration(node) && node.body) roots.add(node);
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return roots;
+}
+
+function isInsideLoop(node) {
+  for (let current = node.parent; current; current = current.parent) {
+    if (
+      ts.isForStatement(current)
+      || ts.isForOfStatement(current)
+      || ts.isForInStatement(current)
+      || ts.isWhileStatement(current)
+      || ts.isDoStatement(current)
+    ) return true;
+    if (
+      (ts.isArrowFunction(current) || ts.isFunctionExpression(current))
+      && current.parent
+      && ts.isCallExpression(current.parent)
+      && current.parent.arguments[0] === current
+      && ts.isPropertyAccessExpression(current.parent.expression)
+      && LOOP_CALLBACK_METHODS.has(current.parent.expression.name.text)
+    ) return true;
+  }
+  return false;
+}
+
+function isWrappedByDetachedMaterialClone(callNode) {
+  for (let current = callNode.parent; current; current = current.parent) {
+    if (ts.isCallExpression(current) && calleeName(current) === 'cloneDetachedModelMaterial') return true;
+    if (ts.isBlock(current) || ts.isSourceFile(current)) break;
+  }
+  return false;
+}
+
+function matchesMaterialReceiver(expression, sourceFile) {
+  if (ts.isIdentifier(expression)) return MATERIAL_NAME_PATTERN.test(expression.text);
+  if (ts.isPropertyAccessExpression(expression)) {
+    return MATERIAL_NAME_PATTERN.test(expression.name.text)
+      || MATERIAL_NAME_PATTERN.test(expression.getText(sourceFile));
+  }
+  return false;
+}
+
+function isMaterialCloneCall(node, sourceFile) {
+  return ts.isCallExpression(node)
+    && ts.isPropertyAccessExpression(node.expression)
+    && node.expression.name.text === 'clone'
+    && matchesMaterialReceiver(node.expression.expression, sourceFile);
+}
+
+function isMaterialNewExpression(node) {
+  if (!ts.isNewExpression(node)) return false;
+  const expr = node.expression;
+  const name = ts.isIdentifier(expr)
+    ? expr.text
+    : ts.isPropertyAccessExpression(expr)
+      ? expr.name.text
+      : null;
+  return name !== null && MATERIAL_CONSTRUCTOR_NAMES.has(name);
+}
+
 /** 扫描一份脚本源码，返回按行号排序的提示列表。 */
 export function scanModelScriptSource(sourceText, fileName = 'script.model.ts') {
   const sourceFile = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const functions = collectNamedFunctions(sourceFile);
   const frameScope = expandFrameScope(collectFrameRoots(sourceFile, functions), functions);
+  const initScope = expandFrameScope(collectInitRoots(sourceFile, functions), functions);
   const findings = [];
 
   const visit = (node) => {
     const perFrame = frameScope.size > 0 && isInside(node, frameScope);
+    const inInit = initScope.size > 0 && isInside(node, initScope);
     if (perFrame && ts.isPropertyAccessExpression(node) && SCENE_COLLECTIONS.has(node.name.text)
       && /(^|[.\s)])(scene|getScene\(\))$/.test(node.expression.getText(sourceFile).replace(/\?$/, ''))) {
       pushFinding(findings, sourceFile, fileName, 'per-frame-scene-traversal', node, node.getText(sourceFile));
@@ -128,6 +203,16 @@ export function scanModelScriptSource(sourceText, fileName = 'script.model.ts') 
       if (name === 'update' && ts.isPropertyAccessExpression(node.expression) && /texture/i.test(node.expression.expression.getText(sourceFile))) {
         pushFinding(findings, sourceFile, fileName, 'per-frame-texture-update', node, node.expression.getText(sourceFile) + '()');
       }
+    }
+    if (isMaterialCloneCall(node, sourceFile) && !isWrappedByDetachedMaterialClone(node)) {
+      if (inInit) {
+        pushFinding(findings, sourceFile, fileName, 'onstart-repeated-material-clone', node, node.getText(sourceFile));
+      }
+      if (isInsideLoop(node)) {
+        pushFinding(findings, sourceFile, fileName, 'onstart-material-creation-in-loop', node, node.getText(sourceFile));
+      }
+    } else if (isMaterialNewExpression(node) && isInsideLoop(node)) {
+      pushFinding(findings, sourceFile, fileName, 'onstart-material-creation-in-loop', node, node.getText(sourceFile));
     }
     if (ts.isGetAccessor(node) && node.body) {
       const locals = new Set();

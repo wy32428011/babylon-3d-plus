@@ -35,7 +35,14 @@ import type { PublishedReleaseCacheState } from './publishedReleasePrefetch';
 import { PublishedCacheStatus } from './PublishedCacheStatus';
 import { getPublishedAssetLoadDiagnostics, installPublishedViewerCache } from './publishedBabylonCache';
 import { createBabylonViewportAsync, isSoftwareWebGLFallbackAllowed, type BabylonViewport, type BabylonViewportRuntimeStatus } from '../runtime/babylon/createEngine';
-import { resolveViewportBackend } from '../runtime/babylon/viewportBackend';
+import {
+  readRequestedWebGpuSnapshotMode,
+  resolveViewportBackend,
+} from '../runtime/babylon/viewportBackend';
+import {
+  readRequestedPerformanceProfile,
+  resolveLargeScenePerformancePreset,
+} from '../runtime/babylon/largeScenePerformanceProfile';
 import { useViewportCanvas } from '../runtime/babylon/useViewportCanvas';
 import { applySavedSceneCameraView } from '../runtime/babylon/sceneCameraView';
 import { DIGITAL_TWIN_CAMERA_CONTROL_STANDARD } from '../runtime/babylon/cameraControlStandard';
@@ -931,6 +938,10 @@ export function PlayerApp() {
         if (disposed || initialLoadFailed) return;
         setStartupPercent(30);
 
+        const activePerformanceProfile = readRequestedPerformanceProfile() ?? parsedConfig.viewer.performanceProfile ?? undefined;
+        const activePerformancePreset = activePerformanceProfile
+          ? resolveLargeScenePerformancePreset(activePerformanceProfile)
+          : null;
         viewport = await createBabylonViewportAsync(canvas, handleRuntimeStatus, {
           backendDecision: resolveViewportBackend(sceneDocument),
           signal: abortController.signal,
@@ -944,6 +955,7 @@ export function PlayerApp() {
           allowCameraControl: parsedConfig.viewer.allowCameraControl,
           opaqueCanvas: parsedConfig.viewer.opaqueCanvas,
           adaptiveResolution: parsedConfig.viewer.adaptiveResolution,
+          performanceProfile: activePerformanceProfile,
           requireHardwareAcceleration: !isSoftwareWebGLFallbackAllowed(),
           keepRenderingInBackground: true,
           isScenePreparing: () => !initialLoadCompletedForSession,
@@ -1008,6 +1020,21 @@ export function PlayerApp() {
         runtime.setDeferCargoPreloadInInitialLoad(true);
         runtime.setPreparationClassificationGate(() => !initialLoadCompletedForSession);
         runtime.setPreparationClassificationEnabled(true);
+        if (activePerformancePreset) {
+          if (activePerformancePreset.maxRenderPixelRatio < 2) {
+            const minLevel = 1 / activePerformancePreset.maxRenderPixelRatio;
+            if (viewport.engine.getHardwareScalingLevel() < minLevel) {
+              viewport.setBaseHardwareScalingLevel(minLevel);
+            }
+          }
+          runtime.setEnvironmentSelectionOctreeEnabled(activePerformancePreset.enableEnvironmentOctree);
+          runtime.setOcclusionCullingEnabled(activePerformancePreset.enableOcclusionCulling);
+          runtime.setViewportPriorityLoadingEnabled(activePerformancePreset.enableViewportPriorityLoading);
+        }
+        const requestedSnapshotMode = readRequestedWebGpuSnapshotMode();
+        if (requestedSnapshotMode !== 'off' && viewport.backend === 'webgpu') {
+          runtime.setWebGpuSnapshotRenderingMode(requestedSnapshotMode);
+        }
         modelInitializationScheduler.setPreparationMode(true);
         initialLoadGate.startTracking();
         runtime.sync(sceneDocument);

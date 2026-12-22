@@ -18,6 +18,16 @@ import {
   validateMaxTextureSize,
 } from './lib/phase2TextureTiering.mjs';
 import {
+  DEFAULT_SPATIAL_CHUNK_SIZE_METERS,
+  optimizeEnvironmentSpatialChunks,
+  validateSpatialChunkSize,
+  verifySpatialChunkOutput,
+} from './lib/phase2EnvironmentSpatialChunk.mjs';
+import {
+  consolidateGlbMaterials,
+  verifyMaterialConsolidationOutput,
+} from './lib/phase2MaterialConsolidation.mjs';
+import {
   DEFAULT_DRACO_OPTIONS,
   loadBuiltinDracoCodecs,
   normalizeDracoOptions,
@@ -26,7 +36,7 @@ import {
 } from './lib/phase2DracoTierB.mjs';
 
 const CLI_VERSION = '4.4.2';
-const VALID_MODES = ['dedup', 'ktx2', 'model-lossless', 'model-meshopt-lossless', 'model-draco'];
+const VALID_MODES = ['dedup', 'ktx2', 'model-lossless', 'model-meshopt-lossless', 'model-draco', 'env-spatial-chunk', 'env-material-consolidate'];
 const require = createRequire(import.meta.url);
 
 function parseIntegerOption(raw, label) {
@@ -59,6 +69,9 @@ export function parseOptions(args) {
   let minGeometryRatio = null;
   let maxPositionError = null;
   let forceDraco = false;
+  let chunkSizeMeters = DEFAULT_SPATIAL_CHUNK_SIZE_METERS;
+  let bakeSolidColors = false;
+  let spatialChunk = false;
 
   const readValue = (argument, index, flag) => {
     if (argument === flag) {
@@ -130,6 +143,14 @@ export function parseOptions(args) {
       index = read.nextIndex;
     } else if (argument === '--force-draco') {
       forceDraco = true;
+    } else if (argument === '--chunk-size' || argument.startsWith('--chunk-size=')) {
+      const read = readValue(argument, index, '--chunk-size');
+      chunkSizeMeters = validateSpatialChunkSize(read.value);
+      index = read.nextIndex;
+    } else if (argument === '--bake-solid-colors') {
+      bakeSolidColors = true;
+    } else if (argument === '--spatial-chunk') {
+      spatialChunk = true;
     } else if (argument.startsWith('-')) {
       throw new Error(`未知参数：${argument}`);
     } else {
@@ -139,7 +160,7 @@ export function parseOptions(args) {
 
   assert.ok(
     VALID_MODES.includes(mode),
-    '--mode 必须为 dedup、ktx2、model-lossless、model-meshopt-lossless 或 model-draco。',
+    '--mode 必须为 dedup、ktx2、model-lossless、model-meshopt-lossless、model-draco、env-spatial-chunk 或 env-material-consolidate。',
   );
   const resolvedMaxTextureSize = resolveTextureTierMaxSize({ textureTier, maxTextureSize });
   const dracoOptions = normalizeDracoOptions({
@@ -174,13 +195,16 @@ export function parseOptions(args) {
       textureTier,
       maxTextureSize: resolvedMaxTextureSize,
       draco: dracoOptions,
+      chunkSizeMeters,
+      bakeSolidColors,
+      spatialChunk,
     };
   }
 
   assert.equal(
     positional.length,
     2,
-    '用法：node scripts/optimize-environment-glb.mjs <input.glb> <output.glb> [--mode dedup|ktx2|model-lossless|model-meshopt-lossless|model-draco]',
+    '用法：node scripts/optimize-environment-glb.mjs <input.glb> <output.glb> [--mode dedup|ktx2|model-lossless|model-meshopt-lossless|model-draco|env-spatial-chunk|env-material-consolidate]',
   );
   const [input, output] = positional.map((item) => path.resolve(item));
   assert.ok(/\.glb$/i.test(input) && /\.glb$/i.test(output), '输入和输出必须为 .glb 文件。');
@@ -195,6 +219,9 @@ export function parseOptions(args) {
     textureTier,
     maxTextureSize: resolvedMaxTextureSize,
     draco: dracoOptions,
+    chunkSizeMeters,
+    bakeSolidColors,
+    spatialChunk,
   };
 }
 
@@ -431,6 +458,8 @@ export async function optimizeEnvironment(options, environment = process.env) {
   if (options.mode === 'model-lossless') return optimizeLosslessModel(options);
   if (options.mode === 'model-meshopt-lossless') return optimizeMeshoptLosslessModel(options, environment);
   if (options.mode === 'model-draco') return optimizeDracoTierBModel(options);
+  if (options.mode === 'env-spatial-chunk') return optimizeSpatialChunkEnvironment(options);
+  if (options.mode === 'env-material-consolidate') return optimizeMaterialConsolidationEnvironment(options);
   const startedAt = performance.now();
   const toolchain = await resolveToolchain(environment);
   if (options.mode === 'ktx2') {
@@ -562,6 +591,131 @@ export async function optimizeEnvironment(options, environment = process.env) {
     assert.ok(relative.startsWith('.environment-optimize-') && !relative.includes(path.sep), '暂存目录超出清理范围。');
     await rm(staging, { recursive: true, force: true });
   }
+}
+
+/** 离线环境 GLB 静态三角面空间切块合并：按世界空间格子合并同材质静态 Primitive 并验证几何守恒。 */
+async function optimizeSpatialChunkEnvironment(options) {
+  const startedAt = performance.now();
+  const beforeBytes = await readFile(options.input);
+  const result = optimizeEnvironmentSpatialChunks(beforeBytes, {
+    chunkSizeMeters: options.chunkSizeMeters,
+  });
+  const report = {
+    status: result.status,
+    generatedAt: new Date().toISOString(),
+    mode: options.mode,
+    tool: 'builtin-env-spatial-chunk@1',
+    input: options.input,
+    output: options.output,
+    before: { bytes: beforeBytes.length, sha256: digest(beforeBytes), primitives: result.totalPrimitives, triangles: result.totalTriangles },
+    after: {
+      bytes: result.bytes.length,
+      sha256: digest(result.bytes),
+      estimatedDrawCallAfter: result.estimatedDrawCallAfter,
+      estimatedDrawCallReduction: result.estimatedDrawCallReduction,
+    },
+    spatialChunk: {
+      chunkSizeMeters: result.chunkSizeMeters,
+      staticEligiblePrimitives: result.staticEligiblePrimitives,
+      preservedNonStaticPrimitives: result.preservedNonStaticPrimitives,
+      spatialCellCount: result.spatialCellCount,
+      mergedBucketCount: result.mergedBucketCount,
+      mergeableBucketCount: result.mergeableBucketCount,
+      estimatedDrawCallBefore: result.estimatedDrawCallBefore,
+      estimatedDrawCallAfter: result.estimatedDrawCallAfter,
+      estimatedDrawCallReduction: result.estimatedDrawCallReduction,
+    },
+    sourceUnchanged: true,
+    durationMs: performance.now() - startedAt,
+    semanticValidation: result.improved
+      ? 'triangle-count-image-sha256-material-definition-world-bounds-and-surface-area-invariant'
+      : 'source-preserved-unchanged',
+  };
+  await mkdir(path.dirname(options.output), { recursive: true });
+  const staging = await mkdtemp(path.join(path.dirname(options.output), '.environment-optimize-'));
+  try {
+    const candidate = path.join(staging, 'chunked.glb');
+    await writeFile(candidate, result.bytes);
+    const readBack = await readFile(candidate);
+    if (result.improved) verifySpatialChunkOutput(beforeBytes, readBack);
+    else assert.equal(digest(readBack), digest(beforeBytes), '未触发空间切块合并时回读字节必须与原文件完全一致。');
+    assert.equal(digest(await readFile(options.input)), digest(beforeBytes), '转换期间输入改变，保留原资产。');
+    await copyFile(candidate, options.output, constants.COPYFILE_EXCL);
+    await writeFile(options.reportPath, JSON.stringify(report, null, 2), { encoding: 'utf8', flag: 'wx' }).catch((error) => {
+      throw new Error(`优化副本已创建，但报告创建失败；不会覆盖已有报告：${options.reportPath}；${error.message}`, { cause: error });
+    });
+  } finally {
+    const relative = path.relative(path.dirname(options.output), staging);
+    assert.ok(relative.startsWith('.environment-optimize-') && !relative.includes(path.sep), '暂存目录超出清理范围。');
+    await rm(staging, { recursive: true, force: true });
+  }
+  console.log(JSON.stringify({ status: report.status, mode: report.mode, before: report.before, after: report.after, reportPath: options.reportPath }));
+  return report;
+}
+
+/** P1-2：离线 GLB 材质收敛（严格等价去重 + 可选纯色烘焙 + 可选空间切块级联）。 */
+async function optimizeMaterialConsolidationEnvironment(options) {
+  const startedAt = performance.now();
+  const beforeBytes = await readFile(options.input);
+  const result = consolidateGlbMaterials(beforeBytes, {
+    bakeSolidColors: options.bakeSolidColors,
+    spatialChunk: options.spatialChunk,
+    chunkSizeMeters: options.chunkSizeMeters,
+  });
+  const report = {
+    status: result.status,
+    generatedAt: new Date().toISOString(),
+    mode: options.mode,
+    tool: 'builtin-env-material-consolidation@1',
+    input: options.input,
+    output: options.output,
+    before: {
+      bytes: beforeBytes.length,
+      sha256: digest(beforeBytes),
+      materials: result.beforeMaterialCount,
+      triangles: result.triangleCount,
+    },
+    after: {
+      bytes: result.bytes.length,
+      sha256: digest(result.bytes),
+      materials: result.afterMaterialCount,
+      dedupedMaterials: result.dedupedMaterials,
+      bakedSolidMaterials: result.bakedSolidMaterials,
+      bakedSolidPrimitives: result.bakedSolidPrimitives,
+    },
+    materialConsolidation: {
+      bakeSolidColors: result.bakeSolidColors,
+      dedupedMaterials: result.dedupedMaterials,
+      bakedSolidMaterials: result.bakedSolidMaterials,
+      bakedSolidPrimitives: result.bakedSolidPrimitives,
+      spatialChunk: result.spatialChunk,
+    },
+    sourceUnchanged: true,
+    durationMs: performance.now() - startedAt,
+    semanticValidation: result.improved
+      ? 'triangle-count-image-sha256-and-material-index-integrity'
+      : 'source-preserved-unchanged',
+  };
+  await mkdir(path.dirname(options.output), { recursive: true });
+  const staging = await mkdtemp(path.join(path.dirname(options.output), '.environment-optimize-'));
+  try {
+    const candidate = path.join(staging, 'consolidated.glb');
+    await writeFile(candidate, result.bytes);
+    const readBack = await readFile(candidate);
+    if (result.improved) verifyMaterialConsolidationOutput(beforeBytes, readBack);
+    else assert.equal(digest(readBack), digest(beforeBytes), '未触发材质收敛时回读字节必须与原文件完全一致。');
+    assert.equal(digest(await readFile(options.input)), digest(beforeBytes), '转换期间输入改变，保留原资产。');
+    await copyFile(candidate, options.output, constants.COPYFILE_EXCL);
+    await writeFile(options.reportPath, JSON.stringify(report, null, 2), { encoding: 'utf8', flag: 'wx' }).catch((error) => {
+      throw new Error(`优化副本已创建，但报告创建失败；不会覆盖已有报告：${options.reportPath}；${error.message}`, { cause: error });
+    });
+  } finally {
+    const relative = path.relative(path.dirname(options.output), staging);
+    assert.ok(relative.startsWith('.environment-optimize-') && !relative.includes(path.sep), '暂存目录超出清理范围。');
+    await rm(staging, { recursive: true, force: true });
+  }
+  console.log(JSON.stringify({ status: report.status, mode: report.mode, before: report.before, after: report.after, reportPath: options.reportPath }));
+  return report;
 }
 
 /** 零外部依赖只读诊断与优化规划模式：不写 GLB、不改源文件，输出结构化 JSON 规划报告。 */

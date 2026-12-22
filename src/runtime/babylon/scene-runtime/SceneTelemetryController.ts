@@ -141,6 +141,11 @@ export class SceneTelemetryController {
     this.motionStaticBatchRuntime.sync();
   }
 
+  /** 控制跨形状 VBO + Data Texture 静态合批（默认关闭，不写入场景文件）。 */
+  setMotionCrossGeometryBatchingEnabled(enabled: boolean): void {
+    this.motionStaticBatchRuntime.setCrossGeometryBatchingEnabled(enabled);
+  }
+
   /** 同一文件重新打开也有独立会话；烘焙期间的保守暂停只属于原会话。 */
   beginSceneSession(sessionId: string): void {
     this.robotJointDebugSystem.clear();

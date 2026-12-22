@@ -12,6 +12,7 @@ import type { SceneDocument } from '../../editor/model/SceneDocument';
 import type { TransformComponent } from '../../editor/model/components';
 import { EntityArrayThinInstanceBatch } from './EntityArrayThinInstanceBatch.ts';
 import type { EntityArrayThinInstanceTransform } from './EntityArrayThinInstanceBatch.ts';
+import { StaticGeometryDataTextureBatch } from './StaticGeometryDataTextureBatch.ts';
 import type { ModelRuntimeEntry } from './SceneRuntime';
 import { canObserveLightingBufferUploads, subscribeLightingBufferUploads, subscribeLightingGeometryUpdates } from './lightingGeometryUpdates.ts';
 
@@ -35,8 +36,11 @@ type Part = { entityId: string; model: ModelRuntimeEntry; mesh: Mesh; geometry: 
   material: Material; localNodes: Array<{ node: TransformNode; parent: Node | null; value: string }>;
   geometryCurrent: () => boolean;
   presentation: string; materialWatch: () => string; materialState: string;
+  materialSchema: Record<string, unknown>; textureIdentities: number[];
   worldUpdateId?: number; transform?: TransformComponent };
 type BatchGroup = { batch: EntityArrayThinInstanceBatch; parts: Part[]; frameKey: string };
+type DtxBatchGroup = { batch: StaticGeometryDataTextureBatch; parts: Part[]; bakedWorlds: Float32Array[]; frameKey: string };
+const CROSS_GEOMETRY_CELL_SIZE_METERS = 20;
 type MaterialCapture = { ok: true; schema: Record<string, unknown>; read: () => string; state: string; textureIdentities: number[] }
   | { ok: false; error: unknown };
 type GeometryHook = { subscription: ReturnType<typeof subscribeLightingGeometryUpdates>;
@@ -60,6 +64,7 @@ const PRESENTATION_FIELDS = ['visibility', 'layerMask', 'renderingGroupId', 'alp
 /** 保留每台设备原层级和运动网格，只接管已被实际驱动确认的相同固定叶片。 */
 export class MotionStaticBatchRuntime {
   private readonly groups: BatchGroup[] = [];
+  private readonly dtxGroups: DtxBatchGroup[] = [];
   /** 仅从主相机候选中逻辑抑制；源对象始终保留在scene.meshes及原业务层级中。 */
   private readonly suspendedMeshes = new Set<AbstractMesh>();
   private readonly retiredCarriers = new WeakSet<AbstractMesh>();
@@ -94,6 +99,7 @@ export class MotionStaticBatchRuntime {
   private beforeAnimationsObserver: Observer<Scene> | null = null;
   private beforeTargetsObserver: Observer<Scene> | null = null;
   private enabled: boolean;
+  private crossGeometryBatchingEnabled = false;
   private installed = false;
   private activationPending = false;
   private activationGeneration = 0;
@@ -126,6 +132,16 @@ export class MotionStaticBatchRuntime {
     this.transitioning = true;
     try { this.clear(); this.layoutKey = ''; this.candidateParts = 0; this.mutations.clear(); }
     finally { this.uninstallHooks(); this.transitioning = false; }
+  }
+
+  /** 控制跨形状 VBO + Data Texture 静态合批（默认关闭，不写入场景文件）。 */
+  setCrossGeometryBatchingEnabled(enabled: boolean): void {
+    const nextEnabled = Boolean(enabled);
+    if (this.disposed || this.crossGeometryBatchingEnabled === nextEnabled) return;
+    this.crossGeometryBatchingEnabled = nextEnabled;
+    this.clear();
+    this.layoutKey = '';
+    if (this.enabled) this.sync();
   }
 
   private requestActivation(): void {
@@ -206,11 +222,12 @@ export class MotionStaticBatchRuntime {
       }));
       if (!this.isActivationCurrent(generation)) return;
       if (key === this.layoutKey) { this.updateGroups(); return; }
-      const previouslyBatched = this.groups.length > 0;
+      const previouslyBatched = this.groups.length > 0 || this.dtxGroups.length > 0;
       this.clear(false);
       if (!this.isActivationCurrent(generation)) return;
       this.layoutKey = key; this.candidateParts = 0;
       const candidates = new Map<string, Part[]>();
+      const singletonDtxBuckets = new Map<string, Part[]>();
       // 只在本次layout收集内共享实际Material对象；下一次build必须重新捕获，失败也不为每个part重复serialize。
       const materialCaptures = new Map<Material, MaterialCapture>();
       for (const [entityId, model] of models) {
@@ -247,7 +264,8 @@ export class MotionStaticBatchRuntime {
             // glTF内嵌图片的name/url可重复；序列化相同仍须共享实际像素来源，不能借用代表资产的纹理。
             const groupKey = JSON.stringify([nodePath(mesh, model.contentRoot), geometrySignature(mesh), captured.schema, captured.textureIdentities, presentation]);
             const part: Part = { entityId, model, mesh, geometry: mesh.geometry!, material, geometryCurrent: watchGeometryBuffers(mesh),
-              localNodes, presentation, materialWatch: captured.read, materialState: captured.state };
+              localNodes, presentation, materialWatch: captured.read, materialState: captured.state,
+              materialSchema: captured.schema, textureIdentities: captured.textureIdentities };
             if (!this.isActivationCurrent(generation)) return;
             this.candidateParts += 1;
             const group = candidates.get(groupKey) ?? []; group.push(part); candidates.set(groupKey, group);
@@ -256,7 +274,16 @@ export class MotionStaticBatchRuntime {
       }
       for (const parts of candidates.values()) {
         if (!this.isActivationCurrent(generation)) return;
-        if (parts.length < 2) continue;
+        if (parts.length < 2) {
+          if (this.crossGeometryBatchingEnabled && parts.length === 1) {
+            const single = parts[0];
+            const bucketKey = createCrossGeometryBucketKey(single);
+            const bucket = singletonDtxBuckets.get(bucketKey) ?? [];
+            bucket.push(single);
+            singletonDtxBuckets.set(bucketKey, bucket);
+          }
+          continue;
+        }
         const representative = parts[0].mesh;
         const sourceRootWorldMatrix = representative.computeWorldMatrix(true).clone();
         if (!this.isActivationCurrent(generation)) return;
@@ -282,7 +309,30 @@ export class MotionStaticBatchRuntime {
           this.suspendedMeshes.add(part.mesh);
         }
       }
-      if (this.isActivationCurrent(generation) && (previouslyBatched || this.groups.length)) this.options.onChanged();
+      if (this.crossGeometryBatchingEnabled) {
+        for (const dtxParts of singletonDtxBuckets.values()) {
+          if (!this.isActivationCurrent(generation)) return;
+          if (dtxParts.length < 2) continue;
+          const dtxBatch = StaticGeometryDataTextureBatch.create(
+            this.scene,
+            dtxParts.map(part => ({ entityId: part.entityId, mesh: part.mesh })),
+            { namePrefix: '__motionStaticDtx', metadata: { motionStaticBatch: true } },
+          );
+          if (!this.isActivationCurrent(generation)) { dtxBatch?.dispose(); return; }
+          if (!dtxBatch) continue;
+          const bakedWorlds = dtxParts.map(part => Float32Array.from(currentWorld(part.mesh).m));
+          const dtxGroup: DtxBatchGroup = { batch: dtxBatch, parts: dtxParts, bakedWorlds, frameKey: '' };
+          this.updateDtxGroup(dtxGroup);
+          this.dtxGroups.push(dtxGroup);
+          for (const part of dtxParts) {
+            if (!this.isActivationCurrent(generation)) return;
+            this.installGeometryHook(part);
+            if (!this.isActivationCurrent(generation)) return;
+            this.suspendedMeshes.add(part.mesh);
+          }
+        }
+      }
+      if (this.isActivationCurrent(generation) && (previouslyBatched || this.groups.length || this.dtxGroups.length)) this.options.onChanged();
     } catch (error) {
       this.fallbackReason = String(error); this.clear(); this.layoutKey = '';
     } finally {
@@ -306,7 +356,10 @@ export class MotionStaticBatchRuntime {
     if (this.disposed) return;
     const active = this.mutations.get(model);
     if (active) { active.depth += 1; return; }
-    const parts = this.groups.flatMap(group => group.parts.filter(part => part.model === model));
+    const parts = [
+      ...this.groups.flatMap(group => group.parts.filter(part => part.model === model)),
+      ...this.dtxGroups.flatMap(group => group.parts.filter(part => part.model === model)),
+    ];
     if (!parts.length) return;
     this.mutations.set(model, { depth: 1, parts });
   }
@@ -361,6 +414,9 @@ export class MotionStaticBatchRuntime {
   isTemporaryMeshEvent(_mesh: AbstractMesh): boolean { return false; }
   getDiagnostics() {
     return { enabled: this.enabled, installed: this.installed, groups: this.groups.length, batchMeshes: this.groups.reduce((sum, group) => sum + group.batch.meshes.length, 0),
+      crossGeometryBatchingEnabled: this.crossGeometryBatchingEnabled,
+      crossGeometryGroups: this.dtxGroups.length,
+      crossGeometryBatchedParts: this.dtxGroups.reduce((sum, group) => sum + group.parts.length, 0),
       suspendedMeshes: this.suspendedMeshes.size, fallbackCount: this.fallbackCount,
       candidateParts: this.candidateParts, fallbackReason: this.fallbackReason, suspended: this.suspended, disposed: this.disposed,
       candidateProviderOwned: this.scene.getActiveMeshCandidates === this.candidateProvider, candidateProviderRejected: this.candidateProviderRejected,
@@ -431,10 +487,13 @@ export class MotionStaticBatchRuntime {
     try {
       const entries = original.data.slice(0, original.length);
       if (!this.disposed) this.beforeActive();
-      if (this.groups.length) {
+      if (this.groups.length || this.dtxGroups.length) {
         const candidates = new Set(entries);
-        if (this.groups.some(group => group.parts.some(part => !candidates.has(part.mesh))
-          || group.batch.meshes.some(mesh => !candidates.has(mesh)))) {
+        const invalidThin = this.groups.some(group => group.parts.some(part => !candidates.has(part.mesh))
+          || group.batch.meshes.some(mesh => !candidates.has(mesh)));
+        const invalidDtx = this.dtxGroups.some(group => group.parts.some(part => !candidates.has(part.mesh))
+          || group.batch.meshes.some(mesh => !candidates.has(mesh)));
+        if (invalidThin || invalidDtx) {
           // 自定义候选只含部分业务源或不接受新增carrier时，不能擅自扩展其可见集合。
           this.candidateProviderRejected = true; this.fallbackReason = '原候选provider不包含完整源与载体，保留原始绘制。';
           this.clear(); this.layoutKey = '';
@@ -479,6 +538,9 @@ export class MotionStaticBatchRuntime {
       for (const group of this.groups) for (const part of group.parts) {
         if (!currentModels.has(part.model) || !this.partCurrent(part, materialStates)) invalid.add(part.model);
       }
+      for (const group of this.dtxGroups) for (const part of group.parts) {
+        if (!currentModels.has(part.model) || !this.partCurrent(part, materialStates)) invalid.add(part.model);
+      }
       for (const model of invalid) this.markModelDirty(model);
       // 新载体只能由宿主在 telemetry 后、lighting 分类前的 sync 创建。
       this.updateGroups(false);
@@ -510,7 +572,39 @@ export class MotionStaticBatchRuntime {
         this.clear(); this.layoutKey = ''; break;
       }
     }
+    for (const dtxGroup of this.dtxGroups) {
+      if (!this.isActivationCurrent(generation)) return;
+      if (!this.updateDtxGroup(dtxGroup)) {
+        this.clear();
+        this.layoutKey = '';
+        break;
+      }
+    }
     this.deferredLayout = false;
+  }
+  private updateDtxGroup(group: DtxBatchGroup): boolean {
+    const stateRows: Array<[string, boolean, boolean]> = [];
+    for (let index = 0; index < group.parts.length; index += 1) {
+      const part = group.parts[index];
+      const world = currentWorld(part.mesh).m;
+      const baked = group.bakedWorlds[index];
+      if (!baked || world.length !== baked.length) return false;
+      for (let i = 0; i < baked.length; i += 1) {
+        if (Math.abs(world[i] - baked[i]) > 1e-5) return false;
+      }
+      const visible = this.options.isEntityVisible(part.entityId) && part.mesh.isEnabled() && part.mesh.isVisible;
+      const pickable = this.options.isEntityPickable(part.entityId) && part.mesh.isPickable;
+      stateRows.push([part.entityId, visible, pickable]);
+    }
+    const key = JSON.stringify(stateRows);
+    if (key === group.frameKey) return true;
+    group.frameKey = key;
+    for (const [entityId, visible, pickable] of stateRows) {
+      group.batch.setEntityVisible(entityId, visible);
+      group.batch.setEntityPickable(entityId, pickable);
+    }
+    group.batch.flushStateTexture();
+    return true;
   }
   private updateGroup(group: BatchGroup, notifyAdded = true, allowNewCarriers = true): boolean {
     const generation = this.activationGeneration;
@@ -567,7 +661,7 @@ export class MotionStaticBatchRuntime {
     hook.models.add(part.model);
   }
   private clear(notify = true): void {
-    const changed = this.groups.length > 0 || this.suspendedMeshes.size > 0;
+    const changed = this.groups.length > 0 || this.dtxGroups.length > 0 || this.suspendedMeshes.size > 0;
     // 先解除逻辑抑制再删除载体，源集合和对象从未改变。
     this.suspendedMeshes.clear();
     for (const hook of this.hooks.values()) {
@@ -581,6 +675,10 @@ export class MotionStaticBatchRuntime {
       for (const mesh of group.batch.meshes) this.retiredCarriers.add(mesh);
       try { this.options.onBatchRemoved(group.batch); } catch (error) { this.fallbackReason = String(error); }
       finally { group.batch.dispose(); }
+    }
+    for (const dtxGroup of this.dtxGroups.splice(0)) {
+      for (const mesh of dtxGroup.batch.meshes) this.retiredCarriers.add(mesh);
+      dtxGroup.batch.dispose();
     }
     if (changed && notify) {
       try { this.options.onChanged(); } catch (error) { this.fallbackReason = String(error); }
@@ -808,6 +906,27 @@ function serializeMaterialWithoutTextureMutation(material: Material): Record<str
       if (hasUrl) Reflect.set(texture, 'url', url);
     }
   }
+}
+function createCrossGeometryBucketKey(part: Part): string {
+  const world = currentWorld(part.mesh);
+  const cellX = Math.floor(world.m[12] / CROSS_GEOMETRY_CELL_SIZE_METERS);
+  const cellY = Math.floor(world.m[13] / CROSS_GEOMETRY_CELL_SIZE_METERS);
+  const cellZ = Math.floor(world.m[14] / CROSS_GEOMETRY_CELL_SIZE_METERS);
+  const kinds = part.mesh
+    .getVerticesDataKinds()
+    .filter(kind => !INSTANCE_ATTRIBUTES.has(kind))
+    .sort();
+  const indexed = part.mesh.getTotalIndices() > 0 ? 'indexed' : 'unindexed';
+  return JSON.stringify([
+    cellX,
+    cellY,
+    cellZ,
+    part.materialSchema,
+    part.textureIdentities,
+    part.presentation,
+    indexed,
+    kinds,
+  ]);
 }
 function snapshotValue(value: unknown): unknown {
   if (value && typeof value === 'object' && 'asArray' in value && typeof value.asArray === 'function') return value.asArray();

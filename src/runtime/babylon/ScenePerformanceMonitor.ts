@@ -6,7 +6,7 @@ import type { AbstractMesh, AbstractEngine, Material, Scene, Observer } from '@b
 import { EngineInstrumentation } from '@babylonjs/core/Instrumentation/engineInstrumentation';
 import { SceneInstrumentation } from '@babylonjs/core/Instrumentation/sceneInstrumentation';
 import type { SceneRuntimePerformanceMetrics } from './SceneRuntime';
-import { getGpuCapabilityProfile } from './gpuCapabilityProfile';
+import { getGpuCapabilityProfile, type GpuCapabilityProfile } from './gpuCapabilityProfile';
 import { GpuFrameTimeSampler, FRAME_WORK_TIMING_SEMANTICS, type FrameWorkTiming } from './GpuFrameTimeSampler.ts';
 import { FrameTimingWindow, type FrameTimingReport, type FrameTimingWallClockReport } from './FrameTimingWindow';
 import { SceneRenderPassDiagnostics, type SceneRenderPassSnapshot } from './SceneRenderPassDiagnostics.ts';
@@ -113,6 +113,7 @@ export type ScenePerformanceSnapshot = FrameWorkTiming & {
   renderTimeMs: number | null;
   activeMeshesEvaluationMs: number | null;
   gpuFrameTimeMs: number | null;
+  gpuCapabilityProfile?: GpuCapabilityProfile | null;
   /** 诊断开启期间完整帧的阶段统计；包含式 CPU 时间与 GPU 帧时间分开报告。 */
   renderPasses?: SceneRenderPassSnapshot | null;
   gpuParticles?: GpuParticleRuntimeSnapshot | null;
@@ -617,6 +618,7 @@ export class ScenePerformanceMonitor {
       activeMeshesEvaluationMs: readCounterValue(this.sceneInstrumentation.activeMeshesEvaluationTimeCounter),
       ...frameWorkTiming,
       gpuFrameTimeMs: frameWorkTiming.gpuFrameMs,
+      gpuCapabilityProfile: getGpuCapabilityProfile(this.engine),
       renderPasses: this.renderPassDiagnostics.sample(),
       gpuParticles: getGpuParticleRuntimeSnapshot(this.scene),
       renderSurface: readRenderSurface(this.engine),

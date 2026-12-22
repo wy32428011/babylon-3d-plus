@@ -11,6 +11,8 @@ import { type AutoPatrolMarkerPick } from '../EditorAutoPatrolRuntime';
 import { intersectWorldRayWithModelDisplayBounds } from '../modelPickBounds';
 import { prepareInstancedMeshesForSelectionOutline } from '../instancedSelectionBuffers';
 import { EntityArrayThinInstanceBatch } from '../EntityArrayThinInstanceBatch';
+import { HybridGpuPickingController } from '../HybridGpuPickingController';
+import { readStaticDtxBatchFromMesh } from '../StaticGeometryDataTextureBatch';
 import { mergeSceneRuntimeHighlightEntityIds } from '../sceneRuntimeHighlight';
 import { clearSceneSelectionHighlight, createSceneSelectionHighlightLayer, setSceneSelectionHighlightGroups, type SceneSelectionHighlightLayer } from '../sceneSelectionHighlight';
 import { excludeFixedTrackMeshes, getFixedTrackNodes } from '../fixedTrackHighlightNodes';
@@ -45,7 +47,11 @@ type Dependencies = {
 
 /** ScenePickingAndSelectionController 的资源、状态及取消/释放操作在同一领域内维护。 */
 export class ScenePickingAndSelectionController {
-  constructor(private readonly context: SceneRuntimeContext, private readonly dependencies: Dependencies) {}
+  public readonly hybridGpuPicking: HybridGpuPickingController;
+
+  constructor(private readonly context: SceneRuntimeContext, private readonly dependencies: Dependencies) {
+    this.hybridGpuPicking = new HybridGpuPickingController(context.scene);
+  }
 
   public selectedEntityIds = new Set<string>();
   public localHighlightedEntityIds = new Set<string>();
@@ -78,6 +84,7 @@ export class ScenePickingAndSelectionController {
     if (this.disposed) return;
     this.disposed = true;
     this.clearSlotHighlights();
+    runSceneRuntimeCleanup(this.context, '混合 GPU 拾取器', () => this.hybridGpuPicking.dispose());
     runSceneRuntimeCleanup(this.context, '模型选择描边', () => this.modelSelectionOutlineLayer.dispose());
     this.selectedEntityIds.clear();
     this.localHighlightedEntityIds.clear();
@@ -113,6 +120,49 @@ export class ScenePickingAndSelectionController {
   /** 在画布客户端坐标位置拾取可编辑 Mesh，并把 thinInstanceIndex 还原为具体阵列实体 ID。 */
   pickEntityIdAtCanvasPoint(clientX: number, clientY: number, canvas: HTMLCanvasElement): string | null {
     return this.pickSceneEntityHitAtCanvasPoint(clientX, clientY, canvas, 'editable')?.entityId ?? null;
+  }
+
+  setHybridGpuPickingEnabled(enabled: boolean): void {
+    this.hybridGpuPicking.setEnabled(enabled);
+  }
+
+  getHybridGpuPickingMetrics() {
+    return this.hybridGpuPicking.getMetrics();
+  }
+
+  /**
+   * 混合异步拾取入口（默认未启用时自动回退同步 CPU 拾取；不改变原有同步接口）。
+   * 仅调用 GPUPicker 单点 pickAsync 并严格保留合法 thinInstanceIndex = 0。
+   */
+  async pickEntityIdAtCanvasPointAsync(
+    clientX: number,
+    clientY: number,
+    canvas: HTMLCanvasElement,
+    mode: 'editable' | 'runtime-model' = 'editable',
+  ): Promise<string | null> {
+    const point = this.getCanvasPickPoint(clientX, clientY, canvas);
+    if (!point) return null;
+    const isCandidate = (entityId: string): boolean => mode === 'runtime-model'
+      ? this.dependencies.document.isRuntimeModelSceneSelectable(entityId)
+      : this.dependencies.document.isEntityScenePickable(entityId) && this.isEntityPickableFromActiveCamera(entityId);
+    const { result } = await this.hybridGpuPicking.pickAsync(point.x, point.y, {
+      collectPickableMeshes: () => this.context.scene.meshes.filter((mesh) => {
+        if (mesh.isDisposed() || !mesh.isEnabled() || !mesh.isVisible || mesh.visibility <= 0) return false;
+        const batch = this.dependencies.arrays.modelArrayBatchByMeshUniqueId.get(mesh.uniqueId);
+        if (batch) return mode === 'runtime-model' || (mesh.isPickable && batch.hasPickableEntities());
+        const staticDtxBatch = readStaticDtxBatchFromMesh(mesh);
+        if (staticDtxBatch) return mode === 'runtime-model' || (mesh.isPickable && staticDtxBatch.hasPickableEntities());
+        if (mode === 'editable' && !mesh.isPickable) return false;
+        const entityId = this.readEntityIdFromMesh(mesh);
+        return entityId !== null && isCandidate(entityId);
+      }),
+      resolveHit: (mesh, thinInstanceIndex) => {
+        const entityId = this.readEntityIdFromMesh(mesh, thinInstanceIndex);
+        return entityId && isCandidate(entityId) ? entityId : null;
+      },
+      fallbackCpuPick: () => this.pickSceneEntityHitAtCanvasPoint(clientX, clientY, canvas, mode)?.entityId ?? null,
+    });
+    return result;
   }
 
   /** 运行预览和发布 Viewer 只读拾取真实业务模型；locked 不影响查看，但隐藏和辅助对象仍被过滤。 */
@@ -350,6 +400,8 @@ export class ScenePickingAndSelectionController {
       if (mesh.isDisposed() || !mesh.isEnabled() || !mesh.isVisible || mesh.visibility <= 0) return false;
       const batch = this.dependencies.arrays.modelArrayBatchByMeshUniqueId.get(mesh.uniqueId);
       if (batch) return mode === 'runtime-model' || (mesh.isPickable && batch.hasPickableEntities());
+      const staticDtxBatch = readStaticDtxBatchFromMesh(mesh);
+      if (staticDtxBatch) return mode === 'runtime-model' || (mesh.isPickable && staticDtxBatch.hasPickableEntities());
       if (mode === 'editable' && !mesh.isPickable) return false;
       const entityId = this.readEntityIdFromMesh(mesh);
       return entityId !== null && isCandidate(entityId);
@@ -360,6 +412,7 @@ export class ScenePickingAndSelectionController {
       const entityId = this.readEntityIdFromMesh(
         picked.pickedMesh ?? null,
         typeof picked.thinInstanceIndex === 'number' ? picked.thinInstanceIndex : null,
+        typeof picked.faceId === 'number' ? picked.faceId : null,
       );
       if (entityId && isCandidate(entityId)) return { entityId, distance: picked.distance, precise: true };
     }
@@ -555,13 +608,22 @@ export class ScenePickingAndSelectionController {
     return selectedEntityIds;
   }
 
-  /** 从普通 Mesh 元数据或矩阵批次 thinInstanceIndex 中读取编辑器实体 ID。 */
-  public readEntityIdFromMesh(mesh: AbstractMesh | null, thinInstanceIndex: number | null = null): string | null {
+  /** 从普通 Mesh 元数据、矩阵批次 thinInstanceIndex 或静态 DTX 批次 faceId 中读取编辑器实体 ID。 */
+  public readEntityIdFromMesh(
+    mesh: AbstractMesh | null,
+    thinInstanceIndex: number | null = null,
+    faceId: number | null = null,
+  ): string | null {
     if (!mesh) return null;
 
     const modelArrayBatch = this.dependencies.arrays.modelArrayBatchByMeshUniqueId.get(mesh.uniqueId);
     if (modelArrayBatch && thinInstanceIndex !== null) {
       return modelArrayBatch.getEntityIdForThinInstance(mesh, thinInstanceIndex);
+    }
+
+    const staticDtxBatch = readStaticDtxBatchFromMesh(mesh);
+    if (staticDtxBatch && faceId !== null) {
+      return staticDtxBatch.resolvePickByFaceId(faceId, mesh)?.entityId ?? null;
     }
 
     const metadata = mesh.metadata as EditorMeshMetadata | null | undefined;

@@ -52,6 +52,10 @@ import {
 } from './ArcRotateCameraViewController';
 import { createBackgroundFrameRequester } from './backgroundFrameRequester';
 import { AdaptiveResolutionController } from './AdaptiveResolutionController';
+import {
+  resolveLargeScenePerformancePreset,
+  type LargeScenePerformanceProfileId,
+} from './largeScenePerformanceProfile';
 import type { Observer } from '@babylonjs/core/Misc/observable.js';
 
 export { EDITOR_GRID_CELL_SIZES, DEFAULT_EDITOR_GRID_SETTINGS } from './EditorGroundGrid';
@@ -90,6 +94,10 @@ export type BabylonViewportOptions = {
   opaqueCanvas?: boolean;
   /** 显式运动降分辨率，静止后恢复；缺省关闭，不改变脚本或MQTT节拍。 */
   adaptiveResolution?: boolean;
+  /** 可选的大场景性能档位预设（默认未指定时保持原有选项行为）。 */
+  performanceProfile?: LargeScenePerformanceProfileId;
+  /** 可选的运动降分辨率倍率（默认取预设或 1.5）。 */
+  adaptiveMotionScale?: number;
   /** 设为 true 时要求真实硬件 WebGL，并拒绝 SwiftShader、WARP 等软件 renderer 回退。 */
   requireHardwareAcceleration?: boolean;
   /** 可选日志回调，用于向上层控制台输出 GPU renderer 诊断信息。 */
@@ -143,7 +151,7 @@ export type BabylonViewport = {
   setCameraOrientation: (orientation: CameraOrientation, options?: CameraViewTransitionOptions) => void;
   setCameraProjection: (projection: CameraProjection) => void;
   setGridSettings: (settings: EditorGridSettings) => void;
-  setAdaptiveResolution: (enabled: boolean) => void;
+  setAdaptiveResolution: (enabled: boolean, motionScale?: number) => void;
   /** 宿主/DPR更新基础像素比，不覆盖本控制器临时运动等级。 */
   setBaseHardwareScalingLevel: (level: number) => void;
   getAdaptiveResolutionState: () => ReturnType<AdaptiveResolutionController['getSnapshot']> | null;
@@ -575,12 +583,29 @@ function assertHardwareAcceleratedBackend(engine: AbstractEngine, onLog?: (messa
   onLog?.(`[Babylon] 硬件加速 WebGPU 已启用：renderer=${renderer}`);
 }
 
+function resolveEffectiveOpaqueCanvas(options: BabylonViewportOptions): boolean {
+  if (options.opaqueCanvas !== undefined) return options.opaqueCanvas === true;
+  return Boolean(options.performanceProfile && resolveLargeScenePerformancePreset(options.performanceProfile).opaqueCanvas);
+}
+
+function resolveEffectiveAdaptiveResolution(options: BabylonViewportOptions): boolean {
+  if (options.adaptiveResolution !== undefined) return options.adaptiveResolution === true;
+  return Boolean(options.performanceProfile && resolveLargeScenePerformancePreset(options.performanceProfile).adaptiveResolution);
+}
+
+function resolveEffectiveAdaptiveMotionScale(options: BabylonViewportOptions): number {
+  if (options.adaptiveMotionScale !== undefined) return options.adaptiveMotionScale;
+  return options.performanceProfile
+    ? resolveLargeScenePerformancePreset(options.performanceProfile).adaptiveMotionScale
+    : 1.5;
+}
+
 function createWebGLViewportEngine(canvas: HTMLCanvasElement, options: BabylonViewportOptions): Engine {
   const requireHardwareAcceleration = options.requireHardwareAcceleration ?? false;
   if (!requireHardwareAcceleration) assertWebGLSupported();
   try {
     const candidate = new Engine(canvas, true, {
-      alpha: options.opaqueCanvas !== true,
+      alpha: !resolveEffectiveOpaqueCanvas(options),
       preserveDrawingBuffer: false,
       stencil: true,
       powerPreference: 'high-performance',
@@ -637,7 +662,7 @@ export async function createBabylonViewportAsync(
       const { createWebGPUViewportEngine } = await import('./webgpuViewportEngine');
       signal?.throwIfAborted();
       attemptedInitialization = true;
-      engine = await initializeOnCanvas(canvas, signal, () => createWebGPUViewportEngine(canvas, options.opaqueCanvas === true, signal));
+      engine = await initializeOnCanvas(canvas, signal, () => createWebGPUViewportEngine(canvas, resolveEffectiveOpaqueCanvas(options), signal));
       if (options.requireHardwareAcceleration) assertHardwareAcceleratedBackend(engine, options.onLog);
     } catch (error) {
       if (engine) { engine.dispose(); engine = null; }
@@ -768,6 +793,7 @@ function createViewportResources(
   );
   let disposed = false;
   let adaptiveResolution: AdaptiveResolutionController | null = null;
+  let currentAdaptiveMotionScale = resolveEffectiveAdaptiveMotionScale(options);
   let observedCamera: Camera | null = null;
   let cameraMotionObserver: Observer<Camera> | null = null;
   let cameraMoved = false;
@@ -775,11 +801,20 @@ function createViewportResources(
     if (cameraMotionObserver) observedCamera?.onViewMatrixChangedObservable.remove(cameraMotionObserver);
     observedCamera = null; cameraMotionObserver = null; cameraMoved = false;
   };
-  const setAdaptiveResolution = (enabled: boolean): void => {
+  const setAdaptiveResolution = (enabled: boolean, motionScale?: number): void => {
     if (disposed) return;
-    if (!enabled) { adaptiveResolution?.dispose(); adaptiveResolution = null; clearAdaptiveCamera(); return; }
+    if (!enabled) {
+      if (motionScale !== undefined) currentAdaptiveMotionScale = motionScale;
+      adaptiveResolution?.dispose(); adaptiveResolution = null; clearAdaptiveCamera(); return;
+    }
+    const nextMotionScale = motionScale ?? currentAdaptiveMotionScale;
+    if (adaptiveResolution && Math.abs(currentAdaptiveMotionScale - nextMotionScale) > 0.001) {
+      adaptiveResolution.dispose(); adaptiveResolution = null; clearAdaptiveCamera();
+    }
+    currentAdaptiveMotionScale = nextMotionScale;
     if (!adaptiveResolution) {
       adaptiveResolution = new AdaptiveResolutionController(engine, {
+        motionScale: currentAdaptiveMotionScale,
         onError: error => options.onLog?.(`运动分辨率控制已暂停：${getErrorMessage(error)}`),
       });
     }
@@ -793,9 +828,9 @@ function createViewportResources(
     // 保留Viewer原DPR桥接的1e-3容差，关闭自适应时也不引入无意义的resize。
     if (Math.abs(engine.getHardwareScalingLevel() - level) > .001) engine.setHardwareScalingLevel(level);
     // 明确的宿主基础配置变更开启新周期；同步观察者抢占时不重新接管。
-    if (reenable && engine.getHardwareScalingLevel() === level) setAdaptiveResolution(true);
+    if (reenable && engine.getHardwareScalingLevel() === level) setAdaptiveResolution(true, currentAdaptiveMotionScale);
   };
-  setAdaptiveResolution(options.adaptiveResolution === true);
+  setAdaptiveResolution(resolveEffectiveAdaptiveResolution(options), currentAdaptiveMotionScale);
   let contextLost = false;
   let renderFailed = false;
 

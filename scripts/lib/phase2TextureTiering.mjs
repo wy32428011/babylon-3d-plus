@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { analyzeEnvironmentSpatialChunkPlan } from './phase2EnvironmentSpatialChunk.mjs';
 import { readModelGlb } from './phase2AssetSemantics.mjs';
 
 export const TEXTURE_TIER_MAX_SIZES = Object.freeze({
@@ -788,6 +789,21 @@ export function analyzeGlbOptimizationPlan(input, options = {}) {
       ? ` --max-texture-size ${maxTextureSize}`
       : '';
 
+  let spatialChunkRecommendation;
+  try {
+    const chunkPlan = analyzeEnvironmentSpatialChunkPlan(bytes);
+    const { buckets: _buckets, ...summary } = chunkPlan;
+    spatialChunkRecommendation = {
+      ...summary,
+      suggestedCommand: `npm run optimize:environment-glb -- "<input.glb>" "<output.chunked.glb>" --mode env-spatial-chunk --chunk-size ${summary.chunkSizeMeters}`,
+    };
+  } catch (error) {
+    spatialChunkRecommendation = {
+      available: false,
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
+
   return {
     status: 'PLAN_ONLY',
     generatedAt: new Date().toISOString(),
@@ -860,5 +876,6 @@ export function analyzeGlbOptimizationPlan(input, options = {}) {
         },
       },
     },
+    spatialChunkRecommendation,
   };
 }

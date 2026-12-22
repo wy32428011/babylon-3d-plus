@@ -12,6 +12,8 @@ export type SceneRuntimeContext = {
   readonly scene: Scene;
   /** 仅宿主确实遮挡初始场景且尚未进入首帧验证时返回true。 */
   readonly canDeferPreparationClassification?: () => boolean;
+  /** 宿主当前处于加载准备蒙版期间时返回 true（独立于分类延迟实验开关）。 */
+  readonly isScenePreparing?: () => boolean;
   readonly pushLog: (message: string) => void;
   readonly onModelMeasurementChanged: (entityId: string) => void;
   readonly notifyEnvironmentSnapshot: (snapshot: EnvironmentRuntimeSnapshot) => void;

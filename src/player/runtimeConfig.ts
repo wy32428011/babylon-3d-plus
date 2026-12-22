@@ -6,6 +6,10 @@ import {
   type StackerSimulationScenario,
 } from '../editor/model/SceneDocument';
 import { assertNoSensitiveRuntimeConfig, isSensitiveRuntimeConfigKey } from './runtimeConfigSecurity';
+import {
+  isLargeScenePerformanceProfileId,
+  type LargeScenePerformanceProfileId,
+} from '../runtime/babylon/largeScenePerformanceProfile';
 
 /** Web Viewer 启动配置。 */
 export type PlayerRuntimeConfig = {
@@ -29,6 +33,8 @@ export type PlayerRuntimeConfig = {
     /** 显式启用不透明画布；省略时保持旧 Viewer 的透明上下文。 */
     opaqueCanvas?: boolean;
     adaptiveResolution?: boolean;
+    /** 显式指定 Viewer 大场景性能档位；省略时保持旧行为且不注入默认键。 */
+    performanceProfile?: LargeScenePerformanceProfileId;
   };
   mqtt: MqttConfig;
   digitalTwin?: {
@@ -350,7 +356,7 @@ export function parsePlayerRuntimeConfig(value: unknown): PlayerRuntimeConfig {
   assertKeys(page, ['title', 'loadingText', 'backgroundColor'], 'runtime-config.page');
   assertKeys(paths, ['scene', 'assetManifest', 'assetBase'], 'runtime-config.paths');
   assertKeys(viewer, ['showGrid', 'allowCameraControl', 'showStatusOverlay',
-    ...['opaqueCanvas', 'adaptiveResolution'].filter(key => Object.hasOwn(viewer, key))], 'runtime-config.viewer');
+    ...['opaqueCanvas', 'adaptiveResolution', 'performanceProfile'].filter(key => Object.hasOwn(viewer, key))], 'runtime-config.viewer');
   const backgroundColor = assertString(page.backgroundColor, 'runtime-config.page.backgroundColor', 7);
   if (!/^#[0-9a-f]{6}$/i.test(backgroundColor)) throw new Error('runtime-config.page.backgroundColor 必须是 #RRGGBB。');
 
@@ -386,6 +392,14 @@ export function parsePlayerRuntimeConfig(value: unknown): PlayerRuntimeConfig {
       showStatusOverlay: assertBoolean(viewer.showStatusOverlay, 'runtime-config.viewer.showStatusOverlay'),
       ...(Object.hasOwn(viewer, 'opaqueCanvas') ? { opaqueCanvas: assertBoolean(viewer.opaqueCanvas, 'runtime-config.viewer.opaqueCanvas') } : {}),
       ...(Object.hasOwn(viewer, 'adaptiveResolution') ? { adaptiveResolution: assertBoolean(viewer.adaptiveResolution, 'runtime-config.viewer.adaptiveResolution') } : {}),
+      ...(Object.hasOwn(viewer, 'performanceProfile') ? {
+        performanceProfile: (() => {
+          if (!isLargeScenePerformanceProfileId(viewer.performanceProfile)) {
+            throw new Error('runtime-config.viewer.performanceProfile 仅支持 fidelity、balanced 或 performance。');
+          }
+          return viewer.performanceProfile;
+        })(),
+      } : {}),
     },
     mqtt: parseMqttConfig(config.mqtt),
     ...(digitalTwin ? { digitalTwin } : {}),

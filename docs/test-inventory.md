@@ -4,8 +4,8 @@
 
 ## 统计与证据边界
 
-- 候选文件总数：1040；测试/runner/smoke 候选：914；fixture/helper/治理工具：126。
-- npm 测试/smoke 入口：166；有静态入口的候选：748；无静态 npm 入口：166（已登记定向命令与条件）；未分类：0。
+- 候选文件总数：1043；测试/runner/smoke 候选：917；fixture/helper/治理工具：126。
+- npm 测试/smoke 入口：169；有静态入口的候选：751；无静态 npm 入口：166（已登记定向命令与条件）；未分类：0。
 - P4 逐文件复核原始 301 项，分类注册表保留源码摘要、用途、执行命令、前置与证据行；完整性/摘要/证据漂移即失败。登记表示已识别如何运行，不等于运行成功。新增无静态入口的候选必须补分类。
 - CI 静态可达候选：178。这些数字不是测试执行数、断言数或通过数，不能宣称全仓单测已覆盖。
 - 范围为 tests/ 的全部文件及 scripts/ 中 含 test/smoke 分隔词或 run-*integration 命名的文件（排除清单生成器）；其他目录/自定义命名测试不在自动发现范围。
@@ -694,6 +694,9 @@
 | tests/runtime/inspectionViewerWebGL.test.mjs | 包含文件/源码断言候选 | test:inspection | 未证明跨平台 | Node 原生 strip-types；含全局状态/环境变量；保留独立进程；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/ktx2DecodeWorkerPool.test.ts | Node 测试候选 | test:local-decoders | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/ktx2WorkerDecoder.test.mjs | NullEngine；包含文件/源码断言候选 | test:local-decoders | 未证明跨平台 | Node 原生 transform-types；含全局状态/环境变量；保留独立进程；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
+| tests/runtime/largeSceneP0Optimization.test.mjs | NullEngine；包含文件/源码断言候选 | test:large-scene-p0 | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
+| tests/runtime/largeSceneP1Optimization.test.mjs | NullEngine；包含文件/源码断言候选 | test:large-scene-p1 | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
+| tests/runtime/largeSceneP2Optimization.test.mjs | NullEngine；包含文件/源码断言候选 | test:large-scene-p2 | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/ledTelemetry.webgl.mjs | browser / WebGL 候选；包含文件/源码断言候选 | test:led-telemetry:webgl | 未证明跨平台 | 含全局状态/环境变量；保留独立进程；含服务/端口；复核端口与关闭流程 | 否 / 未确认 |
 | tests/runtime/liftMotionArrowRenderer.test.mjs | NullEngine | test、test:ci、test:lift-motion-arrows | 未证明跨平台 | Node 原生 strip-types；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/runtime/liftMotionArrowSystem.test.mjs | Node 测试候选 | test、test:ci、test:lift-motion-arrows | 未证明跨平台 | Node 原生 strip-types；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |

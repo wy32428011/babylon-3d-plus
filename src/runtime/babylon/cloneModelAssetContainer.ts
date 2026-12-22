@@ -8,6 +8,7 @@ import { Mesh } from '@babylonjs/core/Meshes/mesh.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import type { Animation, Node } from '@babylonjs/core';
 import { cloneMaterialWithSharedTexturePixels } from './cloneMaterialWithSharedTexturePixels.ts';
+import { withNewMaterialDirtyGuard } from './withNewMaterialDirtyGuard.ts';
 
 type ModelAnimationPlayback = { started: boolean; playing: boolean; loop: boolean; speed: number; from: number; to: number; additive: boolean };
 const templateAnimationPlayback = new WeakMap<AssetContainer, ModelAnimationPlayback[]>();
@@ -81,74 +82,76 @@ export function cloneModelAssetContainer(source: AssetContainer, shareReadonlyGe
     return copy;
   };
   try {
-    const entries = source.instantiateModelsToScene(name => name, false, { doNotInstantiate: true });
-    working.rootNodes.push(...entries.rootNodes);
-    working.skeletons.push(...entries.skeletons);
-    working.animationGroups.push(...entries.animationGroups);
-    const seen = new Set<Node>();
-    const claimedSources = new Set<Node>();
-    const visit = (node: Node, sourceParent?: Node): void => {
-      if (seen.has(node)) return;
-      seen.add(node);
-      const original = node instanceof Mesh && node.source
-        ? node.source
-        : (sourceParent?.getChildren() ?? sourceRoots).find(candidate => !claimedSources.has(candidate)
-          && candidate.name === node.name && candidate.getClassName() === node.getClassName());
-      if (original) {
-        claimedSources.add(original);
-        node.id = original.id;
-      }
-      node.metadata = cloneModelMetadata(node.metadata);
-      node.animations = node.animations.map(cloneAnimation);
-      if (node instanceof AbstractMesh) {
-        working.meshes.push(node);
-        if (node instanceof Mesh) {
-          // 仅已验证的新包可共享只读 Geometry；不加入工作容器的 dispose 清单，源 lease 负责恢复/释放。
-          if (!shareReadonlyGeometry) {
-            node.makeGeometryUnique();
-            if (node.geometry) working.geometries.push(node.geometry);
-          }
-          if (node.morphTargetManager) {
-            const manager = node.morphTargetManager;
-            working.morphTargetManagers.push(manager);
-            for (let i = 0; i < manager.numTargets; i++) {
-              const target = manager.getTarget(i);
-              // Babylon MorphTarget.clone() 仍引用原始顶点数组；参数脚本可直接修改这些数组。
-              const positions = target.getPositions(); if (positions) target.setPositions(positions.slice());
-              const normals = target.getNormals(); if (normals) target.setNormals(normals.slice());
-              const tangents = target.getTangents(); if (tangents) target.setTangents(tangents.slice());
-              const uvs = target.getUVs(); if (uvs) target.setUVs(uvs.slice());
-              const uv2s = target.getUV2s(); if (uv2s) target.setUV2s(uv2s.slice());
-              const colors = target.getColors(); if (colors) target.setColors(colors.slice());
-              target.animations = target.animations.map(cloneAnimation);
-            }
-          }
-          if (node.material) node.material = cloneMaterial(node.material);
+    withNewMaterialDirtyGuard(scene, () => {
+      const entries = source.instantiateModelsToScene(name => name, false, { doNotInstantiate: true });
+      working.rootNodes.push(...entries.rootNodes);
+      working.skeletons.push(...entries.skeletons);
+      working.animationGroups.push(...entries.animationGroups);
+      const seen = new Set<Node>();
+      const claimedSources = new Set<Node>();
+      const visit = (node: Node, sourceParent?: Node): void => {
+        if (seen.has(node)) return;
+        seen.add(node);
+        const original = node instanceof Mesh && node.source
+          ? node.source
+          : (sourceParent?.getChildren() ?? sourceRoots).find(candidate => !claimedSources.has(candidate)
+            && candidate.name === node.name && candidate.getClassName() === node.getClassName());
+        if (original) {
+          claimedSources.add(original);
+          node.id = original.id;
         }
-      } else if (node instanceof TransformNode) working.transformNodes.push(node);
-      else if (node instanceof Camera) working.cameras.push(node);
-      else if (node instanceof Light) working.lights.push(node);
-      for (const child of node.getChildren()) visit(child, original);
-    };
-    for (const root of entries.rootNodes) visit(root);
-    for (const group of working.animationGroups) {
-      for (const target of group.targetedAnimations) {
-        target.animation = cloneAnimation(target.animation);
-        target.target = materialTargets.get(target.target) ?? target.target;
+        node.metadata = cloneModelMetadata(node.metadata);
+        node.animations = node.animations.map(cloneAnimation);
+        if (node instanceof AbstractMesh) {
+          working.meshes.push(node);
+          if (node instanceof Mesh) {
+            // 仅已验证的新包可共享只读 Geometry；不加入工作容器的 dispose 清单，源 lease 负责恢复/释放。
+            if (!shareReadonlyGeometry) {
+              node.makeGeometryUnique();
+              if (node.geometry) working.geometries.push(node.geometry);
+            }
+            if (node.morphTargetManager) {
+              const manager = node.morphTargetManager;
+              working.morphTargetManagers.push(manager);
+              for (let i = 0; i < manager.numTargets; i++) {
+                const target = manager.getTarget(i);
+                // Babylon MorphTarget.clone() 仍引用原始顶点数组；参数脚本可直接修改这些数组。
+                const positions = target.getPositions(); if (positions) target.setPositions(positions.slice());
+                const normals = target.getNormals(); if (normals) target.setNormals(normals.slice());
+                const tangents = target.getTangents(); if (tangents) target.setTangents(tangents.slice());
+                const uvs = target.getUVs(); if (uvs) target.setUVs(uvs.slice());
+                const uv2s = target.getUV2s(); if (uv2s) target.setUV2s(uv2s.slice());
+                const colors = target.getColors(); if (colors) target.setColors(colors.slice());
+                target.animations = target.animations.map(cloneAnimation);
+              }
+            }
+            if (node.material) node.material = cloneMaterial(node.material);
+          }
+        } else if (node instanceof TransformNode) working.transformNodes.push(node);
+        else if (node instanceof Camera) working.cameras.push(node);
+        else if (node instanceof Light) working.lights.push(node);
+        for (const child of node.getChildren()) visit(child, original);
+      };
+      for (const root of entries.rootNodes) visit(root);
+      for (const group of working.animationGroups) {
+        for (const target of group.targetedAnimations) {
+          target.animation = cloneAnimation(target.animation);
+          target.target = materialTargets.get(target.target) ?? target.target;
+        }
       }
-    }
-    for (const skeleton of working.skeletons) {
-      for (const bone of skeleton.bones) bone.animations = bone.animations.map(cloneAnimation);
-    }
-    const playback = templateAnimationPlayback.get(source) ?? [];
-    for (let i = 0; i < working.animationGroups.length; i++) {
-      const original = playback[i];
-      if (!original?.started) continue;
-      const group = working.animationGroups[i];
-      group.start(original.loop, original.speed, original.from, original.to, original.additive);
-      if (!original.playing) group.pause();
-    }
-    working.removeAllFromScene();
+      for (const skeleton of working.skeletons) {
+        for (const bone of skeleton.bones) bone.animations = bone.animations.map(cloneAnimation);
+      }
+      const playback = templateAnimationPlayback.get(source) ?? [];
+      for (let i = 0; i < working.animationGroups.length; i++) {
+        const original = playback[i];
+        if (!original?.started) continue;
+        const group = working.animationGroups[i];
+        group.start(original.loop, original.speed, original.from, original.to, original.additive);
+        if (!original.playing) group.pause();
+      }
+      working.removeAllFromScene();
+    });
     return working;
   } catch (error) {
     working.dispose();

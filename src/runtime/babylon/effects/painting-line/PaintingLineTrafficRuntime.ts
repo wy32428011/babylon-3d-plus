@@ -39,7 +39,6 @@ import {
   PaintingLineStopperTrafficController,
   PaintingLineTrafficGraph,
   readPaintingLineStopperState,
-  sameNormalizedStopperQueue,
   type PaintingLineStopperState,
   type PaintingLineTrafficVehicle,
 } from './paintingLineStopperTraffic';

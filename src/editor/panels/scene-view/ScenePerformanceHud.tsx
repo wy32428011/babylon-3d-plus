@@ -1,5 +1,10 @@
 import { memo, useCallback, useSyncExternalStore, type Dispatch, type SetStateAction } from 'react';
 import type { ScenePerformanceSnapshot } from '../../../runtime/babylon/ScenePerformanceMonitor';
+import {
+  LARGE_SCENE_PERFORMANCE_PRESETS,
+  recommendPerformanceProfileForGpu,
+  type LargeScenePerformanceProfileId,
+} from '../../../runtime/babylon/largeScenePerformanceProfile';
 import type { EditorPerformanceRunSnapshot } from '../../runtime/editorPerformanceRunSession';
 import type {
   ScenePerformanceHudStore,
@@ -23,6 +28,8 @@ type Props = {
   handleCopyPerformanceReport: () => Promise<void>;
   adaptiveResolutionEnabled?: boolean;
   onAdaptiveResolutionChange?: (enabled: boolean) => void;
+  performanceProfile?: LargeScenePerformanceProfileId;
+  onPerformanceProfileChange?: (profile: LargeScenePerformanceProfileId) => void;
 };
 
 const EMPTY_HUD_STORE_SNAPSHOT: ScenePerformanceHudStoreSnapshot = Object.freeze({
@@ -53,6 +60,8 @@ export const ScenePerformanceHud = memo(function ScenePerformanceHud({
   handleCopyPerformanceReport,
   adaptiveResolutionEnabled,
   onAdaptiveResolutionChange,
+  performanceProfile = 'fidelity',
+  onPerformanceProfileChange,
 }: Props) {
   const subscribe = store ? store.subscribe : NOOP_SUBSCRIBE;
   const getEffectiveStoreSnapshot = useCallback((): ScenePerformanceHudStoreSnapshot => {
@@ -137,6 +146,7 @@ export const ScenePerformanceHud = memo(function ScenePerformanceHud({
                   <div><dt>选择同步</dt><dd>{formatPerformanceMetric(performanceSnapshot.runtime.lastSelectionSyncDurationMs)} ms / {performanceSnapshot.runtime.lastSelectionChangedEntityCount} 个</dd></div>
                   <div><dt>编辑态分组</dt><dd>{formatPerformanceMetric(performanceSnapshot.editThinInstancePlan.lastDurationMs)} ms / {performanceSnapshot.editThinInstancePlan.entityCount.toLocaleString()} 个</dd></div>
                   <div><dt>Long Task</dt><dd>{performanceSnapshot.longTaskCount} / {formatPerformanceMetric(performanceSnapshot.longTaskDurationMs)} ms</dd></div>
+                  <div><dt>GPU 档位</dt><dd>{performanceSnapshot.gpuCapabilityProfile?.status === 'measured' && performanceSnapshot.gpuCapabilityProfile.tier ? performanceSnapshot.gpuCapabilityProfile.tier : 'N/A'}</dd></div>
                   {isPerformanceRun && performanceRunSnapshot ? <>
                     <div><dt>遥测帧 / 峰值</dt><dd>{performanceRunSnapshot.telemetry.lastFrameTimeMs === null ? 'N/A' : formatPerformanceMetric(performanceRunSnapshot.telemetry.lastFrameTimeMs, 2)} / {performanceRunSnapshot.telemetry.maxFrameTimeMs === null ? 'N/A' : formatPerformanceMetric(performanceRunSnapshot.telemetry.maxFrameTimeMs, 2)} ms</dd></div>
                     <div><dt>候选重建（本次）</dt><dd>{performanceRunSnapshot.telemetry.candidateRebuilds.toLocaleString()}</dd></div>
@@ -144,6 +154,34 @@ export const ScenePerformanceHud = memo(function ScenePerformanceHud({
                     <div><dt>诊断写入（本次）</dt><dd>{performanceRunSnapshot.telemetry.diagnosticWrites.toLocaleString()}</dd></div>
                   </> : null}
                 </dl>
+                {onPerformanceProfileChange ? (
+                  <div className="scene-performance-profile-option">
+                    <label title="仅本次编辑器会话生效，不写入场景文件。">
+                      <span>大场景性能档位（本次会话）</span>
+                      <select
+                        aria-label="大场景性能档位"
+                        value={performanceProfile}
+                        onChange={event => onPerformanceProfileChange(event.target.value as LargeScenePerformanceProfileId)}
+                      >
+                        {Object.values(LARGE_SCENE_PERFORMANCE_PRESETS).map(preset => (
+                          <option key={preset.id} value={preset.id}>{preset.label}</option>
+                        ))}
+                      </select>
+                    </label>
+                    {recommendPerformanceProfileForGpu(performanceSnapshot.gpuCapabilityProfile) === 'performance' && performanceProfile === 'fidelity' ? (
+                      <p className="scene-performance-run-note">
+                        检测到 T0 核显/保守档位，建议切换为流畅档。
+                        <button
+                          className="scene-performance-copy"
+                          onClick={() => onPerformanceProfileChange('performance')}
+                          type="button"
+                        >
+                          一键切至流畅档
+                        </button>
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
                 {onAdaptiveResolutionChange ? <label className="scene-performance-adaptive-option"
                   title="相机移动时临时降低分辨率，静止0.5秒后恢复；仅本次编辑器会话，不修改场景文件。">
                   <input type="checkbox" checked={adaptiveResolutionEnabled === true}

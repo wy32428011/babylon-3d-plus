@@ -80,12 +80,22 @@ export class ModelAssetRuntimeController {
   public modelPresentationRefreshPending = false;
   public readonly sharedModelAssetCache = new SharedModelAssetCache();
   public modelLoadSequence = 0;
+  private viewportPriorityLoadingEnabled = false;
   private updatesStopped = false;
   private disposed = false;
 
   /** 按场景运行端需求调整模型资产并发加载窗口。 */
   public setAssetLoadConcurrency(concurrency: number): void {
     this.assetLoadScheduler.setMaxConcurrency(concurrency);
+  }
+
+  /** 控制是否启用基于相机视锥前向与距离的资产加载优先级排序（默认关闭）。 */
+  public setViewportPriorityLoadingEnabled(enabled: boolean): void {
+    this.viewportPriorityLoadingEnabled = Boolean(enabled);
+  }
+
+  public isViewportPriorityLoadingEnabled(): boolean {
+    return this.viewportPriorityLoadingEnabled;
   }
 
   /** 先关闭新增加载与呈现入口；已运行的解码允许结束，但结果不能再交给场景。 */
@@ -347,7 +357,7 @@ export class ModelAssetRuntimeController {
           createModelAssetTemplateKey(modelAsset),
           sourceSignal => this.loadAssetContainer(rootUrl, fileName, sourceSignal, event => {
             this.dependencies.readiness.updateModelLoadProgressUnit(loadSequence, event);
-          }, traceScope, trace), modelAsset, loadSignal,
+          }, traceScope, trace, entityId), modelAsset, loadSignal,
           (ms, failed) => this.dependencies.readiness.loadDiagnostics.record('modelClone', ms, failed, { resource: fileName, entityId }), trace,
         );
         try {
@@ -366,7 +376,7 @@ export class ModelAssetRuntimeController {
           createModelAssetTemplateKey(modelAsset),
           (sourceSignal) => this.loadAssetContainer(rootUrl, fileName, sourceSignal, (event) => {
             this.dependencies.readiness.updateModelLoadProgressUnit(loadSequence, event);
-          }, traceScope, trace),
+          }, traceScope, trace, entityId),
           (sourceName) => sourceName,
           loadSignal,
           (ms, failed) => this.dependencies.readiness.loadDiagnostics.record('modelClone', ms, failed, { resource: fileName, entityId }),
@@ -393,7 +403,7 @@ export class ModelAssetRuntimeController {
         createModelAssetTemplateKey(modelAsset),
         (sourceSignal) => this.loadAssetContainer(rootUrl, fileName, sourceSignal, (event) => {
           this.dependencies.readiness.updateModelLoadProgressUnit(loadSequence, event);
-        }, traceScope, trace),
+        }, traceScope, trace, entityId),
         loadSignal,
         (ms, failed) => this.dependencies.readiness.loadDiagnostics.record('modelClone', ms, failed, { resource: fileName, entityId }),
         trace,
@@ -791,6 +801,7 @@ export class ModelAssetRuntimeController {
       const entityId = model.entitySnapshot?.id ?? model.root.name;
       model.externalScriptRuntime = new ExternalModelScriptRuntime(model.contentRoot, modelAsset, {
         expectedScriptHashes: model.assetHandle.runtimeCapabilities?.scripts,
+        isScenePreparing: this.context.isScenePreparing,
         onInitializationStageStart: stage => {
           const token = this.dependencies.readiness.loadDiagnostics.beginTraceTask(stage, { entityId }, traceScope);
           return failed => token?.end(failed ? 'error' : 'ok', failed ? 'operation-failed' : undefined);
@@ -990,11 +1001,13 @@ export class ModelAssetRuntimeController {
     onProgress?: (event: ISceneLoaderProgressEvent) => void,
     traceScope: SceneLoadTraceScope | null = this.dependencies.readiness.loadDiagnostics.captureTrace(),
     trace?: SceneAssetTrace,
+    entityId?: string,
   ): Promise<AssetContainer> {
     if (this.updatesStopped) return Promise.reject(new DOMException('模型资产更新已停止。', 'AbortError'));
     const queuedAt = readRuntimeTimestampMs();
     const context = { resource: fileName, resourceOrdinal: trace?.resourceOrdinal };
     const queueToken = this.dependencies.readiness.loadDiagnostics.beginTraceTask('assetQueue', context, traceScope);
+    const priority = this.computeViewportLoadPriority(entityId);
     return this.assetLoadScheduler.run(
       () => {
         this.assertUpdatesActive(loadSignal);
@@ -1007,6 +1020,7 @@ export class ModelAssetRuntimeController {
           }), context, traceScope);
       },
       loadSignal,
+      priority !== undefined ? { priority } : undefined,
     ).then(container => {
       try {
         this.assertUpdatesActive(loadSignal);
@@ -1022,6 +1036,25 @@ export class ModelAssetRuntimeController {
       this.assertUpdatesActive(loadSignal);
       throw error;
     });
+  }
+
+  /** 计算实体相对于当前相机视锥的加载优先级：前方近处最高，身后最晚。 */
+  private computeViewportLoadPriority(entityId?: string): number | undefined {
+    if (!this.viewportPriorityLoadingEnabled || !entityId) return undefined;
+    const camera = this.context.scene.activeCamera;
+    const model = this.models.get(entityId);
+    if (!camera || !model || model.root.isDisposed()) return undefined;
+    const cameraPos = camera.globalPosition ?? camera.position;
+    if (!cameraPos) return undefined;
+    const forward = camera.getForwardRay(1).direction;
+    const targetPos = model.root.getAbsolutePosition();
+    const dx = targetPos.x - cameraPos.x;
+    const dy = targetPos.y - cameraPos.y;
+    const dz = targetPos.z - cameraPos.z;
+    const distance = Math.hypot(dx, dy, dz);
+    if (!Number.isFinite(distance)) return undefined;
+    const dot = dx * forward.x + dy * forward.y + dz * forward.z;
+    return dot >= 0 ? 1000 - Math.min(900, distance * 2) : 0 - distance;
   }
 
   /** 把完整资源 URL 拆成 Babylon SceneLoader 需要的 rootUrl 和 fileName。 */

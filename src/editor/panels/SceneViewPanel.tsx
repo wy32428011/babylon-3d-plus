@@ -51,7 +51,16 @@ import {
   type BabylonViewport,
   type BabylonViewportRuntimeStatus,
 } from '../../runtime/babylon/createEngine';
-import { readRequestedViewportBackend, resolveViewportBackend } from '../../runtime/babylon/viewportBackend';
+import {
+  readRequestedViewportBackend,
+  readRequestedWebGpuSnapshotMode,
+  resolveViewportBackend,
+} from '../../runtime/babylon/viewportBackend';
+import {
+  readRequestedPerformanceProfile,
+  resolveLargeScenePerformancePreset,
+  type LargeScenePerformanceProfileId,
+} from '../../runtime/babylon/largeScenePerformanceProfile';
 import { useViewportCanvas } from '../../runtime/babylon/useViewportCanvas';
 
 import { type SceneModelSelectionPointerSnapshot } from '../../shared/sceneModelSelectionPointer';
@@ -318,8 +327,14 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
   const [entityArrayDialog, setEntityArrayDialog] = useState<EntityArrayDialogState | null>(null);
   const [performanceHudStore] = useState(createScenePerformanceHudStore);
   const [performanceHudExpanded, setPerformanceHudExpanded] = useState(false);
-  const [adaptiveResolutionEnabled, setAdaptiveResolutionEnabled] = useState(false);
-  const adaptiveResolutionEnabledRef = useRef(false);
+  const [performanceProfile, setPerformanceProfile] = useState<LargeScenePerformanceProfileId>(
+    () => readRequestedPerformanceProfile() ?? 'fidelity',
+  );
+  const performanceProfileRef = useRef<LargeScenePerformanceProfileId>(performanceProfile);
+  const [adaptiveResolutionEnabled, setAdaptiveResolutionEnabled] = useState(
+    () => resolveLargeScenePerformancePreset(readRequestedPerformanceProfile() ?? 'fidelity').adaptiveResolution,
+  );
+  const adaptiveResolutionEnabledRef = useRef(adaptiveResolutionEnabled);
   const detailedGpuWorkloadsEnabledRef = useRef(false);
   const [performanceRunHudExpanded, setPerformanceRunHudExpanded] = useState(true);
   const [sceneRuntimeNaturallyReady, setSceneRuntimeNaturallyReady] = useState(false);
@@ -447,14 +462,35 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
   const isPerformanceHudExpanded = isPerformanceRun ? performanceRunHudExpanded : performanceHudExpanded;
   const detailedGpuWorkloadsEnabled = (props.performanceHudVisible || isPerformanceRun) && isPerformanceHudExpanded;
   detailedGpuWorkloadsEnabledRef.current = detailedGpuWorkloadsEnabled;
+  performanceProfileRef.current = performanceProfile;
   adaptiveResolutionEnabledRef.current = adaptiveResolutionEnabled;
   const handleAdaptiveResolutionChange = useCallback((enabled: boolean) => {
     try {
-      viewportRef.current?.setAdaptiveResolution(enabled);
+      const preset = resolveLargeScenePerformancePreset(performanceProfileRef.current);
+      viewportRef.current?.setAdaptiveResolution(enabled, preset.adaptiveMotionScale);
       setAdaptiveResolutionEnabled(enabled);
       pushLog(enabled ? '已启用本次会话的运动降分辨率，静止后恢复。' : '已关闭本次会话的运动降分辨率。');
     } catch (error) {
       pushLog(`无法切换运动降分辨率：${getErrorMessage(error)}`);
+    }
+  }, [pushLog]);
+  const handlePerformanceProfileChange = useCallback((nextProfile: LargeScenePerformanceProfileId) => {
+    try {
+      const preset = resolveLargeScenePerformancePreset(nextProfile);
+      performanceProfileRef.current = nextProfile;
+      setPerformanceProfile(nextProfile);
+      setAdaptiveResolutionEnabled(preset.adaptiveResolution);
+      const activeViewport = viewportRef.current;
+      if (activeViewport) {
+        syncEditorViewportRenderSize(activeViewport, window.devicePixelRatio, preset.maxRenderPixelRatio);
+        activeViewport.setAdaptiveResolution(preset.adaptiveResolution, preset.adaptiveMotionScale);
+      }
+      runtimeRef.current?.setEnvironmentSelectionOctreeEnabled(preset.enableEnvironmentOctree);
+      runtimeRef.current?.setOcclusionCullingEnabled(preset.enableOcclusionCulling);
+      runtimeRef.current?.setViewportPriorityLoadingEnabled(preset.enableViewportPriorityLoading);
+      pushLog(`已切换本次会话的大场景性能档位为「${preset.label}」。`);
+    } catch (error) {
+      pushLog(`无法切换大场景性能档位：${getErrorMessage(error)}`);
     }
   }, [pushLog]);
   const handleClosePreviewSceneUrl = useCallback(() => {
@@ -988,10 +1024,15 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
         onLog: pushLog,
         initialSensitivity: useEditorStore.getState().scene.sceneSettings.sensitivity,
         isScenePreparing: () => isScenePreparationActive() && useEditorStore.getState().runtimeMode !== 'preview',
+        performanceProfile: performanceProfileRef.current,
         adaptiveResolution: adaptiveResolutionEnabledRef.current,
       });
       if (disposed || abortController.signal.aborted) { viewport.dispose(); return; }
-      syncEditorViewportRenderSize(viewport, window.devicePixelRatio);
+      syncEditorViewportRenderSize(
+        viewport,
+        window.devicePixelRatio,
+        resolveLargeScenePerformancePreset(performanceProfileRef.current).maxRenderPixelRatio,
+      );
       const initialState = useEditorStore.getState();
       initialSceneSessionId = initialState.sceneSessionId;
       const savedCamera = initialState.scene.sceneSettings.camera;
@@ -1015,6 +1056,14 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
         setEnvironmentRuntimeSnapshot,
       );
       runtime.setPreparationClassificationGate(() => isScenePreparationActive() && useEditorStore.getState().runtimeMode === 'edit');
+      const initialPreset = resolveLargeScenePerformancePreset(performanceProfileRef.current);
+      runtime.setEnvironmentSelectionOctreeEnabled(initialPreset.enableEnvironmentOctree);
+      runtime.setOcclusionCullingEnabled(initialPreset.enableOcclusionCulling);
+      runtime.setViewportPriorityLoadingEnabled(initialPreset.enableViewportPriorityLoading);
+      const requestedSnapshotMode = readRequestedWebGpuSnapshotMode();
+      if (requestedSnapshotMode !== 'off' && viewport.backend === 'webgpu') {
+        runtime.setWebGpuSnapshotRenderingMode(requestedSnapshotMode);
+      }
       runtime.setSkyboxEnvironmentResolver((source, signal, progress) =>
         prepareSkyboxEnvironment(source, signal, progress, useEditorStore.getState().sceneSessionId), (entityId, source, environment) => {
         if (runtimeRef.current !== runtime) return;
@@ -1469,7 +1518,11 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
     const canvas = canvasRef.current;
     // Project 内容会改变中列 auto 行高；元素自身尺寸变化不会触发 window.resize。
     // 同步编辑器主视口基础 DPR（钳制至 [1, 2]），并监听跨屏拖动引起的 devicePixelRatio 变化。
-    const resize = () => syncEditorViewportRenderSize(initializedViewport, window.devicePixelRatio);
+    const resize = () => syncEditorViewportRenderSize(
+      initializedViewport,
+      window.devicePixelRatio,
+      resolveLargeScenePerformancePreset(performanceProfileRef.current).maxRenderPixelRatio,
+    );
     syncViewportRenderSize = resize;
     const resizeObserver = typeof ResizeObserver === 'undefined'
       ? null
@@ -2627,6 +2680,8 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
           handleCopyPerformanceReport={handleCopyPerformanceReport}
           adaptiveResolutionEnabled={adaptiveResolutionEnabled}
           onAdaptiveResolutionChange={handleAdaptiveResolutionChange}
+          performanceProfile={performanceProfile}
+          onPerformanceProfileChange={handlePerformanceProfileChange}
         />} />
         {isRuntimePreview && previewSceneUrl ? (
           <ChartMarkerScenePreviewDialog
