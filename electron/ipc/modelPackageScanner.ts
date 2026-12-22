@@ -569,6 +569,19 @@ function readFieldNumber(field: Record<string, unknown>, configuration: Record<s
   return typeof configuredValue === 'number' && Number.isFinite(configuredValue) ? configuredValue : undefined;
 }
 
+function readFieldString(
+  field: Record<string, unknown>,
+  configuration: Record<string, unknown>,
+  key: string,
+): string | undefined {
+  const directValue = field[key];
+  const configuredValue = configuration[key];
+  if (typeof directValue === 'string' && directValue.trim()) return directValue.trim();
+  return typeof configuredValue === 'string' && configuredValue.trim()
+    ? configuredValue.trim()
+    : undefined;
+}
+
 function normalizeStringOptions(value: unknown, defaultValue: string): { value: string; label: string }[] | null {
   if (!Array.isArray(value) || value.length === 0) return null;
 
@@ -606,7 +619,8 @@ function createParameterDefinitionFromScriptField(field: unknown): unknown | nul
   const configuration = readFieldConfiguration(field);
   const type = typeof field.type === 'string' ? field.type : configuration.type;
   const defaultValue = field.defaultValue;
-  const base = { key, label };
+  const placeholder = readFieldString(field, configuration, 'placeholder');
+  const base = { key, label, ...(placeholder ? { placeholder } : {}) };
 
   if (type === 'number' && typeof defaultValue === 'number' && Number.isFinite(defaultValue)) {
     return {

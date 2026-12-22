@@ -163,6 +163,7 @@ export function ModelParametersInspector({ modelAsset, disabled = false, compact
           min={definition.min}
           max={definition.max}
           step={definition.step ?? 0.1}
+          placeholder={definition.placeholder}
           value={draft}
           onBlur={commitContinuousEdit}
           onChange={(event) => {
@@ -191,6 +192,7 @@ export function ModelParametersInspector({ modelAsset, disabled = false, compact
         <input
           type="text"
           disabled={disabled}
+          placeholder={definition.placeholder}
           value={draft}
           onBlur={commitContinuousEdit}
           onChange={(event) => {
@@ -275,6 +277,7 @@ export function ModelParametersInspector({ modelAsset, disabled = false, compact
                 min={definition.min}
                 max={definition.max}
                 step={definition.step ?? 0.1}
+                placeholder={definition.placeholder}
                 value={draft}
                 onBlur={commitContinuousEdit}
                 onChange={(event) => {
@@ -337,6 +340,7 @@ export function ModelParametersInspector({ modelAsset, disabled = false, compact
       <input
         type="text"
         disabled={disabled}
+        placeholder={definition.placeholder}
         value={displayValue}
         onChange={(event) => updateSelectedModelParameterValue(definition.key, event.target.value)}
       />
