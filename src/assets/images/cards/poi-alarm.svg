@@ -1,0 +1,171 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="320" viewBox="0 0 220 160" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="220" y2="160" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#061221"/>
+      <stop offset="50%" stop-color="#0b1f35"/>
+      <stop offset="100%" stop-color="#092338"/>
+    </linearGradient>
+
+    <!-- 红橙警示氛围柔光 -->
+    <radialGradient id="ambientGlow" cx="50%" cy="52%" r="54%">
+      <stop offset="0%" stop-color="#f87171" stop-opacity="0.28"/>
+      <stop offset="46%" stop-color="#fb923c" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#061221" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="alarmDiscGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#f87171" stop-opacity="0.46"/>
+      <stop offset="55%" stop-color="#fb923c" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#ef4444" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="floorFill" x1="110" y1="76" x2="110" y2="154" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#142338" stop-opacity="0.76"/>
+      <stop offset="100%" stop-color="#1c2c42" stop-opacity="0.92"/>
+    </linearGradient>
+
+    <!-- 立体警报盾牌左右切面渐变 -->
+    <linearGradient id="shieldLeft" x1="76" y1="36" x2="110" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b1d2e"/>
+      <stop offset="100%" stop-color="#181224"/>
+    </linearGradient>
+    <linearGradient id="shieldRight" x1="110" y1="36" x2="144" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#582534"/>
+      <stop offset="100%" stop-color="#26172a"/>
+    </linearGradient>
+    <linearGradient id="shieldEdge" x1="76" y1="34" x2="144" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fca5a5"/>
+      <stop offset="45%" stop-color="#f87171"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+
+    <!-- 中央警告核心渐变 -->
+    <linearGradient id="warnCore" x1="110" y1="54" x2="110" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fde68a"/>
+      <stop offset="55%" stop-color="#fb923c"/>
+      <stop offset="100%" stop-color="#ef4444"/>
+    </linearGradient>
+
+    <!-- 顶部灯塔左右警示光扇 -->
+    <linearGradient id="beaconLeft" x1="104" y1="28" x2="54" y2="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fb923c" stop-opacity="0.62"/>
+      <stop offset="100%" stop-color="#f87171" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="beaconRight" x1="116" y1="28" x2="166" y2="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fb923c" stop-opacity="0.62"/>
+      <stop offset="100%" stop-color="#f87171" stop-opacity="0"/>
+    </linearGradient>
+
+    <filter id="glowSoft" x="-45%" y="-45%" width="190%" height="190%">
+      <feGaussianBlur stdDeviation="4.2" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="glowTight" x="-45%" y="-45%" width="190%" height="190%">
+      <feGaussianBlur stdDeviation="2.0" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="glowWide" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="6.0"/>
+    </filter>
+  </defs>
+
+  <!-- 1. 背景层 -->
+  <rect width="220" height="160" fill="url(#bgGrad)"/>
+  <rect width="220" height="160" fill="url(#ambientGlow)"/>
+
+  <g fill="#fca5a5" opacity="0.34">
+    <circle cx="30" cy="28" r="1"/>
+    <circle cx="191" cy="25" r="1.1"/>
+    <circle cx="42" cy="54" r="0.85"/>
+    <circle cx="182" cy="58" r="0.9"/>
+  </g>
+
+  <!-- 2. 四角 HUD 取景角标（保持家族统一深海青） -->
+  <g stroke="#2c7a96" stroke-width="1.2" stroke-linecap="round" opacity="0.72">
+    <path d="M10 21 V10 H23"/>
+    <path d="M210 21 V10 H197"/>
+    <path d="M10 139 V150 H23"/>
+    <path d="M210 139 V150 H197"/>
+  </g>
+
+  <!-- 3. 等轴测 3D 地板网格舞台 -->
+  <g>
+    <path d="M12 115 L110 77 L208 115 L110 153 Z" fill="url(#floorFill)" stroke="#4c3e58" stroke-width="0.9"/>
+    <g stroke="#3d3952" stroke-width="0.65" opacity="0.64">
+      <path d="M36.5 124.5 L134.5 86.5"/>
+      <path d="M61 134 L159 96"/>
+      <path d="M85.5 143.5 L183.5 105.5"/>
+      <path d="M36.5 105.5 L134.5 143.5"/>
+      <path d="M61 96 L159 134"/>
+      <path d="M85.5 86.5 L183.5 124.5"/>
+    </g>
+  </g>
+
+  <!-- 4. 深海底板上的红橙警示脉冲光环 -->
+  <g>
+    <ellipse cx="110" cy="118" rx="74" ry="26" fill="url(#alarmDiscGlow)"/>
+    <ellipse cx="110" cy="118" rx="68" ry="23.5" stroke="#f87171" stroke-width="1.05" stroke-dasharray="4 4" opacity="0.46"/>
+    <ellipse cx="110" cy="118" rx="52" ry="18" stroke="#fb923c" stroke-width="1.65" opacity="0.74" filter="url(#glowTight)"/>
+    <ellipse cx="110" cy="118" rx="35" ry="12" stroke="#f87171" stroke-width="2.0" opacity="0.92" filter="url(#glowTight)"/>
+    <ellipse cx="110" cy="118" rx="18" ry="6.2" fill="#f87171" fill-opacity="0.28" stroke="#fde68a" stroke-width="1.1"/>
+  </g>
+
+  <!-- 5. 两侧辐射监听波纹（设备 / 火警监听意象） -->
+  <g stroke-linecap="round">
+    <!-- 左侧 3 层监听弧 -->
+    <path d="M66 56 A28 28 0 0 0 66 90" stroke="#fb923c" stroke-width="2.1" opacity="0.88" filter="url(#glowTight)"/>
+    <path d="M55 48 A40 40 0 0 0 55 98" stroke="#f87171" stroke-width="1.65" opacity="0.62" filter="url(#glowTight)"/>
+    <path d="M44 41 A52 52 0 0 0 44 105" stroke="#f87171" stroke-width="1.2" stroke-dasharray="4 3.5" opacity="0.38"/>
+
+    <!-- 右侧 3 层监听弧 -->
+    <path d="M154 56 A28 28 0 0 1 154 90" stroke="#fb923c" stroke-width="2.1" opacity="0.88" filter="url(#glowTight)"/>
+    <path d="M165 48 A40 40 0 0 1 165 98" stroke="#f87171" stroke-width="1.65" opacity="0.62" filter="url(#glowTight)"/>
+    <path d="M176 41 A52 52 0 0 1 176 105" stroke="#f87171" stroke-width="1.2" stroke-dasharray="4 3.5" opacity="0.38"/>
+  </g>
+
+  <!-- 6. 顶部警示灯塔双翼旋转光扇 -->
+  <g>
+    <path d="M104 28 L56 15 L60 35 L104 31 Z" fill="url(#beaconLeft)"/>
+    <path d="M116 28 L164 15 L160 35 L116 31 Z" fill="url(#beaconRight)"/>
+  </g>
+
+  <!-- 7. 中央主角：醒目立体警报盾牌 + 顶部警示灯塔 -->
+  <g>
+    <!-- 盾牌整体暗红橙柔光背晕 -->
+    <path d="M110 34 L144 46 V74 C144 93 128 106 110 115 C92 106 76 93 76 74 V46 Z"
+          fill="#ef4444" opacity="0.22" filter="url(#glowWide)"/>
+
+    <!-- 顶部迷你警示灯塔圆罩 -->
+    <path d="M101 36 V29 A9 9 0 0 1 119 29 V36 Z" fill="#fb923c" fill-opacity="0.35" stroke="#fca5a5" stroke-width="1.35" filter="url(#glowTight)"/>
+    <ellipse cx="110" cy="29" rx="4.2" ry="4.8" fill="#fde68a" filter="url(#glowSoft)"/>
+    <circle cx="110" cy="28.5" r="2.2" fill="#ffffff"/>
+
+    <!-- 盾牌立体左切面 -->
+    <path d="M110 36 L77 47.5 V74 C77 92.5 92.5 104.8 110 113.5 Z" fill="url(#shieldLeft)"/>
+    <!-- 盾牌立体右切面 -->
+    <path d="M110 36 L143 47.5 V74 C143 92.5 127.5 104.8 110 113.5 Z" fill="url(#shieldRight)"/>
+
+    <!-- 盾牌发光霓虹外轮廓 -->
+    <path d="M110 36 L143 47.5 V74 C143 92.5 127.5 104.8 110 113.5 C92.5 104.8 77 92.5 77 74 V47.5 Z"
+          stroke="url(#shieldEdge)" stroke-width="2.5" stroke-linejoin="round" filter="url(#glowTight)"/>
+    <!-- 盾牌内侧精密科技装饰线 -->
+    <path d="M110 42.5 L137 52 V73.5 C137 88.5 124 99 110 106.2 C96 99 83 88.5 83 73.5 V52 Z"
+          stroke="#fca5a5" stroke-width="0.9" opacity="0.52" stroke-linejoin="round"/>
+
+    <!-- 盾牌中央立体发光警告三角与纯几何感叹号 -->
+    <g>
+      <path d="M110 53 L128.5 86.5 A2.2 2.2 0 0 1 126.6 89.8 H93.4 A2.2 2.2 0 0 1 91.5 86.5 Z"
+            fill="url(#warnCore)" fill-opacity="0.24" stroke="#fbbf24" stroke-width="2.1" stroke-linejoin="round" filter="url(#glowTight)"/>
+      <!-- 几何感叹号竖干 -->
+      <rect x="107.6" y="63.5" width="4.8" height="14.5" rx="2.4" fill="#fffbeb" filter="url(#glowTight)"/>
+      <!-- 几何感叹号底点 -->
+      <circle cx="110" cy="83.4" r="2.7" fill="#fffbeb" filter="url(#glowTight)"/>
+    </g>
+  </g>
+</svg>

@@ -68,8 +68,8 @@
 .composition-card { flex: 0 0 168px; width: 168px; padding: 4px; border: 1px solid #454545; border-radius: 3px; background: #2e2e2e; }
 .composition-card .composition-card-main { position: relative; display: flex; flex-direction: column; align-items: center; gap: 3px; width: 100%; padding: 0; border: 0; color: #ddd; background: transparent; cursor: grab; text-align: center; }
 .composition-card-main img,
-.composition-preview { width: 100%; height: 70px; object-fit: contain; background: #222; }
-.composition-preview { display: grid; place-items: center; color: #9bbabd; font-size: 32px; }
+.composition-preview { display: block; width: 100%; height: 70px; object-fit: contain; background: #222; }
+img.composition-preview { background: linear-gradient(135deg, #08121f 0%, #0c1b2c 50%, #0a1827 100%); }
 .composition-card small { color: #aaa; font-size: 11px; line-height: 16px; }
 .composition-card strong { width: 100%; overflow: hidden; font-size: 12px; line-height: 17px; text-overflow: ellipsis; white-space: nowrap; }
 .composition-card > button:not(.composition-card-main) { height: 22px; margin-top: 4px; padding: 0 4px; border: 0; border-radius: 2px; color: #c3c3c3; background: transparent; font-size: 11px; }

@@ -9,6 +9,7 @@ import type { Scene } from '@babylonjs/core/scene.js';
 import '@babylonjs/core/Meshes/thinInstanceMesh.js';
 import { analyzePaintingLineBusiness } from '../../../../editor/model/paintingLineBusiness';
 import type { PaintingLineMapDeclaration } from '../../../../editor/model/paintingLineMap';
+import type { RuntimeWorldBounds } from '../../runtimeNodeGeometry';
 import {
   copyMatrixValues,
   ensureSyncedWorldMatrix,
@@ -61,7 +62,9 @@ export class PaintingLineStopperInteractionRuntime {
   private mapRoot: TransformNode | null = null;
   private declaration: PaintingLineMapDeclaration | null = null;
   private readonly entries: StopperEntry[] = [];
+  private readonly entriesByRuntimeEntityId = new Map<string, StopperEntry>();
   private readonly labelBatches: LabelBatch[] = [];
+  private readonly highlightProxies = new Map<string, Mesh>();
   private pinMesh: Mesh | null = null;
   private pickMesh: Mesh | null = null;
   private pinMaterial: StandardMaterial | null = null;
@@ -90,7 +93,7 @@ export class PaintingLineStopperInteractionRuntime {
     for (const device of analysis.devices) {
       if (device.kind !== 'stopper') continue;
       const runtimeEntityId = createPaintingLineStopperRuntimeEntityId(this.generatorId, device.id);
-      this.entries.push({
+      const entry: StopperEntry = {
         metadata: {
           generatorEntityId: this.generatorId,
           sourceAssetCode: device.id,
@@ -100,7 +103,9 @@ export class PaintingLineStopperInteractionRuntime {
         },
         pinPosition: new Vector3(device.position.x, device.position.y + 0.7, device.position.z),
         labelPosition: new Vector3(device.position.x, device.position.y + 1.2, device.position.z),
-      });
+      };
+      this.entries.push(entry);
+      this.entriesByRuntimeEntityId.set(runtimeEntityId, entry);
     }
     if (this.entries.length === 0) return;
     this.createPinAndPickBatches(options.mapRoot);
@@ -116,6 +121,102 @@ export class PaintingLineStopperInteractionRuntime {
 
   dispose(): void {
     this.disposeResources();
+  }
+
+  /** 按运行态合成 ID 返回单个停止器球体在世界空间的包围盒，供聚焦动画读取。 */
+  getStopperWorldBounds(runtimeEntityId: string): RuntimeWorldBounds | null {
+    const entry = this.entriesByRuntimeEntityId.get(runtimeEntityId);
+    if (
+      !entry
+      || !this.mapRoot
+      || this.mapRoot.isDisposed()
+      || !this.pinMesh
+      || this.pinMesh.isDisposed()
+      || !this.pinMesh.isEnabled()
+    ) {
+      return null;
+    }
+    const worldMatrix = ensureSyncedWorldMatrix(this.mapRoot);
+    const center = Vector3.TransformCoordinates(entry.pinPosition, worldMatrix);
+    const scaling = this.mapRoot.absoluteScaling;
+    const radius = 0.19 * Math.max(Math.abs(scaling.x), Math.abs(scaling.y), Math.abs(scaling.z), 1e-3);
+    return {
+      minimum: new Vector3(center.x - radius, center.y - radius, center.z - radius),
+      maximum: new Vector3(center.x + radius, center.y + radius, center.z + radius),
+    };
+  }
+
+  /** 仅为当前被高亮的停止器按需创建轻量单球代理，取消高亮时交由调用方在更新描边层后释放。 */
+  syncHighlightedStoppers(highlightedEntityIds: ReadonlySet<string>): {
+    meshes: Map<string, Mesh>;
+    releaseStale: () => void;
+  } {
+    const meshes = new Map<string, Mesh>();
+    const staleProxies: Mesh[] = [];
+    const releaseStale = (): void => {
+      for (const proxy of staleProxies) {
+        if (!proxy.isDisposed()) proxy.dispose(false, false);
+      }
+      staleProxies.length = 0;
+    };
+    if (
+      !this.mapRoot
+      || this.mapRoot.isDisposed()
+      || !this.pinMesh
+      || this.pinMesh.isDisposed()
+      || !this.pinMesh.isEnabled()
+      || !this.pinMaterial
+    ) {
+      for (const proxy of this.highlightProxies.values()) {
+        if (!proxy.isDisposed()) {
+          proxy.setEnabled(false);
+          staleProxies.push(proxy);
+        }
+      }
+      this.highlightProxies.clear();
+      return { meshes, releaseStale };
+    }
+
+    const activeIds = new Set<string>();
+    for (const entityId of highlightedEntityIds) {
+      if (this.entriesByRuntimeEntityId.has(entityId)) activeIds.add(entityId);
+    }
+    for (const [entityId, proxy] of this.highlightProxies) {
+      if (activeIds.has(entityId) && !proxy.isDisposed()) continue;
+      if (!proxy.isDisposed()) {
+        proxy.setEnabled(false);
+        staleProxies.push(proxy);
+      }
+      this.highlightProxies.delete(entityId);
+    }
+    if (activeIds.size === 0) return { meshes, releaseStale };
+
+    for (const entityId of activeIds) {
+      const entry = this.entriesByRuntimeEntityId.get(entityId);
+      if (!entry) continue;
+      let proxy = this.highlightProxies.get(entityId);
+      if (!proxy || proxy.isDisposed()) {
+        proxy = MeshBuilder.CreateSphere(
+          `${entityId}_highlight_proxy`,
+          { diameter: 0.38, segments: 8 },
+          this.scene,
+        );
+        proxy.parent = this.mapRoot;
+        proxy.material = this.pinMaterial;
+        proxy.isPickable = false;
+        proxy.receiveShadows = false;
+        proxy.renderingGroupId = 0;
+        proxy.metadata = {
+          paintingLineStopperBatch: true,
+          paintingLineStopperHighlightProxy: true,
+        };
+        this.highlightProxies.set(entityId, proxy);
+      }
+      proxy.position.copyFrom(entry.pinPosition);
+      proxy.setEnabled(true);
+      meshes.set(entityId, proxy);
+    }
+    return { meshes, releaseStale };
   }
 
   private createPinAndPickBatches(mapRoot: TransformNode): void {
@@ -241,6 +342,9 @@ export class PaintingLineStopperInteractionRuntime {
     }
     this.pinMesh?.setEnabled(enabled);
     this.pickMesh?.setEnabled(enabled);
+    for (const proxy of this.highlightProxies.values()) {
+      if (!proxy.isDisposed()) proxy.setEnabled(enabled);
+    }
     if (!enabled) {
       for (const batch of this.labelBatches) batch.mesh.setEnabled(false);
       copyMatrixValues(worldMatrix.m, this.lastWorldMatrixValues);
@@ -337,6 +441,11 @@ export class PaintingLineStopperInteractionRuntime {
     }
     this.labelBatches.length = 0;
     this.entries.length = 0;
+    this.entriesByRuntimeEntityId.clear();
+    for (const proxy of this.highlightProxies.values()) {
+      if (!proxy.isDisposed()) proxy.dispose(false, false);
+    }
+    this.highlightProxies.clear();
     this.pinMesh?.dispose(false, false);
     this.pickMesh?.dispose(false, false);
     this.pinMesh = null;

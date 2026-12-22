@@ -1,5 +1,6 @@
 import { captureCompositionPreview } from './compositionPreview';
 import { useEffect, useEffectEvent, useRef, useState, type DragEvent } from 'react';
+import fallbackGeneric3dThumbnailUrl from '../../assets/images/cards/fallback-generic-3d.svg';
 import type { CompositionLibraryApi, CompositionLibrarySummary } from '../../../electron/shared/compositionTypes';
 import { useEditorStore } from '../store/editorStore';
 import { captureComposition, COMPOSITION_DRAG, COMPOSITION_SELECTION_DRAG } from './composition';
@@ -158,7 +159,16 @@ export function CompositionLibrary({ readOnly = false, search = '', onSearchChan
         <button type="button" className="composition-card-main" disabled={readOnly} draggable={!readOnly}
           onDragStart={e => { e.dataTransfer.effectAllowed = 'copy'; e.dataTransfer.setData(COMPOSITION_DRAG, JSON.stringify({id:entry.id,revision:entry.revision})); }}
           onClick={async () => { try { const token = generation.current; const loaded = await api()!.loadComposition(entry.id, entry.revision); if (token === generation.current) placeComposition(loaded); } catch (e) { report(e); } }} title={entry.syncError ?? `点击或拖入场景；将场景组合拖到这里可替换“${entry.name}”`}>
-          {entry.thumbnailUrl ? <img src={entry.thumbnailUrl} alt="" draggable={false} /> : <span className="composition-preview">▧</span>}
+          {entry.thumbnailUrl ? (
+            <img src={entry.thumbnailUrl} alt="" draggable={false} />
+          ) : (
+            <img
+              className="composition-preview"
+              src={fallbackGeneric3dThumbnailUrl}
+              alt=""
+              draggable={false}
+            />
+          )}
           <strong>{entry.name}</strong><small>{entry.memberCount} 个成员 · {status[entry.syncStatus]}</small>
           {target === entry.id ? <b>替换“{entry.name}”</b> : null}
         </button>

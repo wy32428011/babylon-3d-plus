@@ -1,0 +1,222 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="320" viewBox="0 0 220 160" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="220" y2="160" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#061221"/>
+      <stop offset="50%" stop-color="#0b1f35"/>
+      <stop offset="100%" stop-color="#092338"/>
+    </linearGradient>
+
+    <radialGradient id="ambientGlow" cx="44%" cy="54%" r="56%">
+      <stop offset="0%" stop-color="#1fd8c0" stop-opacity="0.24"/>
+      <stop offset="50%" stop-color="#1982b8" stop-opacity="0.1"/>
+      <stop offset="100%" stop-color="#061221" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="portalGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.52"/>
+      <stop offset="55%" stop-color="#2dd4bf" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="floorFill" x1="110" y1="76" x2="110" y2="154" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0e2940" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#143a52" stop-opacity="0.92"/>
+    </linearGradient>
+
+    <!-- 全息传送门向上生成光柱 -->
+    <linearGradient id="spawnColumn" x1="62" y1="98" x2="62" y2="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.5"/>
+      <stop offset="45%" stop-color="#2dd4bf" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- 传送生成导轨光带 -->
+    <linearGradient id="trackGrad" x1="64" y1="96" x2="178" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="55%" stop-color="#2dd4bf"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+
+    <!-- 实体工业设备三面渐变 -->
+    <linearGradient id="devTop" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#cffafe"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="devLeft" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#284f6d"/>
+      <stop offset="100%" stop-color="#12273a"/>
+    </linearGradient>
+    <linearGradient id="devRight" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3c7397"/>
+      <stop offset="100%" stop-color="#1b3e58"/>
+    </linearGradient>
+
+    <!-- 半实体过渡设备面 -->
+    <linearGradient id="midTop" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#99f6e4" stop-opacity="0.78"/>
+      <stop offset="100%" stop-color="#2dd4bf" stop-opacity="0.58"/>
+    </linearGradient>
+    <linearGradient id="midLeft" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1d5f6f" stop-opacity="0.75"/>
+      <stop offset="100%" stop-color="#0e3447" stop-opacity="0.82"/>
+    </linearGradient>
+    <linearGradient id="midRight" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#297f90" stop-opacity="0.78"/>
+      <stop offset="100%" stop-color="#154a5f" stop-opacity="0.84"/>
+    </linearGradient>
+
+    <filter id="glowSoft" x="-45%" y="-45%" width="190%" height="190%">
+      <feGaussianBlur stdDeviation="4.0" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="glowTight" x="-45%" y="-45%" width="190%" height="190%">
+      <feGaussianBlur stdDeviation="2.0" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="glowWide" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="5.8"/>
+    </filter>
+  </defs>
+
+  <!-- 1. 背景层 -->
+  <rect width="220" height="160" fill="url(#bgGrad)"/>
+  <rect width="220" height="160" fill="url(#ambientGlow)"/>
+
+  <g fill="#7dd3fc" opacity="0.3">
+    <circle cx="28" cy="27" r="1"/>
+    <circle cx="192" cy="26" r="1.1"/>
+    <circle cx="182" cy="54" r="0.85"/>
+    <circle cx="34" cy="64" r="0.8"/>
+  </g>
+
+  <!-- 2. 四角 HUD 取景角标 -->
+  <g stroke="#2c7a96" stroke-width="1.2" stroke-linecap="round" opacity="0.72">
+    <path d="M10 21 V10 H23"/>
+    <path d="M210 21 V10 H197"/>
+    <path d="M10 139 V150 H23"/>
+    <path d="M210 139 V150 H197"/>
+  </g>
+
+  <!-- 3. 等轴测 3D 地板网格舞台 -->
+  <g>
+    <path d="M12 115 L110 77 L208 115 L110 153 Z" fill="url(#floorFill)" stroke="#29647d" stroke-width="0.9"/>
+    <g stroke="#295f78" stroke-width="0.65" opacity="0.62">
+      <path d="M36.5 124.5 L134.5 86.5"/>
+      <path d="M61 134 L159 96"/>
+      <path d="M85.5 143.5 L183.5 105.5"/>
+      <path d="M36.5 105.5 L134.5 143.5"/>
+      <path d="M61 96 L159 134"/>
+      <path d="M85.5 86.5 L183.5 124.5"/>
+    </g>
+  </g>
+
+  <!-- 4. 等轴测设备产出导轨光带 -->
+  <g>
+    <!-- 轨带底影 -->
+    <path d="M52 104 L82 92 L188 124 L156 138 Z" fill="#0d2f44" fill-opacity="0.58" stroke="#2dd4bf" stroke-width="0.9" stroke-opacity="0.45"/>
+    <!-- 发光中心引导路径 -->
+    <path d="M67 98 L174 131" stroke="url(#trackGrad)" stroke-width="5.5" stroke-linecap="round" opacity="0.28" filter="url(#glowWide)"/>
+    <path d="M67 98 L174 131" stroke="url(#trackGrad)" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="6 4" filter="url(#glowTight)"/>
+
+    <!-- 沿导轨向右下流动的方向箭标 -->
+    <g transform="translate(91, 105.5) rotate(17.5)">
+      <path d="M-3.5 -3.4 L3.5 0 L-3.5 3.4 L-1.4 0 Z" fill="#ccfbf1" opacity="0.9"/>
+    </g>
+    <g transform="translate(132, 118) rotate(17.5)">
+      <path d="M-3.5 -3.4 L3.5 0 L-3.5 3.4 L-1.4 0 Z" fill="#e0f2fe" opacity="0.92"/>
+    </g>
+    <g transform="translate(173, 130.8) rotate(17.5)">
+      <path d="M-3.8 -3.6 L3.8 0 L-3.8 3.6 L-1.4 0 Z" fill="#fde68a" opacity="0.95"/>
+    </g>
+  </g>
+
+  <!-- 5. 左后方全息传送生成底座 + 向上投射光柱 -->
+  <g>
+    <!-- 底座光晕与基盘 -->
+    <ellipse cx="64" cy="96" rx="37" ry="14.5" fill="url(#portalGlow)"/>
+    <ellipse cx="64" cy="98" rx="33" ry="12.8" fill="#0c263b" stroke="#2dd4bf" stroke-width="1.3" opacity="0.88"/>
+    <ellipse cx="64" cy="95" rx="31" ry="12" fill="#11334c" stroke="#5eead4" stroke-width="1.5" filter="url(#glowTight)"/>
+    <ellipse cx="64" cy="95" rx="22" ry="8.5" fill="#2dd4bf" fill-opacity="0.2" stroke="#a7f3d0" stroke-width="1.1"/>
+    <ellipse cx="64" cy="95" rx="11" ry="4.2" fill="#6ee7b7" fill-opacity="0.42"/>
+
+    <!-- 基座边缘三只科技发射锚爪 -->
+    <path d="M34 94 L39 91 L42 97 L36 99 Z" fill="#265470" stroke="#67e8f9" stroke-width="0.8"/>
+    <path d="M94 94 L89 91 L86 97 L92 99 Z" fill="#265470" stroke="#67e8f9" stroke-width="0.8"/>
+    <path d="M60 105 L64 103 L68 105 L64 109 Z" fill="#32698a" stroke="#99f6e4" stroke-width="0.8"/>
+
+    <!-- 向上投射的全息能量光柱 -->
+    <path d="M40 94 L43 22 L85 22 L88 94 A24 9.2 0 0 1 40 94 Z" fill="url(#spawnColumn)"/>
+    <!-- 光柱内垂直上升光线 -->
+    <g stroke="#6ee7b7" stroke-linecap="round" opacity="0.52">
+      <line x1="48" y1="88" x2="48" y2="34" stroke-width="0.9" stroke-dasharray="8 6"/>
+      <line x1="64" y1="90" x2="64" y2="24" stroke-width="1.1" stroke-dasharray="10 5"/>
+      <line x1="80" y1="88" x2="80" y2="36" stroke-width="0.9" stroke-dasharray="7 6"/>
+    </g>
+
+    <!-- 悬浮光圈（能量聚焦环） -->
+    <ellipse cx="64" cy="74" rx="25" ry="9.4" stroke="#34d399" stroke-width="1.1" stroke-dasharray="4 3" opacity="0.65"/>
+  </g>
+
+  <!-- 6. 队列设备 #1：光柱内正在全息生成的虚影设备 -->
+  <g>
+    <!-- 位于 (64, 52)，纯发光半透明全息体 -->
+    <path d="M48 45 L64 38.8 L80 45 L64 51.2 Z" fill="#5eead4" fill-opacity="0.24" stroke="#a7f3d0" stroke-width="1.25" stroke-linejoin="round" filter="url(#glowTight)"/>
+    <path d="M48 45 V62 L64 68.2 V51.2 Z" fill="#2dd4bf" fill-opacity="0.16" stroke="#5eead4" stroke-width="1.15" stroke-linejoin="round"/>
+    <path d="M80 45 V62 L64 68.2 V51.2 Z" fill="#38bdf8" fill-opacity="0.2" stroke="#7dd3fc" stroke-width="1.15" stroke-linejoin="round"/>
+    <!-- 顶部内部虚线棱 -->
+    <path d="M48 62 L64 55.8 L80 62" stroke="#6ee7b7" stroke-width="0.8" stroke-dasharray="2.5 2.5" opacity="0.7"/>
+    <!-- 上浮能量粒子 -->
+    <circle cx="52" cy="31" r="1.4" fill="#a7f3d0" opacity="0.9"/>
+    <circle cx="76" cy="29" r="1.3" fill="#7dd3fc" opacity="0.85"/>
+    <circle cx="64" cy="24" r="1.6" fill="#ecfdf5" opacity="0.9"/>
+  </g>
+
+  <!-- 7. 队列设备 #2：刚出光柱的半实体化过渡工业设备 -->
+  <g>
+    <path d="M111 114 L92 106.5 L111 99 L130 106.5 Z" fill="#04101d" opacity="0.46"/>
+    <!-- 设备主体（底角 111,112；dx=18, dy=7；h=21） -->
+    <path d="M93 84 L111 91 V112 L93 105 Z" fill="url(#midLeft)" stroke="#5eead4" stroke-width="1.15" stroke-linejoin="round"/>
+    <path d="M111 91 L129 84 V105 L111 112 Z" fill="url(#midRight)" stroke="#7dd3fc" stroke-width="1.15" stroke-linejoin="round"/>
+    <path d="M93 84 L111 77 L129 84 L111 91 Z" fill="url(#midTop)" stroke="#ccfbf1" stroke-width="1.15" stroke-linejoin="round"/>
+    <!-- 半实体扫描腰带线 -->
+    <path d="M93 93 L111 100 L129 93" stroke="#a7f3d0" stroke-width="1.2" opacity="0.82"/>
+    <!-- 顶部发光状态指示点 -->
+    <circle cx="111" cy="84" r="2.2" fill="#34d399" stroke="#ecfdf5" stroke-width="0.7"/>
+  </g>
+
+  <!-- 8. 队列设备 #3（前景视觉重心）：已完全具象化的精工工业设备 -->
+  <g>
+    <!-- 地面接触软影与选中微光 -->
+    <ellipse cx="155" cy="122" rx="30" ry="11.5" fill="#38bdf8" opacity="0.18" filter="url(#glowSoft)"/>
+    <path d="M155 131 L130 121.2 L155 111.5 L180 121.2 Z" fill="#030d18" opacity="0.62"/>
+
+    <!-- 左侧暗面 (dx=24, dy=9.3, h=27) -->
+    <path d="M131 92 L155 101.3 V128.3 L131 119 Z" fill="url(#devLeft)" stroke="#7dd3fc" stroke-width="1.3" stroke-linejoin="round"/>
+    <!-- 右侧中面 -->
+    <path d="M155 101.3 L179 92 V119 L155 128.3 Z" fill="url(#devRight)" stroke="#7dd3fc" stroke-width="1.3" stroke-linejoin="round"/>
+    <!-- 顶面高亮渐变 -->
+    <path d="M131 92 L155 82.7 L179 92 L155 101.3 Z" fill="url(#devTop)" stroke="#e0f2fe" stroke-width="1.3" stroke-linejoin="round"/>
+
+    <!-- 顶面机械内嵌凹框 -->
+    <path d="M140 92 L155 86.2 L170 92 L155 97.8 Z" fill="#0f2b42" fill-opacity="0.45" stroke="#bae6fd" stroke-width="0.85"/>
+    <!-- 左侧工业百叶格栅 -->
+    <g stroke="#5eead4" stroke-width="1.1" stroke-linecap="round" opacity="0.75">
+      <path d="M136 101 L149 106"/>
+      <path d="M136 107 L149 112"/>
+      <path d="M136 113 L149 118"/>
+    </g>
+    <!-- 右侧控制面板窗与双状态灯 -->
+    <path d="M161 104 L173 99.3 V112.5 L161 117.2 Z" fill="#0d2538" stroke="#7dd3fc" stroke-width="0.85"/>
+    <circle cx="164.5" cy="107.2" r="1.5" fill="#34d399"/>
+    <circle cx="169.5" cy="105.2" r="1.5" fill="#fbbf24"/>
+    <path d="M164 112.5 L170.5 110" stroke="#67e8f9" stroke-width="1.1" stroke-linecap="round"/>
+    <!-- 顶面状态点睛 -->
+    <circle cx="155" cy="92" r="2.2" fill="#fde68a" stroke="#ffffff" stroke-width="0.7"/>
+  </g>
+</svg>

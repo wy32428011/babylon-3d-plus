@@ -28,6 +28,7 @@ import { LightWallFence } from './LightWallFence';
 import { ConveyorArrowEffect } from './ConveyorArrowEffect';
 import { isConveyorArrowEffectKind } from '../../../editor/model/conveyorArrowEffect';
 import type { PaintingLineGeneratorRuntime, PaintingLineResolvedMap, PaintingLineRuntimeStatus } from './painting-line/PaintingLineGeneratorRuntime';
+import type { RuntimeWorldBounds } from '../runtimeNodeGeometry';
 import { sanitizePaintingLineGeneratorConfig } from '../../../editor/model/paintingLineGenerator';
 import type { PaintingLineRigDeclaration } from '../../../editor/model/paintingLineRig';
 import type { PaintingLineCarrierModelHandle } from './painting-line/PaintingLineTrafficRuntime';
@@ -187,6 +188,36 @@ export class PoiEffectRuntime {
 
   getPaintingLineMeasurements(id: string) {
     return this.entries.get(id)?.resources.paintingLine?.getMeasurements() ?? null;
+  }
+
+  getPaintingLineStopperWorldBounds(runtimeEntityId: string): RuntimeWorldBounds | null {
+    if (!runtimeEntityId.startsWith('runtime_painting_line_stopper:')) return null;
+    for (const entry of this.entries.values()) {
+      const bounds = entry.resources.paintingLine?.getStopperWorldBounds(runtimeEntityId);
+      if (bounds) return bounds;
+    }
+    return null;
+  }
+
+  syncPaintingLineStopperHighlights(highlightedEntityIds: ReadonlySet<string>): {
+    meshes: Map<string, Mesh>;
+    releaseStale: () => void;
+  } {
+    const meshes = new Map<string, Mesh>();
+    const releasers: Array<() => void> = [];
+    for (const entry of this.entries.values()) {
+      const paintingLine = entry.resources.paintingLine;
+      if (!paintingLine) continue;
+      const result = paintingLine.syncHighlightedStoppers(highlightedEntityIds);
+      for (const [entityId, mesh] of result.meshes) meshes.set(entityId, mesh);
+      releasers.push(result.releaseStale);
+    }
+    return {
+      meshes,
+      releaseStale: () => {
+        for (const release of releasers) release();
+      },
+    };
   }
 
   /** 同步单个 POI 实体；组件签名变化时只重建该实体内部资源。 */

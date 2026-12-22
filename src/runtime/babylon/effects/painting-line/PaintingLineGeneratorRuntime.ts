@@ -28,6 +28,7 @@ import {
   matrixValuesEqual,
 } from './paintingLineRuntimeTransforms';
 import { PaintingLineStopperInteractionRuntime } from './PaintingLineStopperInteractionRuntime';
+import type { RuntimeWorldBounds } from '../../runtimeNodeGeometry';
 import {
   PaintingLineTrafficRuntime,
   transformPaintingLineTrafficDeclaration,
@@ -109,6 +110,15 @@ export class PaintingLineGeneratorRuntime {
   getCurrentDistance(): number { return this.distanceMeters; }
   getDistances(): readonly number[] | null { return this.previous ?? null; }
   getMeasurements(): PaintingLineRigMeasurements | null { return this.measurements; }
+  getStopperWorldBounds(runtimeEntityId: string): RuntimeWorldBounds | null {
+    return this.stopperInteraction.getStopperWorldBounds(runtimeEntityId);
+  }
+  syncHighlightedStoppers(highlightedEntityIds: ReadonlySet<string>): {
+    meshes: Map<string, Mesh>;
+    releaseStale: () => void;
+  } {
+    return this.stopperInteraction.syncHighlightedStoppers(highlightedEntityIds);
+  }
 
   run(binding: ClickEventBindingComponent | undefined): void {
     this.stopperClickEnabled = binding?.events.some(event => event.eventType === 'click'
