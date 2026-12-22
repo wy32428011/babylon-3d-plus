@@ -227,17 +227,34 @@ export function refreshSceneModelAssetsFromImportedAssets(
       }
     }
     const paintingLineGenerator = entity.components.paintingLineGenerator;
-    if (paintingLineGenerator?.defaultTarget) {
-      const result = refreshModelGeneratorTargetFromImportedAssets(
+    if (paintingLineGenerator) {
+      let paintRefreshedCount = 0;
+      const defaultResult = refreshModelGeneratorTargetFromImportedAssets(
         paintingLineGenerator.defaultTarget,
         indexes,
         preserveResolvedSnapshots,
       );
-      if (result.refreshedCount > 0 && result.target?.kind === 'model') {
-        refreshedCount += result.refreshedCount;
+      paintRefreshedCount += defaultResult.refreshedCount;
+      const defaultTarget = defaultResult.target?.kind === 'model' ? defaultResult.target : null;
+      const skidTypeRules = (paintingLineGenerator.skidTypeRules ?? []).map(rule => {
+        const result = refreshModelGeneratorTargetFromImportedAssets(
+          rule.target,
+          indexes,
+          preserveResolvedSnapshots,
+        );
+        paintRefreshedCount += result.refreshedCount;
+        const target = result.target?.kind === 'model' ? result.target : null;
+        return result.target === rule.target ? rule : { ...rule, target };
+      });
+      if (paintRefreshedCount > 0) {
+        refreshedCount += paintRefreshedCount;
         components = {
           ...components,
-          paintingLineGenerator: { ...paintingLineGenerator, defaultTarget: result.target },
+          paintingLineGenerator: {
+            ...paintingLineGenerator,
+            defaultTarget: paintingLineGenerator.defaultTarget ? defaultTarget : null,
+            skidTypeRules,
+          },
         };
         entityChanged = true;
       }

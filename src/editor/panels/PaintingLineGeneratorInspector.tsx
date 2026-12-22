@@ -1,19 +1,29 @@
-import { useEffect, useState, useSyncExternalStore, type DragEvent } from 'react';
-import { decodeModelAssetDragPayload, MODEL_ASSET_DRAG_MIME_TYPE } from '../assets/AssetDatabase';
+import { useEffect, useState, useSyncExternalStore, type DragEvent, type KeyboardEvent, type ReactElement } from 'react';
+import { decodeModelAssetDragPayload, MODEL_ASSET_DRAG_MIME_TYPE, type AssetEntry } from '../assets/AssetDatabase';
 import {
   createDefaultPaintingLineGeneratorConfig,
   isPaintingLineCarrierEntity,
   isPaintingLineCarrierSource,
+  PAINTING_LINE_MAX_SKID_TYPE_RULES,
   sanitizePaintingLineGeneratorConfig,
   validatePaintingLineTargetBinding,
   validatePaintingLineMapBinding,
+  type PaintingLineCargoPaintConfig,
   type PaintingLineGeneratorConfig,
   type PaintingLineRouteKind,
+  type PaintingLineSkidTypeRule,
 } from '../model/paintingLineGenerator';
+import {
+  PAINTING_LINE_MAX_CARGO_COLOR_RULES,
+  type PaintingLineCargoColorRule,
+} from '../model/paintingLineCargoPaint';
+import { createModelGeneratorTargetFromAsset } from '../model/modelGenerator';
+import type { ModelGeneratorModelTarget } from '../model/components';
 import { useEditorStore } from '../store/editorStore';
 import { getPaintingLineRigDeclaration } from '../model/paintingLineRig';
 import { getPaintingLineMapDeclaration, isPaintingLineMapEntity, resolvePaintingLineTrackPoints } from '../model/paintingLineMap';
 import { paintingLineSimulationSession } from '../../runtime/paintingLineSimulationSession';
+import { createId } from '../../shared/ids';
 
 type Props = {
   component: PaintingLineGeneratorConfig;
@@ -26,8 +36,15 @@ const ROUTE_LABELS: Record<Exclude<PaintingLineRouteKind, 'model'>, string> = {
   oval: '闭合环线示例',
 };
 
+const COLOR_RULE_PRESETS = ['#e53935', '#1e88e5', '#fdd835', '#43a047', '#8e24aa', '#fb8c00', '#00acc1', '#ffffff'];
+
+function hasCarrierModelPayload(event: DragEvent<HTMLElement>): boolean {
+  return event.dataTransfer.types.includes(MODEL_ASSET_DRAG_MIME_TYPE);
+}
+
 export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
-  const [dropActive, setDropActive] = useState(false);
+  const [activeDropZone, setActiveDropZone] = useState<string | null>(null);
+  const [keywordDraft, setKeywordDraft] = useState('');
   const selectedEntityId = useEditorStore(state => state.scene.selectedEntityId);
   const entities = useEditorStore(state => state.scene.entities);
   const scene = useEditorStore(state => state.scene);
@@ -73,7 +90,8 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
     : config.route.kind;
 
   useEffect(() => {
-    setDropActive(false);
+    setActiveDropZone(null);
+    setKeywordDraft('');
     if (runtimeMode !== 'edit' || disabled) paintingLineSimulationSession.stop(generatorId);
     return () => { paintingLineSimulationSession.stop(generatorId); };
   }, [generatorId, sceneSessionId, runtimeMode, disabled]);
@@ -88,6 +106,76 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
 
   function updateDrive(patch: Partial<PaintingLineGeneratorConfig['drive']>, label: string): void {
     commit({ ...config, drive: { ...config.drive, ...patch } }, label);
+  }
+
+  function updateCargoPaint(patch: Partial<PaintingLineCargoPaintConfig>, label: string): void {
+    commit({ ...config, cargoPaint: { ...config.cargoPaint, ...patch } }, label);
+  }
+
+  function updateSkidTypeRules(rules: PaintingLineSkidTypeRule[], label: string): void {
+    commit({ ...config, skidTypeRules: rules }, label);
+  }
+
+  function updateSkidTypeRule(index: number, patch: Partial<PaintingLineSkidTypeRule>, label: string): void {
+    updateSkidTypeRules(
+      config.skidTypeRules.map((rule, ruleIndex) => ruleIndex === index ? { ...rule, ...patch } : rule),
+      label,
+    );
+  }
+
+  function addSkidTypeRule(): void {
+    if (config.skidTypeRules.length >= PAINTING_LINE_MAX_SKID_TYPE_RULES) return;
+    updateSkidTypeRules([...config.skidTypeRules, {
+      id: createId('painting_line_skid_type'),
+      workpieceType: '',
+      target: null,
+    }], '添加涂装线小车类型规则');
+  }
+
+  function moveSkidTypeRule(index: number, offset: -1 | 1): void {
+    const nextIndex = index + offset;
+    if (nextIndex < 0 || nextIndex >= config.skidTypeRules.length) return;
+    const rules = [...config.skidTypeRules];
+    [rules[index], rules[nextIndex]] = [rules[nextIndex], rules[index]];
+    updateSkidTypeRules(rules, '调整涂装线小车类型规则顺序');
+  }
+
+  function removeSkidTypeRule(index: number): void {
+    updateSkidTypeRules(config.skidTypeRules.filter((_, ruleIndex) => ruleIndex !== index), '删除涂装线小车类型规则');
+  }
+
+  function updateColorRule(index: number, patch: Partial<PaintingLineCargoColorRule>, label: string): void {
+    updateCargoPaint({
+      colorRules: config.cargoPaint.colorRules.map((rule, ruleIndex) => (
+        ruleIndex === index ? { ...rule, ...patch } : rule
+      )),
+    }, label);
+  }
+
+  function addColorRule(): void {
+    if (config.cargoPaint.colorRules.length >= PAINTING_LINE_MAX_CARGO_COLOR_RULES) return;
+    const color = COLOR_RULE_PRESETS[config.cargoPaint.colorRules.length % COLOR_RULE_PRESETS.length];
+    updateCargoPaint({
+      colorRules: [...config.cargoPaint.colorRules, {
+        id: createId('painting_line_cargo_color'),
+        value: '',
+        color,
+      }],
+    }, '添加涂装线货物颜色映射');
+  }
+
+  function commitKeywordDraft(): void {
+    const keyword = keywordDraft.trim();
+    setKeywordDraft('');
+    if (!keyword) return;
+    if (config.cargoPaint.meshKeywords.some(item => item.toLowerCase() === keyword.toLowerCase())) return;
+    updateCargoPaint({ meshKeywords: [...config.cargoPaint.meshKeywords, keyword] }, '添加货物匹配关键字');
+  }
+
+  function handleKeywordKeyDown(event: KeyboardEvent<HTMLInputElement>): void {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    commitKeywordDraft();
   }
 
   function changeMap(selection: string): void {
@@ -121,19 +209,100 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
     }, '切换涂装线内置地图');
   }
 
-  function handleDrop(event: DragEvent<HTMLDivElement>): void {
-    if (disabled || !event.dataTransfer.types.includes(MODEL_ASSET_DRAG_MIME_TYPE)) return;
+  function readCarrierAssetFromDrop(event: DragEvent<HTMLDivElement>): AssetEntry | null {
+    if (disabled || !hasCarrierModelPayload(event)) return null;
     event.preventDefault();
     event.stopPropagation();
-    setDropActive(false);
+    setActiveDropZone(null);
     const asset = decodeModelAssetDragPayload(event.dataTransfer.getData(MODEL_ASSET_DRAG_MIME_TYPE));
     if (!asset || asset.libraryKind !== 'model' || !isPaintingLineCarrierSource(asset)) {
-      pushLog('共享生成模板只接受 meta.json 含有效 paintingLineRig 装配声明的模型。');
-      return;
+      pushLog('涂装线小车模板只接受 meta.json 含有效 paintingLineRig 装配声明的模型。');
+      return null;
     }
+    return asset;
+  }
+
+  function handleDefaultDrop(event: DragEvent<HTMLDivElement>): void {
+    const asset = readCarrierAssetFromDrop(event);
+    if (!asset) return;
     if (generator && importCarrier(generator.id, asset, generator.components.transform.position)) {
       paintingLineSimulationSession.stop(generator.id);
     }
+  }
+
+  function handleRuleTargetDrop(event: DragEvent<HTMLDivElement>, ruleIndex: number): void {
+    const asset = readCarrierAssetFromDrop(event);
+    if (!asset) return;
+    const target = createModelGeneratorTargetFromAsset(asset);
+    if (!target || target.kind !== 'model') {
+      pushLog('无法从所选模型创建涂装线小车类型模板。');
+      return;
+    }
+    updateSkidTypeRule(ruleIndex, { target }, '更新涂装线小车类型模板');
+  }
+
+  function renderTargetSlot(options: {
+    id: string;
+    label: string;
+    ariaLabel: string;
+    clearAriaLabel: string;
+    target: ModelGeneratorModelTarget | null;
+    subtitle: string;
+    emptyText: string;
+    clearTitle: string;
+    onClear: () => void;
+    onDrop: (event: DragEvent<HTMLDivElement>) => void;
+  }): ReactElement {
+    const { target } = options;
+    return (
+      <div className="model-generator-target-row">
+        <span className="model-generator-target-label">{options.label}</span>
+        <div
+          aria-label={options.ariaLabel}
+          className={activeDropZone === options.id
+            ? 'model-generator-target-slot model-generator-target-slot-active'
+            : 'model-generator-target-slot'}
+          onDragEnter={event => {
+            if (disabled || !hasCarrierModelPayload(event)) return;
+            event.preventDefault();
+            setActiveDropZone(options.id);
+          }}
+          onDragOver={event => {
+            if (disabled || !hasCarrierModelPayload(event)) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = 'copy';
+            setActiveDropZone(options.id);
+          }}
+          onDragLeave={event => {
+            const related = event.relatedTarget;
+            if (related instanceof Node && event.currentTarget.contains(related)) return;
+            if (activeDropZone === options.id) setActiveDropZone(null);
+          }}
+          onDrop={options.onDrop}
+          title={target?.modelAsset.sourcePath ?? options.emptyText}
+        >
+          {target ? <>
+            <span className="model-generator-target-preview" aria-hidden="true">
+              {target.thumbnailUrl
+                ? <img alt="" src={target.thumbnailUrl} onError={event => { event.currentTarget.style.display = 'none'; }} />
+                : <span>Model</span>}
+            </span>
+            <span className="model-generator-target-text">
+              <strong>{target.displayName}</strong>
+              <small>{options.subtitle}</small>
+            </span>
+            <button
+              aria-label={options.clearAriaLabel}
+              className="model-generator-clear-button"
+              disabled={disabled}
+              onClick={options.onClear}
+              title={options.clearTitle}
+              type="button"
+            >×</button>
+          </> : <span className="model-generator-target-empty">{options.emptyText}</span>}
+        </div>
+      </div>
+    );
   }
 
   function startSimulation(): void {
@@ -209,55 +378,22 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
 
     <fieldset className="transform-fieldset model-generator-fieldset">
       <legend>小车生成</legend>
-      <div className="model-generator-target-row">
-        <span className="model-generator-target-label">共享生成模板</span>
-        <div
-          aria-label="共享生成模板拖放槽"
-          className={dropActive ? 'model-generator-target-slot model-generator-target-slot-active' : 'model-generator-target-slot'}
-          onDragEnter={event => {
-            if (disabled || !event.dataTransfer.types.includes(MODEL_ASSET_DRAG_MIME_TYPE)) return;
-            event.preventDefault();
-            setDropActive(true);
-          }}
-          onDragOver={event => {
-            if (disabled || !event.dataTransfer.types.includes(MODEL_ASSET_DRAG_MIME_TYPE)) return;
-            event.preventDefault();
-            event.dataTransfer.dropEffect = 'copy';
-            setDropActive(true);
-          }}
-          onDragLeave={event => {
-            const related = event.relatedTarget;
-            if (related instanceof Node && event.currentTarget.contains(related)) return;
-            setDropActive(false);
-          }}
-          onDrop={handleDrop}
-          title={config.defaultTarget?.modelAsset.sourcePath ?? '从模型库拖入涂装线小车；同时准备一辆用于模拟的独立实例'}
-        >
-          {config.defaultTarget ? <>
-            <span className="model-generator-target-preview" aria-hidden="true">
-              {config.defaultTarget.thumbnailUrl
-                ? <img alt="" src={config.defaultTarget.thumbnailUrl} onError={event => { event.currentTarget.style.display = 'none'; }} />
-                : <span>Model</span>}
-            </span>
-            <span className="model-generator-target-text">
-              <strong>{config.defaultTarget.displayName}</strong>
-              <small>项目模型 · 涂装线小车模板</small>
-            </span>
-            <button
-              aria-label="清空共享生成模板"
-              className="model-generator-clear-button"
-              disabled={disabled}
-              onClick={() => {
-                paintingLineSimulationSession.stop(generatorId);
-                commit({ ...config, defaultTarget: null, targetEntityId: null }, '清空涂装线共享生成模板');
-              }}
-              title="清空模板并解除模拟实例绑定，不删除场景中的小车"
-              type="button"
-            >×</button>
-          </> : <span className="model-generator-target-empty">从模型库拖入涂装线小车</span>}
-        </div>
-      </div>
-      <p className="muted model-generator-unit-hint">模板用于本地模拟及停止器模式按编号生成小车。</p>
+      {renderTargetSlot({
+        id: 'default-target',
+        label: '共享生成模板',
+        ariaLabel: '共享生成模板拖放槽',
+        clearAriaLabel: '清空共享生成模板',
+        target: config.defaultTarget,
+        subtitle: '项目模型 · 涂装线小车模板',
+        emptyText: '从模型库拖入涂装线小车',
+        clearTitle: '清空模板并解除模拟实例绑定，不删除场景中的小车',
+        onClear: () => {
+          paintingLineSimulationSession.stop(generatorId);
+          commit({ ...config, defaultTarget: null, targetEntityId: null }, '清空涂装线共享生成模板');
+        },
+        onDrop: handleDefaultDrop,
+      })}
+      <p className="muted model-generator-unit-hint">默认模板用于本地模拟，以及停止器模式下未命中车型规则时的兜底生成。</p>
       <label className="inspector-row"><span>模拟实例</span>
         <select aria-label="涂装线被驱动模型" disabled={disabled} value={config.targetEntityId ?? ''}
           onChange={event => {
@@ -278,6 +414,135 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
       {bindingError && <p className="digital-twin-effect-error" role="status">
         {missingTarget ? '绑定目标已删除，原绑定 ID 已保留；请重新选择。' : bindingError}
       </p>}
+    </fieldset>
+
+    <fieldset className="transform-fieldset model-generator-fieldset">
+      <legend>车型与货物颜色</legend>
+      <div className="model-generator-section-header">
+        <span>小车类型规则</span>
+        <button
+          type="button"
+          aria-label="添加小车类型规则"
+          disabled={disabled || config.skidTypeRules.length >= PAINTING_LINE_MAX_SKID_TYPE_RULES}
+          onClick={addSkidTypeRule}
+          title="按 occupiedSkidWorkpieceTypes 类型值添加小车模型规则"
+        >+</button>
+      </div>
+      <p className="muted">停止器模式按 occupiedSkidWorkpieceTypes 与车号下标匹配类型值（忽略大小写）；未命中或未上报时使用共享生成模板。规则模型仅保存模板，不导入场景实体。</p>
+      {config.skidTypeRules.length === 0
+        && <p className="muted model-generator-empty-hint">暂无类型规则，全部小车使用共享生成模板。</p>}
+      {config.skidTypeRules.map((rule, index) => (
+        <div className="model-generator-rule-card" key={rule.id}>
+          <div className="model-generator-card-header">
+            <span>车型规则 {index + 1}</span>
+            <span className="model-generator-inline-actions">
+              <button type="button" disabled={disabled || index === 0} aria-label={`上移小车类型规则 ${index + 1}`}
+                onClick={() => moveSkidTypeRule(index, -1)} title="上移规则">↑</button>
+              <button type="button" disabled={disabled || index === config.skidTypeRules.length - 1}
+                aria-label={`下移小车类型规则 ${index + 1}`}
+                onClick={() => moveSkidTypeRule(index, 1)} title="下移规则">↓</button>
+              <button type="button" disabled={disabled} aria-label={`删除小车类型规则 ${index + 1}`}
+                onClick={() => removeSkidTypeRule(index)} title="删除规则">−</button>
+            </span>
+          </div>
+          <label className="inspector-row"><span>类型值</span>
+            <input type="text" aria-label={`小车类型值 ${index + 1}`} maxLength={128} placeholder="如 1、2 或类型编码"
+              value={rule.workpieceType} disabled={disabled}
+              onChange={event => updateSkidTypeRule(index, { workpieceType: event.target.value }, '更新涂装线小车类型值')} />
+          </label>
+          {renderTargetSlot({
+            id: `skid-type-target-${rule.id}`,
+            label: '小车模型',
+            ariaLabel: `小车类型模型拖放槽 ${index + 1}`,
+            clearAriaLabel: `清空小车类型模板 ${index + 1}`,
+            target: rule.target,
+            subtitle: '项目模型 · 类型小车模板',
+            emptyText: '从模型库拖入该类型的小车模型',
+            clearTitle: '清空该类型的小车模板，回退共享生成模板',
+            onClear: () => updateSkidTypeRule(index, { target: null }, '清空涂装线小车类型模板'),
+            onDrop: event => handleRuleTargetDrop(event, index),
+          })}
+        </div>
+      ))}
+
+      <div className="model-generator-section-header">
+        <span>货物颜色</span>
+      </div>
+      <label className="mqtt-config-dialog-checkbox">
+        <input type="checkbox" aria-label="按报文给货物着色" disabled={disabled} checked={config.cargoPaint.enabled}
+          onChange={event => updateCargoPaint({ enabled: event.target.checked }, '切换涂装线货物着色')} />
+        按 occupiedSkidPaintColors 给所挂货物着色
+      </label>
+      {config.cargoPaint.enabled && <>
+        <div className="inspector-row">
+          <span>默认货物颜色</span>
+          <span className="model-generator-inline-actions" style={{ alignItems: 'center' }}>
+            <input type="color" aria-label="默认货物颜色" disabled={disabled}
+              style={{ width: 56, minWidth: 56 }}
+              value={config.cargoPaint.defaultColor ?? '#ffffff'}
+              onChange={event => updateCargoPaint({ defaultColor: event.target.value }, '更新默认货物颜色')} />
+            <small className="muted">{config.cargoPaint.defaultColor ?? '保持原色'}</small>
+            <button type="button" aria-label="默认货物颜色保持原色"
+              disabled={disabled || config.cargoPaint.defaultColor === null}
+              onClick={() => updateCargoPaint({ defaultColor: null }, '恢复货物默认原色')}
+              title="报文未提供可识别颜色时保持模型原色">原色</button>
+          </span>
+        </div>
+        <p className="muted">货物匹配关键字按网格名或材质名忽略大小写包含匹配；默认「运输」匹配材质「运输 1」所在的货物本体。关键字为空时不着色。</p>
+        <div className="model-generator-inline-actions" role="group" aria-label="货物匹配关键字列表">
+          {config.cargoPaint.meshKeywords.map(keyword => (
+            <button key={keyword} type="button" disabled={disabled}
+              aria-label={`移除货物关键字 ${keyword}`}
+              title={`移除关键字 ${keyword}`}
+              onClick={() => updateCargoPaint({
+                meshKeywords: config.cargoPaint.meshKeywords.filter(item => item !== keyword),
+              }, '移除货物匹配关键字')}>
+              {keyword} ×
+            </button>
+          ))}
+          {config.cargoPaint.meshKeywords.length === 0 && <span className="muted">未设置关键字</span>}
+        </div>
+        <label className="inspector-row"><span>添加关键字</span>
+          <input type="text" aria-label="货物匹配关键字输入" maxLength={64} disabled={disabled}
+            placeholder="输入关键字后回车或失焦添加" value={keywordDraft}
+            onChange={event => setKeywordDraft(event.target.value)}
+            onKeyDown={handleKeywordKeyDown}
+            onBlur={commitKeywordDraft} />
+        </label>
+        <div className="model-generator-section-header">
+          <span>颜色映射规则</span>
+          <button type="button" aria-label="添加颜色映射规则"
+            disabled={disabled || config.cargoPaint.colorRules.length >= PAINTING_LINE_MAX_CARGO_COLOR_RULES}
+            onClick={addColorRule} title="把报文中的颜色编码映射为指定颜色">+</button>
+        </div>
+        <p className="muted">可直接识别 #RRGGBB、rgb(r,g,b) 及常见中英文颜色名（如 红、红色、red、blue）；报文发送数字或编码时请在此添加映射，映射优先。</p>
+        {config.cargoPaint.colorRules.map((rule, index) => (
+          <div className="model-generator-rule-card" key={rule.id}>
+            <div className="model-generator-card-header">
+              <span>颜色映射 {index + 1}</span>
+              <span className="model-generator-inline-actions">
+                <button type="button" disabled={disabled} aria-label={`删除颜色映射 ${index + 1}`}
+                  onClick={() => updateCargoPaint({
+                    colorRules: config.cargoPaint.colorRules.filter((_, ruleIndex) => ruleIndex !== index),
+                  }, '删除涂装线颜色映射')} title="删除颜色映射">−</button>
+              </span>
+            </div>
+            <label className="inspector-row"><span>报文颜色值</span>
+              <input type="text" aria-label={`颜色映射值 ${index + 1}`} maxLength={128} disabled={disabled}
+                placeholder="如 1、RED、浅灰" value={rule.value}
+                onChange={event => updateColorRule(index, { value: event.target.value }, '更新货物颜色映射值')} />
+            </label>
+            <label className="inspector-row"><span>显示颜色</span>
+              <span className="model-generator-inline-actions" style={{ alignItems: 'center' }}>
+                <input type="color" aria-label={`颜色映射颜色 ${index + 1}`} disabled={disabled} value={rule.color}
+                  style={{ width: 56, minWidth: 56 }}
+                  onChange={event => updateColorRule(index, { color: event.target.value }, '更新货物颜色映射颜色')} />
+                <small className="muted">{rule.color}</small>
+              </span>
+            </label>
+          </div>
+        ))}
+      </>}
     </fieldset>
 
     <fieldset className="transform-fieldset">
@@ -306,6 +571,7 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
         <NumberField label="小车额外间距 (m)" value={config.drive.vehicleGapMeters}
           min={0} max={20} disabled={disabled}
           onChange={value => updateDrive({ vehicleGapMeters: value }, '更新涂装线小车额外间距')} />
+        <p className="muted">停止器报文三个数组按下标一一对应：occupiedSkidNos（车号）、occupiedSkidWorkpieceTypes（小车类型）、occupiedSkidPaintColors（货物颜色）。</p>
       </>}
       <NumberField label="初始行程 (m)" value={config.drive.initialDistanceMeters} min={0} max={1000000} disabled={disabled}
         onChange={value => updateDrive({ initialDistanceMeters: value }, '更新涂装线初始行程')} />

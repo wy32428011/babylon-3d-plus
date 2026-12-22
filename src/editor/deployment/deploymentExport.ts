@@ -163,11 +163,13 @@ export function createDeploymentSceneSummary(scene: SceneDocument): DeploymentSc
         registerGeneratorTarget(rule.target, modelResources, scriptResources);
       }
     }
-    registerGeneratorTarget(
-      entity.components.paintingLineGenerator?.defaultTarget ?? null,
-      modelResources,
-      scriptResources,
-    );
+    const paintingLineGenerator = entity.components.paintingLineGenerator;
+    if (paintingLineGenerator) {
+      registerGeneratorTarget(paintingLineGenerator.defaultTarget, modelResources, scriptResources);
+      for (const rule of paintingLineGenerator.skidTypeRules ?? []) {
+        registerGeneratorTarget(rule.target, modelResources, scriptResources);
+      }
+    }
   }
 
   for (const variant of scene.sceneSettings.environment?.variants ?? []) {

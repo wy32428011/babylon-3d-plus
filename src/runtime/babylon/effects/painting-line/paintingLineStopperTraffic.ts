@@ -16,6 +16,22 @@ const MAX_ROUTE_NODES = 512;
 export type PaintingLineStopperState = {
   assetCode: string;
   occupiedSkidNos: readonly string[];
+  /** 与 occupiedSkidNos 下标对齐的小车类型；字段缺失时可省略。 */
+  occupiedSkidWorkpieceTypes?: readonly (string | null)[];
+  /** 与 occupiedSkidNos 下标对齐的货物颜色原始值；字段缺失时可省略。 */
+  occupiedSkidPaintColors?: readonly (string | null)[];
+};
+
+type NormalizedPaintingLineStopperState = {
+  assetCode: string;
+  occupiedSkidNos: readonly string[];
+  occupiedSkidWorkpieceTypes: readonly (string | null)[];
+  occupiedSkidPaintColors: readonly (string | null)[];
+};
+
+type PaintingLineVehicleAppearance = {
+  workpieceType: string | null;
+  paintColorValue: string | null;
 };
 
 export type PaintingLineTrafficRoute = {
@@ -36,6 +52,8 @@ export type PaintingLineTrafficVehicle = {
   stopperId: string | null;
   originStopperId: string | null;
   positionInitialized: boolean;
+  workpieceType: string | null;
+  paintColorValue: string | null;
 };
 
 type TrafficVehicleHooks = {
@@ -65,17 +83,42 @@ export function readPaintingLineStopperState(
   }
   const value = snapshot.fields.occupiedSkidNos;
   if (!Array.isArray(value)) return null;
+  const rawTypes = snapshot.fields.occupiedSkidWorkpieceTypes;
+  const rawColors = snapshot.fields.occupiedSkidPaintColors;
   const occupiedSkidNos: string[] = [];
+  const occupiedSkidWorkpieceTypes: (string | null)[] = [];
+  const occupiedSkidPaintColors: (string | null)[] = [];
   const seen = new Set<string>();
-  for (const item of value) {
+  for (let index = 0; index < value.length; index += 1) {
+    const item = value[index];
     if (typeof item !== 'string' && typeof item !== 'number') return null;
     const skidNo = String(item).trim();
     if (!skidNo || skidNo.length > 128 || (typeof item === 'number' && !Number.isFinite(item))) return null;
     if (seen.has(skidNo)) continue;
     seen.add(skidNo);
     occupiedSkidNos.push(skidNo);
+    occupiedSkidWorkpieceTypes.push(readAlignedArrayItem(rawTypes, index));
+    occupiedSkidPaintColors.push(readAlignedArrayItem(rawColors, index));
   }
-  return { assetCode: snapshot.assetCode, occupiedSkidNos };
+  return {
+    assetCode: snapshot.assetCode,
+    occupiedSkidNos,
+    ...(Array.isArray(rawTypes) ? { occupiedSkidWorkpieceTypes } : {}),
+    ...(Array.isArray(rawColors) ? { occupiedSkidPaintColors } : {}),
+  };
+}
+
+function readAlignedArrayItem(source: unknown, index: number): string | null {
+  if (!Array.isArray(source)) return null;
+  const item = source[index];
+  if (typeof item === 'number') return Number.isFinite(item) ? String(item) : null;
+  if (typeof item !== 'string') return null;
+  const text = item.trim();
+  return text ? text.slice(0, 128) : null;
+}
+
+function normalizeAlignedArray(source: readonly (string | null)[] | undefined, length: number): (string | null)[] {
+  return Array.from({ length }, (_, index) => readAlignedArrayItem(source, index));
 }
 
 export class PaintingLineTrafficGraph {
@@ -275,7 +318,7 @@ export class PaintingLineTrafficGraph {
 
 export class PaintingLineStopperTrafficController {
   private readonly vehicles = new Map<string, PaintingLineTrafficVehicle>();
-  private readonly states = new Map<string, PaintingLineStopperState>();
+  private readonly states = new Map<string, NormalizedPaintingLineStopperState>();
   private readonly owners = new Map<string, string>();
   private readonly issues = new Set<string>();
   private speedMetersPerSecond: number;
@@ -294,7 +337,7 @@ export class PaintingLineStopperTrafficController {
 
   getVehicles(): readonly PaintingLineTrafficVehicle[] { return [...this.vehicles.values()]; }
   hasVehicle(skidNo: string): boolean { return this.vehicles.has(skidNo); }
-  getStates(): ReadonlyMap<string, PaintingLineStopperState> { return this.states; }
+  getStates(): ReadonlyMap<string, NormalizedPaintingLineStopperState> { return this.states; }
   getIssues(): readonly string[] { return [...this.issues]; }
   getSpacingMeters(): number { return Math.max(0.2, this.vehicleEnvelopeMeters + this.gapMeters); }
 
@@ -311,12 +354,14 @@ export class PaintingLineStopperTrafficController {
   }
 
   sync(states: readonly PaintingLineStopperState[]): void {
-    const nextStates = new Map<string, PaintingLineStopperState>();
+    const nextStates = new Map<string, NormalizedPaintingLineStopperState>();
     for (const state of states) {
       if (!this.graph.hasStopper(state.assetCode)) continue;
       nextStates.set(state.assetCode, {
         assetCode: state.assetCode,
         occupiedSkidNos: [...state.occupiedSkidNos],
+        occupiedSkidWorkpieceTypes: normalizeAlignedArray(state.occupiedSkidWorkpieceTypes, state.occupiedSkidNos.length),
+        occupiedSkidPaintColors: normalizeAlignedArray(state.occupiedSkidPaintColors, state.occupiedSkidNos.length),
       });
     }
 
@@ -343,10 +388,17 @@ export class PaintingLineStopperTrafficController {
       if (!nextStates.has(stopperId)) this.states.delete(stopperId);
     }
     for (const [stopperId, state] of nextStates) this.states.set(stopperId, state);
+    this.updateOwnership();
     if (queuesChanged) {
-      this.updateOwnership();
       this.replanMovingVehicles();
       this.reassignQueuedVehicles();
+    }
+    const appearances = this.resolveVehicleAppearances(nextStates);
+    for (const vehicle of this.vehicles.values()) {
+      const appearance = appearances.get(vehicle.skidNo);
+      if (!appearance) continue;
+      vehicle.workpieceType = appearance.workpieceType;
+      vehicle.paintColorValue = appearance.paintColorValue;
     }
 
     for (const state of [...nextStates.values()].sort((left, right) => (
@@ -364,6 +416,7 @@ export class PaintingLineStopperTrafficController {
           this.issues.add(`${state.assetCode} 缺少可供 ${skidNo} 排队的上游路线。`);
           continue;
         }
+        const appearance = appearances.get(skidNo);
         const vehicle: PaintingLineTrafficVehicle = {
           skidNo,
           route,
@@ -372,6 +425,8 @@ export class PaintingLineStopperTrafficController {
           stopperId: state.assetCode,
           originStopperId: null,
           positionInitialized: false,
+          workpieceType: appearance?.workpieceType ?? null,
+          paintColorValue: appearance?.paintColorValue ?? null,
         };
         vehicle.distanceMeters = this.findSpawnDistance(vehicle, this.queueTargetDistance(vehicle));
         this.vehicles.set(skidNo, vehicle);
@@ -453,6 +508,41 @@ export class PaintingLineStopperTrafficController {
       const owner = this.graph.resolveDownstreamOwner(stoppers);
       if (owner) this.owners.set(skidNo, owner);
     }
+  }
+
+  private resolveVehicleAppearances(
+    nextStates: ReadonlyMap<string, NormalizedPaintingLineStopperState>,
+  ): Map<string, PaintingLineVehicleAppearance> {
+    const result = new Map<string, PaintingLineVehicleAppearance>();
+    const sorted = [...nextStates.values()].sort((left, right) => (
+      left.assetCode.localeCompare(right.assetCode, undefined, { numeric: true })
+    ));
+    for (const state of sorted) {
+      for (let index = 0; index < state.occupiedSkidNos.length; index += 1) {
+        const skidNo = state.occupiedSkidNos[index];
+        let entry = result.get(skidNo);
+        if (!entry) {
+          entry = { workpieceType: null, paintColorValue: null };
+          result.set(skidNo, entry);
+        }
+        const workpieceType = state.occupiedSkidWorkpieceTypes[index] ?? null;
+        const paintColorValue = state.occupiedSkidPaintColors[index] ?? null;
+        if (entry.workpieceType === null && workpieceType !== null) entry.workpieceType = workpieceType;
+        if (entry.paintColorValue === null && paintColorValue !== null) entry.paintColorValue = paintColorValue;
+      }
+    }
+    for (const [skidNo, ownerStopperId] of this.owners) {
+      const state = nextStates.get(ownerStopperId);
+      const entry = result.get(skidNo);
+      if (!state || !entry) continue;
+      const index = state.occupiedSkidNos.indexOf(skidNo);
+      if (index < 0) continue;
+      const workpieceType = state.occupiedSkidWorkpieceTypes[index] ?? null;
+      const paintColorValue = state.occupiedSkidPaintColors[index] ?? null;
+      if (workpieceType !== null) entry.workpieceType = workpieceType;
+      if (paintColorValue !== null) entry.paintColorValue = paintColorValue;
+    }
+    return result;
   }
 
   private reassignQueuedVehicles(): void {

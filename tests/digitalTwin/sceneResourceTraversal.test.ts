@@ -252,3 +252,32 @@ test('模型生成器组合目标在严格和宽容模式独立收集，报警�
     0,
   );
 });
+
+test('涂装线车型规则模板纳入统一资源收集、URL 字段映射与严格格式校验', () => {
+  const target = (id: string) => ({ kind: 'model', modelAsset: { sourcePath: id, sourceUrl: `editor-asset://local/${id}` } });
+  const ruleTarget = { ...target('pl-type-1'), packagePath: 'pl-type-package' };
+  const scene = { entities: { line: { components: { paintingLineGenerator: {
+    defaultTarget: target('pl-default'),
+    skidTypeRules: [
+      { id: 't1', workpieceType: '1', target: ruleTarget },
+      { id: 't2', workpieceType: '2', target: null },
+      { id: 't3', workpieceType: '3', target: { kind: 'mesh' } },
+    ],
+    cargoPaint: { enabled: true, defaultColor: '#ff0000', colorRules: [{ id: 'c1', value: '1', color: '#ff0000' }], meshKeywords: ['运输'] },
+  } } } }, sceneSettings: {} };
+  const refs = collectSceneResourceReferences(scene, 'strict');
+  assert.deepEqual(refs.models.map(({ asset }) => asset.sourcePath), ['pl-default', 'pl-type-1']);
+  assert.deepEqual(refs.models.map(({ clickTarget }) => clickTarget), [true, true]);
+  assert.equal(refs.models[1].packageOwner, ruleTarget);
+  assert.equal(refs.models[1].target, ruleTarget);
+
+  const mapped = mapSceneResourceValues(refs.models[1].target, {
+    string: (value, field) => field === 'sourceUrl' ? 'mapped.glb' : value,
+  }) as Record<string, Record<string, string>>;
+  assert.equal(mapped.modelAsset.sourceUrl, 'mapped.glb');
+
+  const badShape = structuredClone(scene);
+  (badShape.entities.line.components.paintingLineGenerator as Record<string, unknown>).skidTypeRules = 'bad';
+  assert.throws(() => collectSceneResourceReferences(badShape, 'strict'));
+  assert.deepEqual(collectSceneResourceReferences(badShape, 'tolerant').models.map(({ asset }) => asset.sourcePath), ['pl-default']);
+});

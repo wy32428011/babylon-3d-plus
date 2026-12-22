@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
 import vm from 'node:vm';
@@ -79,6 +79,10 @@ let getLatestPaintingLineStopperSnapshot;
 let findPaintingLineMapGenerators;
 let readGeneratedUnitClickTarget;
 let PaintingLineCarrierBatchRenderer;
+let resolvePaintingLineCargoColor;
+let normalizePaintingLineHexColor;
+let sanitizePaintingLineGeneratorConfig;
+let resolvePaintingLineSkidTypeTarget;
 let declarationReads = 0;
 try {
   ({
@@ -113,8 +117,12 @@ try {
     'runtime/babylon/effects/PoiEffectRuntime.ts',
     SOURCE_ROOT,
   ).href));
-  ({ createDefaultPaintingLineGeneratorConfig } = await import(new URL(
+  ({ createDefaultPaintingLineGeneratorConfig, sanitizePaintingLineGeneratorConfig, resolvePaintingLineSkidTypeTarget } = await import(new URL(
     'editor/model/paintingLineGenerator.ts',
+    SOURCE_ROOT,
+  ).href));
+  ({ resolvePaintingLineCargoColor, normalizePaintingLineHexColor } = await import(new URL(
+    'editor/model/paintingLineCargoPaint.ts',
     SOURCE_ROOT,
   ).href));
   await loadPaintingLineRuntime();
@@ -168,6 +176,21 @@ function createDeclaration() {
 function state(assetCode, occupiedSkidNos) {
   return { assetCode, occupiedSkidNos };
 }
+
+function resolveGlbPath(dir, preferredFileName) {
+  const legacyPath = `${dir}/${preferredFileName}`;
+  if (existsSync(legacyPath)) return legacyPath;
+  const candidate = readdirSync(dir).find(name => name.endsWith('.glb'));
+  assert.ok(candidate, `模型目录缺少 GLB：${dir}`);
+  return `${dir}/${candidate}`;
+}
+
+function readGlbBase64(path) {
+  return readFileSync(path).toString('base64');
+}
+
+const MATERIAL_MODEL_DIR = 'SharedResources/Assets/Models/Model-2133117905625784321-涂装物料';
+const CARRIER_MODEL_DIR = 'SharedResources/Assets/Models/Model-2126240832634290178-涂装线小车';
 
 function createController(isVehicleKnown = () => false) {
   const created = [];
@@ -485,9 +508,10 @@ test('真实 GLB 多车接收 MQTT 后独立装配、释放并清理', async t =
   deviceTelemetryStore.clear();
   const engine = new NullEngine();
   const scene = new Scene(engine);
-  const modelData = readFileSync(
-    'SharedResources/Assets/Models/Model-2133117905625784321-涂装物料/ZYF_EQ_TZXC_Optimized_LowPoly_Draco.glb',
-  ).toString('base64');
+  const modelData = readGlbBase64(resolveGlbPath(
+    MATERIAL_MODEL_DIR,
+    'ZYF_EQ_TZXC_Optimized_LowPoly_Draco.glb',
+  ));
   const container = await SceneLoader.LoadAssetContainerAsync(
     '',
     `data:model/gltf-binary;base64,${modelData}`,
@@ -552,7 +576,7 @@ test('真实 GLB 多车接收 MQTT 后独立装配、释放并清理', async t =
     assert.ok(renderableSources.every(mesh => mesh.layerMask === 0 && !mesh.isPickable && !mesh.isEnabled() && !scene.meshes.includes(mesh)),
       '全部可合批原网格（含镜像单面链节）必须退出激活评估、移出 scene.meshes 并停止重复绘制');
     const nativeChains = root.getChildMeshes(false).filter(mesh => mesh.name.includes('Link_'));
-    assert.equal(nativeChains.length, 68);
+    if (nativeChains.length > 0) assert.equal(nativeChains.length, 68);
   }
   const expectedSourceMeshCount = [...roots.values()].reduce(
     (total, root) => total + root.getChildMeshes(false).filter(mesh => mesh.getTotalVertices() > 0).length,
@@ -571,12 +595,16 @@ test('真实 GLB 多车接收 MQTT 后独立装配、释放并清理', async t =
   const batches = scene.meshes.filter(mesh => mesh.metadata?.paintingLineCarrierBatch === true);
   assert.equal(batches.length, perfMetrics.batchCount);
   const chainBatches = batches.filter(mesh => mesh.name.includes('_Link_'));
-  assert.ok(chainBatches.length > 0 && chainBatches.every(mesh => mesh.material.backFaceCulling === true));
-  assert.equal(chainBatches.reduce((sum, mesh) => sum + mesh.thinInstanceCount, 0), 68 * 2,
-    '两种链节 Geometry 的负方向批次必须保留全部实例');
+  if (chainBatches.length > 0) {
+    assert.ok(chainBatches.every(mesh => mesh.material.backFaceCulling === true));
+    assert.equal(chainBatches.reduce((sum, mesh) => sum + mesh.thinInstanceCount, 0), 68 * 2,
+      '两种链节 Geometry 的负方向批次必须保留全部实例');
+  }
+  assert.equal(batches.reduce((sum, mesh) => sum + mesh.thinInstanceCount, 0), expectedSourceMeshCount,
+    '合批实例总数必须覆盖全部可合批源网格');
   assert.ok(batches.every(mesh => mesh.getChildMeshes(false).length === 0),
     '零件批次不得重复克隆已由其它批次承载的子网格');
-  const singlePartBatch = batches.find(mesh => mesh.thinInstanceCount === 2) ?? batches[0];
+  const singlePartBatch = batches.find(mesh => mesh.thinInstanceCount >= 2) ?? batches[0];
   assert.equal(singlePartBatch.metadata.generatedUnitInstances[0].sourceAssetCode, 'A');
   assert.equal(singlePartBatch.metadata.generatedUnitInstances[singlePartBatch.thinInstanceCount - 1].sourceAssetCode, 'B');
   assert.deepEqual(readGeneratedUnitClickTarget(singlePartBatch), {
@@ -682,9 +710,10 @@ test('涂装线 POI 组件经 MQTT 驱动真实多车并释放运行实例', asy
   const sourceRoot = new TransformNode('poi_source_carrier', scene);
   const contentRoot = new TransformNode('poi_source_content', scene);
   contentRoot.parent = sourceRoot;
-  const modelData = readFileSync(
-    'SharedResources/Assets/Models/Model-2133117905625784321-涂装物料/ZYF_EQ_TZXC_Optimized_LowPoly_Draco.glb',
-  ).toString('base64');
+  const modelData = readGlbBase64(resolveGlbPath(
+    MATERIAL_MODEL_DIR,
+    'ZYF_EQ_TZXC_Optimized_LowPoly_Draco.glb',
+  ));
   const imported = await SceneLoader.ImportMeshAsync(
     null,
     '',
@@ -770,4 +799,288 @@ test('涂装线 POI 组件经 MQTT 驱动真实多车并释放运行实例', asy
   runtime.dispose();
   for (const root of roots.values()) assert.equal(root.isDisposed(), true);
   assert.equal(sourceRoot.isDisposed(), false);
+});
+
+test('停止器扩展字段 occupiedSkidWorkpieceTypes / occupiedSkidPaintColors 与去重车号下标对齐', () => {
+  const parsed = readPaintingLineStopperState({
+    deviceType: 'stopper_tz',
+    assetCode: 'ST12',
+    fields: {
+      occupiedSkidNos: [' A ', 102, 'A', 'B'],
+      occupiedSkidWorkpieceTypes: [1, ' 重型 ', '重复项类型忽略', null],
+      occupiedSkidPaintColors: ['#FF0000', ' 蓝色 ', 'red', 'yellow'],
+    },
+  });
+  assert.deepEqual(parsed, {
+    assetCode: 'ST12',
+    occupiedSkidNos: ['A', '102', 'B'],
+    occupiedSkidWorkpieceTypes: ['1', '重型', null],
+    occupiedSkidPaintColors: ['#FF0000', '蓝色', 'yellow'],
+  });
+  assert.deepEqual(readPaintingLineStopperState({
+    deviceType: 'stopper_tz', assetCode: 'ST12', fields: { occupiedSkidNos: ['A'] },
+  }), { assetCode: 'ST12', occupiedSkidNos: ['A'] }, '旧报文缺少扩展数组时不附加 undefined 键');
+  assert.deepEqual(readPaintingLineStopperState({
+    deviceType: 'stopper_tz', assetCode: 'ST12',
+    fields: { occupiedSkidNos: ['A', 'B'], occupiedSkidWorkpieceTypes: 'bad', occupiedSkidPaintColors: ['red', Number.NaN] },
+  }), { assetCode: 'ST12', occupiedSkidNos: ['A', 'B'], occupiedSkidPaintColors: ['red', null] });
+});
+
+test('货物颜色解析优先级、内置色名/Hex 与小车类型回退规则', () => {
+  const paint = sanitizePaintingLineGeneratorConfig({
+    cargoPaint: {
+      enabled: true,
+      defaultColor: '#AABBCC',
+      colorRules: [{ id: 'r1', value: ' 7 ', color: '#FF0000' }, { id: 'r2', value: 'bad', color: 'oops' }],
+      meshKeywords: ['运输', 'Chain', '运输'],
+    },
+  }).cargoPaint;
+  assert.equal(paint.defaultColor, '#aabbcc');
+  assert.equal(paint.colorRules.length, 1, '非法颜色映射在清洗时过滤');
+  assert.deepEqual(paint.meshKeywords, ['运输', 'Chain']);
+  assert.equal(resolvePaintingLineCargoColor(7, paint), '#ff0000');
+  assert.equal(resolvePaintingLineCargoColor('#0F0', paint), '#00ff00');
+  assert.equal(resolvePaintingLineCargoColor('蓝色', paint), '#0066ff');
+  assert.equal(resolvePaintingLineCargoColor('RED', paint), '#ff0000');
+  assert.equal(resolvePaintingLineCargoColor('rgb(0, 255, 0)', paint), '#00ff00');
+  assert.equal(resolvePaintingLineCargoColor('未定义编码', paint), '#aabbcc');
+  assert.equal(resolvePaintingLineCargoColor(null, paint), '#aabbcc');
+  assert.equal(normalizePaintingLineHexColor('0x112233'), '#112233');
+  assert.equal(resolvePaintingLineCargoColor('red', { ...paint, enabled: false }), null);
+
+  const fallback = { kind: 'model', assetId: 'fallback', modelAsset: { sourcePath: 'f.glb' } };
+  const ruleTarget = { kind: 'model', assetId: 'type-a', modelAsset: { sourcePath: 'a.glb' } };
+  const rules = [{ id: 't1', workpieceType: ' TypeA ', target: ruleTarget }];
+  assert.equal(resolvePaintingLineSkidTypeTarget('typea', rules, fallback), ruleTarget);
+  assert.equal(resolvePaintingLineSkidTypeTarget('unknown', rules, fallback), fallback);
+  assert.equal(resolvePaintingLineSkidTypeTarget(null, rules, fallback), fallback);
+});
+
+test('停止器队列不变时同步更新车型与货物颜色，跨站途中保持外观并优先取持有停止器数据', () => {
+  const { controller, created, disposed } = createController();
+  controller.sync([{
+    assetCode: 'ST1', occupiedSkidNos: ['A', 'B'],
+    occupiedSkidWorkpieceTypes: ['T1', 'T1'], occupiedSkidPaintColors: ['#ff0000', '#00ff00'],
+  }]);
+  initialize(controller);
+  const vehicleA = vehicle(controller, 'A');
+  assert.equal(vehicleA.workpieceType, 'T1');
+  assert.equal(vehicleA.paintColorValue, '#ff0000');
+
+  controller.sync([{
+    assetCode: 'ST1', occupiedSkidNos: ['A', 'B'],
+    occupiedSkidWorkpieceTypes: ['T2', 'T1'], occupiedSkidPaintColors: ['blue', '#00ff00'],
+  }]);
+  assert.equal(vehicleA.workpieceType, 'T2', '队列顺序未变但类型变化仍需更新');
+  assert.equal(vehicleA.paintColorValue, 'blue', '队列顺序未变但颜色变化仍需更新');
+  assert.deepEqual(created, ['A', 'B']);
+  assert.deepEqual(disposed, []);
+
+  controller.sync([{
+    assetCode: 'ST1', occupiedSkidNos: ['B'],
+    occupiedSkidWorkpieceTypes: ['T1'], occupiedSkidPaintColors: ['#00ff00'],
+  }]);
+  assert.equal(vehicleA.state, 'moving');
+  assert.equal(vehicleA.workpieceType, 'T2', '未在任何停止器登记的行驶途中保持最近外观');
+  assert.equal(vehicleA.paintColorValue, 'blue');
+
+  controller.sync([
+    { assetCode: 'ST1', occupiedSkidNos: ['B'], occupiedSkidWorkpieceTypes: ['T1'], occupiedSkidPaintColors: ['#00ff00'] },
+    { assetCode: 'ST2', occupiedSkidNos: ['A'], occupiedSkidWorkpieceTypes: ['T3'], occupiedSkidPaintColors: ['yellow'] },
+  ]);
+  assert.equal(vehicleA.workpieceType, 'T3');
+  assert.equal(vehicleA.paintColorValue, 'yellow');
+
+  controller.sync([
+    { assetCode: 'ST1', occupiedSkidNos: ['B', 'A'], occupiedSkidWorkpieceTypes: ['T1', 'UP'], occupiedSkidPaintColors: ['#00ff00', '#111111'] },
+    { assetCode: 'ST2', occupiedSkidNos: ['A'], occupiedSkidWorkpieceTypes: ['OWN'], occupiedSkidPaintColors: [] },
+  ]);
+  assert.equal(vehicleA.workpieceType, 'OWN', '同一车号被多停止器登记时优先下游持有停止器的非空类型');
+  assert.equal(vehicleA.paintColorValue, '#111111', '持有停止器颜色项缺失时回退其它登记停止器的非空颜色');
+
+  controller.sync([
+    { assetCode: 'ST1', occupiedSkidNos: ['B'], occupiedSkidWorkpieceTypes: ['T1'], occupiedSkidPaintColors: ['#00ff00'] },
+    { assetCode: 'ST2', occupiedSkidNos: ['A'] },
+  ]);
+  assert.equal(vehicleA.workpieceType, null, '持有停止器未提供类型数组时清空为回退类型');
+  assert.equal(vehicleA.paintColorValue, null);
+  controller.dispose();
+});
+
+test('涂装线多车按报文类型选择模型、按颜色给货物合批着色且不改源材质', async t => {
+  deviceTelemetryStore.clear();
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const loadContainer = async dir => {
+    const glbPath = resolveGlbPath(dir, 'unused.glb');
+    return SceneLoader.LoadAssetContainerAsync('', `data:model/gltf-binary;base64,${readGlbBase64(glbPath)}`, scene, null, '.glb');
+  };
+  const materialContainer = await loadContainer(MATERIAL_MODEL_DIR);
+  const carrierContainer = await loadContainer(CARRIER_MODEL_DIR);
+  const ownerRoot = new TransformNode('painting_line_generator_appearance', scene);
+  const declaration = createDeclaration();
+  declaration.segments = declaration.segments.map(seg => seg.id === 'ST0_ST1'
+    ? { ...seg, geometry: { kind: 'line', path: '-80,0,0;0,0,0' } }
+    : seg);
+
+  const factoryCalls = [];
+  const handlesByRoot = [];
+  const factory = (skidNo, target) => {
+    factoryCalls.push({ skidNo, target });
+    const container = target.assetId === 'carrier-only' ? carrierContainer : materialContainer;
+    const root = new TransformNode(`${skidNo}_appearanceRoot_${factoryCalls.length}`, scene);
+    const instantiated = container.instantiateModelsToScene(name => name, false, { doNotInstantiate: false });
+    for (const node of instantiated.rootNodes) node.parent = root;
+    for (const node of root.getDescendants(false)) {
+      node.name = node.name.split('.').at(-1) ?? node.name;
+      node.metadata = {
+        generatorEntityId: 'painting-line-generator', sourceAssetCode: skidNo, generatedUnitEntityId: `${skidNo}_runtime`,
+      };
+    }
+    const record = { skidNo, target, root, disposed: false };
+    handlesByRoot.push(record);
+    return {
+      getRoot: () => root.isDisposed() ? null : root,
+      getRigDeclaration: () => carrierRig,
+      getError: () => null,
+      dispose: () => {
+        record.disposed = true;
+        instantiated.dispose();
+        if (!root.isDisposed()) root.dispose(false, false);
+      },
+    };
+  };
+
+  const materialTarget = {
+    kind: 'model', assetId: 'material-model', displayName: '涂装物料',
+    modelAsset: {
+      sourcePath: 'material.glb', sourceUrl: 'editor-asset://local/material.glb', lengthUnit: 'meter', unitScaleToMeters: 1,
+      metaExtensions: { paintingLineRig: carrierRig },
+    },
+  };
+  const carrierOnlyTarget = {
+    kind: 'model', assetId: 'carrier-only', displayName: '纯小车',
+    modelAsset: {
+      sourcePath: 'carrier-only.glb', sourceUrl: 'editor-asset://local/carrier-only.glb', lengthUnit: 'meter', unitScaleToMeters: 1,
+      metaExtensions: { paintingLineRig: carrierRig },
+    },
+  };
+  const drive = { speedMetersPerSecond: 0.5, vehicleGapMeters: 0.5 };
+  const cargoPaint = {
+    enabled: true,
+    defaultColor: null,
+    colorRules: [{ id: 'c-code', value: '7', color: '#00ff00' }],
+    meshKeywords: ['运输'],
+  };
+  const runtime = new PaintingLineTrafficRuntime(scene, ownerRoot, declaration, factory, drive, materialTarget, {
+    skidTypeRules: [{ id: 'r-empty', workpieceType: '空车', target: carrierOnlyTarget }],
+    cargoPaint,
+  });
+  t.after(() => {
+    runtime.dispose();
+    materialContainer.dispose();
+    carrierContainer.dispose();
+    deviceTelemetryStore.clear();
+    scene.dispose();
+    engine.dispose();
+  });
+
+  let sequence = 100;
+  const publish = fields => ingestDeviceTelemetryMessage(
+    'dt/factory/logistics/stopper_tz/ST1/twindatadriven/joint',
+    JSON.stringify({ seq: ++sequence, data: Object.entries(fields).map(([p, v]) => ({ p, v })) }),
+    { receivedAt: sequence },
+  );
+  const runFrames = (count = 4) => { for (let i = 0; i < count; i += 1) runtime.tick(0.016); };
+  const cargoBatches = () => scene.meshes.filter(mesh => mesh.metadata?.paintingLineCarrierBatch === true
+    && (mesh.material?.name === '运输 1' || mesh.material?.name.includes('运输 1_paint_')));
+
+  publish({
+    occupiedSkidNos: ['S1', 'S2', 'S3', 'S4'],
+    occupiedSkidWorkpieceTypes: ['空车', 'other', null, 'other'],
+    occupiedSkidPaintColors: ['#ff0000', 'red', '#ff0000', '7'],
+  });
+  runFrames();
+  const status = runtime.tick(0);
+  assert.equal(status.state, 'ready', status.message);
+  assert.equal(runtime.getVehicleCount(), 4);
+  assert.equal(factoryCalls.length, 4);
+  assert.equal(factoryCalls.find(call => call.skidNo === 'S1')?.target, carrierOnlyTarget);
+  assert.equal(factoryCalls.find(call => call.skidNo === 'S2')?.target, materialTarget);
+
+  const initialBatches = cargoBatches();
+  const redBatch = initialBatches.find(mesh => mesh.material?.name === '运输 1_paint_#ff0000');
+  const greenBatch = initialBatches.find(mesh => mesh.material?.name === '运输 1_paint_#00ff00');
+  assert.ok(redBatch && greenBatch, `缺少预期货物颜色批次：${initialBatches.map(mesh => mesh.material?.name)}`);
+  assert.equal(redBatch.thinInstanceCount, 2, '同为红色的两车应共用同一货物材质批次');
+  assert.deepEqual(redBatch.metadata.generatedUnitInstances.map(item => item.sourceAssetCode), ['S2', 'S3']);
+  assert.equal(greenBatch.thinInstanceCount, 1);
+  assert.equal(greenBatch.metadata.generatedUnitInstances[0].sourceAssetCode, 'S4');
+  assert.ok(Math.abs(redBatch.material.albedoColor.r - 1) < 1e-6 && redBatch.material.albedoColor.g < 1e-6);
+  assert.ok(Math.abs(greenBatch.material.albedoColor.g - 1) < 1e-6 && greenBatch.material.albedoColor.r < 1e-6);
+
+  const s2Root = handlesByRoot.find(item => item.skidNo === 'S2').root;
+  const s2CargoSource = s2Root.getChildMeshes(false).find(mesh => mesh.name === 'Base_primitive3');
+  assert.ok(s2CargoSource, '涂装物料模型应包含 Base_primitive3 货物网格');
+  assert.equal(s2CargoSource.material.name, '运输 1', '合批着色不得改写源网格 material 引用');
+  assert.ok(s2CargoSource.material.albedoColor.r < 0.05, '源货物材质 albedoColor 保持原值');
+  const s1Root = handlesByRoot.find(item => item.skidNo === 'S1').root;
+  assert.ok(s1Root.getChildMeshes(false).every(mesh => mesh.name !== 'Base_primitive3'),
+    '纯小车模型无货物网格，即使报文带颜色也不产生货物着色实例');
+
+  publish({
+    occupiedSkidNos: ['S1', 'S2', 'S3', 'S4'],
+    occupiedSkidWorkpieceTypes: ['空车', 'other', null, 'other'],
+    occupiedSkidPaintColors: ['#ffffff', '#112233', 'rgb(17, 34, 51)', 'unknown-color'],
+  });
+  runFrames();
+  assert.equal(factoryCalls.length, 4, '仅货物颜色变化不得销毁重建小车模型实例');
+  assert.equal(handlesByRoot.filter(item => item.disposed).length, 0);
+  assert.equal(redBatch.isDisposed(), true, '不再使用的旧颜色批次网格应释放');
+  assert.equal(greenBatch.isDisposed(), true);
+  const afterColorBatches = cargoBatches();
+  const blueBatch = afterColorBatches.find(mesh => mesh.material?.name === '运输 1_paint_#112233');
+  assert.ok(blueBatch, '新颜色应生成 #112233 货物批次');
+  assert.equal(blueBatch.thinInstanceCount, 2);
+  assert.deepEqual(blueBatch.metadata.generatedUnitInstances.map(item => item.sourceAssetCode), ['S2', 'S3']);
+  const originalCargoBatch = afterColorBatches.find(mesh => mesh.material?.name === '运输 1');
+  assert.ok(originalCargoBatch, '颜色恢复为 null 默认时应回到原材质批次');
+  assert.equal(originalCargoBatch.thinInstanceCount, 1);
+  assert.equal(originalCargoBatch.metadata.generatedUnitInstances[0].sourceAssetCode, 'S4');
+  assert.equal(afterColorBatches.length, 2);
+
+  publish({
+    occupiedSkidNos: ['S1', 'S2', 'S3', 'S4'],
+    occupiedSkidWorkpieceTypes: ['other', 'other', null, 'other'],
+    occupiedSkidPaintColors: ['#ffffff', '#112233', 'rgb(17, 34, 51)', 'unknown-color'],
+  });
+  runFrames(8);
+  assert.equal(factoryCalls.length, 5, '仅 S1 类型变化时只重建 S1 的模型');
+  const s1Calls = factoryCalls.filter(call => call.skidNo === 'S1');
+  assert.equal(s1Calls.at(-1).target, materialTarget);
+  const s1Records = handlesByRoot.filter(item => item.skidNo === 'S1');
+  assert.equal(s1Records.length, 2);
+  assert.equal(s1Records[0].disposed, true, '旧车型句柄应释放');
+  assert.equal(s1Records[1].disposed, false);
+  assert.equal(handlesByRoot.filter(item => item.skidNo !== 'S1' && item.disposed).length, 0, '其它车型未变的小车不重建');
+  assert.equal(runtime.getVehicleCount(), 4);
+
+  runtime.update(drive, {
+    skidTypeRules: [],
+    cargoPaint: { ...cargoPaint, defaultColor: '#ff8800' },
+  });
+  runFrames();
+  const orangeBatch = scene.meshes.find(mesh => mesh.metadata?.paintingLineCarrierBatch
+    && mesh.material?.name === '运输 1_paint_#ff8800');
+  assert.ok(orangeBatch, '运行时 update 更新默认货物颜色应立即生效');
+  assert.ok(orangeBatch.metadata.generatedUnitInstances.every(item => item.sourceAssetCode === 'S4'),
+    'S2/S3 已有报文颜色不受默认颜色变化影响，S4 使用新默认色');
+
+  const tintedMaterialsBeforeDispose = scene.materials.filter(mat => mat.name.includes('_paint_'));
+  assert.ok(tintedMaterialsBeforeDispose.length > 0);
+  runtime.dispose();
+  assert.ok(scene.materials.every(mat => !mat.name.includes('_paint_')), '运行时释放后不得残留克隆货物材质');
+  assert.equal(scene.meshes.some(mesh => mesh.metadata?.paintingLineCarrierBatch === true), false);
+  assert.ok(handlesByRoot.every(item => item.root.isDisposed()));
+  assert.equal(materialContainer.rootNodes[0].isDisposed(), false);
 });

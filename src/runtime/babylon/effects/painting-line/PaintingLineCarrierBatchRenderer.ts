@@ -1,6 +1,7 @@
 import { BoundingSphere } from '@babylonjs/core/Culling/boundingSphere.js';
 import { Constants } from '@babylonjs/core/Engines/constants.js';
 import { MultiMaterial } from '@babylonjs/core/Materials/multiMaterial.js';
+import type { Material } from '@babylonjs/core/Materials/material.js';
 import { Frustum } from '@babylonjs/core/Maths/math.frustum.js';
 import { Plane } from '@babylonjs/core/Maths/math.plane.js';
 import { Matrix, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
@@ -59,12 +60,17 @@ export type PaintingLineCarrierBatchEntry = {
   maximumWorld: Vector3;
   /** 可选：该小车运行时唯一会变动局部变换的刚性关节集合（例如 BaseCenter + 2R + 4M）。 */
   dynamicJoints?: readonly TransformNode[];
+  /** 材质覆盖版本；变化时重建该车的零件模板与批次分组，不修改源网格 material。 */
+  materialVersion?: number;
+  /** 按源网格覆盖批次使用的材质（支持 InstancedMesh，且不影响原模型共享材质）。 */
+  materialOverrides?: ReadonlyMap<AbstractMesh, Material>;
 };
 
 type CarrierPartTemplate = {
   key: string;
   cloneSource: Mesh;
   sample: AbstractMesh;
+  material: Material | null;
   orientation: 1 | -1;
   geometryId: number;
   materialId: number;
@@ -129,6 +135,7 @@ type OriginalMeshState = {
 
 type OriginalRootRecord = {
   root: TransformNode;
+  materialVersion: number;
   dynamicJoints: readonly TransformNode[] | null;
   meshes: Set<AbstractMesh>;
   rawGroupedParts: Map<string, CarrierPartBinding[]>;
@@ -498,10 +505,12 @@ export class PaintingLineCarrierBatchRenderer {
         }
         if (resized) {
           batch.mesh.thinInstanceSetBuffer('matrix', batch.matrices, 16, false);
+          batch.mesh.thinInstanceCount = batch.entries.length;
         } else {
+          // thinInstanceBufferUpdated 按当前 instancesCount 上传；必须先写入新实例数再触发上传，避免缩容后扩容漏传尾部行。
+          batch.mesh.thinInstanceCount = batch.entries.length;
           batch.mesh.thinInstanceBufferUpdated('matrix');
         }
-        batch.mesh.thinInstanceCount = batch.entries.length;
         this.refreshBatchBounds(batch);
         this.batches.push(batch);
       }
@@ -659,7 +668,7 @@ export class PaintingLineCarrierBatchRenderer {
     const mesh = source.clone(`painting_line_carrier_batch_${ordinal}_${source.name}`, null, true, false);
     // 独立几何避免 thinInstance world0-world3 顶点缓冲污染同源模型或其它批次。
     source.geometry?.copy(`${mesh.name}_geometry`)?.applyToMesh(mesh);
-    const sourceMaterial = sample.material ?? source.material;
+    const sourceMaterial = template.material ?? sample.material ?? source.material;
     const materialSideOrientation = sourceMaterial?.sideOrientation;
     mesh.sideOrientation = source.sideOrientation;
     if (mesh.material !== sourceMaterial) mesh.material = sourceMaterial;
@@ -850,16 +859,43 @@ export class PaintingLineCarrierBatchRenderer {
   }
 
   private getRootRecord(entry: PaintingLineCarrierBatchEntry): OriginalRootRecord {
+    const materialVersion = entry.materialVersion ?? 0;
     const record = this.originalRoots.get(entry.key);
-    if (record?.root === entry.root) return record;
-    return buildRootRecord(entry.root!, entry.dynamicJoints);
+    if (record?.root === entry.root) {
+      if (record.materialVersion === materialVersion) return record;
+      const rebuilt = buildRootRecord(
+        entry.root,
+        entry.dynamicJoints,
+        entry.materialOverrides,
+        materialVersion,
+        this.originalStates,
+      );
+      rebuilt.bucketCellX = record.bucketCellX;
+      rebuilt.bucketCellZ = record.bucketCellZ;
+      this.originalRoots.set(entry.key, rebuilt);
+      this.hasLayoutCache = false;
+      return rebuilt;
+    }
+    return buildRootRecord(
+      entry.root!,
+      entry.dynamicJoints,
+      entry.materialOverrides,
+      materialVersion,
+      this.originalStates,
+    );
   }
 
   private hideOriginalMeshes(
     entry: PaintingLineCarrierBatchEntry,
     newlySuppressed: Set<AbstractMesh>,
   ): void {
-    const record = buildRootRecord(entry.root!, entry.dynamicJoints);
+    const record = buildRootRecord(
+      entry.root!,
+      entry.dynamicJoints,
+      entry.materialOverrides,
+      entry.materialVersion ?? 0,
+      this.originalStates,
+    );
     this.originalRoots.set(entry.key, record);
     for (const parts of record.rawGroupedParts.values()) {
       for (let index = 0; index < parts.length; index += 1) {
@@ -1016,7 +1052,11 @@ function resolveCloneSource(mesh: AbstractMesh): Mesh | null {
   return Object.getPrototypeOf(mesh) === Mesh.prototype ? (mesh as Mesh) : null;
 }
 
-function isBatchableCarrierMesh(mesh: AbstractMesh, cloneSource: Mesh | null): cloneSource is Mesh {
+function isBatchableCarrierMesh(
+  mesh: AbstractMesh,
+  cloneSource: Mesh | null,
+  material: Material | null | undefined,
+): cloneSource is Mesh {
   if (!cloneSource || mesh.getTotalVertices() <= 0) return false;
   if (
     mesh.skeleton
@@ -1029,7 +1069,7 @@ function isBatchableCarrierMesh(mesh: AbstractMesh, cloneSource: Mesh | null): c
     || mesh.infiniteDistance
     || mesh.renderOutline
     || mesh.renderOverlay
-    || mesh.material instanceof MultiMaterial
+    || material instanceof MultiMaterial
     || cloneSource.subMeshes.length !== 1
   ) {
     return false;
@@ -1115,6 +1155,9 @@ function buildCompositeSignature(
 function buildRootRecord(
   root: TransformNode,
   dynamicJoints?: readonly TransformNode[],
+  materialOverrides?: ReadonlyMap<AbstractMesh, Material>,
+  materialVersion = 0,
+  originalStates?: ReadonlyMap<AbstractMesh, OriginalMeshState>,
 ): OriginalRootRecord {
   const childMeshes = root.getChildMeshes(false);
   const meshes = new Set(childMeshes);
@@ -1142,22 +1185,24 @@ function buildRootRecord(
   for (let index = 0; index < sortedMeshes.length; index += 1) {
     const mesh = sortedMeshes[index];
     hasRenderable = true;
+    const effectiveMaterial = materialOverrides?.get(mesh) ?? mesh.material ?? null;
     const cloneSource = resolveCloneSource(mesh);
-    if (!isBatchableCarrierMesh(mesh, cloneSource)) continue;
+    if (!isBatchableCarrierMesh(mesh, cloneSource, effectiveMaterial)) continue;
     const worldMatrix = ensureSyncedWorldMatrix(mesh);
     const determinant = worldMatrix.determinant();
     if (!Number.isFinite(determinant)) continue;
-    const orientation: 1 | -1 = mesh.material?.backFaceCulling === true && determinant < -DETERMINANT_EPSILON
+    const orientation: 1 | -1 = effectiveMaterial?.backFaceCulling === true && determinant < -DETERMINANT_EPSILON
       ? -1
       : 1;
     const geometryId = cloneSource.geometry?.uniqueId ?? cloneSource.uniqueId;
-    const materialId = mesh.material?.uniqueId ?? -1;
+    const materialId = effectiveMaterial?.uniqueId ?? -1;
+    const layerMask = originalStates?.get(mesh)?.layerMask ?? mesh.layerMask;
     const key = [
       geometryId,
       materialId,
       cloneSource.sideOrientation,
       orientation,
-      mesh.layerMask,
+      layerMask,
       mesh.renderingGroupId,
       mesh.alphaIndex,
       mesh.receiveShadows ? 1 : 0,
@@ -1196,10 +1241,11 @@ function buildRootRecord(
         key,
         cloneSource,
         sample: mesh,
+        material: effectiveMaterial,
         orientation,
         geometryId,
         materialId,
-        layerMask: mesh.layerMask,
+        layerMask,
         renderingGroupId: mesh.renderingGroupId,
         alphaIndex: mesh.alphaIndex,
         receiveShadows: mesh.receiveShadows,
@@ -1212,6 +1258,7 @@ function buildRootRecord(
 
   return {
     root,
+    materialVersion,
     dynamicJoints: validJoints,
     meshes,
     rawGroupedParts,

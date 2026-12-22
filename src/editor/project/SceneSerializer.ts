@@ -67,7 +67,13 @@ import { ENTITY_NAME_MAX_LENGTH, MODEL_ARRAY_ITEM_COUNT_MAX } from '../model/mod
 import { LIGHT_WALL_MAX_POINTS, validateLightWallPoints } from '../model/lightWallFence';
 import type { LightWallFenceConfig } from '../model/components';
 import { isPoiEffectHexColor, isPoiEffectKind, sanitizePoiEffectComponent } from '../model/poiEffect';
-import { isPaintingLineCarrierSource, sanitizePaintingLineGeneratorConfig, type PaintingLineGeneratorConfig } from '../model/paintingLineGenerator';
+import {
+  isPaintingLineCarrierSource,
+  PAINTING_LINE_MAX_SKID_TYPE_RULES,
+  sanitizePaintingLineGeneratorConfig,
+  type PaintingLineGeneratorConfig,
+} from '../model/paintingLineGenerator';
+import { PAINTING_LINE_MAX_CARGO_COLOR_RULES } from '../model/paintingLineCargoPaint';
 import { sanitizeAutoPatrolComponent } from '../model/autoPatrolInspection';
 import { normalizeModelParameterConfig, restoreModelParameterValues } from '../model/modelParameters';
 import { SCENE_LENGTH_UNIT, normalizeModelLengthUnitInfo, type SceneLengthUnit } from '../model/sceneUnits';
@@ -1015,8 +1021,54 @@ function normalizePaintingLineGenerator(value: unknown): PaintingLineGeneratorCo
     && (defaultTarget?.kind !== 'model' || !isPaintingLineCarrierSource(defaultTarget.modelAsset))) {
     throwUnsupportedSceneFileError();
   }
-  return sanitizePaintingLineGeneratorConfig({
+  const rawSkidTypeRules = config.skidTypeRules === undefined || config.skidTypeRules === null
+    ? []
+    : assertArray(config.skidTypeRules);
+  if (rawSkidTypeRules.length > PAINTING_LINE_MAX_SKID_TYPE_RULES) throwUnsupportedSceneFileError();
+  for (const ruleValue of rawSkidTypeRules) {
+    const rule = assertPlainObject(ruleValue);
+    if (rule.workpieceType !== undefined && typeof rule.workpieceType !== 'string' && typeof rule.workpieceType !== 'number') {
+      throwUnsupportedSceneFileError();
+    }
+    if (rule.target !== undefined && rule.target !== null) {
+      const target = sanitizeModelGeneratorTarget(rule.target);
+      if (target?.kind !== 'model' || !isPaintingLineCarrierSource(target.modelAsset)) {
+        throwUnsupportedSceneFileError();
+      }
+    }
+  }
+  const rawCargoPaint = config.cargoPaint === undefined || config.cargoPaint === null
+    ? undefined
+    : assertPlainObject(config.cargoPaint);
+  if (rawCargoPaint) {
+    if (rawCargoPaint.enabled !== undefined && typeof rawCargoPaint.enabled !== 'boolean') {
+      throwUnsupportedSceneFileError();
+    }
+    if (rawCargoPaint.defaultColor !== undefined && rawCargoPaint.defaultColor !== null
+      && typeof rawCargoPaint.defaultColor !== 'string') throwUnsupportedSceneFileError();
+    if (rawCargoPaint.meshKeywords !== undefined) {
+      for (const keyword of assertArray(rawCargoPaint.meshKeywords)) {
+        if (typeof keyword !== 'string') throwUnsupportedSceneFileError();
+      }
+    }
+    if (rawCargoPaint.colorRules !== undefined) {
+      const colorRules = assertArray(rawCargoPaint.colorRules);
+      if (colorRules.length > PAINTING_LINE_MAX_CARGO_COLOR_RULES) throwUnsupportedSceneFileError();
+      for (const ruleValue of colorRules) {
+        const rule = assertPlainObject(ruleValue);
+        if (typeof rule.color !== 'string') throwUnsupportedSceneFileError();
+        if (rule.value !== undefined && typeof rule.value !== 'string' && typeof rule.value !== 'number') {
+          throwUnsupportedSceneFileError();
+        }
+      }
+    }
+  }
+  const normalized = sanitizePaintingLineGeneratorConfig({
     defaultTarget,
+    skidTypeRules: config.skidTypeRules === undefined || config.skidTypeRules === null
+      ? []
+      : (config.skidTypeRules as PaintingLineGeneratorConfig['skidTypeRules']),
+    cargoPaint: config.cargoPaint as PaintingLineGeneratorConfig['cargoPaint'],
     targetEntityId: config.targetEntityId ?? null,
     route: {
       kind: route.kind,
@@ -1037,6 +1089,8 @@ function normalizePaintingLineGenerator(value: unknown): PaintingLineGeneratorCo
     },
     rigVersion: 1,
   } as PaintingLineGeneratorConfig);
+  if (normalized.skidTypeRules.length !== rawSkidTypeRules.length) throwUnsupportedSceneFileError();
+  return normalized;
 }
 
 /** 严格读取 POI EFF 配置，再通过共享边界约束数值范围。 */

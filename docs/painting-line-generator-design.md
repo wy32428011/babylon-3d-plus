@@ -426,18 +426,25 @@ appendTravelDistance(deltaDistanceMeters: number): void;
 
 `stopper` 仅用于 v2 场景线体业务图。产生器每帧从统一 `deviceTelemetryStore` 读取 `stopper_tz` 最新快照，Topic 资产编号必须是业务图中的 `ST数字`，消息字段 `occupiedSkidNos` 是队首到队尾的小车编号数组。EPV 和 JSON Path 仍由现有 MQTT 客户端解析，控制点不建立独立连接，历史回放继续使用同一快照入口。
 
+除车号 `occupiedSkidNos` 外，停止器模式还支持两个可选平行数组字段：`occupiedSkidWorkpieceTypes`（各车号对应的小车类型）和 `occupiedSkidPaintColors`（各车号对应所挂货物的颜色）。解析时车号去重保持首次出现顺序，两个扩展数组按原始下标与去重后的 `occupiedSkidNos` 对齐写入；元素接受字符串或有限数字并归一为 trim 后字符串（长度上限 128），空值/非法元素记为 `null`（表示该项回退），扩展字段整体不是数组时忽略该字段而不丢弃车号队列。旧报文不带扩展字段时不附加对应键，保持完全向后兼容。
+
 - 首次取得某个停止器的数据只建立队列，不立即释放；之后数组内容发生有效变化时释放上一快照的旧队首，重复内容、重复去重项或单纯心跳不重复释放。
 - 后续车辆按新数组顺序向前补位，不反向倒退。全队共用的停止速度使用 `speedMetersPerSecond`。
-- 全场景已存在的小车编号保持唯一。同一编号被多个停止器登记时，按业务图有向最短路径判定并由更靠近的下游停止器取得所有权；环路中双向均可达时使用较短正向路径，不退回 ST 编号排序。上游队列只为实际持有的车辆分配连续车位，已有排队车辆转移到下游时复用模型，行驶车辆按新归属在未过岔时改路。新出现的编号使用 `defaultTarget` 经现有生成模型加载链创建，并放在对应停止器上游；小车不写入 `SceneDocument`，退出运行、地图失效、数据清空或编号驶离后释放。
+- 全场景已存在的小车编号保持唯一。同一编号被多个停止器登记时，按业务图有向最短路径判定并由更靠近的下游停止器取得所有权；环路中双向均可达时使用较短正向路径，不退回 ST 编号排序。上游队列只为实际持有的车辆分配连续车位，已有排队车辆转移到下游时复用模型，行驶车辆按新归属在未过岔时改路。新出现的编号按当前生效小车类型解析模型模板：优先命中 `skidTypeRules` 中 `workpieceType`（trim 后忽略大小写精确比较，`target` 非空）的规则，未命中或字段缺失时回退共享生成模板 `defaultTarget`，再经现有生成模型加载链创建并放在对应停止器上游；小车不写入 `SceneDocument`，退出运行、地图失效、数据清空或编号驶离后释放。
+- 每辆车的 `workpieceType` 与 `paintColorValue` 按停止器快照同步更新：优先取下游持有停止器（owner）的非空值，其次回退其它登记该编号停止器的非空值（按 ST 编号数值序取首个非空）；车号仍出现在至少一个停止器队列但没有任何非空上报时清为 `null`（回退默认模板/默认颜色），行驶途中未被任何停止器登记时保持最近一次的类型与颜色不变。队列顺序不变、仅类型或颜色变化也会触发同步；`PaintingLineTrafficRuntime` 的遥测订阅签名同样包含三个数组，单改类型或颜色数组即可唤醒同步。
+- 车型切换只替换目标模板签名变化的车辆视觉实例（销毁旧句柄与 `PaintingLineRig`、按新车模板重新 `createCarrier`），车号身份、`skidNo` 业务实体与未变车辆模型保持不变；`defaultTarget` 变化仍整体重建交通运行时。
+- 货物着色由 `cargoPaint` 配置驱动：`enabled` 默认 `true`（默认颜色为 `null` 时无报文颜色保持原色，对旧场景零影响）；`resolvePaintingLineCargoColor` 按「`colorRules` 报文值映射（忽略大小写精确匹配）→ 内置解析（`#RGB`/`#RRGGBB`/`0xRRGGBB`/6 位裸 hex/`rgb(r,g,b)`/常见中英文颜色名）→ `defaultColor`」顺序得出 `#rrggbb`，`enabled=false` 或最终颜色为 `null` 时不改色。参与着色的网格由 `meshKeywords` 匹配网格名或材质名（忽略大小写包含，默认 `['运输', '货物', 'Cargo', 'Workpiece']`，在如 `涂装物料` 包中匹配材质 `运输 1` 所在的 `Base_primitive3` 货物本体；空关键字数组表示不着色任何网格）。纯车架 `CarrierOnly` 等无匹配货物网格的模型天然不产生着色实例。
 - 释放时从各出口搜索下一停止器。某个分支的下一停止器登记了相同编号时选择该分支，因此 DC 的 FB/FS 由数据决定；尚未通过道岔时可用新快照改路，过岔后保持原分支。长点停止器从控制出口释放，到达时走完长点。
 - 下一停止器未登记该编号时，车辆驶向出口并离开运行场景；之后该编号在任一停止器出现时再按新数据补入，不把旧车瞬移到目标点。
 - 队列目标间距为实测 `Base 长度 + 最大轮组对长度 + vehicleGapMeters`。移动中同时约束同路线前后车和空间上的近邻车辆；停止端按四轮静止总跨度预留，保证全部轮组仍在有效轨迹范围内。
 
 纯调度位于 `paintingLineStopperTraffic.ts`，真实模型、四轮装配及姿态写入位于 `PaintingLineTrafficRuntime.ts`。每辆小车拥有独立 `PaintingLineRig` 和上一帧约束解，共享模型资产的加载与释放继续由 `GeneratedModelOutputController` 管理。
 
-运行态按实际变化更新：距离、路线、父级变换或模型根未变化时不重复执行装配和节点写入；队列内容变化立即同步，内容不变的心跳和其它设备消息不重新调度完整队列。间距检查使用同路线候选及车辆空间网格，避免行驶车辆两两遍历全场。
+运行态按实际变化更新：距离、路线、父级变换或模型根未变化时不重复执行装配和节点写入；队列内容变化立即同步，内容不变的心跳和其它设备消息不重新调度完整队列（颜色/类型数组变化只触发现有车辆的着色或按类型模板检查，不释放车队）。间距检查使用同路线候选及车辆空间网格，避免行驶车辆两两遍历全场。
 
-`PaintingLineCarrierBatchRenderer` 为各 glTF 零部件建立独立 thinInstance 批次，原模型仅承担装配测量和矩阵计算，不参与重复绘制。原网格在接管期间退出启用、绘制和拾取，释放时恢复原状态。镜像单面零件使用独立双面材质副本并启用双面光照，源材质保持不变；每个批次复制独立 Geometry，避免共享源 Geometry 的链节互相覆盖薄实例缓冲。每辆车的 Base/R/M 世界矩阵写入对应实例行，可见性按整车世界包围球判断；布局不变时只上传变化实例，静止帧不重复上传或重算包围盒。批次的实例序号映射回原生成物 metadata，点击仍由 `readGeneratedUnitClickTarget` 还原具体小车身份。真实 RTX 5070 Ti WebGL 的 100 辆车对照中，6800 个链节全部保留，零件归并为 31 个批次，帧率由 15.70 提升至 60.00，活动 Mesh 由 7959 降至 36。
+`PaintingLineCarrierBatchRenderer` 为各 glTF 零部件建立独立 thinInstance 批次，原模型仅承担装配测量和矩阵计算，不参与重复绘制。原网格在接管期间退出启用、绘制和拾取，释放时恢复原状态。镜像单面零件使用独立双面材质副本并启用双面光照，源材质保持不变；每个批次复制独立 Geometry，避免共享源 Geometry 的链节互相覆盖薄实例缓冲。
+
+货物着色通过批次条目可选的 `materialOverrides`（源 `AbstractMesh` → 着色材质 `Material` 映射）和 `materialVersion` 实现，**不修改源网格 `mesh.material` 或共享源材质**（因此天然支持 `InstancedMesh`，且不会触发源材质串色）。着色材质按「模型资产 key + 材质类名 + 材质名 + 贴图 key + 目标 hex」缓存在 `PaintingLineTrafficRuntime` 内并跨车共享（生产生成链按车克隆源材质实例，`uniqueId` 不同，不能直接用源材质 `uniqueId` 作缓存键）；同色同材质跨车归并到同一批次，不同颜色按 `materialId` 分到不同批次（含刚性几何合并组），颜色恢复 `null` 时回到原材质批次。缓存带 512 条容量阈值，仅淘汰当前未被任何车辆覆盖引用的最旧条目并 `dispose(false, false)`，不释放共享贴图；运行时 `dispose` 释放全部缓存克隆材质。`materialVersion` 变化时 `getRootRecord` 重建该车的零件模板与分组并清除布局缓存触发 `rebuild`，源网格仍在原抑制集合中，因此重建记录从 `originalStates` 读取原始 `layerMask`（不能读到抑制态的 `0`）。`rebuild` 复用未扩容批次时必须先写 `batch.mesh.thinInstanceCount` 再调用 `thinInstanceBufferUpdated('matrix')`（后者按当前 `instancesCount` 调 `updateDirectly`），避免可见实例数先缩后升时漏传尾部行矩阵。每辆车的 Base/R/M 世界矩阵写入对应实例行，可见性按整车世界包围球判断；布局不变时只上传变化实例，静止帧不重复上传或重算包围盒。批次的实例序号映射回原生成物 metadata，点击仍由 `readGeneratedUnitClickTarget` 还原具体小车身份。真实 RTX 5070 Ti WebGL 的 100 辆车对照中，6800 个链节全部保留，零件归并为 31 个批次，帧率由 15.70 提升至 60.00，活动 Mesh 由 7959 降至 36。
 
 停止器交互覆盖层按三类资源合批：橙色标记和透明拾取壳使用 ThinInstance，文字标签把最多 256 个停止器绘制到一张动态图集，再合并为真实四边形几何。标签只在相机或地图世界矩阵变化时更新顶点；命中面片映射到 `generatedUnitInstances`，保留逐停止器身份。
 
@@ -466,7 +473,10 @@ appendTravelDistance(deltaDistanceMeters: number): void;
 
 1. **涂装线地图**：内置示例与场景线体分组选择、模型内路线选择、辅助线开关；仅内置示例显示长度、半径和轮轴高度。
 2. **小车生成**：共享生成模板拖放槽、资产缩略图、清空操作，以及当前单车“模拟实例”绑定和结构错误。
-3. **运行与模拟**：编辑态“模拟运行 / 停止模拟”、会话诊断、正式演示／外部驱动模式、初始行程、速度、方向和播放方式。
+3. **车型与货物颜色**：小车类型规则列表（增删、上移/下移、类型值输入、每规则独立小车模型拖放槽与清空；规则模板通过 `createModelGeneratorTargetFromAsset` 只保存资产模板，不导入场景实体，仍要求模型包含有效 `paintingLineRig`）；货物着色开关、默认货物颜色（色块 + “原色”恢复）、关键字 chips 与关键字输入（回车/失焦提交）、颜色映射规则列表（报文颜色值 + 颜色选择器）。
+4. **运行与模拟**：编辑态“模拟运行 / 停止模拟”、会话诊断、正式演示／外部驱动模式、初始行程、速度、方向和播放方式；停止器模式提示三个报文数组的下标对应关系。
+
+车型规则与货物颜色作用于停止器 MQTT 多车驱动（`stopper` 正式驱动预览/运行及回放快照），编辑态本地“模拟运行”仍只驱动绑定的单个 `targetEntityId` 场景小车、不读取 MQTT，行为保持不变。
 
 模板与模拟实例分离，使后续生成规则可以只替换或选择 `defaultTarget`，而不把某辆场景小车误认为全部产物的模板。点击事件复用生成器作用域的 `clickEventBinding`，按事件区分小车和停止器，不要求设备类型槽位，也不改变小车不订阅 MQTT 的约束。
 
@@ -551,7 +561,7 @@ appendTravelDistance(deltaDistanceMeters: number): void;
 - 模型身份、节点角色、R/M 拓扑、V1 轴向和默认轮轴高度均由模型包 `meta.json.paintingLineRig` 声明；文件名不参与识别。
 - 两组轮距、Base 长度和局部偏移从实际静止几何测量，求解器不保留特定模型尺寸；运行时声明缺失会停止接管并恢复。
 - POI 类型、默认值、严格序列化、专用 Inspector 和模型库拖放绑定。
-- 面板按“涂装线地图”“小车生成”“运行与模拟”分组；`defaultTarget` 保存共享资产模板，`targetEntityId` 只承担当前单车模拟绑定。
+- 面板按“涂装线地图”“小车生成”“车型与货物颜色”“运行与模拟”分组；`defaultTarget` 保存共享资产模板，`targetEntityId` 只承担当前单车模拟绑定。`skidTypeRules`（`occupiedSkidWorkpieceTypes` → 车型模板）与 `cargoPaint`（`occupiedSkidPaintColors` → 货物着色）经 `sanitizePaintingLineGeneratorConfig` 清洗、`SceneSerializer` 严格校验与保存重开，并接入 `sceneResourceTraversal`（SOURCE/DIST/恢复/剪贴板资源引用）、`projectIpc` 文件授权、`publishSceneSnapshots` 引用保持、`deploymentExport` 摘要与 `projectAssetRefresh` 导入资产刷新；规则目标在发布资源遍历中与普通生成规则一致（要求 `kind: 'model'`，不接收 `composition` 或内置 mesh 目标）。
 - 共享模板具备缩略图、清空、资产刷新、文件授权和发布资源收集；多候选时保存模板但不擅自绑定实例。
 - 编辑态“模拟运行 / 停止模拟”使用独立会话，从初始行程重跑，支持外部行程配置下的本地验证；停止和切换选择后恢复。
 - 导入与绑定单事务撤销/重做；唯一已有小车复用、多目标歧义提示、重复占用拒绝。

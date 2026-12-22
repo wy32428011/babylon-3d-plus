@@ -2343,3 +2343,146 @@ test('合批停止器恢复单球高亮代理生命周期与聚焦世界包围�
     }
   });
 });
+
+test('PaintingLineCarrierBatchRenderer 材质覆盖隔离 InstancedMesh、刚性归并按颜色分组且版本不变不重建', () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const renderer = new PaintingLineCarrierBatchRenderer(scene);
+  const frameMaterial = new PBRMaterial('frame_mat_override_test', scene);
+  const cargoMaterial = new PBRMaterial('cargo_mat_override_test', scene);
+  const redMaterial = cargoMaterial.clone('cargo_red_override_test');
+  redMaterial.albedoColor.set(1, 0, 0);
+  const blueMaterial = cargoMaterial.clone('cargo_blue_override_test');
+  blueMaterial.albedoColor.set(0, 0, 1);
+
+  const cargoTemplate = MeshBuilder.CreateBox('cargo_tpl_override', { size: 0.5 }, scene);
+  cargoTemplate.material = cargoMaterial;
+  const frameTemplate = MeshBuilder.CreateBox('frame_tpl_override', { size: 0.8 }, scene);
+  frameTemplate.material = frameMaterial;
+
+  const entries = [];
+  const cargoSources = [];
+  const instSources = [];
+  for (let i = 0; i < 20; i += 1) {
+    const root = new TransformNode(`carrier_override_${i}`, scene);
+    root.position.set((i - 10) * 2, 0, 0);
+    const joint = new TransformNode(`baseCenter_override_${i}`, scene);
+    joint.parent = root;
+    const cargo = cargoTemplate.clone(`cargo_${i}`, joint);
+    cargo.position.set(0, 0, -0.4);
+    cargo.layerMask = 0x12345678;
+    const inst = cargoTemplate.createInstance(`cargo_inst_${i}`);
+    inst.parent = joint;
+    inst.position.set(0, 0, 0.4);
+    inst.layerMask = 0x12345678;
+    const frame = frameTemplate.clone(`frame_${i}`, joint);
+    frame.position.set(0, 0.8, 0);
+    root.computeWorldMatrix(true);
+    cargo.computeWorldMatrix(true);
+    inst.computeWorldMatrix(true);
+    frame.computeWorldMatrix(true);
+    cargoSources.push(cargo);
+    instSources.push(inst);
+    entries.push({
+      key: `SKID_${i}`,
+      root,
+      dynamicJoints: [root, joint],
+      dirty: true,
+      materialVersion: i < 10 ? 1 : 0,
+      materialOverrides: i < 10 ? new Map([[cargo, redMaterial], [inst, redMaterial]]) : undefined,
+      minimumWorld: new Vector3(root.position.x - 1, -1, -1),
+      maximumWorld: new Vector3(root.position.x + 1, 2, 1),
+    });
+  }
+
+  const batchMeshes = () => scene.meshes.filter(mesh => mesh.metadata?.paintingLineCarrierBatch === true && !mesh.isDisposed());
+  const totalInstancesForMaterial = material => batchMeshes()
+    .filter(mesh => mesh.material === material)
+    .reduce((sum, mesh) => sum + mesh.thinInstanceCount, 0);
+
+  try {
+    renderer.sync(entries);
+    assert.ok(entries.slice(0, 10).every((_, i) => cargoSources[i].material === cargoMaterial && instSources[i].material === cargoMaterial),
+      '材质覆盖不得改写源网格（含 InstancedMesh）的 material');
+    assert.equal(totalInstancesForMaterial(redMaterial), 10, '10 辆红货车的普通货物网格与实例货物网格应刚性归并为 10 个实例');
+    assert.ok(batchMeshes().filter(mesh => mesh.material === redMaterial).every(mesh => mesh.layerMask === 0x12345678),
+      '首次批次保留源网格原 layerMask');
+    assert.equal(totalInstancesForMaterial(cargoMaterial), 10, '其余 10 辆原车货物保持原材料批次');
+    assert.equal(totalInstancesForMaterial(frameMaterial), 20, '车架部件不受货物覆盖影响且合并为 20 个实例');
+
+    const blueEntries = entries.slice(0, 10);
+    for (const entry of blueEntries) {
+      entry.materialOverrides = new Map(
+        entry.root.getChildMeshes(false)
+          .filter(mesh => mesh.material === cargoMaterial)
+          .map(mesh => [mesh, blueMaterial]),
+      );
+      entry.materialVersion = 2;
+    }
+    renderer.sync(entries);
+    assert.equal(totalInstancesForMaterial(redMaterial), 0, 'materialVersion 变化后旧红色覆盖批次应被替换');
+    assert.equal(totalInstancesForMaterial(blueMaterial), 10, '同一批 root 修改 materialOverrides Map 后按新版本重建为蓝色批次');
+    assert.ok(batchMeshes().filter(mesh => mesh.material === blueMaterial).every(mesh => mesh.layerMask === 0x12345678),
+      '已隐藏源网格重建模板时必须从 originalStates 恢复原 layerMask，不能继承被抑制的 0');
+    assert.equal(totalInstancesForMaterial(cargoMaterial), 10);
+
+    const blueBatches = batchMeshes().filter(mesh => mesh.material === blueMaterial);
+    const blueInstance = blueBatches[0];
+    let bufferUploads = 0;
+    const origBufferUpdated = blueInstance.thinInstanceBufferUpdated.bind(blueInstance);
+    blueInstance.thinInstanceBufferUpdated = (...args) => { bufferUploads += 1; return origBufferUpdated(...args); };
+    for (const entry of entries) entry.dirty = false;
+    renderer.sync(entries);
+    assert.equal(bufferUploads, 0, 'materialVersion 与变换均未变化时不重复上传实例矩阵或重建批次');
+    assert.ok(blueBatches.every(mesh => !mesh.isDisposed()));
+
+    // 容量足够但可见实例数先缩后升时，thinInstanceBufferUpdated 必须以新实例数上传（覆盖先上传旧 count 再赋新 count 的顺序回归）。
+    const camera = new FreeCamera('override_layer_camera', new Vector3(0, 0, -80), scene);
+    camera.setTarget(Vector3.Zero());
+    scene.activeCamera = camera;
+    for (const entry of blueEntries.slice(1)) {
+      entry.root.position.set(10000, 0, 0);
+      entry.minimumWorld.set(9999, -1, -1);
+      entry.maximumWorld.set(10001, 2, 1);
+      entry.dirty = true;
+    }
+    renderer.sync(entries);
+    const shrunkBlueInstances = batchMeshes().filter(mesh => mesh.material === blueMaterial)
+      .reduce((sum, mesh) => sum + mesh.thinInstanceCount, 0);
+    assert.equal(shrunkBlueInstances, 1, '前置：视锥外剔除后蓝色批次只剩 1 个可见实例');
+
+    const blueTarget = batchMeshes().find(mesh => mesh.material === blueMaterial);
+    const countsAtUpload = [];
+    const origBlueUpdated = blueTarget.thinInstanceBufferUpdated.bind(blueTarget);
+    blueTarget.thinInstanceBufferUpdated = (...args) => {
+      countsAtUpload.push(blueTarget.thinInstanceCount);
+      return origBlueUpdated(...args);
+    };
+    for (const entry of blueEntries.slice(1)) {
+      const x = (Number(entry.key.slice(5)) - 10) * 2;
+      entry.root.position.set(x, 0, 0);
+      entry.minimumWorld.set(x - 1, -1, -1);
+      entry.maximumWorld.set(x + 1, 2, 1);
+      entry.dirty = true;
+    }
+    renderer.sync(entries);
+    assert.ok(countsAtUpload.length > 0 && countsAtUpload.every(count => count === 10),
+      `扩容未超 capacity 时上传时的实例数必须为新行数 10，实际 ${JSON.stringify(countsAtUpload)}`);
+    scene.activeCamera = null;
+    camera.dispose();
+
+    renderer.dispose();
+    assert.ok(cargoSources.every(mesh => mesh.material === cargoMaterial && mesh.isEnabled()));
+    assert.ok(instSources.every(mesh => mesh.isEnabled()));
+  } finally {
+    renderer.dispose();
+    cargoTemplate.dispose();
+    frameTemplate.dispose();
+    redMaterial.dispose();
+    blueMaterial.dispose();
+    cargoMaterial.dispose();
+    frameMaterial.dispose();
+    scene.dispose();
+    engine.dispose();
+  }
+});

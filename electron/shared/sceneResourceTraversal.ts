@@ -164,7 +164,15 @@ export function collectSceneResourceReferences(
     if (components.modelGenerator !== undefined) addGenerator(components.modelGenerator, entityId);
     if (components.paintingLineGenerator !== undefined) {
       const paintingLine = readObject(components.paintingLineGenerator, `实体 ${entityId} paintingLineGenerator`);
-      if (paintingLine) addTarget(paintingLine.defaultTarget, paintingLine, `实体 ${entityId} 涂装线共享生成模板`, true);
+      if (paintingLine) {
+        addTarget(paintingLine.defaultTarget, paintingLine, `实体 ${entityId} 涂装线共享生成模板`, true);
+        if (paintingLine.skidTypeRules !== undefined) {
+          const rules = readArray(paintingLine.skidTypeRules, `实体 ${entityId} paintingLineGenerator.skidTypeRules`);
+          for (const [index, rule] of rules.entries()) {
+            addTarget(rule.target, rule, `实体 ${entityId} 涂装线小车类型规则 ${index + 1} 目标`, true);
+          }
+        }
+      }
     }
     if (!strict && components.alarmManager !== undefined) addAlarm(components.alarmManager, entityId);
     if (components.clickEventBinding !== undefined) {

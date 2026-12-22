@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
 import vm from 'node:vm';
@@ -136,7 +136,12 @@ async function createHarness(t, kind = 'straight', drivePatch = {}) {
   const mapRoot = new TransformNode('map_modelRoot', scene);
   const contentRoot = new TransformNode('car_modelContentRoot', scene);
   contentRoot.parent = modelRoot;
-  const modelData = readFileSync('SharedResources/Assets/Models/Model-2133117905625784321-涂装物料/ZYF_EQ_TZXC_Optimized_LowPoly_Draco.glb').toString('base64');
+  const materialDir = 'SharedResources/Assets/Models/Model-2133117905625784321-涂装物料';
+  const legacyModelPath = `${materialDir}/ZYF_EQ_TZXC_Optimized_LowPoly_Draco.glb`;
+  const modelFile = existsSync(legacyModelPath)
+    ? legacyModelPath
+    : `${materialDir}/${readdirSync(materialDir).find(name => name.endsWith('.glb'))}`;
+  const modelData = readFileSync(modelFile).toString('base64');
   const imported = await SceneLoader.ImportMeshAsync(null, '', `data:model/gltf-binary;base64,${modelData}`, scene, null, '.glb');
   imported.meshes[0].parent = contentRoot;
   modelRoot.position.set(20, 2, 3);
