@@ -13891,7 +13891,7 @@
       "prerequisites": [
         "安装锁定依赖，使用独立 Node 进程和 Babylon NullEngine（通过 scripts/telemetry-test.mjs 临时编译运行，不依赖真实场景资产）。"
       ],
-      "sha256": "3ed5ce7f4c986c0ad075114e1f4dad66c69592257eb2e9a3fe7bb9e450f0e4ab",
+      "sha256": "90cbdc701168fb8380fe6fb7aca8b3d4551349445733c76d6d463b1b62bbea65",
       "evidence": [
         {
           "line": 1,

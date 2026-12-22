@@ -4,6 +4,8 @@
 
 ## 最近完成
 
+- 2026-12-22：落地三项 P0 渲染性能优化（编辑态与运行态通用）：① `SceneSelectionHighlightLayer` 为 `DepthRenderer` 绑定零新增观察器的屏幕空间紧凑 NDC 包围盒裁剪列表（`getCustomRenderList`），局部选中实体（如默认选中的堆垛机）不再每帧全场景重绘深度图，并在清空选区时恢复并解绑；② `SceneLocatorController` 将货格列号标签改为编辑态选中时按需懒创建、取消选中或进入运行预览态立即释放（避免场景加载即常驻 725 个隐藏网格与 128×128 `DynamicTexture`），保留 `createLocator` 默认构造兼容性；③ `LedDisplayRuntime` 按 `VertexBuffer` 与底层缓冲身份缓存静态交错缓冲 UV 范围，消除每帧重复拷贝 `Float32Array`。
+
 - 2026-12-21：在引擎运行时层优化 LED 动态屏幕渲染（无需修改 `.scene.json` 或模型包）。新增场景级共享图集缓存（`LedTextAtlasCache`）复用相同文案与样式的 `DynamicTexture` 与唯一测量 Canvas，并支持引用计数与有界 LRU 淘汰；扩展 `LedGpuScrollPlugin` 通过独立 UBO `ledUvTransform` 映射不同网格 UV 范围并仅在网格实际绘制时惰性计算滚动相位，移除每台 LED 各自的 `scene.onBeforeRenderObservable` 逐帧轮询（仅 MQTT 断流保留长文案期间按需启用单个场景级协调观察器）；运行态 MQTT 改字/改色改为原地换图复用材质与插件，避免重复克隆 PBR 材质、触发阴影签名失效及永久泄漏克隆的基底 `Texture` 包装；子节点查找限定为子树，阵列运行态代理跳过无效 `Box009` 几何检查并基于干净基底材质初始化，进入运行态时挂起隐藏宿主屏幕资源、退出时先恢复再重建编辑态批次。
 
 - 2026-12-18：优化涂装线多车运行帧率，消除镜像链节随车辆数线性增加的原生绘制。镜像单面零件改用独立双面材质副本并启用双面光照，所有批次使用独立 Geometry 隔离 thinInstance 缓冲，源材质、全部几何与拾取身份保持完整。真实 RTX 5070 Ti WebGL 同条件对照中，40 辆车由 39.80 提升至 60.03 FPS，100 辆车由 15.70 提升至 60.00 FPS（约 3.82 倍）；100 辆车的 6800 个链节全部保留，零件归并为 31 个批次，活动 Mesh 从 7959 降至 36。新增可重复的历史基线/优化版多车压力入口及真实画面验收。

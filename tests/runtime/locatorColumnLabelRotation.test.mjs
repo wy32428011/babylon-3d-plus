@@ -85,3 +85,61 @@ test('内置货格顶部列号随宿主旋转，原地更新步距后仍使用�
   const secondUpdated = labelWorldPosition(entry.columnLabels[1]);
   assert.ok(Math.abs(secondUpdated.x - firstUpdated.x + 3) < 1e-6, '更新列步距时必须更新定位锚点而非 billboard 自身偏移');
 });
+
+test('货格列号标签按需懒创建，取消选中立即释放，运行预览态不创建', t => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  new FreeCamera('camera', new Vector3(0, 5, -10), scene);
+  const previousOffscreenCanvas = globalThis.OffscreenCanvas;
+  const originalCreateCanvas = engine.createCanvas.bind(engine);
+  globalThis.OffscreenCanvas = class {};
+  engine.createCanvas = (width, height) => ({
+    width,
+    height,
+    getContext: () => ({ fillText() {} }),
+    remove() {},
+  });
+  const runtime = new SceneRuntime(scene);
+  t.after(() => {
+    runtime.dispose();
+    scene.dispose();
+    engine.dispose();
+    engine.createCanvas = originalCreateCanvas;
+    if (previousOffscreenCanvas === undefined) delete globalThis.OffscreenCanvas;
+    else globalThis.OffscreenCanvas = previousOffscreenCanvas;
+  });
+
+  const entity = createLocatorEntity();
+  entity.components.locator.columns = 3;
+  runtime.locators.syncLocatorEntity(entity, false);
+  const entry = runtime.locators.locators.get(entity.id);
+  assert.ok(entry);
+  assert.equal(entry.columnLabels.length, 0, '未选中时不应提前创建列号标签');
+  assert.equal(
+    scene.textures.filter(tex => tex.name.includes('locatorColumnLabel')).length,
+    0,
+    '未选中时场景中不应存在列号 DynamicTexture',
+  );
+
+  runtime.locators.applyLocatorStyle(entry, true);
+  assert.equal(entry.columnLabels.length, 3, '选中编辑态货格时应懒创建全部列号标签');
+  assert.equal(entry.columnLabelsRoot.isEnabled(false), true);
+  assert.equal(
+    scene.textures.filter(tex => tex.name.includes('locatorColumnLabel')).length,
+    3,
+  );
+
+  runtime.locators.applyLocatorStyle(entry, false);
+  assert.equal(entry.columnLabels.length, 0, '取消选中应立即释放列号标签');
+  assert.equal(entry.columnLabelsRoot.isEnabled(false), false);
+  assert.equal(
+    scene.textures.filter(tex => tex.name.includes('locatorColumnLabel')).length,
+    0,
+    '取消选中后不应残留列号 DynamicTexture',
+  );
+
+  runtime.telemetry.telemetryPreviewActive = true;
+  runtime.locators.applyLocatorStyle(entry, true);
+  assert.equal(entry.columnLabels.length, 0, '运行预览态即便高亮也不应创建列号标签');
+  assert.equal(entry.columnLabelsRoot.isEnabled(false), false);
+});

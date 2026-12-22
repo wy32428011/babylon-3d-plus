@@ -78,8 +78,11 @@ type LedScriptInstance = {
   [key: string]: unknown;
 };
 
-function readUvBounds(mesh: AbstractMesh): LedUvBounds | null {
-  const uvs = mesh.getVerticesData('uv');
+function readUvBounds(
+  mesh: AbstractMesh,
+  preloadedUvs?: Float32Array | ArrayLike<number> | null,
+): LedUvBounds | null {
+  const uvs = preloadedUvs === undefined ? mesh.getVerticesData('uv') : preloadedUvs;
   if (!uvs || uvs.length < 4) {
     return null;
   }
@@ -326,6 +329,13 @@ export class LedScreenController {
   private cachedScreenMatrixFlag = -1;
   private cachedRootMatrixFlag = -1;
   private cachedUvBounds: LedUvBounds | null = null;
+  private cachedUvGeometry: unknown = null;
+  private cachedUvVertexBuffer: unknown = null;
+  private cachedUvBackingData: unknown = null;
+  private cachedUvBackingBuffer: unknown = null;
+  private cachedUvByteOffset = -1;
+  private cachedUvByteStride = -1;
+  private cachedUvSize = -1;
   private cachedUvData: Float32Array | ArrayLike<number> | null = null;
   private cachedUvLength = -1;
   private cachedUvFirst = 0;
@@ -437,7 +447,17 @@ export class LedScreenController {
     this.cachedScreenSize = null;
     this.cachedGeometry = null;
     this.cachedUvBounds = null;
+    this.cachedUvGeometry = null;
+    this.cachedUvVertexBuffer = null;
+    this.cachedUvBackingData = null;
+    this.cachedUvBackingBuffer = null;
+    this.cachedUvByteOffset = -1;
+    this.cachedUvByteStride = -1;
+    this.cachedUvSize = -1;
     this.cachedUvData = null;
+    this.cachedUvLength = -1;
+    this.cachedUvFirst = 0;
+    this.cachedUvLast = 0;
   }
 
   private installScrollXPxAccessor(): void {
@@ -555,8 +575,17 @@ export class LedScreenController {
       this.screenMesh = mesh;
       this.contentRoot = this.resolveContentRoot();
       this.cachedUvBounds = null;
+      this.cachedUvGeometry = null;
+      this.cachedUvVertexBuffer = null;
+      this.cachedUvBackingData = null;
+      this.cachedUvBackingBuffer = null;
+      this.cachedUvByteOffset = -1;
+      this.cachedUvByteStride = -1;
+      this.cachedUvSize = -1;
       this.cachedUvData = null;
       this.cachedUvLength = -1;
+      this.cachedUvFirst = 0;
+      this.cachedUvLast = 0;
       this.cachedScreenSize = null;
       this.cachedGeometry = null;
       this.cachedScreenMatrixFlag = -1;
@@ -1004,24 +1033,93 @@ export class LedScreenController {
   }
 
   private updateUvBounds(mesh: AbstractMesh): boolean {
-    const uvs = mesh.getVerticesData('uv');
-    const length = uvs?.length ?? 0;
-    const first = length > 0 ? uvs![0] : 0;
-    const last = length > 0 ? uvs![length - 1] : 0;
-    if (
-      this.cachedUvBounds &&
-      this.cachedUvData === uvs &&
-      this.cachedUvLength === length &&
-      this.cachedUvFirst === first &&
-      this.cachedUvLast === last
-    ) {
-      return false;
+    const vb =
+      typeof mesh.getVertexBuffer === 'function' ? mesh.getVertexBuffer('uv') : null;
+    let preloadedUvs: Float32Array | ArrayLike<number> | null | undefined;
+    if (vb) {
+      const geometry = 'geometry' in mesh ? (mesh as { geometry?: unknown }).geometry : null;
+      const backingData = typeof vb.getData === 'function' ? vb.getData() ?? null : null;
+      const backingBuffer = typeof vb.getBuffer === 'function' ? vb.getBuffer() ?? null : null;
+      const byteOffset = typeof vb.byteOffset === 'number' ? vb.byteOffset : 0;
+      const byteStride = typeof vb.byteStride === 'number' ? vb.byteStride : 0;
+      const size = typeof vb.getSize === 'function' ? vb.getSize() : 0;
+      const updatable = typeof vb.isUpdatable === 'function' ? vb.isUpdatable() : false;
+      let length = -1;
+      let first = 0;
+      let last = 0;
+      // 静态 glTF 交错缓冲直接按 VertexBuffer/底层视图身份命中，避免每帧 getVerticesData 分配新 Float32Array。
+      if (updatable && backingData && ArrayBuffer.isView(backingData)) {
+        const bytes = new Uint8Array(
+          backingData.buffer,
+          backingData.byteOffset,
+          backingData.byteLength,
+        );
+        length = bytes.length;
+        first = length > 0 ? bytes[0] : 0;
+        last = length > 0 ? bytes[length - 1] : 0;
+      } else if (updatable && backingData && 'length' in backingData) {
+        const arr = backingData as ArrayLike<number>;
+        length = arr.length;
+        first = length > 0 ? Number(arr[0]) : 0;
+        last = length > 0 ? Number(arr[length - 1]) : 0;
+      }
+      if (
+        this.cachedUvBounds &&
+        this.cachedUvGeometry === geometry &&
+        this.cachedUvVertexBuffer === vb &&
+        this.cachedUvBackingData === backingData &&
+        this.cachedUvBackingBuffer === backingBuffer &&
+        this.cachedUvByteOffset === byteOffset &&
+        this.cachedUvByteStride === byteStride &&
+        this.cachedUvSize === size &&
+        (!updatable || (
+          this.cachedUvLength === length &&
+          this.cachedUvFirst === first &&
+          this.cachedUvLast === last
+        ))
+      ) {
+        return false;
+      }
+      this.cachedUvGeometry = geometry;
+      this.cachedUvVertexBuffer = vb;
+      this.cachedUvBackingData = backingData;
+      this.cachedUvBackingBuffer = backingBuffer;
+      this.cachedUvByteOffset = byteOffset;
+      this.cachedUvByteStride = byteStride;
+      this.cachedUvSize = size;
+      this.cachedUvData = null;
+      this.cachedUvLength = length;
+      this.cachedUvFirst = first;
+      this.cachedUvLast = last;
+    } else {
+      const uvs = mesh.getVerticesData('uv');
+      const length = uvs?.length ?? 0;
+      const first = length > 0 ? uvs![0] : 0;
+      const last = length > 0 ? uvs![length - 1] : 0;
+      if (
+        this.cachedUvBounds &&
+        this.cachedUvVertexBuffer === null &&
+        this.cachedUvData === uvs &&
+        this.cachedUvLength === length &&
+        this.cachedUvFirst === first &&
+        this.cachedUvLast === last
+      ) {
+        return false;
+      }
+      this.cachedUvGeometry = null;
+      this.cachedUvVertexBuffer = null;
+      this.cachedUvBackingData = null;
+      this.cachedUvBackingBuffer = null;
+      this.cachedUvByteOffset = -1;
+      this.cachedUvByteStride = -1;
+      this.cachedUvSize = -1;
+      this.cachedUvData = uvs;
+      this.cachedUvLength = length;
+      this.cachedUvFirst = first;
+      this.cachedUvLast = last;
+      preloadedUvs = uvs;
     }
-    this.cachedUvData = uvs;
-    this.cachedUvLength = length;
-    this.cachedUvFirst = first;
-    this.cachedUvLast = last;
-    const nextBounds = readUvBounds(mesh);
+    const nextBounds = readUvBounds(mesh, preloadedUvs);
     const prev = this.cachedUvBounds;
     const changed =
       !prev ||

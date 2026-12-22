@@ -1,11 +1,15 @@
+import type { Nullable } from '@babylonjs/core';
 import { VertexBuffer } from '@babylonjs/core/Buffers/buffer.js';
 import { Constants } from '@babylonjs/core/Engines/constants.js';
 import { ShaderStore } from '@babylonjs/core/Engines/shaderStore.js';
 import { SelectionOutlineLayer } from '@babylonjs/core/Layers/selectionOutlineLayer.js';
 import { Effect } from '@babylonjs/core/Materials/effect.js';
 import { ShaderLanguage } from '@babylonjs/core/Materials/shaderLanguage.js';
+import type { RenderTargetTexture } from '@babylonjs/core/Materials/Textures/renderTargetTexture.js';
 import { Color3 } from '@babylonjs/core/Maths/math.color.js';
+import { Matrix } from '@babylonjs/core/Maths/math.vector.js';
 import { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh.js';
+import type { Mesh } from '@babylonjs/core/Meshes/mesh.js';
 import { Scene } from '@babylonjs/core/scene.js';
 
 export const SCENE_SELECTION_GLOW_COLOR_HEX = '#8B0000';
@@ -143,6 +147,290 @@ function registerSceneSelectionHighlightShaders(): void {
   shadersRegistered = true;
 }
 
+const NEAR_CLIP_W_EPSILON = 1e-4;
+const MAX_TIGHT_RECT_NDC_AREA_RATIO = 0.85;
+const SELECTION_DEPTH_BASE_PIXEL_MARGIN = 16;
+const TMP_VIEW_PROJ = new Matrix();
+
+type CustomRenderListCallback = RenderTargetTexture['getCustomRenderList'];
+type SceneWithDepthRenderers = Scene & {
+  _depthRenderer?: Record<string, { getDepthMap?: () => RenderTargetTexture } | undefined>;
+};
+
+export type SelectionDepthCullingMetrics = {
+  bound: boolean;
+  lastActiveCount: number;
+  lastRenderedCount: number;
+  lastCulledCount: number;
+  lastTightRectApplied: boolean;
+};
+
+type SelectionDepthRenderListState = {
+  readonly scene: Scene;
+  readonly culledMeshes: AbstractMesh[];
+  readonly selectedMeshSet: Set<AbstractMesh>;
+  handler: NonNullable<CustomRenderListCallback>;
+  boundDepthMap: RenderTargetTexture | null;
+  savedCustomRenderList: CustomRenderListCallback;
+  lastActiveCount: number;
+  lastRenderedCount: number;
+  lastCulledCount: number;
+  lastTightRectApplied: boolean;
+};
+
+const selectionDepthStates = new WeakMap<Scene, SelectionDepthRenderListState>();
+
+function getOrCreateSelectionDepthState(scene: Scene): SelectionDepthRenderListState {
+  let state = selectionDepthStates.get(scene);
+  if (!state) {
+    const created: SelectionDepthRenderListState = {
+      scene,
+      culledMeshes: [],
+      selectedMeshSet: new Set<AbstractMesh>(),
+      handler: () => null,
+      boundDepthMap: null,
+      savedCustomRenderList: null,
+      lastActiveCount: 0,
+      lastRenderedCount: 0,
+      lastCulledCount: 0,
+      lastTightRectApplied: false,
+    };
+    created.handler = () => resolveSelectionDepthRenderList(created);
+    selectionDepthStates.set(scene, created);
+    state = created;
+  }
+  return state;
+}
+
+function unbindSelectionDepthRenderList(state: SelectionDepthRenderListState): void {
+  const target = state.boundDepthMap;
+  if (!target) return;
+  if (target.getCustomRenderList === state.handler) {
+    target.getCustomRenderList = state.savedCustomRenderList;
+  }
+  state.boundDepthMap = null;
+  state.savedCustomRenderList = null;
+  state.lastActiveCount = 0;
+  state.lastRenderedCount = 0;
+  state.lastCulledCount = 0;
+  state.lastTightRectApplied = false;
+}
+
+function bindSelectionDepthRenderList(scene: Scene): void {
+  const camera = scene.activeCamera;
+  if (!camera) return;
+  const depthMap = (scene as SceneWithDepthRenderers)
+    ._depthRenderer?.[String(camera.uniqueId)]?.getDepthMap?.() ?? null;
+  if (!depthMap) return;
+  const state = getOrCreateSelectionDepthState(scene);
+  if (state.boundDepthMap === depthMap) return;
+  unbindSelectionDepthRenderList(state);
+  state.boundDepthMap = depthMap;
+  state.savedCustomRenderList = depthMap.getCustomRenderList;
+  depthMap.getCustomRenderList = state.handler;
+}
+
+/**
+ * 保守判定网格世界 AABB 投影是否与选区外扩 NDC 矩形重叠；
+ * 任一角点位于相机近平面后方（w <= eps）时保守返回 true，避免漏裁近景遮挡物。
+ */
+function doesMeshOverlapNdcRect(
+  mesh: AbstractMesh,
+  vp: ArrayLike<number>,
+  rectMinX: number,
+  rectMaxX: number,
+  rectMinY: number,
+  rectMaxY: number,
+): boolean {
+  const box = mesh.getBoundingInfo().boundingBox;
+  const bMin = box.minimumWorld;
+  const bMax = box.maximumWorld;
+  let minX = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (let corner = 0; corner < 8; corner += 1) {
+    const x = corner & 1 ? bMax.x : bMin.x;
+    const y = corner & 2 ? bMax.y : bMin.y;
+    const z = corner & 4 ? bMax.z : bMin.z;
+    const w = x * vp[3] + y * vp[7] + z * vp[11] + vp[15];
+    if (w <= NEAR_CLIP_W_EPSILON) return true;
+    const invW = 1 / w;
+    const ndcX = (x * vp[0] + y * vp[4] + z * vp[8] + vp[12]) * invW;
+    const ndcY = (x * vp[1] + y * vp[5] + z * vp[9] + vp[13]) * invW;
+    if (ndcX < minX) minX = ndcX;
+    if (ndcX > maxX) maxX = ndcX;
+    if (ndcY < minY) minY = ndcY;
+    if (ndcY > maxY) maxY = ndcY;
+  }
+  return !(maxX < rectMinX || minX > rectMaxX || maxY < rectMinY || minY > rectMaxY);
+}
+
+function resetDepthMetrics(
+  state: SelectionDepthRenderListState,
+  activeCount: number,
+): null {
+  state.lastActiveCount = activeCount;
+  state.lastRenderedCount = activeCount;
+  state.lastCulledCount = 0;
+  state.lastTightRectApplied = false;
+  return null;
+}
+
+function resolveSelectionDepthRenderList(
+  state: SelectionDepthRenderListState,
+): Nullable<AbstractMesh[]> {
+  const { scene, boundDepthMap } = state;
+  if (!boundDepthMap) return resetDepthMetrics(state, 0);
+  const camera = scene.activeCamera;
+  if (!camera) return resetDepthMetrics(state, 0);
+  // 尊重外部显式相机或 renderList，避免干扰其他 DepthRenderer 消费者。
+  if (boundDepthMap.activeCamera && boundDepthMap.activeCamera !== camera) {
+    return resetDepthMetrics(state, 0);
+  }
+  if (boundDepthMap.renderList !== null) {
+    return resetDepthMetrics(state, boundDepthMap.renderList.length);
+  }
+
+  const selectedMeshSet = state.selectedMeshSet;
+  selectedMeshSet.clear();
+  let activeLayerCount = 0;
+  let maxPixelScale = 1;
+  for (const effectLayer of scene.effectLayers) {
+    if (
+      !(effectLayer instanceof SelectionOutlineLayer)
+      || !effectLayer.shouldRender()
+      || !effectLayer.useDepthOcclusion
+      || effectLayer.occlusionStrength <= 0
+    ) {
+      continue;
+    }
+    if (!(effectLayer instanceof SceneSelectionHighlightLayer)) {
+      return resetDepthMetrics(state, scene.getActiveMeshes().length);
+    }
+    activeLayerCount += 1;
+    const scale = effectLayer.getRenderPixelScale();
+    if (scale > maxPixelScale) maxPixelScale = scale;
+    for (const mesh of effectLayer.getTrackedSelectionMeshes()) {
+      selectedMeshSet.add(mesh);
+    }
+  }
+  if (activeLayerCount === 0 || selectedMeshSet.size === 0) {
+    return resetDepthMetrics(state, scene.getActiveMeshes().length);
+  }
+
+  const activeMeshes = scene.getActiveMeshes();
+  const activeLength = activeMeshes.length;
+  if (activeLength === 0) {
+    return resetDepthMetrics(state, 0);
+  }
+
+  camera.getViewMatrix().multiplyToRef(camera.getProjectionMatrix(), TMP_VIEW_PROJ);
+  const vp = TMP_VIEW_PROJ.m;
+  let minX = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  let hasProjectedMesh = false;
+
+  for (const mesh of selectedMeshSet) {
+    if (!mesh || mesh.isDisposed() || !mesh.isEnabled() || !mesh.isVisible || mesh.visibility <= 0) {
+      continue;
+    }
+    if (mesh.alwaysSelectAsActiveMesh || mesh.infiniteDistance) {
+      return resetDepthMetrics(state, activeLength);
+    }
+    const box = mesh.getBoundingInfo().boundingBox;
+    const bMin = box.minimumWorld;
+    const bMax = box.maximumWorld;
+    for (let corner = 0; corner < 8; corner += 1) {
+      const x = corner & 1 ? bMax.x : bMin.x;
+      const y = corner & 2 ? bMax.y : bMin.y;
+      const z = corner & 4 ? bMax.z : bMin.z;
+      const w = x * vp[3] + y * vp[7] + z * vp[11] + vp[15];
+      if (w <= NEAR_CLIP_W_EPSILON) {
+        return resetDepthMetrics(state, activeLength);
+      }
+      const invW = 1 / w;
+      const ndcX = (x * vp[0] + y * vp[4] + z * vp[8] + vp[12]) * invW;
+      const ndcY = (x * vp[1] + y * vp[5] + z * vp[9] + vp[13]) * invW;
+      if (ndcX < minX) minX = ndcX;
+      if (ndcX > maxX) maxX = ndcX;
+      if (ndcY < minY) minY = ndcY;
+      if (ndcY > maxY) maxY = ndcY;
+    }
+    hasProjectedMesh = true;
+  }
+
+  if (!hasProjectedMesh || minX > maxX || minY > maxY) {
+    return resetDepthMetrics(state, activeLength);
+  }
+
+  const engine = scene.getEngine();
+  const renderWidth = Math.max(1, engine.getRenderWidth());
+  const renderHeight = Math.max(1, engine.getRenderHeight());
+  const pixelMargin =
+    Math.ceil(SCENE_SELECTION_GLOW_BLUR_PIXELS * maxPixelScale * 2)
+    + SELECTION_DEPTH_BASE_PIXEL_MARGIN;
+  const marginX = (pixelMargin * 2) / renderWidth;
+  const marginY = (pixelMargin * 2) / renderHeight;
+  const rectMinX = Math.max(-1, minX - marginX);
+  const rectMaxX = Math.min(1, maxX + marginX);
+  const rectMinY = Math.max(-1, minY - marginY);
+  const rectMaxY = Math.min(1, maxY + marginY);
+  const areaRatio = ((rectMaxX - rectMinX) * (rectMaxY - rectMinY)) / 4;
+  if (!(areaRatio > 0) || areaRatio >= MAX_TIGHT_RECT_NDC_AREA_RATIO) {
+    return resetDepthMetrics(state, activeLength);
+  }
+
+  const output = state.culledMeshes;
+  output.length = 0;
+  let culledCount = 0;
+  const data = activeMeshes.data;
+  for (let index = 0; index < activeLength; index += 1) {
+    const mesh = data[index];
+    if (!mesh || mesh.isDisposed() || !mesh.isEnabled() || !mesh.isVisible || mesh.visibility <= 0) {
+      continue;
+    }
+    if (
+      selectedMeshSet.has(mesh)
+      || mesh.alwaysSelectAsActiveMesh
+      || mesh.infiniteDistance
+      || doesMeshOverlapNdcRect(mesh, vp, rectMinX, rectMaxX, rectMinY, rectMaxY)
+    ) {
+      output.push(mesh);
+    } else {
+      culledCount += 1;
+    }
+  }
+  state.lastActiveCount = activeLength;
+  state.lastRenderedCount = output.length;
+  state.lastCulledCount = culledCount;
+  state.lastTightRectApplied = true;
+  return output;
+}
+
+/** 读取当前场景选中深度遮挡裁剪诊断指标。 */
+export function getSelectionDepthCullingMetrics(scene: Scene): SelectionDepthCullingMetrics {
+  const state = selectionDepthStates.get(scene);
+  if (!state) {
+    return {
+      bound: false,
+      lastActiveCount: 0,
+      lastRenderedCount: 0,
+      lastCulledCount: 0,
+      lastTightRectApplied: false,
+    };
+  }
+  return {
+    bound: state.boundDepthMap !== null,
+    lastActiveCount: state.lastActiveCount,
+    lastRenderedCount: state.lastRenderedCount,
+    lastCulledCount: state.lastCulledCount,
+    lastTightRectApplied: state.lastTightRectApplied,
+  };
+}
+
 function releaseSceneSelectionDepthRendererIfUnused(scene: Scene): void {
   const hasActiveDepthOccludedSelection = scene.effectLayers.some((effectLayer) => (
     effectLayer instanceof SelectionOutlineLayer
@@ -150,7 +438,11 @@ function releaseSceneSelectionDepthRendererIfUnused(scene: Scene): void {
     && effectLayer.useDepthOcclusion
     && effectLayer.occlusionStrength > 0
   ));
-  if (!hasActiveDepthOccludedSelection) scene.disableDepthRenderer();
+  if (!hasActiveDepthOccludedSelection) {
+    const state = selectionDepthStates.get(scene);
+    if (state) unbindSelectionDepthRenderList(state);
+    scene.disableDepthRenderer();
+  }
 }
 
 /** Babylon 9.12 将实际合成委托给独立 ThinSelectionOutlineLayer；升级依赖时需同步复核此最小内部协议。 */
@@ -178,6 +470,7 @@ export class SceneSelectionHighlightLayer extends SelectionOutlineLayer {
   private readonly thinSelectionLayer: SelectionHighlightThinLayer;
   private readonly createBuiltInMergeEffect: () => Effect;
   private readonly composeBuiltInMergeEffect: (effect: Effect, renderIndex: number) => void;
+  private readonly trackedSelectionMeshes = new Set<AbstractMesh>();
 
   constructor(
     name: string,
@@ -225,20 +518,52 @@ export class SceneSelectionHighlightLayer extends SelectionOutlineLayer {
     };
   }
 
-  setSelectionGroups(groups: readonly (readonly AbstractMesh[])[]): void {
+  getTrackedSelectionMeshes(): ReadonlySet<AbstractMesh> {
+    return this.trackedSelectionMeshes;
+  }
+
+  override clearSelection(): void {
+    this.trackedSelectionMeshes.clear();
     super.clearSelection();
+  }
+
+  override addSelection(meshOrGroup: AbstractMesh | AbstractMesh[]): void {
+    const group = Array.isArray(meshOrGroup) ? meshOrGroup : [meshOrGroup];
+    for (const mesh of group) {
+      if (mesh) this.trackedSelectionMeshes.add(mesh);
+    }
+    super.addSelection(meshOrGroup);
+  }
+
+  override _disposeMesh(mesh: Mesh): void {
+    this.trackedSelectionMeshes.delete(mesh);
+    super._disposeMesh(mesh);
+  }
+
+  setSelectionGroups(groups: readonly (readonly AbstractMesh[])[]): void {
+    this.clearSelection();
     for (const meshes of groups) {
       if (meshes.length > 0) this.addSelection([...meshes]);
+    }
+    if (this.shouldRender() && this.useDepthOcclusion && this.occlusionStrength > 0) {
+      bindSelectionDepthRenderList(this._scene);
     }
   }
 
   override isLayerReady(): boolean {
     this.resetFallbackMergeEffects();
-    return super.isLayerReady();
+    const ready = super.isLayerReady();
+    if (this.shouldRender() && this.useDepthOcclusion && this.occlusionStrength > 0) {
+      bindSelectionDepthRenderList(this._scene);
+    }
+    return ready;
   }
 
   override render(): void {
     this.resetFallbackMergeEffects();
+    if (this.shouldRender() && this.useDepthOcclusion && this.occlusionStrength > 0) {
+      bindSelectionDepthRenderList(this._scene);
+    }
     super.render();
   }
 
@@ -252,7 +577,7 @@ export class SceneSelectionHighlightLayer extends SelectionOutlineLayer {
     this.thinSelectionLayer._disposeMergeEffects();
   }
 
-  private getRenderPixelScale(): number {
+  getRenderPixelScale(): number {
     const rawLevel = typeof this._engine.getHardwareScalingLevel === 'function'
       ? this._engine.getHardwareScalingLevel()
       : 1;
@@ -262,6 +587,9 @@ export class SceneSelectionHighlightLayer extends SelectionOutlineLayer {
 
   private composeSelectionGlow(effect: Effect): void {
     this.thinSelectionLayer.bindTexturesForCompose(effect);
+    if (this.useDepthOcclusion && this.occlusionStrength > 0) {
+      bindSelectionDepthRenderList(this._scene);
+    }
     effect.setFloat2(
       'screenSize',
       this.thinSelectionLayer.textureWidth,
@@ -322,6 +650,7 @@ export class SceneSelectionHighlightLayer extends SelectionOutlineLayer {
 
   override dispose(): void {
     this.disposed = true;
+    this.trackedSelectionMeshes.clear();
     super.dispose();
     releaseSceneSelectionDepthRendererIfUnused(this._scene);
   }

@@ -538,3 +538,72 @@ test('LED 阵列运行态挂起宿主屏幕资源，退出运行预览时先恢�
     engine.dispose();
   }
 });
+
+test('交错 VertexBuffer 下稳态渲染帧不重复调用 getVerticesData(uv)', () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const canvasStub = installStubCanvas(engine);
+  const texPatch = patchDynamicTextureContext(scene, canvasStub);
+  try {
+    const root = new TransformNode('LED2', scene);
+    const box010 = CreateBox('Box010', { size: 1 }, scene);
+    box010.parent = root;
+    box010.material = new StandardMaterial('base-led', scene);
+
+    const staticUvData = new Float32Array(box010.getVerticesData('uv')!);
+    const gpuBuffer = { id: 'gpu-buf-1' };
+    const fakeVertexBuffer = {
+      byteOffset: 40,
+      byteStride: 48,
+      getData: () => staticUvData,
+      getBuffer: () => gpuBuffer,
+      getSize: () => 2,
+      isUpdatable: () => false,
+    };
+    const originalGetVertexBuffer = box010.getVertexBuffer.bind(box010);
+    const originalGetVerticesData = box010.getVerticesData.bind(box010);
+    let uvReadCalls = 0;
+    box010.getVertexBuffer = ((kind: string) =>
+      kind === 'uv' ? fakeVertexBuffer : originalGetVertexBuffer(kind)) as typeof box010.getVertexBuffer;
+    box010.getVerticesData = ((kind: string, ...args: unknown[]) => {
+      if (kind === 'uv') uvReadCalls += 1;
+      return originalGetVerticesData(kind, ...(args as []));
+    }) as typeof box010.getVerticesData;
+
+    const instance = createFakeLedScriptInstance(
+      root,
+      { displayText: 'UV 缓存验证', runningColor: '#ff0000' },
+      'runtime',
+    );
+    const controller = attachOptimizedLedRuntime(instance, root, createLedModelAsset())!;
+    assert.ok(controller);
+
+    instance.ensureLedScrollingText(instance.readParamValues(), true);
+    assert.equal(uvReadCalls, 1, '首次初始化仅应读取一次 UV 数据');
+
+    const plugin = controller.getPlugin()!;
+    const mockUniformBuffer = {
+      useUbo: true,
+      updateFloat4() {},
+      updateFloat2() {},
+      updateFloat3() {},
+      update() {},
+    };
+    const mockSubMesh = { effect: { setFloat() {} } };
+    for (let frame = 0; frame < 30; frame += 1) {
+      plugin.hardBindForSubMesh(
+        mockUniformBuffer as never,
+        scene,
+        engine,
+        mockSubMesh as never,
+      );
+    }
+    assert.equal(uvReadCalls, 1, '稳态帧命中 VertexBuffer 缓存后不应重复调用 getVerticesData(uv)');
+
+    controller.dispose();
+  } finally {
+    texPatch.restore();
+    scene.dispose();
+    engine.dispose();
+  }
+});
