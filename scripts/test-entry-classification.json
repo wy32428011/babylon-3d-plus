@@ -13881,6 +13881,27 @@
           "text": "test('PolylineTrack 邻域缓存、samplePositionToRef 与四轮运动学求解保持 1e-7m 精度等价', () => {"
         }
       ]
+    },
+    {
+      "file": "tests/telemetry/ledDisplayOptimization.test.ts",
+      "disposition": "node-contract",
+      "domain": "motion",
+      "command": "node scripts/telemetry-test.mjs ledDisplayOptimization.test.ts",
+      "purpose": "校验 LED 运行时屏幕渲染优化（共享 DynamicTexture 图集缓存与测量 Canvas 复用、LRU 淘汰、LedGpuScrollPlugin UBO UV 变换、运行态原地换图零材质克隆/零纹理包装泄漏、零 per-LED beforeRender 观察器、断流长文案协调器按需轮询及阵列宿主挂起/恢复顺序）",
+      "prerequisites": [
+        "安装锁定依赖，使用独立 Node 进程和 Babylon NullEngine（通过 scripts/telemetry-test.mjs 临时编译运行，不依赖真实场景资产）。"
+      ],
+      "sha256": "3ed5ce7f4c986c0ad075114e1f4dad66c69592257eb2e9a3fe7bb9e450f0e4ab",
+      "evidence": [
+        {
+          "line": 1,
+          "text": "import assert from 'node:assert/strict';"
+        },
+        {
+          "line": 2,
+          "text": "import test from 'node:test';"
+        }
+      ]
     }
   ]
 }

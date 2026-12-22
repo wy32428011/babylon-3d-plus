@@ -63,6 +63,7 @@ export class ModelArrayRuntimeController {
   public modelArrayVariantRenderRestoreObserver: Nullable<Observer<Scene>> = null;
   public modelArrayIdentityMode: SceneRuntimeModelArrayIdentityMode = 'device';
   private telemetryProxyPreviewActive = false;
+  private readonly suspendedLedHosts = new Set<ModelRuntimeEntry>();
   private updatesStopped = false;
   private disposed = false;
 
@@ -112,6 +113,7 @@ export class ModelArrayRuntimeController {
     }
     this.devicePartTelemetryProxies.clear();
     this.modelArrayInstanceEntities.clear();
+    this.suspendedLedHosts.clear();
     this.modelArrayCanonicalSignatureIds.clear();
     this.modelArrayCanonicalSignatureSequence = 0;
     this.modelArrayJsonSignatureCache = new WeakMap<object, string>();
@@ -146,8 +148,16 @@ export class ModelArrayRuntimeController {
   public syncModelArrayTelemetryProxies(): void {
     if (this.updatesStopped) return;
     const previewActive = this.dependencies.telemetry.telemetryPreviewActive;
-    if (this.telemetryProxyPreviewActive !== previewActive) {
+    const previewChanged = this.telemetryProxyPreviewActive !== previewActive;
+    if (previewChanged) {
       this.telemetryProxyPreviewActive = previewActive;
+      if (!previewActive) {
+        // 退出运行预览时先恢复宿主 LED 文字材质，再重建编辑态批次。
+        for (const host of this.suspendedLedHosts) {
+          host.externalScriptRuntime?.setLedDisplaySuspended?.(false);
+        }
+        this.suspendedLedHosts.clear();
+      }
       for (const model of this.dependencies.assets.models.values()) {
         if (isLedRuntimeModel(model)) this.refreshModelArrayRuntimeRepresentation(model);
       }
@@ -210,6 +220,7 @@ export class ModelArrayRuntimeController {
         this.disposeModelArrayTelemetryProxy(entityId, proxy);
       }
     }
+    const nextSuspendedLedHosts = new Set<ModelRuntimeEntry>();
     for (const [entityId, target] of desired) {
       const existing = this.modelArrayTelemetryProxies.get(entityId);
       if (isLedRuntimeModel(target.host) && (!target.host.assetHandle || !target.host.measurementReady)) {
@@ -223,7 +234,20 @@ export class ModelArrayRuntimeController {
       proxy.externalScriptRuntime?.updateAssetCode(proxy.assetCode);
       proxy.externalScriptRuntime?.updateParameterValues(target.entity.components.modelAsset?.parameterValues);
       this.dependencies.presentation.applyTransform(proxy.root, target.entity.components.transform);
+      if (previewActive && isLedRuntimeModel(target.host)) {
+        nextSuspendedLedHosts.add(target.host);
+      }
     }
+    for (const host of this.suspendedLedHosts) {
+      if (!nextSuspendedLedHosts.has(host)) {
+        host.externalScriptRuntime?.setLedDisplaySuspended?.(false);
+      }
+    }
+    for (const host of nextSuspendedLedHosts) {
+      host.externalScriptRuntime?.setLedDisplaySuspended?.(true);
+    }
+    this.suspendedLedHosts.clear();
+    for (const host of nextSuspendedLedHosts) this.suspendedLedHosts.add(host);
   }
 
   /** 创建合批设备遥测代理：加载/就绪门控通过访问器跟随宿主，避免异步时序两处各写一份。 */
@@ -252,7 +276,13 @@ export class ModelArrayRuntimeController {
     inverseHostRoot.invert();
     overlay.rotationQuaternion = Quaternion.Identity();
     source.getWorldMatrix().multiply(inverseHostRoot).decompose(overlay.scaling, overlay.rotationQuaternion, overlay.position);
-    overlay.material = source.material;
+    const sourceOverlayMeta = (source.metadata as Record<string, unknown> | undefined)?.meshCanvasLabelEmissiveOverlay as
+      | { previousMaterial?: AbstractMesh['material'] }
+      | undefined;
+    const cleanSourceMaterial = sourceOverlayMeta && 'previousMaterial' in sourceOverlayMeta
+      ? sourceOverlayMeta.previousMaterial ?? null
+      : source.material;
+    overlay.material = cleanSourceMaterial;
     overlay.sideOrientation = geometrySource.sideOrientation;
     overlay.visibility = source.visibility;
     overlay.isVisible = source.isVisible;
@@ -268,6 +298,7 @@ export class ModelArrayRuntimeController {
 
     const runtime = new ExternalModelScriptRuntime(proxy.contentRoot, modelAsset, {
       expectedScriptHashes: host.assetHandle?.runtimeCapabilities?.scripts,
+      ledOverlayProxy: true,
     });
     proxy.externalScriptRuntime = runtime;
     proxy.externalScriptStarting = true;
