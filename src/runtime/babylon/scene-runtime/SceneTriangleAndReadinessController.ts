@@ -16,6 +16,7 @@ import { prepareGpuCapabilityProfile } from '../gpuCapabilityProfile';
 import type { Engine } from '@babylonjs/core/Engines/engine.js';
 import { EntityArrayThinInstanceBatch } from '../EntityArrayThinInstanceBatch';
 import type { SceneRuntimeContext } from './SceneRuntimeContext';
+import { isPaintingLineCarrierSourceMeshSuppressed } from '../effects/painting-line/paintingLineBatchSuppression';
 import { runSceneRuntimeCleanup } from './sceneRuntimeCleanup';
 import type { SceneDocumentController } from './SceneDocumentController';
 import type { SceneWorldBoundsController } from './SceneWorldBoundsController';
@@ -608,7 +609,12 @@ export class SceneTriangleAndReadinessController {
       if (this.dependencies.telemetry.motionStaticBatchRuntime?.isTemporaryMeshEvent(mesh)) return;
       this.invalidateModelStatistics();
       const metadata = mesh.metadata;
-      if (!metadata?.lightingDerived && !metadata?.digitalTwinEffectProxy) {
+      if (
+        !metadata?.lightingDerived
+        && !metadata?.digitalTwinEffectProxy
+        && metadata?.paintingLineCarrierBatch !== true
+        && !isPaintingLineCarrierSourceMeshSuppressed(mesh)
+      ) {
         this.notifyMeshLightingChange('scene-mesh-added');
       }
     });
@@ -622,7 +628,12 @@ export class SceneTriangleAndReadinessController {
       if (this.dependencies.telemetry.motionStaticBatchRuntime?.isTemporaryMeshEvent(mesh)) return;
       this.invalidateModelStatistics();
       const metadata = mesh.metadata;
-      if (!metadata?.lightingDerived && !metadata?.digitalTwinEffectProxy) {
+      if (
+        !metadata?.lightingDerived
+        && !metadata?.digitalTwinEffectProxy
+        && metadata?.paintingLineCarrierBatch !== true
+        && !isPaintingLineCarrierSourceMeshSuppressed(mesh)
+      ) {
         this.notifyMeshLightingChange('scene-mesh-removed');
       }
     });

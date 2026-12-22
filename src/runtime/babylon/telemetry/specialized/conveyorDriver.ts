@@ -119,8 +119,12 @@ type ConveyorLinkMessage = {
 };
 
 export class ConveyorTelemetryDriver extends SpecializedKinematicDriverBase {
-  /** assetCode→model 索引：帧内首次使用时懒构建，帧尾 pullExternalHolderCargo 结束清空，下一帧重建。 */
+  /** assetCode→model 索引：拓扑变化或 miss 时重建，避免每帧清空重扫。 */
   private modelIndex: Map<string, ModelRuntimeEntry> | null = null;
+  /** 物理主设备 entityId -> 逻辑子设备列表索引：消除持货每帧 O(N_holding × N_scene) 扫描。 */
+  private internalPartsByHost: Map<string, ModelRuntimeEntry[]> | null = null;
+  /** 防止 resolvePerpendicularEndOffsets 复用 travelPlan 缓存时发生递归。 */
+  private readonly visitingTravelPlan = new Set<ModelRuntimeEntry>();
   /** 专用邻居模型的就绪快照：仅在集合或 ready 变化时重建几何拓扑。 */
   private linkTopology: Map<ModelRuntimeEntry, boolean> | null = null;
   /** store 已接受但尚未被帧消费的非零 task，按完整设备主键隔离。 */
@@ -213,6 +217,7 @@ export class ConveyorTelemetryDriver extends SpecializedKinematicDriverBase {
     }
     this.linkTopology = next;
     this.modelIndex = null;
+    this.internalPartsByHost = null;
 
     for (const model of models) {
       if (!this.isLinkTopologyReady(model) || !isConveyorRuntimeModel(model)) continue;
@@ -864,8 +869,6 @@ export class ConveyorTelemetryDriver extends SpecializedKinematicDriverBase {
         });
       }
     }
-    // 帧尾边界：清空模型索引缓存，下一帧首次使用时按最新模型集合重建
-    this.modelIndex = null;
   }
 
   /** 链路消息分发：visited 防环；非 conveyor 模型无链路能力，直接丢弃。 */
@@ -1452,14 +1455,20 @@ export class ConveyorTelemetryDriver extends SpecializedKinematicDriverBase {
     if (part) return model.telemetryProxySource ? [model.telemetryProxySource] : [];
     const hostEntityId = model.entitySnapshot?.id;
     if (!hostEntityId) return [];
-    const result: ModelRuntimeEntry[] = [];
-    for (const { model: candidate } of this.host.collectModels()) {
-      const binding = candidate.entitySnapshot?.components?.devicePartBinding;
-      if (candidate.telemetryProxySource === model && binding?.hostEntityId === hostEntityId && candidate.assetCode) {
-        result.push(candidate);
+    if (!this.internalPartsByHost) {
+      const index = new Map<string, ModelRuntimeEntry[]>();
+      for (const { model: candidate } of this.host.collectModels()) {
+        const binding = candidate.entitySnapshot?.components?.devicePartBinding;
+        if (!binding?.hostEntityId || !candidate.assetCode || !candidate.telemetryProxySource) continue;
+        const list = index.get(binding.hostEntityId);
+        if (list) list.push(candidate);
+        else index.set(binding.hostEntityId, [candidate]);
       }
+      this.internalPartsByHost = index;
     }
-    return result;
+    const candidates = this.internalPartsByHost.get(hostEntityId);
+    if (!candidates) return [];
+    return candidates.filter((candidate) => candidate.telemetryProxySource === model);
   }
 
   private resolveInternalHandoffOffset(model: ModelRuntimeEntry, part: ModelRuntimeEntry): number | null {
@@ -1600,7 +1609,11 @@ export class ConveyorTelemetryDriver extends SpecializedKinematicDriverBase {
   detachClaimedCargoByKey(key: string): ConveyorCargoRuntimeEntry | null {
     const cargo = this.state.conveyorCargoMeshes.get(key);
     if (!cargo) return null;
-    for (const { model } of this.host.collectModels()) {
+    const matched = this.findModelByAssetCode(cargo.assetCode);
+    const candidates = matched
+      ? [matched]
+      : Array.from(this.host.collectModels(), (entry) => entry.model);
+    for (const model of candidates) {
       if (model.assetCode !== cargo.assetCode) continue;
       const cargoCode = model.conveyorTelemetry.cargoCode;
       if (cargoCode !== null && this.getConveyorCargoKey(model.assetCode, cargoCode) === key) {
@@ -1774,15 +1787,20 @@ export class ConveyorTelemetryDriver extends SpecializedKinematicDriverBase {
   private resolveConveyorTravelPlan(model: ModelRuntimeEntry): ConveyorCargoTravelPlan {
     const state = model.conveyorTelemetry;
     if (state.travelPlan) return state.travelPlan;
-    const config = readConveyorCargoTravelConfig(model);
-    const travelContext = this.resolveConveyorCargoTravelContext(model);
-    const plan: ConveyorCargoTravelPlan = {
-      travelContext,
-      forwardSign: config.forwardSign
-        ?? this.readConveyorTrajectoryForwardSign(model, travelContext.travelAxisName),
-    };
-    state.travelPlan = plan;
-    return plan;
+    this.visitingTravelPlan.add(model);
+    try {
+      const config = readConveyorCargoTravelConfig(model);
+      const travelContext = this.resolveConveyorCargoTravelContext(model);
+      const plan: ConveyorCargoTravelPlan = {
+        travelContext,
+        forwardSign: config.forwardSign
+          ?? this.readConveyorTrajectoryForwardSign(model, travelContext.travelAxisName),
+      };
+      state.travelPlan = plan;
+      return plan;
+    } finally {
+      this.visitingTravelPlan.delete(model);
+    }
   }
 
   /**
@@ -1804,8 +1822,10 @@ export class ConveyorTelemetryDriver extends SpecializedKinematicDriverBase {
       const candidatePartHost = candidate.entitySnapshot?.components?.devicePartBinding ? candidate.telemetryProxySource : null;
       if (partHost && (candidate === partHost || candidatePartHost === partHost)) continue;
       if (candidatePartHost && candidatePartHost === model) continue;
-      // 不使用 resolveConveyorTravelPlan 缓存，避免两台设备互相解析时递归
-      const other = this.resolveConveyorCargoTravelContext(candidate);
+      const other = candidate.conveyorTelemetry.travelPlan?.travelContext
+        ?? (this.visitingTravelPlan.has(candidate)
+          ? this.resolveConveyorCargoTravelContext(candidate)
+          : this.resolveConveyorTravelPlan(candidate).travelContext);
       const offset = resolvePerpendicularHandoffOffset(
         {
           center: other.center,

@@ -7,9 +7,13 @@ import type {
   MqttConnectionTestResult,
   MqttIpcConfigureRequest,
   MqttIpcEvent,
+  MqttIpcMessageEvent,
   MqttIpcStatus,
   MqttIpcSubscriptionConfig,
 } from '../types.js';
+
+const MQTT_IPC_BATCH_FLUSH_MS = 16;
+const MQTT_IPC_BATCH_MAX_SIZE = 64;
 
 type MqttRendererClient = {
   webContents: WebContents;
@@ -17,6 +21,8 @@ type MqttRendererClient = {
   client: MqttClient | null;
   status: MqttIpcStatus;
   subscriptions: MqttIpcSubscriptionConfig[];
+  pendingMessages: MqttIpcMessageEvent[];
+  flushTimer: ReturnType<typeof setTimeout> | null;
 };
 
 type MqttDisconnectResult =
@@ -342,9 +348,12 @@ function getRendererClient(webContents: WebContents): MqttRendererClient {
     client: null,
     status: { state: 'disabled', subscriptions: [] },
     subscriptions: [],
+    pendingMessages: [],
+    flushTimer: null,
   };
   clientsByWebContentsId.set(webContents.id, rendererClient);
   webContents.once('destroyed', () => {
+    clearPendingMessages(rendererClient);
     void disconnectRendererClient(rendererClient, 'renderer 已销毁，MQTT 连接已清理。');
     cancelConnectionTestsForWebContents(webContents.id);
     clientsByWebContentsId.delete(webContents.id);
@@ -561,7 +570,7 @@ function connectRendererClient(
     if (!isCurrentClient(rendererClient, generation, client)) return;
     const subscription = resolveSubscriptionForTopic(topic, subscriptionSnapshot);
     if (!subscription) return;
-    sendEvent(rendererClient, {
+    enqueueMessage(rendererClient, {
       type: 'message',
       sourceId: normalizeSourceId(subscription.adapter?.sourceId),
       subscription,
@@ -591,8 +600,9 @@ function isCurrentClient(rendererClient: MqttRendererClient, generation: number,
   return rendererClient.generation === generation && rendererClient.client === client;
 }
 
-/** 断开当前 client；失败时返回结构化结果，避免 IPC Promise 裸抛。 */
+/** 断开当前 client；先冲刷已入队消息，失败时返回结构化结果，避免 IPC Promise 裸抛。 */
 async function disconnectRendererClient(rendererClient: MqttRendererClient, logMessage: string): Promise<MqttDisconnectResult> {
+  flushPendingMessages(rendererClient);
   if (!rendererClient.client) return { ok: true };
   const client = rendererClient.client;
   rendererClient.client = null;
@@ -607,16 +617,61 @@ async function disconnectRendererClient(rendererClient: MqttRendererClient, logM
   }
 }
 
-/** 更新状态并向 renderer 广播 status 事件。 */
+/** 更新状态并向 renderer 广播 status 事件；先冲刷保序微批避免状态越过先前到达的消息。 */
 function setStatus(rendererClient: MqttRendererClient, status: MqttIpcStatus): MqttIpcStatus {
+  flushPendingMessages(rendererClient);
   rendererClient.status = status;
   sendEvent(rendererClient, { type: 'status', status });
   return status;
 }
 
-/** 向 renderer 发送日志事件。 */
+/** 向 renderer 发送日志事件；先冲刷保序微批。 */
 function sendLog(rendererClient: MqttRendererClient, message: string): void {
+  flushPendingMessages(rendererClient);
   sendEvent(rendererClient, { type: 'log', message, receivedAt: Date.now() });
+}
+
+/** 入队 MQTT 消息并按 16ms 或 64 条阈值保序合批推送；单条直接发送兼容现有事件形状。 */
+function enqueueMessage(rendererClient: MqttRendererClient, message: MqttIpcMessageEvent): void {
+  if (rendererClient.webContents.isDestroyed()) {
+    clearPendingMessages(rendererClient);
+    return;
+  }
+  rendererClient.pendingMessages.push(message);
+  if (rendererClient.pendingMessages.length >= MQTT_IPC_BATCH_MAX_SIZE) {
+    flushPendingMessages(rendererClient);
+    return;
+  }
+  if (rendererClient.flushTimer !== null) return;
+  rendererClient.flushTimer = setTimeout(() => {
+    rendererClient.flushTimer = null;
+    flushPendingMessages(rendererClient);
+  }, MQTT_IPC_BATCH_FLUSH_MS);
+}
+
+/** 冲刷当前待发消息队列，单条保持 'message'、多条打包为 'message-batch'。 */
+function flushPendingMessages(rendererClient: MqttRendererClient): void {
+  if (rendererClient.flushTimer !== null) {
+    clearTimeout(rendererClient.flushTimer);
+    rendererClient.flushTimer = null;
+  }
+  if (rendererClient.pendingMessages.length === 0) return;
+  const messages = rendererClient.pendingMessages.splice(0, rendererClient.pendingMessages.length);
+  if (rendererClient.webContents.isDestroyed()) return;
+  if (messages.length === 1) {
+    sendEvent(rendererClient, messages[0]);
+    return;
+  }
+  sendEvent(rendererClient, { type: 'message-batch', messages });
+}
+
+/** 销毁阶段取消定时冲刷并丢弃残留队列。 */
+function clearPendingMessages(rendererClient: MqttRendererClient): void {
+  if (rendererClient.flushTimer !== null) {
+    clearTimeout(rendererClient.flushTimer);
+    rendererClient.flushTimer = null;
+  }
+  rendererClient.pendingMessages.length = 0;
 }
 
 /** 只通过固定 mqtt:event 通道发送受控事件，不暴露任意脚本执行能力。 */

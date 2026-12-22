@@ -34,6 +34,10 @@ export type SceneRenderPassSnapshot = {
   completedFrames: number;
   discardedFrames: number;
   cpuMs: Record<Phase, number>;
+  /** 从 onBeforeAnimations 队首至 onBeforeRender 队尾的业务与动画 CPU 耗时（消除尾插探针误判）。 */
+  beforeRenderLogicMs?: number;
+  /** 从 onBeforeRender 队尾至 onAfterRender 队尾的纯渲染管线 CPU 耗时。 */
+  renderPipelineMs?: number;
   drawCallsPerFrame: number | null;
   shadowDrawCallsPerFrame: number | null;
   otherDrawCallsPerFrame: number | null;
@@ -55,6 +59,8 @@ export function copySceneRenderPassSnapshot(snapshot: SceneRenderPassSnapshot | 
     completedFrames: snapshot.completedFrames,
     discardedFrames: snapshot.discardedFrames,
     cpuMs: Object.fromEntries(PHASES.map(phase => [phase, snapshot.cpuMs[phase]])) as Record<Phase, number>,
+    ...(typeof snapshot.beforeRenderLogicMs === 'number' ? { beforeRenderLogicMs: snapshot.beforeRenderLogicMs } : {}),
+    ...(typeof snapshot.renderPipelineMs === 'number' ? { renderPipelineMs: snapshot.renderPipelineMs } : {}),
     drawCallsPerFrame: snapshot.drawCallsPerFrame,
     shadowDrawCallsPerFrame: snapshot.shadowDrawCallsPerFrame,
     otherDrawCallsPerFrame: snapshot.otherDrawCallsPerFrame,
@@ -77,6 +83,10 @@ export class SceneRenderPassDiagnostics {
   private releases: Array<() => void> = [];
   private enabled = false;
   private frameId: number | null = null;
+  private frameStartedAt: number | null = null;
+  private beforeRenderTailAt: number | null = null;
+  private totalBeforeRenderLogicMs = 0;
+  private totalRenderPipelineMs = 0;
   private frameDrawCounter: FrameDrawCounter | null = null;
   private lastDrawCounterGeneration: DrawCounterGeneration | null = null;
   private completedFrames = 0;
@@ -103,8 +113,11 @@ export class SceneRenderPassDiagnostics {
       this.frameId = this.frameDrawCounter = null;
       return;
     }
-    this.watch(this.scene.onBeforeAnimationsObservable, () => this.beginFrame());
+    this.watch(this.scene.onBeforeAnimationsObservable, () => this.beginFrame(), this.releases, true);
     this.watchPhase('animations', this.scene.onBeforeAnimationsObservable, this.scene.onAfterAnimationsObservable);
+    this.watch(this.scene.onBeforeRenderObservable, () => {
+      if (this.isCurrentFrame()) this.beforeRenderTailAt = performance.now();
+    });
     this.watchPhase('activeMeshes', this.scene.onBeforeActiveMeshesEvaluationObservable, this.scene.onAfterActiveMeshesEvaluationObservable);
     this.watch(this.scene.onBeforeRenderTargetsRenderObservable, () => this.syncShadowTargets());
     this.watchPhase('renderTargets', this.scene.onBeforeRenderTargetsRenderObservable, this.scene.onAfterRenderTargetsRenderObservable);
@@ -125,6 +138,8 @@ export class SceneRenderPassDiagnostics {
     const snapshot: SceneRenderPassSnapshot = {
       timing: 'inclusive-cpu-wall-ms', completedFrames: frames, discardedFrames: this.discardedFrames,
       cpuMs: Object.fromEntries(PHASES.map(phase => [phase, this.phases[phase].total / frames])) as Record<Phase, number>,
+      beforeRenderLogicMs: this.totalBeforeRenderLogicMs / frames,
+      renderPipelineMs: this.totalRenderPipelineMs / frames,
       drawCallsPerFrame: totalDraws,
       shadowDrawCallsPerFrame: shadowDraws,
       // 其余绘制包括主通道和后处理，两类计数都有效时才相减。
@@ -164,6 +179,8 @@ export class SceneRenderPassDiagnostics {
   private beginFrame(): void {
     if (this.frameId !== null) this.discardedFrames++;
     this.frameId = this.scene.getFrameId();
+    this.frameStartedAt = performance.now();
+    this.beforeRenderTailAt = null;
     this.pendingShadowPasses.length = 0;
     for (const phase of PHASES) { this.phases[phase].startedAt = null; this.phases[phase].current = 0; }
     for (const value of this.shadows.values()) value.currentMs = value.currentDraws = value.currentPasses = 0;
@@ -202,6 +219,10 @@ export class SceneRenderPassDiagnostics {
     const paired = this.isCurrentFrame();
     const draws = paired ? this.readFrameDraws() : null;
     this.lastDrawCounterGeneration = this.getDrawCounterGeneration();
+    const endAt = paired ? performance.now() : null;
+    const frameStartedAt = this.frameStartedAt;
+    const beforeRenderTailAt = this.beforeRenderTailAt;
+    this.frameStartedAt = this.beforeRenderTailAt = null;
     this.frameId = this.frameDrawCounter = null;
     for (const { measure } of this.pendingShadowPasses) measure.currentDraws = null;
     this.pendingShadowPasses.length = 0;
@@ -209,6 +230,11 @@ export class SceneRenderPassDiagnostics {
 
     this.completedFrames++;
     for (const phase of PHASES) this.phases[phase].total += this.phases[phase].current;
+    if (endAt !== null && frameStartedAt !== null) {
+      const splitAt = beforeRenderTailAt ?? endAt;
+      this.totalBeforeRenderLogicMs += Math.max(0, splitAt - frameStartedAt);
+      this.totalRenderPipelineMs += beforeRenderTailAt !== null ? Math.max(0, endAt - beforeRenderTailAt) : 0;
+    }
     if (draws === null) this.totalDraws = this.totalShadowDraws = null;
     else if (this.totalDraws !== null) this.totalDraws += draws;
     for (const value of this.shadows.values()) {
@@ -225,6 +251,7 @@ export class SceneRenderPassDiagnostics {
 
   private resetWindow(): void {
     this.completedFrames = this.discardedFrames = this.totalDraws = this.totalShadowDraws = 0;
+    this.totalBeforeRenderLogicMs = this.totalRenderPipelineMs = 0;
     for (const phase of PHASES) this.phases[phase].total = 0;
     const activeTargets = this.frameId === null ? new Set([...this.targets.keys()].map(target => target.uniqueId)) : null;
     for (const [key, value] of this.shadows) {

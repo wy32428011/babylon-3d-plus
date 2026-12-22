@@ -1,13 +1,24 @@
-/** 记录已由涂装线小车薄实例批次接管渲染的原网格，避免光照分类与阴影列表重复扫描。 */
+export type PaintingLineSuppressionScope = 'static' | 'carrier';
+type SuppressionChangeListener = (mesh: object, suppressed: boolean, scope: PaintingLineSuppressionScope) => void;
+
+/** 记录已由涂装线静态或小车薄实例批次接管渲染的原网格，避免光照分类与阴影列表重复扫描。 */
 const suppressedCarrierSourceMeshes = new WeakSet<object>();
 let suppressionVersion = 0;
+let staticSuppressionVersion = 0;
+const suppressionListeners = new Set<SuppressionChangeListener>();
 
-export function markPaintingLineCarrierSourceMeshSuppressed(mesh: object, suppressed: boolean): void {
+export function markPaintingLineCarrierSourceMeshSuppressed(
+  mesh: object,
+  suppressed: boolean,
+  scope: PaintingLineSuppressionScope = 'carrier',
+): void {
   const alreadySuppressed = suppressedCarrierSourceMeshes.has(mesh);
   if (suppressed === alreadySuppressed) return;
   if (suppressed) suppressedCarrierSourceMeshes.add(mesh);
   else suppressedCarrierSourceMeshes.delete(mesh);
   suppressionVersion += 1;
+  if (scope === 'static') staticSuppressionVersion += 1;
+  for (const listener of suppressionListeners) listener(mesh, suppressed, scope);
 }
 
 export function isPaintingLineCarrierSourceMeshSuppressed(mesh: object): boolean {
@@ -16,6 +27,17 @@ export function isPaintingLineCarrierSourceMeshSuppressed(mesh: object): boolean
 
 export function getPaintingLineCarrierSuppressionVersion(): number {
   return suppressionVersion;
+}
+
+export function getPaintingLineStaticSuppressionVersion(): number {
+  return staticSuppressionVersion;
+}
+
+export function subscribePaintingLineSuppressionChange(listener: SuppressionChangeListener): () => void {
+  suppressionListeners.add(listener);
+  return () => {
+    suppressionListeners.delete(listener);
+  };
 }
 
 type StaticHighlightHandler = (meshes: readonly unknown[]) => void;

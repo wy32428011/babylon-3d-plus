@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { EngineStore } from '@babylonjs/core/Engines/engineStore.js';
 import type { AssetEntry } from '../assets/AssetDatabase';
 import type { ModelAssetComponent } from '../model/components';
@@ -118,8 +118,15 @@ function PaintingLineTrackDataInspector({ entityId, modelAsset, disabled }: Pick
 function PaintingLineStopperTelemetryInspector({ entityId, stopperId }: { entityId: string; stopperId: string }) {
   const scene = useEditorStore(state => state.scene);
   const generators = findPaintingLineMapGenerators(scene, entityId);
+  const subscribeStopperTelemetry = useCallback((listener: () => void) => (
+    deviceTelemetryStore.subscribe((snapshot) => {
+      if (!snapshot || (snapshot.deviceType.toLowerCase() === 'stopper_tz' && snapshot.assetCode === stopperId)) {
+        listener();
+      }
+    })
+  ), [stopperId]);
   const snapshot = useSyncExternalStore(
-    deviceTelemetryStore.subscribe.bind(deviceTelemetryStore),
+    subscribeStopperTelemetry,
     () => getLatestPaintingLineStopperSnapshot(stopperId),
     () => null,
   );

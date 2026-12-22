@@ -703,17 +703,20 @@ export type MqttIpcStatus = {
   lastError?: string;
 };
 
+export type MqttIpcMessageEvent = {
+  type: 'message';
+  sourceId: string;
+  subscription: MqttIpcSubscriptionConfig;
+  topic: string;
+  payloadText: string;
+  receivedAt: number;
+};
+
 export type MqttIpcEvent =
   | { type: 'status'; status: MqttIpcStatus }
   | { type: 'log'; message: string; receivedAt: number }
-  | {
-      type: 'message';
-      sourceId: string;
-      subscription: MqttIpcSubscriptionConfig;
-      topic: string;
-      payloadText: string;
-      receivedAt: number;
-    };
+  | MqttIpcMessageEvent
+  | { type: 'message-batch'; messages: MqttIpcMessageEvent[] };
 /** Web 部署工程的输出形式。 */
 export type DeploymentExportFormat = 'directory' | 'zip';
 

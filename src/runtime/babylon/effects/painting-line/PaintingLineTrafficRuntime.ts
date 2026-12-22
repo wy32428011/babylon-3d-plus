@@ -9,7 +9,7 @@ import {
   encodePaintingLinePath,
   type PaintingLineMapDeclaration,
 } from '../../../../../electron/shared/paintingLineMapContract';
-import { deviceTelemetryStore } from '../../../mqtt/deviceTelemetry';
+import { deviceTelemetryStore, type DeviceTelemetrySnapshot } from '../../../mqtt/deviceTelemetry';
 import type { CarrierDistances } from './paintingLineKinematics';
 import { solvePaintingLineCarrier } from './paintingLineKinematics';
 import { PaintingLineRig } from './PaintingLineRig';
@@ -24,6 +24,7 @@ import {
   PaintingLineStopperTrafficController,
   PaintingLineTrafficGraph,
   readPaintingLineStopperState,
+  sameNormalizedStopperQueue,
   type PaintingLineStopperState,
   type PaintingLineTrafficVehicle,
 } from './paintingLineStopperTraffic';
@@ -32,6 +33,7 @@ export type PaintingLineCarrierModelHandle = {
   getRoot(): TransformNode | null;
   getRigDeclaration(): PaintingLineRigDeclaration | null;
   getError(): string | null;
+  rebind?(skidNo: string): Record<string, unknown>;
   dispose(): void;
 };
 
@@ -62,15 +64,20 @@ export class PaintingLineTrafficRuntime {
   private readonly controller: PaintingLineStopperTrafficController;
   private readonly batchRenderer: PaintingLineCarrierBatchRenderer;
   private readonly visuals = new Map<PaintingLineTrafficVehicle, VehicleVisual>();
+  private readonly pooledVisuals: VehicleVisual[] = [];
+  private readonly maxPooledVehicles = 128;
   private readonly visualList: VehicleVisual[] = [];
   private readonly errors = new Map<string, string>();
-  private readonly telemetryQueues = new Map<string, string>();
+  private readonly telemetryQueues = new Map<string, readonly string[]>();
+  private readonly stopperStates = new Map<string, PaintingLineStopperState>();
+  private readonly stopperReceivedAt = new Map<string, number>();
+  private readonly dirtyStopperSnapshots = new Map<string, DeviceTelemetrySnapshot>();
+  private fullTelemetrySyncNeeded = true;
   private readonly unsubscribeTelemetry: () => void;
   private readonly lastOwnerWorldValues = new Float32Array(16);
   private hasOwnerWorldCache = false;
   private ownerTransformVersion = 0;
   private telemetryDirty = true;
-  private telemetrySyncDeadline = 0;
   private appliedVehicleCount = 0;
   private telemetrySyncCount = 0;
   private receivedStopperCount = 0;
@@ -98,15 +105,16 @@ export class PaintingLineTrafficRuntime {
     PaintingLineTrafficRuntime.sceneRuntimes.set(scene, runtimes);
     this.unsubscribeTelemetry = deviceTelemetryStore.subscribe(snapshot => {
       if (!snapshot) {
+        this.dirtyStopperSnapshots.clear();
+        this.fullTelemetrySyncNeeded = true;
         this.telemetryDirty = true;
-        this.telemetrySyncDeadline = 0;
         return;
       }
       if (snapshot.deviceType !== 'stopper_tz') return;
-      const signature = JSON.stringify(snapshot.fields.occupiedSkidNos);
-      if (this.telemetryQueues.get(snapshot.assetCode) === signature) return;
+      const previous = this.telemetryQueues.get(snapshot.assetCode);
+      if (sameNormalizedStopperQueue(snapshot.fields.occupiedSkidNos, previous)) return;
+      this.dirtyStopperSnapshots.set(snapshot.assetCode, snapshot);
       this.telemetryDirty = true;
-      this.telemetrySyncDeadline = 0;
     });
   }
 
@@ -118,8 +126,7 @@ export class PaintingLineTrafficRuntime {
   }
 
   tick(deltaSeconds: number): PaintingLineTrafficRuntimeStatus {
-    const now = performance.now();
-    if (this.telemetryDirty && now >= this.telemetrySyncDeadline) this.syncTelemetry(now);
+    if (this.telemetryDirty) this.syncTelemetry();
     const ownerWorld = ensureSyncedWorldMatrix(this.ownerRoot);
     if (!this.hasOwnerWorldCache || !matrixValuesEqual(ownerWorld.m, this.lastOwnerWorldValues)) {
       copyMatrixValues(ownerWorld.m, this.lastOwnerWorldValues);
@@ -174,9 +181,18 @@ export class PaintingLineTrafficRuntime {
 
   dispose(): void {
     this.unsubscribeTelemetry();
+    this.dirtyStopperSnapshots.clear();
+    this.stopperStates.clear();
+    this.stopperReceivedAt.clear();
     this.batchRenderer.dispose();
     this.controller.dispose();
     this.visuals.clear();
+    for (let index = 0; index < this.pooledVisuals.length; index += 1) {
+      const pooled = this.pooledVisuals[index];
+      pooled.rig.dispose();
+      pooled.handle.dispose();
+    }
+    this.pooledVisuals.length = 0;
     this.visualList.length = 0;
     this.errors.clear();
     const runtimes = PaintingLineTrafficRuntime.sceneRuntimes.get(this.scene);
@@ -191,24 +207,39 @@ export class PaintingLineTrafficRuntime {
     return false;
   }
 
-  private syncTelemetry(now: number): void {
+  private syncTelemetry(): void {
     this.telemetryDirty = false;
     this.telemetrySyncCount += 1;
-    this.telemetrySyncDeadline = now + 50;
-    const latest = new Map<string, ReturnType<typeof readPaintingLineStopperState>>();
-    const receivedAt = new Map<string, number>();
-    for (const snapshot of deviceTelemetryStore.getSnapshotsByDeviceType('stopper_tz')) {
+    if (this.fullTelemetrySyncNeeded) {
+      this.fullTelemetrySyncNeeded = false;
+      this.dirtyStopperSnapshots.clear();
+      this.stopperStates.clear();
+      this.stopperReceivedAt.clear();
+      this.telemetryQueues.clear();
+      for (const snapshot of deviceTelemetryStore.getSnapshotsByDeviceType('stopper_tz')) {
+        const state = readPaintingLineStopperState(snapshot);
+        if (!state) continue;
+        if ((this.stopperReceivedAt.get(state.assetCode) ?? -Infinity) > snapshot.receivedAt) continue;
+        this.stopperStates.set(state.assetCode, state);
+        this.stopperReceivedAt.set(state.assetCode, snapshot.receivedAt);
+        this.telemetryQueues.set(state.assetCode, state.occupiedSkidNos);
+      }
+      this.receivedStopperCount = this.stopperStates.size;
+      this.controller.sync([...this.stopperStates.values()]);
+      return;
+    }
+    if (this.dirtyStopperSnapshots.size === 0) return;
+    for (const [assetCode, snapshot] of this.dirtyStopperSnapshots) {
       const state = readPaintingLineStopperState(snapshot);
       if (!state) continue;
-      if ((receivedAt.get(state.assetCode) ?? -Infinity) > snapshot.receivedAt) continue;
-      latest.set(state.assetCode, state);
-      receivedAt.set(state.assetCode, snapshot.receivedAt);
+      if ((this.stopperReceivedAt.get(assetCode) ?? -Infinity) > snapshot.receivedAt) continue;
+      this.stopperStates.set(assetCode, state);
+      this.stopperReceivedAt.set(assetCode, snapshot.receivedAt);
+      this.telemetryQueues.set(assetCode, state.occupiedSkidNos);
     }
-    const states = [...latest.values()].filter((state): state is PaintingLineStopperState => state !== null);
-    this.telemetryQueues.clear();
-    for (const state of states) this.telemetryQueues.set(state.assetCode, JSON.stringify(state.occupiedSkidNos));
-    this.receivedStopperCount = states.length;
-    this.controller.sync(states);
+    this.dirtyStopperSnapshots.clear();
+    this.receivedStopperCount = this.stopperStates.size;
+    this.controller.sync([...this.stopperStates.values()]);
   }
 
   private createVehicle(vehicle: PaintingLineTrafficVehicle): void {
@@ -217,6 +248,27 @@ export class PaintingLineTrafficRuntime {
       return;
     }
     try {
+      while (this.pooledVisuals.length > 0) {
+        const pooled = this.pooledVisuals.pop()!;
+        if (!pooled.root || pooled.root.isDisposed() || pooled.rig.getStatus().state !== 'ready' || !pooled.handle.rebind) {
+          this.batchRenderer.releasePooledKey(pooled.key);
+          pooled.rig.dispose();
+          pooled.handle.dispose();
+          continue;
+        }
+        const previousKey = pooled.key;
+        const metadataPatch = pooled.handle.rebind(vehicle.skidNo);
+        this.batchRenderer.rebindRootKey(previousKey, vehicle.skidNo, metadataPatch);
+        pooled.key = vehicle.skidNo;
+        pooled.previous = undefined;
+        pooled.appliedDistance = vehicle.distanceMeters;
+        pooled.appliedRoute = null;
+        pooled.appliedOwnerVersion = -1;
+        pooled.dirty = true;
+        this.visuals.set(vehicle, pooled);
+        this.errors.delete(vehicle.skidNo);
+        return;
+      }
       this.visuals.set(vehicle, {
         key: vehicle.skidNo,
         handle: this.factory(vehicle.skidNo, this.target),
@@ -242,10 +294,25 @@ export class PaintingLineTrafficRuntime {
   private disposeVehicle(vehicle: PaintingLineTrafficVehicle): void {
     const visual = this.visuals.get(vehicle);
     if (!visual) return;
-    visual.rig.dispose();
-    visual.handle.dispose();
     this.visuals.delete(vehicle);
     this.errors.delete(vehicle.skidNo);
+    if (
+      visual.handle.rebind
+      && visual.root
+      && !visual.root.isDisposed()
+      && visual.rig.getStatus().state === 'ready'
+      && this.pooledVisuals.length < this.maxPooledVehicles
+    ) {
+      visual.previous = undefined;
+      visual.appliedRoute = null;
+      visual.appliedOwnerVersion = -1;
+      visual.dirty = false;
+      this.batchRenderer.setKeyPooled(visual.key, true);
+      this.pooledVisuals.push(visual);
+      return;
+    }
+    visual.rig.dispose();
+    visual.handle.dispose();
   }
 
   private prepareVehicle(vehicle: PaintingLineTrafficVehicle, visual: VehicleVisual, ownerVersion: number): void {

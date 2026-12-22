@@ -15,24 +15,48 @@ import { refreshDetachedSourceMeshes } from '../refreshDetachedInstanceSourceMat
 import type { LoadedModelRuntimeAssets } from './sceneRuntimeTypes';
 
 type SharedAssets = Extract<LoadedModelRuntimeAssets, { kind: 'shared-instance' }>;
-type Shape = { object: object; prototype: object | null; entries: Map<PropertyKey, PropertyDescriptor> };
-function captureShape(object: object): Shape {
-  return { object, prototype: Object.getPrototypeOf(object), entries: new Map(Reflect.ownKeys(object).map(key => [key, Object.getOwnPropertyDescriptor(object, key)!])) };
+type FlatShapeEntry = { key: PropertyKey; before: PropertyDescriptor };
+type FlatShape = { object: object; prototype: object | null; entries: FlatShapeEntry[] };
+function captureShape(object: object): FlatShape {
+  const keys = Reflect.ownKeys(object);
+  const entries: FlatShapeEntry[] = new Array(keys.length);
+  for (let index = 0; index < keys.length; index += 1) {
+    const key = keys[index];
+    entries[index] = { key, before: Object.getOwnPropertyDescriptor(object, key)! };
+  }
+  return { object, prototype: Object.getPrototypeOf(object), entries };
 }
-const shapes: Shape[] = [];
+const shapes: FlatShape[] = [];
 const visited = new Set<object>();
 for (const type of [Node, TransformNode, AbstractMesh, Mesh, InstancedMesh, Matrix, Vector3, Quaternion, Observable, BoundingInfo, BoundingBox]) {
   for (let prototype: object | null = type.prototype; prototype && !visited.has(prototype); prototype = Object.getPrototypeOf(prototype)) {
     visited.add(prototype); shapes.push(captureShape(prototype));
   }
 }
+/** 零分配实时校验标准库原型未被篡改，保留原有安全拒绝语义。 */
 function standardLibrary(): boolean {
-  return shapes.every(shape => Object.getPrototypeOf(shape.object) === shape.prototype && Reflect.ownKeys(shape.object).length === shape.entries.size
-    && [...shape.entries].every(([key, before]) => {
+  for (let shapeIndex = 0; shapeIndex < shapes.length; shapeIndex += 1) {
+    const shape = shapes[shapeIndex];
+    if (Object.getPrototypeOf(shape.object) !== shape.prototype) return false;
+    const entries = shape.entries;
+    if (Reflect.ownKeys(shape.object).length !== entries.length) return false;
+    for (let entryIndex = 0; entryIndex < entries.length; entryIndex += 1) {
+      const { key, before } = entries[entryIndex];
       const next = Object.getOwnPropertyDescriptor(shape.object, key);
-      return !!next && next.value === before.value && next.get === before.get && next.set === before.set
-        && next.enumerable === before.enumerable && next.configurable === before.configurable && next.writable === before.writable;
-    }));
+      if (
+        !next
+        || next.value !== before.value
+        || next.get !== before.get
+        || next.set !== before.set
+        || next.enumerable !== before.enumerable
+        || next.configurable !== before.configurable
+        || next.writable !== before.writable
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 const methods = ['getChildren', 'getDescendants', 'isDisposed', 'setEnabled', 'isEnabled', 'getPivotMatrix', 'setPivotMatrix', 'computeWorldMatrix'] as const;
 const observers = ['onDisposeObservable', 'onEnabledStateChangedObservable', 'onAfterWorldMatrixUpdateObservable',

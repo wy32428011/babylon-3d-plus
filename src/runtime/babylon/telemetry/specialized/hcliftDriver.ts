@@ -40,7 +40,58 @@ import {
  * 层高度口径：站台货格下表面中心世界 Y = 载货台（cargo.nodes，Box050/Box051）上表面中心。
  * 只托举多穿小车（hcliftPlatformSurfaces 发布台面实时高度供 shuttle x=-2 跟随），不交接货箱。
  */
+type HcliftNodeCache = {
+  assetHandle: ModelRuntimeEntry['assetHandle'];
+  scriptRuntime: ModelRuntimeEntry['externalScriptRuntime'];
+  scriptSignature: string;
+  parameterSignature: string;
+  meshesLength: number;
+  deckNodes: TransformNode[] | null;
+  cargoDeckNodes: TransformNode[] | null;
+  appliedBaselinesRef: Map<TransformNode, Vector3> | null;
+  appliedLiftOffset: number;
+  publishedLiftOffset: number;
+  publishedRootValues: Float32Array;
+  hasPublishedSurface: boolean;
+  publishedSupportY: number;
+  publishedDeckCenter: Vector3;
+};
+
 export class HcliftTelemetryDriver extends SpecializedKinematicDriverBase {
+  private readonly nodeCaches = new WeakMap<ModelRuntimeEntry, HcliftNodeCache>();
+
+  private getHcliftNodeCache(model: ModelRuntimeEntry): HcliftNodeCache {
+    const cached = this.nodeCaches.get(model);
+    if (
+      cached
+      && cached.assetHandle === model.assetHandle
+      && cached.scriptRuntime === model.externalScriptRuntime
+      && cached.scriptSignature === model.externalScriptSignature
+      && cached.parameterSignature === model.parameterSignature
+      && cached.meshesLength === model.meshes.length
+    ) {
+      return cached;
+    }
+    const next: HcliftNodeCache = {
+      assetHandle: model.assetHandle,
+      scriptRuntime: model.externalScriptRuntime,
+      scriptSignature: model.externalScriptSignature,
+      parameterSignature: model.parameterSignature,
+      meshesLength: model.meshes.length,
+      deckNodes: null,
+      cargoDeckNodes: null,
+      appliedBaselinesRef: null,
+      appliedLiftOffset: NaN,
+      publishedLiftOffset: NaN,
+      publishedRootValues: new Float32Array(16),
+      hasPublishedSurface: false,
+      publishedSupportY: 0,
+      publishedDeckCenter: Vector3.Zero(),
+    };
+    this.nodeCaches.set(model, next);
+    return next;
+  }
+
   /** 只读暴露实际驱动解析的运动节点，光照分类不另建名称猜测规则。 */
   getLightingMotionNodes(model: ModelRuntimeEntry): { moving: TransformNode[]; fixed: TransformNode[] } {
     return { moving: this.findHcliftDeckNodes(model), fixed: [] };
@@ -54,7 +105,7 @@ export class HcliftTelemetryDriver extends SpecializedKinematicDriverBase {
   applyToModel(model: ModelRuntimeEntry, snapshot: DeviceTelemetrySnapshot, deltaSeconds: number): void {
     const runtimeState = model.hcliftTelemetry;
     const previous = this.motionObservations.get(model);
-    const deviceIdentity = JSON.stringify([snapshot.sourceId, snapshot.deviceType, snapshot.assetCode]);
+    const deviceIdentity = `${snapshot.sourceId}\0${snapshot.deviceType}\0${snapshot.assetCode}`;
     const initialized = previous?.runtimeState === runtimeState && previous.baseline === runtimeState.rootBasePosition
       && previous.deviceIdentity === deviceIdentity && getLiftMotionFrame(model) !== null;
     if (!initialized) clearLiftMotionFrame(model);
@@ -232,27 +283,72 @@ export class HcliftTelemetryDriver extends SpecializedKinematicDriverBase {
 
   /** 把载货台升降偏移一次性写回提升部件节点，其余结构保持不动。 */
   private applyHcliftNodeMotionOffsets(model: ModelRuntimeEntry): void {
+    const state = model.hcliftTelemetry;
+    const cache = this.getHcliftNodeCache(model);
+    if (
+      cache.appliedBaselinesRef === state.nodeBaselines
+      && Math.abs(cache.appliedLiftOffset - state.liftOffset) <= 1e-6
+    ) {
+      return;
+    }
     const upAxis = getModelAxis(model.root, 'y');
     applyUniformWorldOffsetFromBaselines(
-      model.hcliftTelemetry.nodeBaselines,
+      state.nodeBaselines,
       this.findHcliftDeckNodes(model),
-      upAxis.scale(model.hcliftTelemetry.liftOffset),
+      upAxis.scale(state.liftOffset),
     );
+    cache.appliedBaselinesRef = state.nodeBaselines;
+    cache.appliedLiftOffset = state.liftOffset;
   }
 
   /** 发布载货台上表面实时世界 Y 与层状态：多穿小车 x=-2 换层时按巷道/assetCode 匹配跟随，到层（arrived）触发自动出梯。 */
   private publishPlatformSurface(model: ModelRuntimeEntry, snapshot: DeviceTelemetrySnapshot): void {
+    const state = model.hcliftTelemetry;
+    const cache = this.getHcliftNodeCache(model);
+    const rootWorld = model.root.getWorldMatrix().m;
+    let rootUnchanged = cache.hasPublishedSurface;
+    if (rootUnchanged) {
+      for (let index = 0; index < 16; index += 1) {
+        if (Math.abs(rootWorld[index] - cache.publishedRootValues[index]) > 1e-6) {
+          rootUnchanged = false;
+          break;
+        }
+      }
+    }
+    const surfaceKey = model.entitySnapshot?.id ?? snapshot.assetCode;
+    const arrived = state.liftTargetOffset !== null && Math.abs(state.liftOffset - state.liftTargetOffset) <= 1e-3;
+    // 静止到位态仅轻量续期 updatedAtMs，确保 shuttle 2s 心跳判定不断联且零子网包围盒扫描。
+    if (
+      cache.hasPublishedSurface
+      && rootUnchanged
+      && Math.abs(cache.publishedLiftOffset - state.liftOffset) <= 1e-6
+    ) {
+      const existing = this.state.hcliftPlatformSurfaces.get(surfaceKey);
+      if (existing) {
+        existing.assetCode = snapshot.assetCode;
+        existing.targetLevel = state.targetLevel;
+        existing.arrived = arrived;
+        existing.workState = state.workState;
+        existing.updatedAtMs = Date.now();
+        return;
+      }
+    }
     const bounds = getNodesWorldBounds(this.findHcliftCargoDeckNodes(model));
     if (!bounds) return;
-    const state = model.hcliftTelemetry;
     const supportY = projectWorldBoundsOntoAxis(bounds, getModelAxis(model.root, 'y')).max;
-    this.state.hcliftPlatformSurfaces.set(model.entitySnapshot?.id ?? snapshot.assetCode, {
+    const deckCenter = bounds.minimum.add(bounds.maximum).scale(0.5);
+    cache.publishedSupportY = supportY;
+    cache.publishedDeckCenter.copyFrom(deckCenter);
+    cache.publishedLiftOffset = state.liftOffset;
+    for (let index = 0; index < 16; index += 1) cache.publishedRootValues[index] = rootWorld[index];
+    cache.hasPublishedSurface = true;
+    this.state.hcliftPlatformSurfaces.set(surfaceKey, {
       assetCode: snapshot.assetCode,
       aisleCode: this.resolveHcliftAisleCode(model),
       supportY,
-      deckCenter: bounds.minimum.add(bounds.maximum).scale(0.5),
+      deckCenter,
       targetLevel: state.targetLevel,
-      arrived: state.liftTargetOffset !== null && Math.abs(state.liftOffset - state.liftTargetOffset) <= 1e-3,
+      arrived,
       workState: state.workState,
       updatedAtMs: Date.now(),
     });
@@ -267,15 +363,23 @@ export class HcliftTelemetryDriver extends SpecializedKinematicDriverBase {
 
   /** 查找提升部件随动节点：模型脚本 dataDriven.motion.lift.nodes 声明，兼容参数化运行时克隆。 */
   private findHcliftDeckNodes(model: ModelRuntimeEntry): TransformNode[] {
-    return findConfiguredParametricMotionNodes(model, this.scene, readDataDrivenStringArray(model, ['motion', 'lift', 'nodes']));
+    const cache = this.getHcliftNodeCache(model);
+    if (cache.deckNodes && cache.deckNodes.every(node => !node.isDisposed())) return cache.deckNodes;
+    const resolved = findConfiguredParametricMotionNodes(model, this.scene, readDataDrivenStringArray(model, ['motion', 'lift', 'nodes']));
+    cache.deckNodes = resolved;
+    return resolved;
   }
 
   /** 查找载货台节点（层对齐/台面发布口径）：dataDriven.cargo.nodes 声明，未声明回退提升部件全集。 */
   private findHcliftCargoDeckNodes(model: ModelRuntimeEntry): TransformNode[] {
+    const cache = this.getHcliftNodeCache(model);
+    if (cache.cargoDeckNodes && cache.cargoDeckNodes.every(node => !node.isDisposed())) return cache.cargoDeckNodes;
     const configuredNames = readDataDrivenStringArray(model, ['cargo', 'nodes']);
     if (configuredNames.length === 0) return this.findHcliftDeckNodes(model);
     const nodes = findConfiguredParametricMotionNodes(model, this.scene, configuredNames);
-    return nodes.length > 0 ? nodes : this.findHcliftDeckNodes(model);
+    const resolved = nodes.length > 0 ? nodes : this.findHcliftDeckNodes(model);
+    cache.cargoDeckNodes = resolved;
+    return resolved;
   }
 
   /** 读取载货台升降速度（米/秒）：Inspector liftSpeed 参数优先，其次 dataDriven.motion.lift.speed，最后常量兜底（同 lift 优先级）。 */

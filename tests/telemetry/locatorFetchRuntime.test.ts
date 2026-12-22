@@ -537,3 +537,42 @@ test('库存响应缺少受支持的结果数组时返回 null', () => {
   assert.equal(parseFetchInventoryResponse({ data: { result: null } }), null);
   assert.equal(parseFetchInventoryResponse({ data: { records: null } }), null);
 });
+
+test('applyRecords clearSuppressedCells=true 单次重建解除瞬态抑制且保留持久留存格口', async () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  try {
+    const runtime = new LocatorFetchRuntime(scene, 'loc1');
+    await runtime.applyRecords(
+      [createRecord(1, 1), createRecord(2, 1)],
+      locatorEntry,
+      locatorComponent,
+      null,
+      () => Matrix.Identity(),
+      rejectTemplateLoad,
+    );
+    runtime.suppressCell(1, 1);
+    runtime.retainCell(2, 1);
+    await flushReplay();
+    assert.equal(findBatchMeshes(scene).length, 0);
+
+    const versionBefore = runtime.getBatchVersion();
+    await runtime.applyRecords(
+      [createRecord(1, 1), createRecord(2, 1)],
+      locatorEntry,
+      locatorComponent,
+      null,
+      () => Matrix.Identity(),
+      rejectTemplateLoad,
+      { clearSuppressedCells: true },
+    );
+    const batches = findBatchMeshes(scene);
+    assert.equal(batches.length, 1);
+    assert.equal(batches[0].thinInstanceCount, 1, '瞬态抑制格口应恢复显示，持久留存格口仍应被排除');
+    assert.equal(runtime.getBatchVersion(), versionBefore + 1, '应在单次 applyRecords 内完成清空与重建');
+    runtime.dispose();
+  } finally {
+    scene.dispose();
+    engine.dispose();
+  }
+});

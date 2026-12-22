@@ -9,7 +9,7 @@ type WatchedDevice = {
 };
 
 const keyOf = (value: Pick<AlarmTelemetryRequest, 'sourceId' | 'deviceType' | 'assetCode'>) =>
-  JSON.stringify([value.sourceId.trim() || DEFAULT_TELEMETRY_SOURCE_ID, value.deviceType.toLowerCase(), value.assetCode]);
+  `${value.sourceId.trim() || DEFAULT_TELEMETRY_SOURCE_ID}\0${value.deviceType.toLowerCase()}\0${value.assetCode}`;
 
 /** 仅保留当前报警配置订阅的点位；逐消息捕获，避免250ms评估间隔内被其它点位覆盖。 */
 export class AlarmTelemetryTracker {

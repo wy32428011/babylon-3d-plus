@@ -146,6 +146,7 @@ export class PaintingLineCarrierBatchRenderer {
   private readonly batches: CarrierBatch[] = [];
   private readonly originalStates = new Map<AbstractMesh, OriginalMeshState>();
   private readonly originalRoots = new Map<string, OriginalRootRecord>();
+  private readonly pooledRoots = new Set<string>();
   private readonly compositeTemplates = new Map<string, Mesh>();
   private readonly readyEntries: PaintingLineCarrierBatchEntry[] = [];
   private readonly readyByKey = new Map<string, TransformNode>();
@@ -158,6 +159,8 @@ export class PaintingLineCarrierBatchRenderer {
   private hasLayoutCache = false;
   private lastUseRigidMerge = false;
   private lastUseSpatialBuckets = false;
+  private templateVersion = 0;
+  private lastMatchedTemplateVersion = -1;
   private batchOrdinal = 0;
   private compositeOrdinal = 0;
 
@@ -176,7 +179,7 @@ export class PaintingLineCarrierBatchRenderer {
     }
     const toRestore: AbstractMesh[] = [];
     for (const [key, record] of this.originalRoots) {
-      if (readyByKey.get(key) === record.root) continue;
+      if (readyByKey.get(key) === record.root || this.pooledRoots.has(key)) continue;
       this.restoreOriginalRoot(key, record.meshes, toRestore);
     }
     if (toRestore.length > 0) {
@@ -293,7 +296,24 @@ export class PaintingLineCarrierBatchRenderer {
       }
     }
 
-    if (!sameLayout || !this.matchesTemplate(visible, visibleBuckets, useRigidMerge)) {
+    const templateMatches = sameLayout
+      && (this.templateVersion === this.lastMatchedTemplateVersion
+        || this.matchesTemplate(visible, visibleBuckets, useRigidMerge));
+    if (!sameLayout) {
+      const patched = this.tryPatchLayout(visible, visibleBuckets, useRigidMerge, useSpatialBuckets);
+      if (patched) {
+        this.lastVisibleRootIds.length = visibleIds.length;
+        this.lastVisibleBucketKeys.length = visibleBuckets.length;
+        for (let index = 0; index < visibleIds.length; index += 1) {
+          this.lastVisibleRootIds[index] = visibleIds[index];
+          this.lastVisibleBucketKeys[index] = visibleBuckets[index];
+        }
+        this.lastMatchedTemplateVersion = this.templateVersion;
+        for (let index = 0; index < entries.length; index += 1) entries[index].dirty = false;
+        return;
+      }
+    }
+    if (!templateMatches) {
       this.rebuild(visible, visibleBuckets, useRigidMerge);
       this.lastVisibleRootIds.length = visibleIds.length;
       this.lastVisibleBucketKeys.length = visibleBuckets.length;
@@ -303,8 +323,10 @@ export class PaintingLineCarrierBatchRenderer {
       }
       this.lastUseRigidMerge = useRigidMerge;
       this.lastUseSpatialBuckets = useSpatialBuckets;
+      this.lastMatchedTemplateVersion = this.templateVersion;
       this.hasLayoutCache = true;
     } else {
+      this.lastMatchedTemplateVersion = this.templateVersion;
       for (let batchIndex = 0; batchIndex < this.batches.length; batchIndex += 1) {
         const batch = this.batches[batchIndex];
         const dirtyRows = batch.dirtyRows;
@@ -357,6 +379,7 @@ export class PaintingLineCarrierBatchRenderer {
     this.batches.length = 0;
     for (const composite of this.compositeTemplates.values()) composite.dispose(false, false);
     this.compositeTemplates.clear();
+    this.pooledRoots.clear();
     const toRestore: AbstractMesh[] = [];
     for (const [mesh, state] of this.originalStates) this.restoreOriginalMesh(mesh, state, toRestore);
     if (toRestore.length > 0) {
@@ -375,6 +398,204 @@ export class PaintingLineCarrierBatchRenderer {
     this.hasLayoutCache = false;
     this.lastUseRigidMerge = false;
     this.lastUseSpatialBuckets = false;
+    this.templateVersion += 1;
+    this.lastMatchedTemplateVersion = -1;
+  }
+
+  /**
+   * 同模式且无新建/清空批次时，对离场车辆做 Swap-and-Pop、对进场车辆做尾部追加，
+   * 原子同步矩阵行与 generatedUnitInstances 元数据并仅稀疏上传脏槽位。
+   */
+  private tryPatchLayout(
+    entries: readonly PaintingLineCarrierBatchEntry[],
+    bucketKeys: readonly string[],
+    useRigidMerge: boolean,
+    useSpatialBuckets: boolean,
+  ): boolean {
+    if (
+      !this.hasLayoutCache
+      || this.lastUseRigidMerge !== useRigidMerge
+      || this.lastUseSpatialBuckets !== useSpatialBuckets
+      || entries.length === 0
+      || this.batches.length === 0
+    ) {
+      return false;
+    }
+
+    const batchByKey = new Map<string, CarrierBatch>();
+    for (let index = 0; index < this.batches.length; index += 1) {
+      batchByKey.set(this.batches[index].key, this.batches[index]);
+    }
+
+    const desiredByBatch = new Map<string, Map<number, { owner: PaintingLineCarrierBatchEntry; record: OriginalRootRecord }>>();
+    for (let index = 0; index < entries.length; index += 1) {
+      const owner = entries[index];
+      const record = this.getRootRecord(owner);
+      if (useRigidMerge && record.dynamicJoints && !record.mergedGroupedParts) {
+        this.ensureMergedParts(record);
+      }
+      const bucketKey = bucketKeys[index] ?? '';
+      const templates = this.selectTemplates(record, useRigidMerge);
+      const grouped = this.selectGroupedParts(record, useRigidMerge);
+      for (const [templateKey, template] of templates) {
+        const parts = grouped.get(templateKey);
+        if (!parts || parts.length === 0) continue;
+        const batchKey = bucketKey ? `${bucketKey}#${templateKey}` : templateKey;
+        const batch = batchByKey.get(batchKey);
+        if (
+          !batch
+          || batch.orientation !== template.orientation
+          || batch.sourceGeometryId !== template.geometryId
+          || batch.sourceMaterialId !== template.materialId
+        ) {
+          return false;
+        }
+        let targetMap = desiredByBatch.get(batchKey);
+        if (!targetMap) {
+          targetMap = new Map();
+          desiredByBatch.set(batchKey, targetMap);
+        }
+        targetMap.set(owner.root!.uniqueId, { owner, record });
+      }
+    }
+
+    if (desiredByBatch.size !== this.batches.length) return false;
+
+    type BatchPatchPlan = {
+      batch: CarrierBatch;
+      removeSlots: number[];
+      addItems: Array<{ owner: PaintingLineCarrierBatchEntry; record: OriginalRootRecord }>;
+      retainedOwners: Map<number, PaintingLineCarrierBatchEntry>;
+    };
+    const plans: BatchPatchPlan[] = [];
+    for (let index = 0; index < this.batches.length; index += 1) {
+      const batch = this.batches[index];
+      const desired = desiredByBatch.get(batch.key);
+      if (!desired || desired.size === 0) return false;
+
+      const removeSlots: number[] = [];
+      const existingRootIds = new Set<number>();
+      const retainedOwners = new Map<number, PaintingLineCarrierBatchEntry>();
+      let partCountOk = true;
+      for (let slot = 0; slot < batch.entries.length; slot += 1) {
+        const entry = batch.entries[slot];
+        const rootId = entry.owner.root?.uniqueId;
+        if (rootId === undefined || !desired.has(rootId)) {
+          removeSlots.push(slot);
+        } else {
+          existingRootIds.add(rootId);
+          retainedOwners.set(rootId, desired.get(rootId)!.owner);
+        }
+      }
+
+      let addedSlots = 0;
+      const addItems: Array<{ owner: PaintingLineCarrierBatchEntry; record: OriginalRootRecord }> = [];
+      for (const [rootId, item] of desired) {
+        if (existingRootIds.has(rootId)) continue;
+        const parts = this.selectGroupedParts(item.record, useRigidMerge).get(batch.templateKey);
+        if (!parts || parts.length === 0) {
+          partCountOk = false;
+          break;
+        }
+        addedSlots += parts.length;
+        addItems.push(item);
+      }
+      if (!partCountOk) return false;
+
+      const nextCount = batch.entries.length - removeSlots.length + addedSlots;
+      if (nextCount <= 0 || nextCount > batch.capacity) return false;
+      plans.push({ batch, removeSlots, addItems, retainedOwners });
+    }
+
+    for (let planIndex = 0; planIndex < plans.length; planIndex += 1) {
+      const { batch, removeSlots, addItems, retainedOwners } = plans[planIndex];
+      const metadata = batch.mesh.metadata as { generatedUnitInstances?: unknown[] };
+      const instancesMeta = metadata.generatedUnitInstances ?? (metadata.generatedUnitInstances = []);
+      const dirtySlotSet = new Set<number>();
+
+      // 倒序 Swap-and-Pop：先弹出较大槽位，保证剩余待移除槽位索引始终有效。
+      for (let i = removeSlots.length - 1; i >= 0; i -= 1) {
+        const slot = removeSlots[i];
+        const lastIndex = batch.entries.length - 1;
+        if (slot !== lastIndex) {
+          const moved = batch.entries[lastIndex];
+          moved.instanceIndex = slot;
+          batch.entries[slot] = moved;
+          batch.matrices.copyWithin(slot * 16, lastIndex * 16, lastIndex * 16 + 16);
+          instancesMeta[slot] = instancesMeta[lastIndex];
+          dirtySlotSet.add(slot);
+        }
+        batch.entries.pop();
+        instancesMeta.pop();
+      }
+
+      for (let slot = 0; slot < batch.entries.length; slot += 1) {
+        const entry = batch.entries[slot];
+        const nextOwner = retainedOwners.get(entry.owner.root!.uniqueId);
+        if (nextOwner) entry.owner = nextOwner;
+        if (this.updateInstance(batch, entry)) {
+          dirtySlotSet.add(entry.instanceIndex);
+        }
+      }
+
+      for (let i = 0; i < addItems.length; i += 1) {
+        const { owner, record } = addItems[i];
+        const parts = this.selectGroupedParts(record, useRigidMerge).get(batch.templateKey)!;
+        const partCount = parts.length;
+        const startInstance = batch.entries.length;
+        let cachedChunk = record.cachedMatricesByKey.get(batch.templateKey);
+        let chunkInitialized = true;
+        if (!cachedChunk || cachedChunk.length < partCount * 16) {
+          cachedChunk = new Float32Array(partCount * 16);
+          record.cachedMatricesByKey.set(batch.templateKey, cachedChunk);
+          chunkInitialized = false;
+        }
+        const canReuseCache = chunkInitialized && !owner.dirty && !record.cacheDirty;
+        if (canReuseCache) {
+          batch.matrices.set(cachedChunk.subarray(0, partCount * 16), startInstance * 16);
+        }
+        for (let partIndex = 0; partIndex < partCount; partIndex += 1) {
+          const binding = parts[partIndex];
+          const instanceIndex = batch.entries.length;
+          const instanceEntry: BatchEntry = {
+            owner,
+            record,
+            binding,
+            partIndexInGroup: partIndex,
+            instanceIndex,
+          };
+          batch.entries.push(instanceEntry);
+          if (canReuseCache) {
+            instancesMeta[instanceIndex] = binding.metadata;
+          } else {
+            this.updateInstance(batch, instanceEntry, true);
+          }
+          dirtySlotSet.add(instanceIndex);
+        }
+      }
+
+      batch.mesh.thinInstanceCount = batch.entries.length;
+      const dirtyRows = batch.dirtyRows;
+      dirtyRows.length = 0;
+      for (const slot of dirtySlotSet) {
+        if (slot < batch.entries.length) dirtyRows.push(slot);
+      }
+      if (dirtyRows.length > 0) {
+        if (batch.entries.length >= SPARSE_UPLOAD_MIN_INSTANCES) {
+          const ranges = matrixUploadRangesForRows(dirtyRows, batch.entries.length);
+          uploadMatrixRanges(batch.mesh, ranges, batch.entries.length);
+        } else {
+          batch.mesh.thinInstanceBufferUpdated('matrix');
+        }
+      }
+      this.refreshBatchBounds(batch);
+    }
+
+    for (let index = 0; index < entries.length; index += 1) {
+      const record = this.originalRoots.get(entries[index].key);
+      if (record) record.cacheDirty = false;
+    }
+    return true;
   }
 
   private rebuild(
@@ -645,6 +866,7 @@ export class PaintingLineCarrierBatchRenderer {
 
     record.mergedGroupedParts = mergedGroupedParts;
     record.mergedTemplates = mergedTemplates;
+    this.templateVersion += 1;
   }
 
   private createBatch(
@@ -849,6 +1071,47 @@ export class PaintingLineCarrierBatchRenderer {
     batch.hasBounds = true;
   }
 
+  /** 标记某小车 key 进入/离开复用池，防止入池期间被 sync 误放回场景变成幽灵车。 */
+  setKeyPooled(key: string, pooled: boolean): void {
+    if (pooled) this.pooledRoots.add(key);
+    else this.pooledRoots.delete(key);
+  }
+
+  /** 池满淘汰或无效丢弃池化小车时恢复并解除其抑制登记。 */
+  releasePooledKey(key: string): void {
+    this.pooledRoots.delete(key);
+    const record = this.originalRoots.get(key);
+    if (!record) return;
+    const toRestore: AbstractMesh[] = [];
+    this.restoreOriginalRoot(key, record.meshes, toRestore);
+    if (toRestore.length > 0) restoreMeshesToScene(this.scene, toRestore);
+  }
+
+  /** 池化小车复用时同步迁移缓存键与拾取元数据，避免销毁重建源网格触发全场景级联。 */
+  rebindRootKey(oldKey: string, newKey: string, metadataPatch: Record<string, unknown>): void {
+    this.pooledRoots.delete(oldKey);
+    const record = this.originalRoots.get(oldKey);
+    if (!record) return;
+    if (oldKey !== newKey) {
+      this.originalRoots.delete(oldKey);
+      this.originalRoots.set(newKey, record);
+    }
+    const patchMap = (groups: Map<string, CarrierPartBinding[]> | null) => {
+      if (!groups) return;
+      for (const bindings of groups.values()) {
+        for (let index = 0; index < bindings.length; index += 1) {
+          const binding = bindings[index];
+          const base = binding.metadata && typeof binding.metadata === 'object'
+            ? binding.metadata as Record<string, unknown>
+            : {};
+          binding.metadata = { ...base, ...metadataPatch };
+        }
+      }
+    };
+    patchMap(record.rawGroupedParts);
+    patchMap(record.mergedGroupedParts);
+  }
+
   private getRootRecord(entry: PaintingLineCarrierBatchEntry): OriginalRootRecord {
     const record = this.originalRoots.get(entry.key);
     if (record?.root === entry.root) return record;
@@ -861,6 +1124,7 @@ export class PaintingLineCarrierBatchRenderer {
   ): void {
     const record = buildRootRecord(entry.root!, entry.dynamicJoints);
     this.originalRoots.set(entry.key, record);
+    this.templateVersion += 1;
     for (const parts of record.rawGroupedParts.values()) {
       for (let index = 0; index < parts.length; index += 1) {
         const mesh = parts[index].source;
@@ -906,6 +1170,7 @@ export class PaintingLineCarrierBatchRenderer {
       this.originalStates.delete(mesh);
     }
     this.originalRoots.delete(key);
+    this.templateVersion += 1;
   }
 
   private matchesTemplate(

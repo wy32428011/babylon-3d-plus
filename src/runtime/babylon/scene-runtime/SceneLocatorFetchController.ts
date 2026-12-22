@@ -1,11 +1,12 @@
 import { AssetContainer } from '@babylonjs/core/assetContainer.js';
 import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial.js';
+import type { Material } from '@babylonjs/core/Materials/material.js';
 import { Quaternion, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
 import { Mesh } from '@babylonjs/core/Meshes/mesh.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import type { LocatorComponent, ModelGeneratorTarget } from '../../../editor/model/components';
 import { sanitizeFetchSyncIntervalSeconds, type FetchConfig } from '../../../editor/model/SceneDocument';
-import { LocatorFetchRuntime, type FetchContainerRecord } from '../LocatorFetchRuntime';
+import { LocatorFetchRuntime, type FetchContainerRecord, type FetchSharedMaterialPool } from '../LocatorFetchRuntime';
 import { readUtf8ResponseText } from '../../../shared/text/strictUtf8';
 import {
   createModelGeneratorTargetSignature,
@@ -108,7 +109,21 @@ export class SceneLocatorFetchController {
   /** 已放货到 fetch 驱动定位线框、等待单排同步响应后再销毁的 MQTT 货箱（按排号分组）。 */
   public readonly fetchKeptCargoByRow = new Map<number, Set<string>>();
   private readonly pendingRequests = new Set<AbortController>();
+  private readonly inFlightRequests = new Map<string, Promise<FetchContainerRecord[] | null>>();
+  private activeRowSyncRequest: Promise<void> | null = null;
+  private readonly queuedRowSyncs = new Map<number, {
+    generation: number;
+    targets: Array<{ entityId: string; locatorEntry: LocatorRuntimeEntry; locatorComponent: LocatorComponent }>;
+  }>();
   private readonly cachedFetchTemplates = new Map<string, Promise<{ meshes: Mesh[]; release: () => void } | null>>();
+  private readonly sharedBatchMaterialsBySource = new Map<Material, { material: Material; refCount: number }>();
+  private readonly sharedBatchMaterialOwners = new Map<Material, Material>();
+  private readonly disposedSharedMaterials = new WeakSet<Material>();
+  /** 跨定位线框引用计数共享已冻结批次材质，保持各分片独立 Geometry 不叠货。 */
+  public readonly sharedMaterialPool: FetchSharedMaterialPool = {
+    acquire: (sourceMaterial, suffix) => this.acquireSharedBatchMaterial(sourceMaterial, suffix),
+    release: (material) => this.releaseSharedBatchMaterial(material),
+  };
   private templateCacheGeneration = 0;
   private operationGeneration = 0;
   private disposed = false;
@@ -155,6 +170,9 @@ export class SceneLocatorFetchController {
     this.fetchSyncFailureReported = false;
     for (const controller of this.pendingRequests) controller.abort();
     this.pendingRequests.clear();
+    this.inFlightRequests.clear();
+    this.queuedRowSyncs.clear();
+    this.activeRowSyncRequest = null;
   }
 
   /** 退出预览只释放库存批次与共享模板缓存；定位线框和可重用的 Fetch 运行时留给下一次预览。 */
@@ -176,6 +194,72 @@ export class SceneLocatorFetchController {
       runSceneRuntimeCleanup(this.context, `Fetch 运行时 ${entityId}`, () => this.disposeLocatorFetchRuntime(entityId));
     }
     this.clearFetchTemplateCache();
+    this.disposeUnusedSharedBatchMaterials(true);
+  }
+
+  private acquireSharedBatchMaterial(sourceMaterial: Material, suffix: string): Material | null {
+    const existing = this.sharedBatchMaterialsBySource.get(sourceMaterial);
+    if (existing && !this.disposedSharedMaterials.has(existing.material)) {
+      existing.refCount += 1;
+      return existing.material;
+    }
+    if (existing) {
+      this.sharedBatchMaterialsBySource.delete(sourceMaterial);
+      this.sharedBatchMaterialOwners.delete(existing.material);
+    }
+    const cloned = sourceMaterial.clone(`${sourceMaterial.name}_fetch_shared_${suffix}`);
+    if (!cloned) return null;
+    cloned.onDisposeObservable?.addOnce(() => {
+      this.disposedSharedMaterials.add(cloned);
+      const owner = this.sharedBatchMaterialOwners.get(cloned);
+      if (owner && this.sharedBatchMaterialsBySource.get(owner)?.material === cloned) {
+        this.sharedBatchMaterialsBySource.delete(owner);
+      }
+      this.sharedBatchMaterialOwners.delete(cloned);
+    });
+    if (!cloned.isFrozen && (cloned.getActiveTextures?.().every((texture) => texture.isReady?.() !== false) ?? true)) {
+      cloned.freeze?.();
+    }
+    this.sharedBatchMaterialsBySource.set(sourceMaterial, { material: cloned, refCount: 1 });
+    this.sharedBatchMaterialOwners.set(cloned, sourceMaterial);
+    return cloned;
+  }
+
+  private releaseSharedBatchMaterial(material: Material): void {
+    const sourceMaterial = this.sharedBatchMaterialOwners.get(material);
+    if (!sourceMaterial) {
+      if (!this.disposedSharedMaterials.has(material)) material.dispose();
+      return;
+    }
+    const entry = this.sharedBatchMaterialsBySource.get(sourceMaterial);
+    if (!entry) {
+      this.sharedBatchMaterialOwners.delete(material);
+      if (!this.disposedSharedMaterials.has(material)) material.dispose();
+      return;
+    }
+    entry.refCount = Math.max(0, entry.refCount - 1);
+    if (entry.refCount === 0) {
+      this.sharedBatchMaterialsBySource.delete(sourceMaterial);
+      this.sharedBatchMaterialOwners.delete(entry.material);
+      if (!this.disposedSharedMaterials.has(entry.material)) {
+        if (entry.material.isFrozen) entry.material.unfreeze();
+        this.disposedSharedMaterials.add(entry.material);
+        entry.material.dispose();
+      }
+    }
+  }
+
+  private disposeUnusedSharedBatchMaterials(force = false): void {
+    for (const [source, entry] of [...this.sharedBatchMaterialsBySource]) {
+      if (!force && entry.refCount > 0) continue;
+      this.sharedBatchMaterialsBySource.delete(source);
+      this.sharedBatchMaterialOwners.delete(entry.material);
+      if (!this.disposedSharedMaterials.has(entry.material)) {
+        if (entry.material.isFrozen) entry.material.unfreeze();
+        this.disposedSharedMaterials.add(entry.material);
+        entry.material.dispose();
+      }
+    }
   }
 
   private clearFetchTemplateCache(): void {
@@ -187,6 +271,7 @@ export class SceneLocatorFetchController {
       });
     }
     this.cachedFetchTemplates.clear();
+    this.disposeUnusedSharedBatchMaterials(false);
   }
 
   /**
@@ -463,7 +548,7 @@ export class SceneLocatorFetchController {
     }
   }
 
-  /** 堆垛机放货/取货完成后同步单排库存；同排多台定位线框共享一次请求。 */
+  /** 堆垛机放货/取货完成后同步单排库存；同排多台定位线框共享一次请求，并发多排合并为单次补发请求。 */
   handleFetchRowSync(rowNumber: number): void {
     if (this.replayMode || this.disposed || this.dependencies.document.disposed) return;
     const fetchConfig = this.fetchConfigSnapshot;
@@ -474,60 +559,109 @@ export class SceneLocatorFetchController {
 
     const generation = ++this.fetchRequestGeneration;
     this.latestFetchRequestByRow.set(rowNumber, generation);
+    this.queuedRowSyncs.set(rowNumber, { generation, targets });
+    if (this.activeRowSyncRequest !== null) return;
 
-    void (async () => {
+    const opGeneration = this.operationGeneration;
+    const runner = (async () => {
       const release = this.beginFetchOperation();
       try {
-        const records = await this.fetchInventoryRecords(fetchConfig, [String(rowNumber)]);
-        if (records === null) return;
-        if (this.latestFetchRequestByRow.get(rowNumber) !== generation) return;
-        for (const target of targets) {
-          this.applyFetchRecordsToLocator(records, target);
-          // 响应应用后再解除格口抑制：此时 records 已反映取/放结果，解除不会闪出旧货物
-          this.locatorFetchRuntimes.get(target.entityId)?.clearSuppressedCells();
+        while (
+          this.queuedRowSyncs.size > 0
+          && !this.replayMode
+          && !this.disposed
+          && !this.dependencies.document.disposed
+          && opGeneration === this.operationGeneration
+        ) {
+          const activeConfig = this.fetchConfigSnapshot;
+          if (!activeConfig?.url) {
+            this.queuedRowSyncs.clear();
+            break;
+          }
+          const batch = new Map<number, {
+            generation: number;
+            targets: Array<{ entityId: string; locatorEntry: LocatorRuntimeEntry; locatorComponent: LocatorComponent }>;
+          }>();
+          for (const [queuedRow, entry] of this.queuedRowSyncs) {
+            if (this.latestFetchRequestByRow.get(queuedRow) === entry.generation) {
+              batch.set(queuedRow, entry);
+            }
+          }
+          this.queuedRowSyncs.clear();
+          if (batch.size === 0) continue;
+
+          const rows = [...batch.keys()].map(String);
+          const records = await this.fetchInventoryRecords(activeConfig, rows);
+          if (records === null || opGeneration !== this.operationGeneration) continue;
+          for (const [syncedRow, entry] of batch) {
+            if (this.latestFetchRequestByRow.get(syncedRow) !== entry.generation) continue;
+            for (const target of entry.targets) {
+              // 在同一次 applyRecords 内先清抑制再筛选，避免紧跟 clearSuppressedCells 引发二次全量重建。
+              this.applyFetchRecordsToLocator(records, target, { clearSuppressedCells: true });
+            }
+            this.disposeFetchKeptCargoForRow(syncedRow);
+          }
         }
-        this.disposeFetchKeptCargoForRow(rowNumber);
       } finally {
+        if (opGeneration === this.operationGeneration) {
+          this.activeRowSyncRequest = null;
+        }
         release();
       }
     })();
+    this.activeRowSyncRequest = runner;
+    void runner;
   }
 
-  /** 统一发 fetch 库存请求：dataflow 接口忽略 rows 始终全量返回，按排过滤在客户端完成；失败时记日志并返回 null。 */
+  /** 统一发 fetch 库存请求：同指纹在途请求单飞复用；dataflow 接口忽略 rows 始终全量返回，按排过滤在客户端完成。 */
   public async fetchInventoryRecords(fetchConfig: FetchConfig, rows: string[], quietFailure = false): Promise<FetchContainerRecord[] | null> {
     if (!fetchConfig.url || this.disposed || this.dependencies.document.disposed) return null;
+    const normalizedRows = [...rows].map((row) => row.trim()).sort();
+    const requestKey = `${fetchConfig.method}\0${fetchConfig.url}\0${fetchConfig.apiKey ?? ''}\0${normalizedRows.join(',')}`;
+    const existing = this.inFlightRequests.get(requestKey);
+    if (existing) return existing;
+
     const controller = new AbortController();
     this.pendingRequests.add(controller);
     const isCurrent = () => !controller.signal.aborted && !this.disposed && !this.dependencies.document.disposed;
 
-    try {
-      const request = createFetchInventoryRequest(fetchConfig, rows, controller.signal);
-      const response = await fetch(request.url, request.init);
-      if (!isCurrent()) return null;
+    let promise: Promise<FetchContainerRecord[] | null> | null = null;
+    promise = (async (): Promise<FetchContainerRecord[] | null> => {
+      try {
+        const request = createFetchInventoryRequest(fetchConfig, rows, controller.signal);
+        const response = await fetch(request.url, request.init);
+        if (!isCurrent()) return null;
 
-      if (!response.ok) {
-        this.reportFetchFailure(`Fetch 请求失败：HTTP ${response.status}`, quietFailure);
-        return null;
-      }
+        if (!response.ok) {
+          this.reportFetchFailure(`Fetch 请求失败：HTTP ${response.status}`, quietFailure);
+          return null;
+        }
 
-      const text = await readUtf8ResponseText(response, 'Fetch 响应');
-      if (!isCurrent()) return null;
-      const records = parseFetchInventoryResponse(JSON.parse(text));
-      if (records === null) {
-        this.reportFetchFailure('Fetch 响应缺少 data.result 或 data.records。', quietFailure);
+        const text = await readUtf8ResponseText(response, 'Fetch 响应');
+        if (!isCurrent()) return null;
+        const records = parseFetchInventoryResponse(JSON.parse(text));
+        if (records === null) {
+          this.reportFetchFailure('Fetch 响应缺少 data.result 或 data.records。', quietFailure);
+          return null;
+        }
+        // 任一请求成功即视为链路恢复，允许下一轮定时失败重新提示
+        this.fetchSyncFailureReported = false;
+        return records;
+      } catch (error) {
+        if (!isCurrent()) return null;
+        const message = error instanceof Error ? error.message : String(error);
+        this.reportFetchFailure(`Fetch 处理异常：${message}`, quietFailure);
         return null;
+      } finally {
+        this.pendingRequests.delete(controller);
+        if (promise && this.inFlightRequests.get(requestKey) === promise) {
+          this.inFlightRequests.delete(requestKey);
+        }
       }
-      // 任一请求成功即视为链路恢复，允许下一轮定时失败重新提示
-      this.fetchSyncFailureReported = false;
-      return records;
-    } catch (error) {
-      if (!isCurrent()) return null;
-      const message = error instanceof Error ? error.message : String(error);
-      this.reportFetchFailure(`Fetch 处理异常：${message}`, quietFailure);
-      return null;
-    } finally {
-      this.pendingRequests.delete(controller);
-    }
+    })();
+
+    this.inFlightRequests.set(requestKey, promise);
+    return promise;
   }
 
   /** 标记一次 fetch 操作在途；返回的释放函数必须放在 finally 中调用，保证计数成对。 */
@@ -601,6 +735,7 @@ export class SceneLocatorFetchController {
   public applyFetchRecordsToLocator(
     records: FetchContainerRecord[],
     target: { entityId: string; locatorEntry: LocatorRuntimeEntry; locatorComponent: LocatorComponent },
+    options: { clearSuppressedCells?: boolean } = {},
   ): void {
     const fetchRuntime = this.locatorFetchRuntimes.get(target.entityId);
     if (!fetchRuntime) return;
@@ -622,7 +757,11 @@ export class SceneLocatorFetchController {
       generatorComponent,
       (locator, column, layer) => this.dependencies.locators.getLocatorBoxWorldMatrix(locator, column, layer),
       (modelTarget) => this.loadCachedModelTemplateForFetch(modelTarget),
-      { releaseAbsentSuppressedCells, generatorId: generatorId ?? null },
+      {
+        releaseAbsentSuppressedCells,
+        clearSuppressedCells: options.clearSuppressedCells === true,
+        generatorId: generatorId ?? null,
+      },
     );
   }
 

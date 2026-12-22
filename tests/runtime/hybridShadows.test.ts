@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  Constants, DirectionalLight, DynamicTexture, FreeCamera, Material, MeshBuilder, MorphTargetManager, MultiMaterial, NullEngine, PBRMaterial, PointLight,
+  Constants, DirectionalLight, DynamicTexture, FreeCamera, Material, Matrix, MeshBuilder, MorphTargetManager, MultiMaterial, NullEngine, PBRMaterial, PointLight,
   Scene, Skeleton, SpotLight, SubMesh, TransformNode, Vector3, VertexBuffer,
 } from '@babylonjs/core';
 import { SceneShadowRuntime } from '../../src/runtime/babylon/SceneShadowRuntime.ts';
@@ -442,6 +442,90 @@ test('涂装线编辑标记、停止器批次和被薄实例接管的原车网�
     );
   } finally {
     markPaintingLineCarrierSourceMeshSuppressed(suppressedSource, false);
+    runtime.dispose();
+    scene.dispose();
+    engine.dispose();
+  }
+});
+
+test('运动箭头排除阴影投射，且带版本戳的静态货箱 ThinInstance 批次可缓存并在版本递增后失效重绘', async () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const camera = new FreeCamera('camera', new Vector3(0, 10, -15), scene);
+  camera.setTarget(Vector3.Zero());
+  const floor = MeshBuilder.CreateGround('floor', { width: 30, height: 30 }, scene);
+  floor.metadata = { editorEnvironmentMesh: true };
+  const material = new PBRMaterial('fetch_mat', scene);
+  floor.material = material;
+
+  const arrowFlags = [
+    'conveyorSurfaceArrow',
+    'rgvMotionArrow',
+    'stackerMotionArrow',
+    'liftMotionArrow',
+  ] as const;
+  const arrows = arrowFlags.map((flag) => {
+    const mesh = MeshBuilder.CreateBox(`arrow_${flag}`, { size: 0.5 }, scene);
+    mesh.material = material;
+    mesh.metadata = { [flag]: true };
+    return mesh;
+  });
+
+  const fetchBatch = MeshBuilder.CreateBox('fetch_batch_loc1_static_0', { size: 1 }, scene);
+  fetchBatch.material = material;
+  fetchBatch.metadata = {
+    generatedCargo: true,
+    locatorFetchBatch: true,
+    locatorEntityId: 'loc1',
+    locatorFetchBatchVersion: 1,
+  };
+  const buffer = new Float32Array(32);
+  Matrix.Translation(-1, 0.5, 0).copyToArray(buffer, 0);
+  Matrix.Translation(1, 0.5, 0).copyToArray(buffer, 16);
+  fetchBatch.thinInstanceSetBuffer('matrix', buffer, 16, true);
+  fetchBatch.thinInstanceRefreshBoundingInfo?.(true);
+
+  const runtime = new SceneShadowRuntime(scene);
+  const sun = new DirectionalLight('sun', new Vector3(-1, -2, 1), scene);
+  const roles = new Map([
+    [floor, staticRole],
+    [fetchBatch, staticRole],
+    ...arrows.map((mesh) => [mesh, dynamicRole] as const),
+  ]);
+
+  try {
+    runtime.setHybridMeshRoles(roles);
+    runtime.applySettings(settings);
+    runtime.syncLight('sun', sun);
+    scene.render();
+    await scene.whenReadyAsync();
+    scene.render();
+
+    const renderList = sun.getShadowGenerator()!.getShadowMap()!.renderList!;
+    for (const arrow of arrows) {
+      assert.equal(renderList.includes(arrow), false, `${arrow.name} 不应进入阴影投射集合`);
+    }
+    assert.ok(renderList.includes(fetchBatch), '静态货箱 ThinInstance 批次应保留投影');
+
+    const beforeHits = runtime.getHybridMetrics().cacheHits;
+    const beforeRenders = runtime.getHybridMetrics().nativeMapRenders;
+    scene.render();
+    const steady = runtime.getHybridMetrics();
+    assert.equal(steady.cacheHits, beforeHits + 1, '带版本戳的静态货箱批次稳态帧应命中静态阴影缓存');
+    assert.equal(steady.nativeMapRenders, beforeRenders);
+
+    fetchBatch.metadata = { ...fetchBatch.metadata, locatorFetchBatchVersion: 2 };
+    scene.render();
+    const afterBump = runtime.getHybridMetrics();
+    assert.ok(afterBump.nativeMapRenders > beforeRenders, 'locatorFetchBatchVersion 递增必须触发静态阴影重绘');
+
+    const rendersAfterBump = afterBump.nativeMapRenders;
+    const hitsAfterBump = afterBump.cacheHits;
+    scene.render();
+    const steadyAgain = runtime.getHybridMetrics();
+    assert.equal(steadyAgain.cacheHits, hitsAfterBump + 1, '重绘后稳态帧应再次命中静态阴影缓存');
+    assert.equal(steadyAgain.nativeMapRenders, rendersAfterBump);
+  } finally {
     runtime.dispose();
     scene.dispose();
     engine.dispose();

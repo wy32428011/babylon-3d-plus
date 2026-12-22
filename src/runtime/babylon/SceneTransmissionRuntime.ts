@@ -7,8 +7,9 @@ import { RenderTargetTexture } from '@babylonjs/core/Materials/Textures/renderTa
 import type { Nullable, Observer } from '@babylonjs/core';
 import type { Scene } from '@babylonjs/core/scene.js';
 import {
-  getPaintingLineCarrierSuppressionVersion,
+  getPaintingLineStaticSuppressionVersion,
   isPaintingLineCarrierSourceMeshSuppressed,
+  subscribePaintingLineSuppressionChange,
 } from './effects/painting-line/paintingLineBatchSuppression.ts';
 
 type BabylonTransmissionHelperLike = {
@@ -76,6 +77,9 @@ export class SceneTransmissionRuntime {
   private lastSourceCacheFirstId = -1;
   private lastSourceCacheLastId = -1;
   private lastSuppressionVersion = -1;
+  private readonly lastSourceCacheSet = new Set<AbstractMesh>();
+  private carrierSuppressionDirty = false;
+  private readonly unsubscribeSuppressionChange: () => void;
   private paused = false;
   private disposed = false;
   private opaqueTargetRenderedFrames = 0;
@@ -102,6 +106,13 @@ export class SceneTransmissionRuntime {
   ) => this.resolveActiveOpaqueRenderList();
 
   constructor(private readonly scene: Scene) {
+    this.unsubscribeSuppressionChange = subscribePaintingLineSuppressionChange((mesh, suppressed, scope) => {
+      if (this.disposed || scope !== 'carrier') return;
+      const candidate = mesh as AbstractMesh;
+      if (this.opaqueMeshSet.has(candidate) || (!suppressed && this.lastSourceCacheSet.has(candidate))) {
+        this.carrierSuppressionDirty = true;
+      }
+    });
     this.observer = scene.onBeforeRenderTargetsRenderObservable.add(() => {
       this.syncBeforeRenderTargets();
     });
@@ -193,6 +204,8 @@ export class SceneTransmissionRuntime {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.unsubscribeSuppressionChange();
+    this.carrierSuppressionDirty = false;
     if (this.observer) {
       this.scene.onBeforeRenderTargetsRenderObservable.remove(this.observer);
     }
@@ -215,6 +228,7 @@ export class SceneTransmissionRuntime {
     this.filteredOpaqueMeshes.length = 0;
     this.activeOpaqueMeshes.length = 0;
     this.opaqueMeshSet.clear();
+    this.lastSourceCacheSet.clear();
     this.lastOpaqueTarget = null;
     this.paused = false;
     this.cameraMotionThrottled = false;
@@ -302,7 +316,7 @@ export class SceneTransmissionRuntime {
   ): void {
     const sourceCache = helper._opaqueMeshesCache;
     if (!sourceCache) return;
-    const suppressionVersion = getPaintingLineCarrierSuppressionVersion();
+    const suppressionVersion = getPaintingLineStaticSuppressionVersion();
     const length = sourceCache.length;
     const firstId = length > 0 ? sourceCache[0].uniqueId : -1;
     const lastId = length > 0 ? sourceCache[length - 1].uniqueId : -1;
@@ -311,6 +325,7 @@ export class SceneTransmissionRuntime {
       opaqueTarget === this.lastOpaqueTarget
       && opaqueTarget.renderList === this.filteredOpaqueMeshes
       && suppressionVersion === this.lastSuppressionVersion
+      && !this.carrierSuppressionDirty
       && length === this.lastSourceCacheLength
       && firstId === this.lastSourceCacheFirstId
       && lastId === this.lastSourceCacheLastId
@@ -320,17 +335,22 @@ export class SceneTransmissionRuntime {
 
     this.lastOpaqueTarget = opaqueTarget;
     this.lastSuppressionVersion = suppressionVersion;
+    this.carrierSuppressionDirty = false;
     this.lastSourceCacheLength = length;
     this.lastSourceCacheFirstId = firstId;
     this.lastSourceCacheLastId = lastId;
 
     const filtered = this.filteredOpaqueMeshes;
     const opaqueSet = this.opaqueMeshSet;
+    const sourceSet = this.lastSourceCacheSet;
     filtered.length = 0;
     opaqueSet.clear();
+    sourceSet.clear();
     for (let index = 0; index < length; index += 1) {
       const mesh = sourceCache[index];
-      if (!mesh || mesh.isDisposed() || isPaintingLineCarrierSourceMeshSuppressed(mesh)) continue;
+      if (!mesh || mesh.isDisposed()) continue;
+      sourceSet.add(mesh);
+      if (isPaintingLineCarrierSourceMeshSuppressed(mesh)) continue;
       filtered.push(mesh);
       opaqueSet.add(mesh);
     }

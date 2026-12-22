@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react';
+import { useCallback, useSyncExternalStore } from 'react';
 import type { ModelDataDrivenConfig, TelemetryBindingComponent } from '../model/telemetryBinding';
 import {
   createDefaultTelemetryBinding,
@@ -178,16 +178,38 @@ function formatDiagnosticStatus(diagnostic: TelemetryRuntimeDiagnosticSnapshot |
   return '离线';
 }
 
+const subscribeDiagnostics = (listener: () => void) => telemetryRuntimeDiagnosticsStore.subscribe(listener);
+
 /** 订阅运行时诊断和设备遥测，显示最新只读闭环状态。 */
 function TelemetryRuntimeDiagnosticsView(props: Pick<Props, 'entityId' | 'binding' | 'modelAssetCode'>) {
   const effectiveAssetCode = props.binding?.assetCode ?? props.modelAssetCode;
+  const bindingSourceId = props.binding?.sourceId;
+  const bindingDeviceType = props.binding?.deviceType;
+  const subscribeSelectedTelemetry = useCallback((listener: () => void) => {
+    if (!bindingDeviceType || !effectiveAssetCode) return () => undefined;
+    const normalizedSource = (bindingSourceId ?? '').trim() || 'default';
+    const normalizedType = bindingDeviceType.toLowerCase();
+    return deviceTelemetryStore.subscribe((snapshot) => {
+      if (!snapshot) {
+        listener();
+        return;
+      }
+      if (
+        snapshot.sourceId === normalizedSource
+        && snapshot.deviceType.toLowerCase() === normalizedType
+        && snapshot.assetCode === effectiveAssetCode
+      ) {
+        listener();
+      }
+    });
+  }, [bindingSourceId, bindingDeviceType, effectiveAssetCode]);
   const diagnostic = useSyncExternalStore(
-    telemetryRuntimeDiagnosticsStore.subscribe.bind(telemetryRuntimeDiagnosticsStore),
+    subscribeDiagnostics,
     () => telemetryRuntimeDiagnosticsStore.getSnapshot(props.entityId),
     () => telemetryRuntimeDiagnosticsStore.getSnapshot(props.entityId),
   );
   const deviceSnapshot = useSyncExternalStore(
-    deviceTelemetryStore.subscribe.bind(deviceTelemetryStore),
+    subscribeSelectedTelemetry,
     () => (props.binding ? deviceTelemetryStore.getSnapshot(effectiveAssetCode, props.binding.deviceType, props.binding.sourceId) : null),
     () => null,
   );

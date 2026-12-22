@@ -262,6 +262,12 @@ export type GeneratedOutputOwnerRuntimeEntry = {
   root: TransformNode;
   component: ModelGeneratorComponent;
   output: ModelGeneratorOutputRuntimeEntry | null;
+  presentedOutput?: ModelGeneratorOutputRuntimeEntry | null;
+  presentedMeshColor?: string | null;
+  lastRuntimeContextMode?: 'edit' | 'runtime';
+  lastRuntimeContextSnapshot?: DeviceTelemetrySnapshot | null;
+  lastRuntimeContextSignature?: string | null;
+  lastRuntimeContextRuntime?: ModelRuntimeEntry['externalScriptRuntime'];
   activeTargetSignature: string | null;
   activeModelTarget?: Extract<ModelGeneratorTarget, { kind: 'model' }> | null;
   loadToken: number;

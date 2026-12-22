@@ -171,7 +171,7 @@ export class PaintingLineStaticMeshBatch {
     }
     const toRestore: AbstractMesh[] = [];
     for (const [source, state] of this.savedStates) {
-      markPaintingLineCarrierSourceMeshSuppressed(source, false);
+      markPaintingLineCarrierSourceMeshSuppressed(source, false, 'static');
       if (source.isDisposed()) continue;
       source.setEnabled(state.enabled);
       source.isVisible = state.visible;
@@ -264,7 +264,7 @@ export function createPaintingLineStaticMeshBatch(
               removedFromScene: false,
             });
           }
-          markPaintingLineCarrierSourceMeshSuppressed(source, true);
+          markPaintingLineCarrierSourceMeshSuppressed(source, true, 'static');
           source.isVisible = false;
           source.isPickable = false;
           source.setEnabled(false);

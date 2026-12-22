@@ -85,9 +85,16 @@ export class SceneTelemetryController {
   private replayFrameHook: ((realDeltaSeconds: number) => void) | null = null;
   public telemetryPerformanceTimingEnabled = false;
   public telemetryFrameTimeMs: number | null = null;
-  public readonly telemetryOuterStages = { diagnosticsMs: 0, baselineMs: 0, alarmsMs: 0 };
+  public readonly telemetryOuterStages = {
+    diagnosticsMs: 0,
+    baselineMs: 0,
+    alarmsMs: 0,
+    conveyorSurfaceArrowsMs: 0,
+    motionArrowsMs: 0,
+  };
   public telemetryMaxFrameTimeMs: number | null = null;
   private collectedModels: readonly TelemetryModelSnapshotEntry[] | null = null;
+  private readonly primedConveyorProxies = new WeakMap<ModelRuntimeEntry, { assetHandle: unknown; parameterSignature: string }>();
   private modelEntranceHidden = false;
   get isModelEntranceHidden(): boolean { return this.modelEntranceHidden; }
   private updatesStopped = false;
@@ -374,7 +381,8 @@ export class SceneTelemetryController {
     if (enabled && !this.telemetryPerformanceTimingEnabled) {
       this.telemetryFrameTimeMs = null;
       this.telemetryMaxFrameTimeMs = null;
-      this.telemetryOuterStages.diagnosticsMs = this.telemetryOuterStages.baselineMs = this.telemetryOuterStages.alarmsMs = 0;
+      this.telemetryOuterStages.diagnosticsMs = this.telemetryOuterStages.baselineMs = this.telemetryOuterStages.alarmsMs
+        = this.telemetryOuterStages.conveyorSurfaceArrowsMs = this.telemetryOuterStages.motionArrowsMs = 0;
     }
     this.telemetryPerformanceTimingEnabled = enabled;
     this.specializedTelemetryRuntime.setPerformanceTimingEnabled(enabled);
@@ -534,15 +542,19 @@ export class SceneTelemetryController {
     // 遥测代理不需要整机运动基线，但探测邻居/行程缓存需要同样的预热；就绪状态跟随宿主。
     for (const proxy of this.dependencies.arrays.modelArrayTelemetryProxies.values()) {
       if (!proxy.assetHandle || !proxy.stackerTelemetryReady) continue;
-      if (this.specializedTelemetryRuntime.resolveDeviceType(proxy) === 'conveyor') {
-        this.specializedTelemetryRuntime.primeConveyorLinkCaches(proxy);
-      }
+      if (this.specializedTelemetryRuntime.resolveDeviceType(proxy) !== 'conveyor') continue;
+      const primed = this.primedConveyorProxies.get(proxy);
+      if (primed && primed.assetHandle === proxy.assetHandle && primed.parameterSignature === proxy.parameterSignature) continue;
+      this.specializedTelemetryRuntime.primeConveyorLinkCaches(proxy);
+      this.primedConveyorProxies.set(proxy, { assetHandle: proxy.assetHandle, parameterSignature: proxy.parameterSignature });
     }
     for (const proxy of this.dependencies.arrays.devicePartTelemetryProxies.values()) {
       if (!proxy.assetHandle || !proxy.stackerTelemetryReady) continue;
-      if (this.specializedTelemetryRuntime.resolveDeviceType(proxy) === 'conveyor') {
-        this.specializedTelemetryRuntime.primeConveyorLinkCaches(proxy);
-      }
+      if (this.specializedTelemetryRuntime.resolveDeviceType(proxy) !== 'conveyor') continue;
+      const primed = this.primedConveyorProxies.get(proxy);
+      if (primed && primed.assetHandle === proxy.assetHandle && primed.parameterSignature === proxy.parameterSignature) continue;
+      this.specializedTelemetryRuntime.primeConveyorLinkCaches(proxy);
+      this.primedConveyorProxies.set(proxy, { assetHandle: proxy.assetHandle, parameterSignature: proxy.parameterSignature });
     }
   }
 
@@ -657,10 +669,14 @@ export class SceneTelemetryController {
       // 编辑态没有收集消费者时释放快照，避免保留此后已被删除的模型。
       if (!this.telemetryPreviewActive && !anyArrows) this.collectedModels = null;
       const arrowViews = anyArrows ? this.buildArrowModelViews(['conveyor', 'stacker', 'rgv', 'lift']) : undefined;
+      const arrowsStarted = this.telemetryPerformanceTimingEnabled ? performance.now() : null;
       this.updateConveyorSurfaceArrows(arrowViews);
+      const motionArrowsStarted = arrowsStarted !== null ? performance.now() : null;
+      if (motionArrowsStarted !== null) this.telemetryOuterStages.conveyorSurfaceArrowsMs = motionArrowsStarted - arrowsStarted!;
       this.updateStackerMotionArrows(arrowViews);
       this.updateRgvMotionArrows(arrowViews);
       this.updateLiftMotionArrows(arrowViews);
+      if (motionArrowsStarted !== null) this.telemetryOuterStages.motionArrowsMs = performance.now() - motionArrowsStarted;
       if (this.updatesStopped || this.dependencies.document.disposed) return;
       this.dependencies.effects.modelEntranceRuntime.tick(Math.min(this.context.scene.getEngine().getDeltaTime() / 1000, 0.1), this.dependencies.effects.modelEntranceVisible);
     });

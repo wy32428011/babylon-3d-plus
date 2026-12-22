@@ -137,7 +137,16 @@ type Bounds = { minimum: Vector3; maximum: Vector3 };
 type MeshBoundsCache = { mesh: AbstractMesh; matrix: Matrix | null; bounds: Bounds | null; transformed: Bounds | null };
 type SurfaceCache = {
   host: ModelRuntimeEntry;
-  signature: string;
+  assetSignature: string;
+  assetRevision: string | null;
+  loadToken: number;
+  parameterSignature: string;
+  externalScriptSignature: string;
+  measurementReady: boolean;
+  stackerTelemetryReady: boolean;
+  surfaceNode: string;
+  meshesLength: number;
+  dataDrivenConfig: unknown;
   meshesReference: AbstractMesh[];
   scriptRuntime: ModelRuntimeEntry['externalScriptRuntime'];
   frame: TransformNode;
@@ -154,7 +163,71 @@ type ArrowEntry = {
   surface: SurfaceCache | null;
   phase: number;
   breathingPhase: number;
+  meshEnabled: boolean;
+  hasHostFrame: boolean;
+  lastHostFrameValues: Float32Array;
+  lastBounds: Bounds | null;
+  hasFrame: boolean;
+  lastFrameValues: Float32Array;
+  lastSurfaceY: number | undefined;
+  lastSurfaceWidth: number | undefined;
+  lastConfigLength: number;
+  lastConfigWidth: number;
+  lastEndMargin: number;
+  lastSurfaceOffset: number;
+  lastOffsetAlong: number;
+  lastOffsetAcross: number;
+  lastDirection: number;
+  lastStyleValue: number;
+  lastStripLength: number;
+  lastStripWidth: number;
+  lastArrowLength: number;
+  lastArrowWidth: number;
+  lastSpacing: number;
+  lastOpacity: number;
+  lastColor: string;
+  lastBreathingPhase: number;
+  lastBreathingFactor: number;
+  hasMaterialStatic: boolean;
+  hasHiddenMaterialState: boolean;
 };
+
+const MATRIX_EPSILON = 1e-6;
+const TMP_ARROW_MATRIX = new Matrix();
+const TMP_ARROW_INVERSE = new Matrix();
+const TMP_ARROW_FRAME = new Matrix();
+
+function matrixValuesAlmostEqual(left: ArrayLike<number>, right: ArrayLike<number>): boolean {
+  for (let index = 0; index < 16; index += 1) {
+    if (Math.abs(left[index] - right[index]) > MATRIX_EPSILON) return false;
+  }
+  return true;
+}
+
+function copyMatrixValues(source: ArrayLike<number>, target: Float32Array): void {
+  for (let index = 0; index < 16; index += 1) target[index] = source[index];
+}
+
+function matchesSurfaceCache(
+  cache: SurfaceCache | null,
+  host: ModelRuntimeEntry,
+  config: ConveyorSurfaceArrowsConfig,
+): boolean {
+  if (!cache) return false;
+  return cache.host === host
+    && cache.meshesReference === host.meshes
+    && cache.scriptRuntime === host.externalScriptRuntime
+    && cache.assetSignature === host.assetSignature
+    && cache.assetRevision === host.assetRevision
+    && cache.loadToken === host.loadToken
+    && cache.parameterSignature === host.parameterSignature
+    && cache.externalScriptSignature === host.externalScriptSignature
+    && cache.measurementReady === host.measurementReady
+    && cache.stackerTelemetryReady === host.stackerTelemetryReady
+    && cache.surfaceNode === config.surfaceNode
+    && cache.meshesLength === host.meshes.length
+    && cache.dataDrivenConfig === host.entitySnapshot?.components.modelAsset?.dataDrivenConfig;
+}
 
 function validMatrix(matrix: Matrix): boolean {
   return matrix.asArray().every(Number.isFinite) && Math.abs(matrix.determinant()) > 1e-12;
@@ -224,7 +297,7 @@ function readMotionSourceName(node: TransformNode): string | null {
 }
 
 /** 只遍历模型子树建立缓存；逐帧只访问已选网格的矩阵和包围盒，不读取顶点数组。 */
-function createSurfaceCache(model: ModelRuntimeEntry, signature: string, config: ConveyorSurfaceArrowsConfig, scene: Scene): SurfaceCache {
+function createSurfaceCache(model: ModelRuntimeEntry, config: ConveyorSurfaceArrowsConfig, scene: Scene): SurfaceCache {
   const host = model.telemetryProxySource ?? model;
   const travel = readConveyorCargoTravelConfig(model);
   const nodes = getModelTransformNodes(host, scene).filter(node => !isDecoration(node));
@@ -263,7 +336,19 @@ function createSurfaceCache(model: ModelRuntimeEntry, signature: string, config:
     ? (typeof configuredScale === 'number' && configuredScale > 0 ? configuredScale : Math.abs(host.contentRoot.scaling.x))
     : (config.surfaceNode ? Math.abs(host.contentRoot.scaling.x) : 1);
   return {
-    host, signature, meshesReference: host.meshes, scriptRuntime: host.externalScriptRuntime,
+    host,
+    assetSignature: host.assetSignature,
+    assetRevision: host.assetRevision,
+    loadToken: host.loadToken,
+    parameterSignature: host.parameterSignature,
+    externalScriptSignature: host.externalScriptSignature,
+    measurementReady: host.measurementReady,
+    stackerTelemetryReady: host.stackerTelemetryReady,
+    surfaceNode: config.surfaceNode,
+    meshesLength: host.meshes.length,
+    dataDrivenConfig: host.entitySnapshot?.components.modelAsset?.dataDrivenConfig,
+    meshesReference: host.meshes,
+    scriptRuntime: host.externalScriptRuntime,
     frame, unitScale: unitScale > 0 ? unitScale : 1, explicit: Boolean(config.surfaceNode), axis: travel.axis,
     meshes: measured.map(mesh => ({ mesh, matrix: null, bounds: null, transformed: null })), diagnostic,
   };
@@ -303,69 +388,132 @@ export class ConveyorSurfaceArrowRenderer {
     // 大场景默认开启箭头时，尚未运行的设备不分配材质、装饰节点或遍历几何。
     if (!visible || direction === 0 || config.opacity <= 0) {
       if (existing) {
-        existing.mesh.setEnabled(false);
-        existing.material.setFloat('opacity', config.opacity);
-        existing.material.setColor3('arrowColor', Color3.FromHexString(config.color));
+        if (existing.meshEnabled) {
+          existing.mesh.setEnabled(false);
+          existing.meshEnabled = false;
+        }
+        if (!existing.hasHiddenMaterialState || existing.lastOpacity !== config.opacity) {
+          existing.material.setFloat('opacity', config.opacity);
+          existing.lastOpacity = config.opacity;
+        }
+        if (!existing.hasHiddenMaterialState || existing.lastColor !== config.color) {
+          existing.material.setColor3('arrowColor', Color3.FromHexString(config.color));
+          existing.lastColor = config.color;
+        }
+        existing.hasHiddenMaterialState = true;
+        existing.hasMaterialStatic = false;
       }
       return null;
     }
     const entry = existing ?? this.createEntry(entityId);
-    entry.mesh.setEnabled(false);
+    const hideOnError = (message: string): string => {
+      if (entry.meshEnabled) {
+        entry.mesh.setEnabled(false);
+        entry.meshEnabled = false;
+      }
+      return message;
+    };
     const host = model.telemetryProxySource ?? model;
-    if (host.root.isDisposed() || model.root.isDisposed()) return '输送线模型已释放。';
-    const signature = JSON.stringify([host.assetSignature, host.assetRevision, host.loadToken, host.parameterSignature,
-      host.externalScriptSignature, host.measurementReady, host.stackerTelemetryReady, config.surfaceNode, host.meshes.length,
-      host.entitySnapshot?.components.modelAsset?.dataDrivenConfig]);
-    if (!entry.surface || entry.surface.host !== host || entry.surface.signature !== signature
-      || entry.surface.meshesReference !== host.meshes || entry.surface.scriptRuntime !== host.externalScriptRuntime) {
-      entry.surface = createSurfaceCache(model, signature, config, this.scene);
+    if (host.root.isDisposed() || model.root.isDisposed()) return hideOnError('输送线模型已释放。');
+    const surfaceChanged = !matchesSurfaceCache(entry.surface, host, config);
+    if (surfaceChanged) {
+      entry.surface = createSurfaceCache(model, config, this.scene);
+      entry.hasHostFrame = false;
+      entry.lastBounds = null;
+      entry.hasFrame = false;
     }
-    const surface = entry.surface;
-    if (surface.diagnostic) return surface.diagnostic;
-    if (surface.frame.isDisposed()) return '输送线表面节点已释放，等待模型重新就绪。';
+    const surface = entry.surface!;
+    if (surface.diagnostic) return hideOnError(surface.diagnostic);
+    if (surface.frame.isDisposed()) return hideOnError('输送线表面节点已释放，等待模型重新就绪。');
     // 去除导入单位倍率，让面内参数使用局部米；完整矩阵保留节点倾斜、缩放、镜像和父级变换。
-    const hostFrame = surface.explicit
-      ? Matrix.Scaling(1 / surface.unitScale, 1 / surface.unitScale, 1 / surface.unitScale).multiply(surface.frame.computeWorldMatrix(true))
-      : host.root.computeWorldMatrix(true).clone();
-    if (!validMatrix(hostFrame)) return '输送线表面变换退化，无法生成箭头。';
-    const bounds = measureSurface(surface, hostFrame.clone().invert());
-    if (!bounds) return '输送线表面没有有效包围盒。';
-    if (model.telemetryProxySource && !validMatrix(host.root.computeWorldMatrix(true))) return '输送线宿主变换退化，无法映射阵列箭头。';
-    const frame = model.telemetryProxySource
-      ? hostFrame.multiply(host.root.computeWorldMatrix(true).clone().invert()).multiply(model.root.computeWorldMatrix(true))
-      : hostFrame;
-    if (!validMatrix(frame)) return '输送线实例变换退化，无法生成箭头。';
+    let hostFrame: Matrix;
+    if (surface.explicit) {
+      Matrix.ScalingToRef(1 / surface.unitScale, 1 / surface.unitScale, 1 / surface.unitScale, TMP_ARROW_MATRIX);
+      TMP_ARROW_MATRIX.multiplyToRef(surface.frame.computeWorldMatrix(true), TMP_ARROW_FRAME);
+      hostFrame = TMP_ARROW_FRAME;
+    } else {
+      hostFrame = host.root.computeWorldMatrix(true);
+    }
+    if (!validMatrix(hostFrame)) return hideOnError('输送线表面变换退化，无法生成箭头。');
+    const hostFrameChanged = !entry.hasHostFrame || !matrixValuesAlmostEqual(hostFrame.m, entry.lastHostFrameValues);
+    if (hostFrameChanged || !entry.lastBounds) {
+      hostFrame.invertToRef(TMP_ARROW_INVERSE);
+      const measuredBounds = measureSurface(surface, TMP_ARROW_INVERSE);
+      if (!measuredBounds) return hideOnError('输送线表面没有有效包围盒。');
+      entry.lastBounds = measuredBounds;
+      copyMatrixValues(hostFrame.m, entry.lastHostFrameValues);
+      entry.hasHostFrame = true;
+      entry.hasFrame = false;
+    }
+    const bounds = entry.lastBounds;
+    let frame: Matrix;
+    if (model.telemetryProxySource) {
+      const hostRootWorld = host.root.computeWorldMatrix(true);
+      if (!validMatrix(hostRootWorld)) return hideOnError('输送线宿主变换退化，无法映射阵列箭头。');
+      hostRootWorld.invertToRef(TMP_ARROW_INVERSE);
+      hostFrame.multiplyToRef(TMP_ARROW_INVERSE, TMP_ARROW_MATRIX);
+      TMP_ARROW_MATRIX.multiplyToRef(model.root.computeWorldMatrix(true), TMP_ARROW_FRAME);
+      frame = TMP_ARROW_FRAME;
+    } else {
+      frame = hostFrame;
+    }
+    if (!validMatrix(frame)) return hideOnError('输送线实例变换退化，无法生成箭头。');
     const alongAxis = surface.axis;
     const acrossAxis = alongAxis === 'x' ? 'z' : 'x';
     const metadata = host.contentRoot.metadata as { conveyorSurfaceY?: unknown; conveyorSurfaceWidth?: unknown } | null;
+    const rawSurfaceY = !surface.explicit && typeof metadata?.conveyorSurfaceY === 'number' && Number.isFinite(metadata.conveyorSurfaceY)
+      ? metadata.conveyorSurfaceY : undefined;
     // 载货面节点常常只是窄导轨（如辊筒链条机的 G）：模型脚本会输出实测输送面宽度，
     // 自动宽度优先用它，避免条带与箭头被节点横向跨度压窄；实例显式 width 仍然优先。
     // 与 conveyorSurfaceY 一致只在未指定表面节点时生效；单位是米，与自动包围盒同一空间。
-    const scriptedWidth = !surface.explicit && typeof metadata?.conveyorSurfaceWidth === 'number'
+    const rawSurfaceWidth = !surface.explicit && typeof metadata?.conveyorSurfaceWidth === 'number'
       && Number.isFinite(metadata.conveyorSurfaceWidth) && metadata.conveyorSurfaceWidth > EPSILON
-      ? Math.min(metadata.conveyorSurfaceWidth, MAX_SURFACE_SIZE) : 0;
+      ? Math.min(metadata.conveyorSurfaceWidth, MAX_SURFACE_SIZE) : undefined;
+    const scriptedWidth = rawSurfaceWidth ?? 0;
     const length = (config.length || bounds.maximum[alongAxis] - bounds.minimum[alongAxis]) - config.endMargin * 2;
     const width = config.width || scriptedWidth || bounds.maximum[acrossAxis] - bounds.minimum[acrossAxis];
-    if (length <= EPSILON || width <= EPSILON) return '箭头可用长度或宽度为零，请减小端部留边或增大尺寸。';
-    const center = bounds.minimum.add(bounds.maximum).scale(.5);
-    center.y = !surface.explicit && typeof metadata?.conveyorSurfaceY === 'number' && Number.isFinite(metadata.conveyorSurfaceY)
-      ? metadata.conveyorSurfaceY : bounds.maximum.y;
-    center.y += config.surfaceOffset;
-    center[alongAxis] += config.offsetAlong;
-    center[acrossAxis] += config.offsetAcross;
-    const along = alongAxis === 'x' ? Vector3.Right() : Vector3.Forward();
-    const across = acrossAxis === 'x' ? Vector3.Right() : Vector3.Forward();
-    const local = Matrix.FromValues(
-      along.x * length, 0, along.z * length, 0,
-      0, 1, 0, 0,
-      across.x * width, 0, across.z * width, 0,
-      center.x, center.y, center.z, 1,
-    );
-    entry.root.freezeWorldMatrix(local.multiply(frame));
+    if (length <= EPSILON || width <= EPSILON) return hideOnError('箭头可用长度或宽度为零，请减小端部留边或增大尺寸。');
+    const frameChanged = !entry.hasFrame
+      || !matrixValuesAlmostEqual(frame.m, entry.lastFrameValues)
+      || entry.lastSurfaceY !== rawSurfaceY
+      || entry.lastSurfaceWidth !== rawSurfaceWidth
+      || entry.lastConfigLength !== config.length
+      || entry.lastConfigWidth !== config.width
+      || entry.lastEndMargin !== config.endMargin
+      || entry.lastSurfaceOffset !== config.surfaceOffset
+      || entry.lastOffsetAlong !== config.offsetAlong
+      || entry.lastOffsetAcross !== config.offsetAcross;
+    if (frameChanged) {
+      const center = bounds.minimum.add(bounds.maximum).scale(.5);
+      center.y = rawSurfaceY !== undefined ? rawSurfaceY : bounds.maximum.y;
+      center.y += config.surfaceOffset;
+      center[alongAxis] += config.offsetAlong;
+      center[acrossAxis] += config.offsetAcross;
+      const along = alongAxis === 'x' ? Vector3.Right() : Vector3.Forward();
+      const across = acrossAxis === 'x' ? Vector3.Right() : Vector3.Forward();
+      const local = Matrix.FromValues(
+        along.x * length, 0, along.z * length, 0,
+        0, 1, 0, 0,
+        across.x * width, 0, across.z * width, 0,
+        center.x, center.y, center.z, 1,
+      );
+      entry.root.freezeWorldMatrix(local.multiply(frame));
+      copyMatrixValues(frame.m, entry.lastFrameValues);
+      entry.hasFrame = true;
+      entry.lastSurfaceY = rawSurfaceY;
+      entry.lastSurfaceWidth = rawSurfaceWidth;
+      entry.lastConfigLength = config.length;
+      entry.lastConfigWidth = config.width;
+      entry.lastEndMargin = config.endMargin;
+      entry.lastSurfaceOffset = config.surfaceOffset;
+      entry.lastOffsetAlong = config.offsetAlong;
+      entry.lastOffsetAcross = config.offsetAcross;
+    }
     const delta = Number.isFinite(deltaSeconds) ? Math.max(0, deltaSeconds) : 0;
     // 两个有界时钟互不依赖：速度为零只暂停流动，关闭呼吸也不影响流动。
     // 新六款使用与独立 EFF 一致的视觉倍率，间距只控制重复数量；旧款保留米/秒语义。
-    const styled = ARROW_STYLE_UNIFORMS[config.style] >= 4;
+    const styleValue = ARROW_STYLE_UNIFORMS[config.style] ?? 0;
+    const styled = styleValue >= 4;
     const period = styled ? 1 : config.spacing;
     const rate = styled ? config.speed * 0.65 : config.speed;
     entry.phase %= period;
@@ -373,19 +521,58 @@ export class ConveyorSurfaceArrowRenderer {
     entry.breathingPhase = (entry.breathingPhase + (delta % config.breathingPeriod) / config.breathingPeriod) % 1;
     const strength = config.breathingEnabled ? config.breathingStrength : 0;
     const breathingFactor = 1 - strength * (1 - Math.cos(entry.breathingPhase * Math.PI * 2)) * .5;
+    const effectiveArrowWidth = Math.min(config.arrowWidth, width);
     entry.material.setFloat('phase', entry.phase);
-    entry.material.setFloat('direction', direction);
-    entry.material.setFloat('arrowStyle', ARROW_STYLE_UNIFORMS[config.style] ?? 0);
-    entry.material.setFloat('breathingPhase', entry.breathingPhase);
-    entry.material.setFloat('breathingFactor', breathingFactor);
-    entry.material.setFloat('stripLength', length);
-    entry.material.setFloat('stripWidth', width);
-    entry.material.setFloat('arrowLength', config.arrowLength);
-    entry.material.setFloat('arrowWidth', Math.min(config.arrowWidth, width));
-    entry.material.setFloat('spacing', config.spacing);
-    entry.material.setFloat('opacity', config.opacity);
-    entry.material.setColor3('arrowColor', Color3.FromHexString(config.color));
-    entry.mesh.setEnabled(true);
+    if (!entry.hasMaterialStatic || (config.breathingEnabled && entry.lastBreathingPhase !== entry.breathingPhase)) {
+      entry.material.setFloat('breathingPhase', entry.breathingPhase);
+      entry.lastBreathingPhase = entry.breathingPhase;
+    }
+    if (!entry.hasMaterialStatic || entry.lastBreathingFactor !== breathingFactor) {
+      entry.material.setFloat('breathingFactor', breathingFactor);
+      entry.lastBreathingFactor = breathingFactor;
+    }
+    if (!entry.hasMaterialStatic || entry.lastDirection !== direction) {
+      entry.material.setFloat('direction', direction);
+      entry.lastDirection = direction;
+    }
+    if (!entry.hasMaterialStatic || entry.lastStyleValue !== styleValue) {
+      entry.material.setFloat('arrowStyle', styleValue);
+      entry.lastStyleValue = styleValue;
+    }
+    if (!entry.hasMaterialStatic || entry.lastStripLength !== length) {
+      entry.material.setFloat('stripLength', length);
+      entry.lastStripLength = length;
+    }
+    if (!entry.hasMaterialStatic || entry.lastStripWidth !== width) {
+      entry.material.setFloat('stripWidth', width);
+      entry.lastStripWidth = width;
+    }
+    if (!entry.hasMaterialStatic || entry.lastArrowLength !== config.arrowLength) {
+      entry.material.setFloat('arrowLength', config.arrowLength);
+      entry.lastArrowLength = config.arrowLength;
+    }
+    if (!entry.hasMaterialStatic || entry.lastArrowWidth !== effectiveArrowWidth) {
+      entry.material.setFloat('arrowWidth', effectiveArrowWidth);
+      entry.lastArrowWidth = effectiveArrowWidth;
+    }
+    if (!entry.hasMaterialStatic || entry.lastSpacing !== config.spacing) {
+      entry.material.setFloat('spacing', config.spacing);
+      entry.lastSpacing = config.spacing;
+    }
+    if (!entry.hasMaterialStatic || entry.lastOpacity !== config.opacity) {
+      entry.material.setFloat('opacity', config.opacity);
+      entry.lastOpacity = config.opacity;
+    }
+    if (!entry.hasMaterialStatic || entry.lastColor !== config.color) {
+      entry.material.setColor3('arrowColor', Color3.FromHexString(config.color));
+      entry.lastColor = config.color;
+    }
+    entry.hasMaterialStatic = true;
+    entry.hasHiddenMaterialState = false;
+    if (!entry.meshEnabled) {
+      entry.mesh.setEnabled(true);
+      entry.meshEnabled = true;
+    }
     return null;
   }
 
@@ -420,7 +607,36 @@ export class ConveyorSurfaceArrowRenderer {
     material.disableDepthWrite = true;
     material.depthFunction = Constants.LEQUAL;
     mesh.material = material;
-    const entry = { root, mesh, material, surface: null, phase: 0, breathingPhase: 0 };
+    const entry: ArrowEntry = {
+      root, mesh, material, surface: null, phase: 0, breathingPhase: 0,
+      meshEnabled: true,
+      hasHostFrame: false,
+      lastHostFrameValues: new Float32Array(16),
+      lastBounds: null,
+      hasFrame: false,
+      lastFrameValues: new Float32Array(16),
+      lastSurfaceY: undefined,
+      lastSurfaceWidth: undefined,
+      lastConfigLength: 0,
+      lastConfigWidth: 0,
+      lastEndMargin: 0,
+      lastSurfaceOffset: 0,
+      lastOffsetAlong: 0,
+      lastOffsetAcross: 0,
+      lastDirection: 0,
+      lastStyleValue: NaN,
+      lastStripLength: NaN,
+      lastStripWidth: NaN,
+      lastArrowLength: NaN,
+      lastArrowWidth: NaN,
+      lastSpacing: NaN,
+      lastOpacity: NaN,
+      lastColor: '',
+      lastBreathingPhase: NaN,
+      lastBreathingFactor: NaN,
+      hasMaterialStatic: false,
+      hasHiddenMaterialState: false,
+    };
     this.entries.set(entityId, entry);
     return entry;
   }

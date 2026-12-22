@@ -6,6 +6,22 @@ type Scalar = number | boolean | null | undefined;
 const sameScalar = (left: Scalar, right: Scalar): boolean => left === right
   || (left == null && right == null) || (typeof left === 'number' && typeof right === 'number' && Number.isNaN(left) && Number.isNaN(right));
 
+/** 识别由 LocatorFetchRuntime 管理且带单调版本戳的静态货箱 ThinInstance 批次。 */
+export function isVersionedStaticFetchBatch(mesh: AbstractMesh): boolean {
+  const metadata = mesh.metadata as { locatorFetchBatch?: unknown; locatorFetchBatchVersion?: unknown } | null | undefined;
+  return metadata?.locatorFetchBatch === true
+    && typeof metadata.locatorFetchBatchVersion === 'number'
+    && Number.isFinite(metadata.locatorFetchBatchVersion);
+}
+
+/** 读取静态货箱批次版本戳；普通网格恒返回 0。 */
+export function readStaticFetchBatchVersion(mesh: AbstractMesh): number {
+  const metadata = mesh.metadata as { locatorFetchBatchVersion?: unknown } | null | undefined;
+  return typeof metadata?.locatorFetchBatchVersion === 'number' && Number.isFinite(metadata.locatorFetchBatchVersion)
+    ? metadata.locatorFetchBatchVersion
+    : 0;
+}
+
 /** 矩阵快照保留 JS number 精度，兼容 Babylon 的 64 位矩阵配置。 */
 export class HybridShadowMatrixSnapshot {
   private readonly values = new Float64Array(16);
@@ -106,6 +122,7 @@ export class HybridShadowNumericSignature {
   private renderingGroupId = 0;
   private geometryId?: number;
   private geometryVersion = 0;
+  private fetchBatchVersion = 0;
   private vertices?: number;
   private indices?: number;
   private materialId?: number;
@@ -115,14 +132,17 @@ export class HybridShadowNumericSignature {
   update(mesh: AbstractMesh, source: Mesh | null, geometry: Geometry | null | undefined, version: number, world: Matrix): boolean {
     const disposed = mesh.isDisposed(), enabled = mesh.isEnabled();
     const vertices = source?.getTotalVertices(), indices = source?.getTotalIndices(), materialId = mesh.material?.uniqueId;
+    const fetchBatchVersion = isVersionedStaticFetchBatch(mesh) ? readStaticFetchBatchVersion(mesh) : 0;
     let changed = !this.valid || this.disposed !== disposed || this.enabled !== enabled || this.visible !== mesh.isVisible
       || !sameScalar(this.visibility, mesh.visibility) || this.renderingGroupId !== mesh.renderingGroupId
       || this.geometryId !== geometry?.uniqueId || this.geometryVersion !== version
+      || this.fetchBatchVersion !== fetchBatchVersion
       || this.vertices !== vertices || this.indices !== indices || this.materialId !== materialId;
     if (changed) {
       this.valid = true; this.disposed = disposed; this.enabled = enabled; this.visible = mesh.isVisible;
       this.visibility = mesh.visibility; this.renderingGroupId = mesh.renderingGroupId;
-      this.geometryId = geometry?.uniqueId; this.geometryVersion = version; this.vertices = vertices; this.indices = indices; this.materialId = materialId;
+      this.geometryId = geometry?.uniqueId; this.geometryVersion = version; this.fetchBatchVersion = fetchBatchVersion;
+      this.vertices = vertices; this.indices = indices; this.materialId = materialId;
     }
     // 已判定失效时仍同步快照，避免下一稳定帧再次失效。
     if (this.world.update(world)) changed = true;
@@ -151,6 +171,7 @@ export function legacyHybridShadowSignature(mesh: AbstractMesh, source: Mesh | n
       texture?.uniqueId, texture?.isReady(), texture?.coordinatesIndex, ...(texture?.getTextureMatrix().asArray() ?? []),
       texture?.getClassName() === 'DynamicTexture' ? mesh.getScene().getFrameId() : 0].join(',');
   });
+  const fetchBatchVersion = isVersionedStaticFetchBatch(mesh) ? readStaticFetchBatchVersion(mesh) : 0;
   return [mesh.isDisposed(), mesh.isEnabled(), mesh.isVisible, mesh.visibility, mesh.renderingGroupId, ...world.asArray(),
-    geometry?.uniqueId, version, source?.getTotalVertices(), source?.getTotalIndices(), mesh.material?.uniqueId, ...materialSignatures].join(',');
+    geometry?.uniqueId, version, fetchBatchVersion, source?.getTotalVertices(), source?.getTotalIndices(), mesh.material?.uniqueId, ...materialSignatures].join(',');
 }

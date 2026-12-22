@@ -13085,7 +13085,7 @@
           "text": "assert.equal(metrics.textureBytes, metrics.cacheBytes, '整图复用没有独立深度副本');"
         }
       ],
-      "sha256": "9cb76a7652fc781464acfe13c7b834d7daf5a17dd5813d35ae814078aa78bf52"
+      "sha256": "5f29217d3e62fe87febbb22778990e42c0a8056699262d0a293e62957bcad424"
     },
     {
       "file": "tests/runtime/lightingDraftPreviewController.test.mjs",
@@ -13870,7 +13870,7 @@
       "prerequisites": [
         "安装锁定依赖，使用独立 Node 进程和 Babylon NullEngine（合成几何，不依赖本机 SharedResources 资产）。"
       ],
-      "sha256": "537d44a0a9af8588c78a00a37aa52bde418cd545eae509d04131fa0add72959c",
+      "sha256": "3d5a529bcfd809c938aa194511cd41efe11d28cbbb9b387b274dfc7257071e61",
       "evidence": [
         {
           "line": 1,

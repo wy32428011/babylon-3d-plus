@@ -160,7 +160,8 @@ export class SceneRuntime {
       get assets() { return owner().assets; },
       get telemetry() { return owner().telemetry; },
       get variants() { return owner().variants; },
-      get arrays() { return owner().arrays; }
+      get arrays() { return owner().arrays; },
+      get fetch() { return owner().fetch; }
     });
     this.selection = new ScenePickingAndSelectionController(context, {
       get document() { return owner().document; },
@@ -222,7 +223,8 @@ export class SceneRuntime {
       get parameters() { return owner().parameters; },
       get assets() { return owner().assets; },
       get selection() { return owner().selection; },
-      get document() { return owner().document; }
+      get document() { return owner().document; },
+      get environment() { return owner().environment; }
     });
     this.telemetry = new SceneTelemetryController(context, {
       get arrays() { return owner().arrays; },

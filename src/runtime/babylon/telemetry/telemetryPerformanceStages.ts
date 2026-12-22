@@ -7,11 +7,13 @@ export type TelemetryPerformanceStages = {
   diagnosticsMs: number;
   baselineMs: number;
   alarmsMs: number;
+  conveyorSurfaceArrowsMs?: number;
+  motionArrowsMs?: number;
 };
 
 export function createTelemetryPerformanceStages(): TelemetryPerformanceStages {
   return { candidatesMs: 0, contextMs: 0, driverMs: 0, arrayRefreshMs: 0, externalCargoMs: 0,
-    diagnosticsMs: 0, baselineMs: 0, alarmsMs: 0 };
+    diagnosticsMs: 0, baselineMs: 0, alarmsMs: 0, conveyorSurfaceArrowsMs: 0, motionArrowsMs: 0 };
 }
 
 /** 只复制固定的数值字段，性能报告不携带模型、遥测点位或任意附加属性。 */

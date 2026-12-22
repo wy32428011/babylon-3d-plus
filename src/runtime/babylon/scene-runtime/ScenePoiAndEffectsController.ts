@@ -57,7 +57,7 @@ import { awaitLightingTaskStep } from '../lightingBakeTask';
 /** 此领域仅能访问明确列出的协作能力，资源与缓存由所属 Controller 持有。 */
 type Dependencies = {
   readonly telemetry: Pick<SceneTelemetryController, 'telemetryPreviewActive' | 'setModelEntranceHidden'>;
-  readonly outputs: Pick<GeneratedModelOutputController, 'generatedOutputOwners' | 'setModelEntranceOutputsHidden' | 'spawnedDeviceModels' | 'spawnedDeviceRevealPending' | 'createCarrierOutput' | 'disposeCarrierOutput'>;
+  readonly outputs: Pick<GeneratedModelOutputController, 'generatedOutputOwners' | 'setModelEntranceOutputsHidden' | 'spawnedDeviceModels' | 'spawnedDeviceRevealPending' | 'createCarrierOutput' | 'rebindCarrierOutput' | 'disposeCarrierOutput'>;
   readonly fetch: Pick<SceneLocatorFetchController, 'locatorFetchRuntimes' | 'setModelEntranceHidden'>;
   readonly environment: Pick<EnvironmentAndSkyboxController, 'environmentRuntime' | 'lightingRuntime'>;
   readonly document: Pick<SceneDocumentController, 'syncedEntities' | 'isEntityVisible'>;
@@ -410,6 +410,7 @@ export class ScenePoiAndEffectsController {
           getRigDeclaration: () => paintingLineDeclarationReaders?.rig(target.modelAsset) ?? null,
           getError: () => owner.readinessError
             ?? (owner.failedTargetSignatures.size > 0 ? '共享生成模板加载失败。' : null),
+          rebind: nextSkidNo => this.dependencies.outputs.rebindCarrierOutput(owner, nextSkidNo),
           dispose: () => this.dependencies.outputs.disposeCarrierOutput(owner),
         };
       },

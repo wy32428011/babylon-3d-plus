@@ -275,14 +275,89 @@ export function resolveAgvMapNodeId(map: AgvMapDefinition, pointOrStationName: s
   return map.nodes.some(node => node.id === target) ? target : null;
 }
 
+type AgvNodeSpatialIndex = {
+  length: number;
+  firstId: string;
+  lastId: string;
+  cellSize: number;
+  grid: Map<number, AgvMapDefinition['nodes']>;
+};
+
+const AGV_NODE_SPATIAL_STRIDE = 131072;
+const AGV_NODE_SPATIAL_HALF = 65536;
+const agvNodeSpatialCache = new WeakMap<readonly AgvMapDefinition['nodes'][number][], AgvNodeSpatialIndex>();
+
+function packAgvCellKey(cellX: number, cellY: number): number {
+  return (cellX + AGV_NODE_SPATIAL_HALF) * AGV_NODE_SPATIAL_STRIDE + (cellY + AGV_NODE_SPATIAL_HALF);
+}
+
+function getAgvNodeSpatialIndex(nodes: AgvMapDefinition['nodes']): AgvNodeSpatialIndex | null {
+  if (nodes.length < 32) return null;
+  const firstId = nodes[0]?.id ?? '';
+  const lastId = nodes[nodes.length - 1]?.id ?? '';
+  const cached = agvNodeSpatialCache.get(nodes);
+  if (cached && cached.length === nodes.length && cached.firstId === firstId && cached.lastId === lastId) {
+    return cached;
+  }
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (let index = 0; index < nodes.length; index += 1) {
+    const node = nodes[index];
+    if (node.x < minX) minX = node.x;
+    if (node.x > maxX) maxX = node.x;
+    if (node.y < minY) minY = node.y;
+    if (node.y > maxY) maxY = node.y;
+  }
+  const span = Math.max(maxX - minX, maxY - minY, 1);
+  const cellSize = Math.max(1, span / 32);
+  const grid = new Map<number, AgvMapDefinition['nodes']>();
+  for (let index = 0; index < nodes.length; index += 1) {
+    const node = nodes[index];
+    const key = packAgvCellKey(Math.floor(node.x / cellSize), Math.floor(node.y / cellSize));
+    const bucket = grid.get(key);
+    if (bucket) bucket.push(node);
+    else grid.set(key, [node]);
+  }
+  const built: AgvNodeSpatialIndex = { length: nodes.length, firstId, lastId, cellSize, grid };
+  agvNodeSpatialCache.set(nodes, built);
+  return built;
+}
+
 export function findAgvMapNodeWithinRadius(
   map: AgvMapDefinition,
   point: AgvMapPoint,
   radius: number,
 ): string | null {
   if (!Number.isFinite(radius) || radius < 0) return null;
+  const radiusSquared = radius * radius;
+  const spatial = getAgvNodeSpatialIndex(map.nodes);
+  if (spatial) {
+    const cellRadius = Math.ceil(radius / spatial.cellSize);
+    if (cellRadius <= 3) {
+      const centerX = Math.floor(point.x / spatial.cellSize);
+      const centerY = Math.floor(point.y / spatial.cellSize);
+      let closestNodeId: string | null = null;
+      let closestDistanceSquared = radiusSquared;
+      for (let cellX = centerX - cellRadius; cellX <= centerX + cellRadius; cellX += 1) {
+        for (let cellY = centerY - cellRadius; cellY <= centerY + cellRadius; cellY += 1) {
+          const bucket = spatial.grid.get(packAgvCellKey(cellX, cellY));
+          if (!bucket) continue;
+          for (let index = 0; index < bucket.length; index += 1) {
+            const node = bucket[index];
+            const distanceSquared = (point.x - node.x) ** 2 + (point.y - node.y) ** 2;
+            if (distanceSquared > closestDistanceSquared) continue;
+            closestNodeId = node.id;
+            closestDistanceSquared = distanceSquared;
+          }
+        }
+      }
+      return closestNodeId;
+    }
+  }
   let closestNodeId: string | null = null;
-  let closestDistanceSquared = radius * radius;
+  let closestDistanceSquared = radiusSquared;
   for (const node of map.nodes) {
     const distanceSquared = (point.x - node.x) ** 2 + (point.y - node.y) ** 2;
     if (distanceSquared > closestDistanceSquared) continue;

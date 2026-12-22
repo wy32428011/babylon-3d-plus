@@ -82,13 +82,18 @@ type RobotJointGroupRuntime = {
 };
 
 type RobotModelRuntime = {
-  signature: string;
+  configSource: unknown;
+  scriptRuntime: ModelRuntimeEntry['externalScriptRuntime'];
+  scriptSignature: string;
+  parameterSignature: string;
+  calibration: unknown;
   config: RobotMotionConfig;
   groups: Record<RobotJointTarget, RobotJointGroupRuntime>;
   lastSnapshot: DeviceTelemetrySnapshot | null;
   lastSampleTimeMs: number;
   elapsedSeconds: number;
   durationSeconds: number;
+  appliedIdle: boolean;
 };
 
 const baselineRotations = new WeakMap<TransformNode, Quaternion>();
@@ -124,8 +129,25 @@ function readOffsets(value: unknown, fallback: number[], length: number): number
   });
 }
 
+function cloneJointMotionConfig(source: RobotJointMotionConfig): RobotJointMotionConfig {
+  return {
+    field: source.field,
+    nodes: [...source.nodes],
+    axes: [...source.axes],
+    signs: [...source.signs],
+    offsets: [...source.offsets],
+  };
+}
+
 function cloneDefaultMotionConfig(): RobotMotionConfig {
-  return JSON.parse(JSON.stringify(DEFAULT_ROBOT_MOTION_CONFIG)) as RobotMotionConfig;
+  return {
+    angleUnit: DEFAULT_ROBOT_MOTION_CONFIG.angleUnit,
+    arms: {
+      L: cloneJointMotionConfig(DEFAULT_ROBOT_MOTION_CONFIG.arms.L),
+      R: cloneJointMotionConfig(DEFAULT_ROBOT_MOTION_CONFIG.arms.R),
+    },
+    waist: cloneJointMotionConfig(DEFAULT_ROBOT_MOTION_CONFIG.waist),
+  };
 }
 
 function mergeRobotMotionConfig(value: unknown): RobotMotionConfig {
@@ -299,9 +321,11 @@ export class RobotTelemetryDriver {
         }
         state.lastSnapshot = snapshot;
         state.lastSampleTimeMs = sampleTimeMs;
+        state.appliedIdle = false;
       }
     }
 
+    let anglesChanged = false;
     if (state.elapsedSeconds < state.durationSeconds) {
       state.elapsedSeconds = Math.min(state.durationSeconds, state.elapsedSeconds + Math.max(0, deltaSeconds));
       const progress = state.elapsedSeconds / state.durationSeconds;
@@ -312,8 +336,12 @@ export class RobotTelemetryDriver {
             + (group.targetAngles[index] - group.startAngles[index]) * progress;
         }
       }
+      anglesChanged = true;
     }
-    for (const group of Object.values(state.groups)) this.applyCurrentAngles(group);
+    if (anglesChanged || !state.appliedIdle) {
+      for (const group of Object.values(state.groups)) this.applyCurrentAngles(group);
+      state.appliedIdle = state.elapsedSeconds >= state.durationSeconds;
+    }
   }
 
   getDebugJointOffset(model: ModelRuntimeEntry, target: RobotJointTarget, jointIndex: number): number | null {
@@ -369,16 +397,29 @@ export class RobotTelemetryDriver {
   }
 
   private resolveModelState(model: ModelRuntimeEntry): RobotModelRuntime {
-    const config = readRobotMotionConfig(model);
-    const signature = JSON.stringify(config);
+    const persisted = model.entitySnapshot?.components.modelAsset?.dataDrivenConfig
+      ?? model.resolvedModelAsset?.dataDrivenConfig;
+    const configSource = persisted?.specializedMotion ?? null;
+    const calibration = model.telemetryBinding?.robotJointCalibration ?? null;
     const cached = this.modelStates.get(model);
-    if (cached?.signature === signature
-      && !Object.values(cached.groups).some(group => group.joints.some(joint => joint?.node.isDisposed()))) {
+    if (
+      cached
+      && cached.configSource === configSource
+      && cached.scriptRuntime === model.externalScriptRuntime
+      && cached.scriptSignature === model.externalScriptSignature
+      && cached.parameterSignature === model.parameterSignature
+      && cached.calibration === calibration
+      && !Object.values(cached.groups).some(group => group.joints.some(joint => joint?.node.isDisposed()))
+    ) {
       return cached;
     }
-
+    const config = readRobotMotionConfig(model);
     const state: RobotModelRuntime = {
-      signature,
+      configSource,
+      scriptRuntime: model.externalScriptRuntime,
+      scriptSignature: model.externalScriptSignature,
+      parameterSignature: model.parameterSignature,
+      calibration,
       config,
       groups: {
         L: this.createJointGroupRuntime(model, config.arms.L, config.angleUnit),
@@ -389,6 +430,7 @@ export class RobotTelemetryDriver {
       lastSampleTimeMs: 0,
       elapsedSeconds: 0,
       durationSeconds: 0,
+      appliedIdle: false,
     };
     this.modelStates.set(model, state);
     return state;

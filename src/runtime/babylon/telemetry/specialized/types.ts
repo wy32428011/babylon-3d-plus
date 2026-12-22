@@ -200,6 +200,8 @@ export type GeneratedCargoRuntimeEntry = {
   axialLengthCache: { key: string; lengthMeters: number } | null;
   /** 货箱全生命周期锁定的世界朝向：首次位姿写入时建立，转运/交接只平移不旋转；后续物理旋转设备经改写此字段接入。 */
   lockedWorldRotation: Quaternion | null;
+  /** 最近一次写入 root 的位姿快照，用于静止态跳过重复矩阵强刷。 */
+  lastAppliedPose?: { px: number; py: number; pz: number; rx: number; ry: number; rz: number; rw: number; sx: number; sy: number; sz: number } | null;
 };
 
 export type StackerCargoRuntimeEntry = GeneratedCargoRuntimeEntry;

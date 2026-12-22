@@ -54,6 +54,12 @@ export class AgvTaskRouteHighlight {
   private readonly surface: ShaderMaterial;
   private readonly arrowMaterials: StandardMaterial[] = [];
   private readonly arrows: ArrowEntry[] = [];
+  private readonly tmpPoint = new Vector3();
+  private readonly tmpTangent = new Vector3();
+  private readonly tmpRight = new Vector3();
+  private readonly tmpUp = new Vector3();
+  private lastAppliedProgress = Number.NaN;
+  private lastAppliedTime = Number.NaN;
   private progress = 0;
   private elapsed = 0;
   private disposed = false;
@@ -113,21 +119,34 @@ export class AgvTaskRouteHighlight {
 
   public update(progress: number, deltaSeconds: number): void {
     if (this.disposed) return;
-    this.progress = Math.min(1, Math.max(0, progress));
+    const nextProgress = Math.min(1, Math.max(0, progress));
+    const isFlowing = this.config.style !== 'path-reveal' || this.arrows.length > 0;
+    if (!isFlowing && nextProgress === this.lastAppliedProgress && Number.isFinite(this.lastAppliedTime)) {
+      return;
+    }
+    this.progress = nextProgress;
     if (Number.isFinite(deltaSeconds) && deltaSeconds > 0) this.elapsed += deltaSeconds;
     const totalLength = this.lengths[this.lengths.length - 1] ?? 0;
     const phase = totalLength > 0 ? (this.elapsed * this.config.speed / totalLength) % 1 : 0;
-    this.surface.setFloat('progress', this.progress);
-    this.surface.setFloat('time', phase * this.config.amount);
+    const timeValue = phase * this.config.amount;
+    if (this.progress !== this.lastAppliedProgress) {
+      this.surface.setFloat('progress', this.progress);
+      this.lastAppliedProgress = this.progress;
+    }
+    if (timeValue !== this.lastAppliedTime) {
+      this.surface.setFloat('time', timeValue);
+      this.lastAppliedTime = timeValue;
+    }
     for (const arrow of this.arrows) {
       const fraction = (arrow.offset + phase) % 1;
-      const sample = this.pointOnPath(fraction);
-      arrow.mesh.position.copyFrom(sample.point);
-      const right = Vector3.Cross(this.up, sample.tangent).normalize();
-      const up = Vector3.Cross(sample.tangent, right).normalize();
+      this.samplePointOnPathToRef(fraction, this.tmpPoint, this.tmpTangent);
+      arrow.mesh.position.copyFrom(this.tmpPoint);
+      Vector3.CrossToRef(this.up, this.tmpTangent, this.tmpRight);
+      this.tmpRight.normalize();
+      Vector3.CrossToRef(this.tmpTangent, this.tmpRight, this.tmpUp);
+      this.tmpUp.normalize();
       arrow.mesh.rotationQuaternion ??= Quaternion.Identity();
-      Quaternion.FromLookDirectionRHToRef(sample.tangent, up, arrow.mesh.rotationQuaternion);
-      arrow.mesh.material = this.arrowMaterials[0];
+      Quaternion.FromLookDirectionRHToRef(this.tmpTangent, this.tmpUp, arrow.mesh.rotationQuaternion);
       arrow.mesh.setEnabled(fraction > this.progress);
     }
   }
@@ -226,7 +245,7 @@ export class AgvTaskRouteHighlight {
     }
   }
 
-  private pointOnPath(fraction: number): { point: Vector3; tangent: Vector3 } {
+  private samplePointOnPathToRef(fraction: number, outPoint: Vector3, outTangent: Vector3): void {
     const distance = Math.min(1, Math.max(0, fraction)) * this.lengths[this.lengths.length - 1];
     let low = 1;
     let high = this.lengths.length - 1;
@@ -239,9 +258,8 @@ export class AgvTaskRouteHighlight {
     const end = this.path[low];
     const segmentProgress = (distance - this.lengths[low - 1])
       / Math.max(0.000001, this.lengths[low] - this.lengths[low - 1]);
-    return {
-      point: Vector3.Lerp(start, end, segmentProgress),
-      tangent: end.subtract(start).normalize(),
-    };
+    Vector3.LerpToRef(start, end, segmentProgress, outPoint);
+    end.subtractToRef(start, outTangent);
+    outTangent.normalize();
   }
 }

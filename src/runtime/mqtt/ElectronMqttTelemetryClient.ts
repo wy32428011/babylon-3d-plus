@@ -39,17 +39,20 @@ type ElectronMqttStatus = {
   lastError?: string;
 };
 
+type ElectronMqttMessageEvent = {
+  type: 'message';
+  sourceId: string;
+  subscription: ElectronMqttSubscriptionConfig;
+  topic: string;
+  payloadText: string;
+  receivedAt: number;
+};
+
 type ElectronMqttEvent =
   | { type: 'status'; status: ElectronMqttStatus }
   | { type: 'log'; message: string; receivedAt: number }
-  | {
-      type: 'message';
-      sourceId: string;
-      subscription: ElectronMqttSubscriptionConfig;
-      topic: string;
-      payloadText: string;
-      receivedAt: number;
-    };
+  | ElectronMqttMessageEvent
+  | { type: 'message-batch'; messages: ElectronMqttMessageEvent[] };
 
 type ElectronMqttApi = {
   mqttConfigure: (request: ElectronMqttConfigureRequest) => Promise<ElectronMqttStatus>;
@@ -181,6 +184,18 @@ export class ElectronMqttTelemetryClient {
       return;
     }
 
+    if (event.type === 'message-batch') {
+      for (let index = 0; index < event.messages.length; index += 1) {
+        this.handleMessageEvent(event.messages[index]);
+      }
+      return;
+    }
+
+    this.handleMessageEvent(event);
+  }
+
+  /** 按消息顺序校验并写入遥测仓库。 */
+  private handleMessageEvent(event: ElectronMqttMessageEvent): void {
     if (!this.isMessageForCurrentConfig(event)) return;
 
     try {

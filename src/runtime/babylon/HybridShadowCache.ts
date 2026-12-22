@@ -1,4 +1,9 @@
-import { HybridShadowNumericSignature, legacyHybridShadowSignature } from './hybridShadowSignatures.ts';
+import {
+  HybridShadowNumericSignature,
+  isVersionedStaticFetchBatch,
+  legacyHybridShadowSignature,
+  readStaticFetchBatchVersion,
+} from './hybridShadowSignatures.ts';
 import { registerGeometryUpdateDelegate } from './lightingGeometryUpdates.ts';
 import {
   captureHybridShadowBounds, getHybridShadowSubMeshFallback,
@@ -152,8 +157,9 @@ export class HybridShadowMeshState {
     // 每个实例源只判定一次，逐轮重分类不能对大批次退化为 N² 扫描。
     const staticBatches = new Set<Mesh>();
     for (const [source, batch] of batches) {
+      const thinInstanceDisallowed = source.hasThinInstances && !isVersionedStaticFetchBatch(source);
       const deformable = source.skeleton || source.morphTargetManager
-        || source.bakedVertexAnimationManager?.isEnabled || source.hasThinInstances;
+        || source.bakedVertexAnimationManager?.isEnabled || thinInstanceDisallowed;
       if (!deformable && batch.every(member => roles.get(member)?.mobility === 'static')) staticBatches.add(source);
     }
     const nextStatic = new Set<AbstractMesh>(), nextDynamic = new Set<AbstractMesh>();
@@ -558,7 +564,8 @@ export class HybridShadowCache {
       if (!this.state.isStatic(mesh)) return '包含动态或未确认静态的投射物，使用原生整图实时刷新。';
       const source = mesh instanceof InstancedMesh ? mesh.sourceMesh : mesh instanceof Mesh ? mesh : null;
       if (!source) return '未知投射物使用原生整图实时刷新。';
-      if (!checkedSources.has(source) && (source.skeleton || source.morphTargetManager || source.bakedVertexAnimationManager?.isEnabled || source.hasThinInstances
+      const thinInstanceDisallowed = source.hasThinInstances && !isVersionedStaticFetchBatch(source);
+      if (!checkedSources.has(source) && (source.skeleton || source.morphTargetManager || source.bakedVertexAnimationManager?.isEnabled || thinInstanceDisallowed
         || source.billboardMode || source.infiniteDistance || source.getLODLevels().length || source.doNotSyncBoundingInfo
         || source.getBoundingInfo().isLocked || source.instances.some(instance => !instance.isDisposed() && !this.state.isStatic(instance))
         || source.getVerticesDataKinds().some(kind => source.getVertexBuffer(kind)?.isUpdatable())
@@ -604,7 +611,8 @@ export class HybridShadowCache {
       : light instanceof PointLight ? [light.shadowAngle] : light instanceof SpotLight ? [light.angle, light.shadowAngleScale] : [];
     const materialSignature = (map.renderList ?? []).map(mesh => {
       const source = mesh instanceof InstancedMesh ? mesh.sourceMesh : mesh instanceof Mesh ? mesh : null;
-      return [mesh.uniqueId, mesh.isBlocked, mesh.layerMask, source?.overrideMaterialSideOrientation, source?.useVertexColors, source?.hasVertexAlpha,
+      const fetchBatchVersion = isVersionedStaticFetchBatch(mesh) ? readStaticFetchBatchVersion(mesh) : 0;
+      return [mesh.uniqueId, mesh.isBlocked, mesh.layerMask, fetchBatchVersion, source?.overrideMaterialSideOrientation, source?.useVertexColors, source?.hasVertexAlpha,
       ...(mesh.subMeshes ?? []).map(subMesh => {
         const material = subMesh.getMaterial(), texture = material?.getAlphaTestTexture();
         return [material?.uniqueId, material?.disableDepthWrite, material?.disableColorWrite, material?.needDepthPrePass,

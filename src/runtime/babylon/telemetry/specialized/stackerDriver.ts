@@ -78,7 +78,69 @@ import {
   STACKER_CARGO_PRESENT_SIGNAL_BIT,
 } from './types';
 
+type StackerNodeCache = {
+  assetHandle: ModelRuntimeEntry['assetHandle'];
+  scriptRuntime: ModelRuntimeEntry['externalScriptRuntime'];
+  scriptSignature: string;
+  parameterSignature: string;
+  meshesLength: number;
+  travelNodes: TransformNode[] | null;
+  fixedNodes: TransformNode[] | null;
+  liftNodes: TransformNode[] | null;
+  platformNodes: TransformNode[] | null;
+  forkNodeGroups: StackerForkNodeGroups | null;
+  appliedOffsets: {
+    baselinesRef: Map<TransformNode, Vector3>;
+    tx: number; ty: number; tz: number;
+    lift: number; frontFork: number; backFork: number;
+    hasApplied: boolean;
+  };
+};
+
 export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
+  private readonly nodeCaches = new WeakMap<ModelRuntimeEntry, StackerNodeCache>();
+  private readonly pendingMotionModels = new WeakMap<ModelRuntimeEntry, boolean>();
+
+  hasPendingMotion(model: ModelRuntimeEntry): boolean {
+    const state = model.stackerTelemetry;
+    if (!state) return false;
+    if (state.forkCatchUp) return true;
+    if (Math.abs(state.frontForkOffset) > 1e-5 || Math.abs(state.backForkOffset) > 1e-5) return true;
+    return this.pendingMotionModels.get(model) === true;
+  }
+
+  private getStackerNodeCache(model: ModelRuntimeEntry): StackerNodeCache {
+    const cached = this.nodeCaches.get(model);
+    if (
+      cached
+      && cached.assetHandle === model.assetHandle
+      && cached.scriptRuntime === model.externalScriptRuntime
+      && cached.scriptSignature === model.externalScriptSignature
+      && cached.parameterSignature === model.parameterSignature
+      && cached.meshesLength === (model.meshes?.length ?? 0)
+    ) {
+      return cached;
+    }
+    const next: StackerNodeCache = {
+      assetHandle: model.assetHandle,
+      scriptRuntime: model.externalScriptRuntime,
+      scriptSignature: model.externalScriptSignature,
+      parameterSignature: model.parameterSignature,
+      meshesLength: model.meshes.length,
+      travelNodes: null,
+      fixedNodes: null,
+      liftNodes: null,
+      platformNodes: null,
+      forkNodeGroups: null,
+      appliedOffsets: {
+        baselinesRef: model.stackerTelemetry.nodeBaselines,
+        tx: 0, ty: 0, tz: 0, lift: 0, frontFork: 0, backFork: 0, hasApplied: false,
+      },
+    };
+    this.nodeCaches.set(model, next);
+    return next;
+  }
+
   /** 只读暴露实际驱动解析的运动节点，光照分类不另建名称猜测规则。 */
   getLightingMotionNodes(model: ModelRuntimeEntry): { moving: TransformNode[]; fixed: TransformNode[] } {
     const forks = this.findStackerForkNodeGroups(model);
@@ -117,13 +179,17 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
     const previousBackFork = state.backForkOffset;
     const bodyMotionAllowed = !state.forkCatchUp && targetOffsets !== null;
 
+    let bodyMoving: boolean;
     if (state.forkCatchUp) {
       this.applyStackerForkCatchUpRetract(model, snapshot, deltaSeconds);
+      bodyMoving = true;
     } else {
       const travelMoving = this.applyStackerRootMotion(model, snapshot, targetOffsets?.travelOffset ?? null, deltaSeconds);
       const liftMoving = this.applyStackerLiftMotion(model, snapshot, targetOffsets?.liftOffset ?? null, deltaSeconds);
-      this.applyStackerForkMotion(model, snapshot, frontCell.cell, deltaSeconds, travelMoving || liftMoving, frontCell.mismatch, frontCommand, backCommand);
+      bodyMoving = travelMoving || liftMoving;
+      this.applyStackerForkMotion(model, snapshot, frontCell.cell, deltaSeconds, bodyMoving, frontCell.mismatch, frontCommand, backCommand);
     }
+    this.pendingMotionModels.set(model, !snapshot.faulted && bodyMoving);
     this.applyStackerNodeMotionOffsets(model);
     this.applyStackerCargoMotion(model, snapshot, frontCell.cell?.locator ?? null, frontCell.cell?.supportPosition ?? null, deltaSeconds, frontCommand, backCommand);
     this.writeStackerTelemetryMetadata(model, snapshot, frontCell.cell?.locator ?? null);
@@ -1610,7 +1676,24 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
   private applyStackerNodeMotionOffsets(model: ModelRuntimeEntry): void {
     const state = model.stackerTelemetry;
     const travelPosition = state.rootPosition ?? state.rootBasePosition;
-    const travelWorldOffset = travelPosition.subtract(state.rootBasePosition);
+    const tx = travelPosition.x - state.rootBasePosition.x;
+    const ty = travelPosition.y - state.rootBasePosition.y;
+    const tz = travelPosition.z - state.rootBasePosition.z;
+    const cache = this.getStackerNodeCache(model);
+    const applied = cache.appliedOffsets;
+    if (
+      applied.hasApplied
+      && applied.baselinesRef === state.nodeBaselines
+      && Math.abs(applied.tx - tx) <= 1e-6
+      && Math.abs(applied.ty - ty) <= 1e-6
+      && Math.abs(applied.tz - tz) <= 1e-6
+      && Math.abs(applied.lift - state.liftOffset) <= 1e-6
+      && Math.abs(applied.frontFork - state.frontForkOffset) <= 1e-6
+      && Math.abs(applied.backFork - state.backForkOffset) <= 1e-6
+    ) {
+      return;
+    }
+    const travelWorldOffset = new Vector3(tx, ty, tz);
     const liftWorldOffset = getModelAxis(model.root, 'y').scale(state.liftOffset);
     const forkAxis = getModelAxis(model.root, readStackerMotionAxis(model.externalScriptRuntime?.getDataDrivenConfigs() ?? [], 'fork'));
     const frontOffset = this.splitForkOffset(state.frontForkOffset);
@@ -1628,6 +1711,12 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
     this.addStackerForkStageOffsets(offsets, frontStageOneNodes, frontStageTwoNodes, forkAxis, frontOffset);
     this.addStackerForkStageOffsets(offsets, backStageOneNodes, backStageTwoNodes, forkAxis, backOffset);
     applyWorldOffsetsFromBaselines(state.nodeBaselines, offsets);
+    applied.baselinesRef = state.nodeBaselines;
+    applied.tx = tx; applied.ty = ty; applied.tz = tz;
+    applied.lift = state.liftOffset;
+    applied.frontFork = state.frontForkOffset;
+    applied.backFork = state.backForkOffset;
+    applied.hasApplied = true;
   }
 
   /** 将单侧货叉总偏移拆到一段/二段节点；没有二段节点时保持旧模型整体伸缩行为。 */
@@ -1649,37 +1738,45 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
 
   /** 查找随水平行走机构移动的节点；优先使用模型脚本 dataDriven 声明，缺失时回退当前 Stacker GLB 名称。 */
   private findStackerTravelNodes(model: ModelRuntimeEntry): TransformNode[] {
+    const cache = this.getStackerNodeCache(model);
+    if (cache.travelNodes && cache.travelNodes.every(node => !node.isDisposed())) return cache.travelNodes;
     const configuredNames = this.readStackerMotionNodeNames(model, 'travel');
     const configuredNodes = configuredNames.length > 0 ? findModelNodesByName(model, this.scene, configuredNames) : [];
+    let resolved: TransformNode[];
     if (configuredNodes.length > 0) {
       const forkGroups = this.findStackerForkNodeGroups(model);
-      return this.excludeStackerFixedNodes(model, uniqueTransformNodes([
+      resolved = this.excludeStackerFixedNodes(model, uniqueTransformNodes([
         ...configuredNodes,
         ...forkGroups.frontStageTwoNodes,
         ...forkGroups.backStageTwoNodes,
       ]));
+    } else {
+      const exactNodes = findModelNodesByName(model, this.scene, STACKER_FALLBACK_TRAVEL_NODE_NAMES);
+      resolved = exactNodes.length > 0
+        ? this.excludeStackerFixedNodes(model, exactNodes)
+        : this.excludeStackerFixedNodes(
+          model,
+          findModelNodes(
+            model,
+            this.scene,
+            this.readStackerMotionFallbackPattern(model, 'travel', /dingbuhuagui|dingbu|dibu|lizhu|dianji|caozuotai|xiang|huocha|顶部|底部|立柱|电机|操作台|载货|货叉/i),
+          ),
+        );
     }
-
-    const exactNodes = findModelNodesByName(model, this.scene, STACKER_FALLBACK_TRAVEL_NODE_NAMES);
-    if (exactNodes.length > 0) {
-      return this.excludeStackerFixedNodes(model, exactNodes);
-    }
-
-    return this.excludeStackerFixedNodes(
-      model,
-      findModelNodes(
-        model,
-        this.scene,
-        this.readStackerMotionFallbackPattern(model, 'travel', /dingbuhuagui|dingbu|dibu|lizhu|dianji|caozuotai|xiang|huocha|顶部|底部|立柱|电机|操作台|载货|货叉/i),
-      ),
-    );
+    cache.travelNodes = resolved;
+    return resolved;
   }
 
   /** 查找模型脚本声明或当前 GLB 中的固定轨道节点，水平遥测不会直接写入这些节点。 */
   private findStackerFixedNodes(model: ModelRuntimeEntry): TransformNode[] {
+    const cache = this.getStackerNodeCache(model);
+    if (cache.fixedNodes && cache.fixedNodes.every(node => !node.isDisposed())) return cache.fixedNodes;
     const configuredNodes = findModelNodesByName(model, this.scene, this.readStackerFixedNodeNames(model));
-    if (configuredNodes.length > 0) return configuredNodes;
-    return findModelNodesByName(model, this.scene, STACKER_FALLBACK_FIXED_NODE_NAMES);
+    const resolved = configuredNodes.length > 0
+      ? configuredNodes
+      : findModelNodesByName(model, this.scene, STACKER_FALLBACK_FIXED_NODE_NAMES);
+    cache.fixedNodes = resolved;
+    return resolved;
   }
 
   /** 从候选运动节点中剔除固定轨道节点，避免上下轨道被行走偏移带动。 */
@@ -1713,15 +1810,19 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
 
   /** 查找载货台和货叉节点，升降时这两类部件需要一起动；优先使用模型脚本 dataDriven 声明。 */
   private findStackerLiftNodes(model: ModelRuntimeEntry): TransformNode[] {
+    const cache = this.getStackerNodeCache(model);
+    if (cache.liftNodes && cache.liftNodes.every(node => !node.isDisposed())) return cache.liftNodes;
     const configuredNames = this.readStackerMotionNodeNames(model, 'lift');
     const configuredNodes = configuredNames.length > 0 ? findModelNodesByName(model, this.scene, configuredNames) : [];
-    if (configuredNodes.length > 0) return configuredNodes;
-
-    return uniqueTransformNodes([
-      ...this.findStackerPlatformNodes(model),
-      ...this.findStackerForkNodeGroups(model).frontNodes,
-      ...this.findStackerForkNodeGroups(model).backNodes,
-    ]);
+    const resolved = configuredNodes.length > 0
+      ? configuredNodes
+      : uniqueTransformNodes([
+        ...this.findStackerPlatformNodes(model),
+        ...this.findStackerForkNodeGroups(model).frontNodes,
+        ...this.findStackerForkNodeGroups(model).backNodes,
+      ]);
+    cache.liftNodes = resolved;
+    return resolved;
   }
 
   /** 将载货台升降偏移限制在配置行程与物理行程的交集内：配置读 dataDriven.motion.lift.limits，物理行程由整机框架与载货台基线投影得出；两者都不可用时保持 [0, +∞) 现行为。 */
@@ -1747,10 +1848,14 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
 
   /** 查找 stacker 载货台节点。 */
   private findStackerPlatformNodes(model: ModelRuntimeEntry): TransformNode[] {
+    const cache = this.getStackerNodeCache(model);
+    if (cache.platformNodes && cache.platformNodes.every(node => !node.isDisposed())) return cache.platformNodes;
     const namedNodes = findModelNodesByName(model, this.scene, ['xiang.13']);
-    return namedNodes.length > 0
+    const resolved = namedNodes.length > 0
       ? namedNodes
       : findModelNodes(model, this.scene, this.readStackerMotionFallbackPattern(model, 'lift', /platform|cargo|bay|xiang|台|仓/i));
+    cache.platformNodes = resolved;
+    return resolved;
   }
 
   /**
@@ -1761,7 +1866,16 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
    * 使校准距离与货物跟随仍能解析到物理叉，且该侧 stage 为空不产生双重位移。
    */
   private findStackerForkNodeGroups(model: ModelRuntimeEntry): StackerForkNodeGroups {
+    const cache = this.getStackerNodeCache(model);
+    if (
+      cache.forkNodeGroups
+      && cache.forkNodeGroups.frontNodes.every(node => !node.isDisposed())
+      && cache.forkNodeGroups.backNodes.every(node => !node.isDisposed())
+    ) {
+      return cache.forkNodeGroups;
+    }
     const configured = this.readStackerForkStageNodeNames(model);
+    let resolved: StackerForkNodeGroups;
     if (configured) {
       const frontStageOneNodes = findModelNodesByName(model, this.scene, configured.frontStageOne);
       const frontStageTwoNodes = findModelNodesByName(model, this.scene, configured.frontStageTwo);
@@ -1769,7 +1883,7 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
       const backStageTwoNodes = findModelNodesByName(model, this.scene, configured.backStageTwo);
       const frontNodes = uniqueTransformNodes([...frontStageOneNodes, ...frontStageTwoNodes]);
       const backNodes = uniqueTransformNodes([...backStageOneNodes, ...backStageTwoNodes]);
-      return {
+      resolved = {
         frontNodes: frontNodes.length > 0 ? frontNodes : backNodes,
         backNodes: backNodes.length > 0 ? backNodes : frontNodes,
         frontStageOneNodes,
@@ -1777,34 +1891,36 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
         backStageOneNodes,
         backStageTwoNodes,
       };
+    } else {
+      // 当前 Stacker GLB：huocha2.10 为一段叉（得 stageOneOffset），huocha.9 为二段叉（得 totalOffset）；后叉与前叉共享
+      const exactStageOneNodes = findModelNodesByName(model, this.scene, ['huocha2.10']);
+      const exactStageTwoNodes = findModelNodesByName(model, this.scene, ['huocha.9']);
+      if (exactStageOneNodes.length > 0 || exactStageTwoNodes.length > 0) {
+        const frontNodes = uniqueTransformNodes([...exactStageOneNodes, ...exactStageTwoNodes]);
+        resolved = {
+          frontNodes,
+          backNodes: frontNodes,
+          frontStageOneNodes: exactStageOneNodes,
+          frontStageTwoNodes: exactStageTwoNodes,
+          backStageOneNodes: [],
+          backStageTwoNodes: [],
+        };
+      } else {
+        const forkNodes = findModelNodes(model, this.scene, this.readStackerMotionFallbackPattern(model, 'fork', /fork|叉|huocha|cha\d*/i));
+        const frontStageOneNodes = forkNodes.slice(0, 1);
+        const backStageOneNodes = forkNodes.slice(1, 2);
+        resolved = {
+          frontNodes: frontStageOneNodes,
+          backNodes: backStageOneNodes,
+          frontStageOneNodes,
+          frontStageTwoNodes: [],
+          backStageOneNodes,
+          backStageTwoNodes: [],
+        };
+      }
     }
-
-    // 当前 Stacker GLB：huocha2.10 为一段叉（得 stageOneOffset），huocha.9 为二段叉（得 totalOffset）；后叉与前叉共享
-    const exactStageOneNodes = findModelNodesByName(model, this.scene, ['huocha2.10']);
-    const exactStageTwoNodes = findModelNodesByName(model, this.scene, ['huocha.9']);
-    if (exactStageOneNodes.length > 0 || exactStageTwoNodes.length > 0) {
-      const frontNodes = uniqueTransformNodes([...exactStageOneNodes, ...exactStageTwoNodes]);
-      return {
-        frontNodes,
-        backNodes: frontNodes,
-        frontStageOneNodes: exactStageOneNodes,
-        frontStageTwoNodes: exactStageTwoNodes,
-        backStageOneNodes: [],
-        backStageTwoNodes: [],
-      };
-    }
-
-    const forkNodes = findModelNodes(model, this.scene, this.readStackerMotionFallbackPattern(model, 'fork', /fork|叉|huocha|cha\d*/i));
-    const frontStageOneNodes = forkNodes.slice(0, 1);
-    const backStageOneNodes = forkNodes.slice(1, 2);
-    return {
-      frontNodes: frontStageOneNodes,
-      backNodes: backStageOneNodes,
-      frontStageOneNodes,
-      frontStageTwoNodes: [],
-      backStageOneNodes,
-      backStageTwoNodes: [],
-    };
+    cache.forkNodeGroups = resolved;
+    return resolved;
   }
 
   /** 读取模型脚本 dataDriven.motion.fork 声明的前后叉两段节点名，任一数组非空即视为完整配置。 */

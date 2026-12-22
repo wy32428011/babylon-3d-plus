@@ -3,7 +3,12 @@ import { resolveConveyorSurfaceArrowsConfig, type ConveyorSurfaceArrowsConfig } 
 import { conveyorSurfaceArrowSession } from '../../conveyorSurfaceArrowSession';
 import { deviceTelemetryStore } from '../../mqtt/deviceTelemetry';
 import { readConveyorCargoTravelConfig } from './specialized/specializedModelAssets';
-import { collectSpecializedTelemetryConflictKeys, resolveSpecializedTelemetryBinding, resolveSpecializedTelemetrySnapshot } from './specializedTelemetryBinding';
+import {
+  collectSpecializedTelemetryConflictKeys,
+  resolveSpecializedTelemetryBinding,
+  resolveSpecializedTelemetrySnapshot,
+  type ResolvedSpecializedTelemetryBinding,
+} from './specializedTelemetryBinding';
 import { resolveConveyorTrajectoryForwardSign } from './conveyorMotionSignal';
 import { resolveConveyorSurfaceArrowState } from './conveyorSurfaceArrowState';
 
@@ -21,26 +26,117 @@ export interface ConveyorSurfaceArrowVisual {
   dispose(): void;
 }
 
+type CachedArrowBinding = {
+  assetCode: string;
+  enabled: boolean | undefined;
+  sourceId: string | undefined;
+  configuredDeviceType: string | undefined;
+  bindingAssetCode: string | undefined;
+  staleAfterMs: number | undefined;
+  binding: ResolvedSpecializedTelemetryBinding | null;
+};
+
+type ArrowFrameEntry = {
+  entityId: string;
+  model: ModelRuntimeEntry;
+  deviceType: string | null;
+  visible: boolean;
+  binding: ResolvedSpecializedTelemetryBinding | null;
+};
+
 /** 同一逐帧入口处理有效和失效状态；货物 Driver 的断流续行不影响箭头。 */
 export class ConveyorSurfaceArrowSystem {
   private diagnosticIds = new Set<string>();
+  private nextDiagnosticIds = new Set<string>();
+  private readonly retainedIds = new Set<string>();
+  private readonly frameEntries: ArrowFrameEntry[] = [];
+  private readonly activeBindings: ResolvedSpecializedTelemetryBinding[] = [];
+  private lastActiveBindings: ResolvedSpecializedTelemetryBinding[] = [];
+  private lastConflicts = new Set<string>();
   private builtInCache = new WeakMap<ModelRuntimeEntry, {
     asset: unknown; parameters: unknown; signature: string; present: boolean;
   }>();
+  private bindingCache = new WeakMap<ModelRuntimeEntry, CachedArrowBinding>();
 
   constructor(private readonly renderer: ConveyorSurfaceArrowVisual) {}
 
+  private resolveCachedBinding(model: ModelRuntimeEntry): ResolvedSpecializedTelemetryBinding | null {
+    const raw = model.telemetryBinding;
+    const cached = this.bindingCache.get(model);
+    if (
+      cached
+      && cached.assetCode === model.assetCode
+      && cached.enabled === raw?.enabled
+      && cached.sourceId === raw?.sourceId
+      && cached.configuredDeviceType === raw?.deviceType
+      && cached.bindingAssetCode === raw?.assetCode
+      && cached.staleAfterMs === raw?.staleAfterMs
+    ) {
+      return cached.binding;
+    }
+    const resolved = resolveSpecializedTelemetryBinding({
+      modelAssetCode: model.assetCode,
+      deviceType: 'conveyor',
+      binding: raw,
+    });
+    this.bindingCache.set(model, {
+      assetCode: model.assetCode,
+      enabled: raw?.enabled,
+      sourceId: raw?.sourceId,
+      configuredDeviceType: raw?.deviceType,
+      bindingAssetCode: raw?.assetCode,
+      staleAfterMs: raw?.staleAfterMs,
+      binding: resolved,
+    });
+    return resolved;
+  }
+
   tick(models: Iterable<ConveyorSurfaceArrowModel>, running: boolean, deltaSeconds: number, now = Date.now()): void {
-    const entries = [...models].map(entry => ({ ...entry, binding: running && entry.deviceType === 'conveyor'
-      && entry.model.assetHandle && entry.model.stackerTelemetryReady
-      ? resolveSpecializedTelemetryBinding({ modelAssetCode: entry.model.assetCode, deviceType: 'conveyor', binding: entry.model.telemetryBinding }) : null }));
+    const entries = this.frameEntries;
+    entries.length = 0;
+    const activeBindings = this.activeBindings;
+    activeBindings.length = 0;
+    let bindingsChanged = false;
+    for (const entry of models) {
+      const binding = running && entry.deviceType === 'conveyor'
+        && entry.model.assetHandle && entry.model.stackerTelemetryReady
+        ? this.resolveCachedBinding(entry.model)
+        : null;
+      entries.push({
+        entityId: entry.entityId,
+        model: entry.model,
+        deviceType: entry.deviceType,
+        visible: entry.visible,
+        binding,
+      });
+      if (running && binding) {
+        if (this.lastActiveBindings[activeBindings.length] !== binding) bindingsChanged = true;
+        activeBindings.push(binding);
+      }
+    }
+    if (running && activeBindings.length !== this.lastActiveBindings.length) bindingsChanged = true;
     // 未启用箭头的设备也参与冲突判断，与现有专用设备绑定规则保持一致。
-    const conflicts = running
-      ? collectSpecializedTelemetryConflictKeys(entries.flatMap(entry => entry.binding ? [entry.binding] : []))
-      : new Set<string>();
-    const retained = new Set<string>();
-    const diagnostics = new Set<string>();
-    for (const { entityId, model, binding, visible, deviceType } of entries) {
+    let conflicts: ReadonlySet<string>;
+    if (!running) {
+      if (this.lastConflicts.size > 0) this.lastConflicts = new Set();
+      this.lastActiveBindings.length = 0;
+      conflicts = this.lastConflicts;
+    } else if (bindingsChanged) {
+      this.lastConflicts = collectSpecializedTelemetryConflictKeys(activeBindings);
+      this.lastActiveBindings.length = activeBindings.length;
+      for (let index = 0; index < activeBindings.length; index++) {
+        this.lastActiveBindings[index] = activeBindings[index];
+      }
+      conflicts = this.lastConflicts;
+    } else {
+      conflicts = this.lastConflicts;
+    }
+    const retained = this.retainedIds;
+    retained.clear();
+    const diagnostics = this.nextDiagnosticIds;
+    diagnostics.clear();
+    for (let index = 0; index < entries.length; index++) {
+      const { entityId, model, binding, visible, deviceType } = entries[index];
       const config = resolveConveyorSurfaceArrowsConfig(model.telemetryBinding?.surfaceArrows,
         deviceType === 'conveyor' || model.telemetryBinding?.deviceType === 'conveyor');
       if (!config) continue;
@@ -85,7 +181,10 @@ export class ConveyorSurfaceArrowSystem {
     }
     this.renderer.retain(retained);
     for (const id of this.diagnosticIds) if (!diagnostics.has(id)) conveyorSurfaceArrowSession.remove(id);
+    const previous = this.diagnosticIds;
     this.diagnosticIds = diagnostics;
+    this.nextDiagnosticIds = previous;
+    entries.length = 0;
   }
 
   private hasBuiltInArrow(model: ModelRuntimeEntry): boolean {
@@ -105,7 +204,14 @@ export class ConveyorSurfaceArrowSystem {
     this.renderer.clear();
     for (const id of this.diagnosticIds) conveyorSurfaceArrowSession.remove(id);
     this.diagnosticIds.clear();
+    this.nextDiagnosticIds.clear();
+    this.retainedIds.clear();
+    this.frameEntries.length = 0;
+    this.activeBindings.length = 0;
+    this.lastActiveBindings.length = 0;
+    this.lastConflicts = new Set();
     this.builtInCache = new WeakMap();
+    this.bindingCache = new WeakMap();
   }
 
   dispose(): void { this.clear(); this.renderer.dispose(); }

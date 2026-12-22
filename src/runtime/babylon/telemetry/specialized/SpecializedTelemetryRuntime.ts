@@ -142,8 +142,8 @@ export class SpecializedTelemetryRuntime implements SpecializedTelemetryDriverCo
         deviceType: 'stacker',
         isCapable: (model) => model.stackerCapable,
         apply: (model, snapshot, deltaSeconds) => this.stackerDriver.applyToModel(model, snapshot as StackerTelemetrySnapshot, deltaSeconds),
-        // 断流时继续朝最后已知库位做确定性插值，避免推送间隔超过 staleAfterMs 时整机停在半途；故障帧仍由 faulted 检查冻结
-        applyWhenStale: () => true,
+        // 断流时有未完结插值/货叉动作继续推进，到位静止即休眠；故障帧仍由 faulted 检查冻结
+        applyWhenStale: (model) => this.stackerDriver.hasPendingMotion(model),
       },
       {
         deviceType: 'conveyor',
@@ -164,8 +164,8 @@ export class SpecializedTelemetryRuntime implements SpecializedTelemetryDriverCo
         deviceType: 'shuttle',
         isCapable: isShuttleRuntimeModel,
         apply: (model, snapshot, deltaSeconds) => this.shuttleDriver.applyToModel(model, snapshot, deltaSeconds),
-        // 断流时继续朝最后已知库位做确定性插值（同 stacker）
-        applyWhenStale: () => true,
+        // 断流时有未完结插值/货叉动作继续推进，到位静止即休眠
+        applyWhenStale: (model) => this.shuttleDriver.hasPendingMotion(model),
       },
       {
         deviceType: 'rgv_nl',
@@ -221,10 +221,13 @@ export class SpecializedTelemetryRuntime implements SpecializedTelemetryDriverCo
         = this.performanceStages.arrayRefreshMs = this.performanceStages.externalCargoMs = 0;
     }
     this.conveyorDriver.syncLinkTopology();
+    const prepareStarted = this.performanceTimingEnabled ? performance.now() : null;
+    this.prepareAllFrameCandidates();
+    if (prepareStarted !== null) this.performanceStages.candidatesMs += performance.now() - prepareStarted;
     this.applyConveyorInitialSensorSync(nowMs);
     for (const driver of this.drivers) {
       const candidateStarted = this.performanceTimingEnabled ? performance.now() : null;
-      this.prepareFrameCandidates(driver.deviceType);
+      this.refreshGroupCandidates(driver.deviceType);
       if (candidateStarted !== null) this.performanceStages.candidatesMs += performance.now() - candidateStarted;
       const { candidates, conflictKeys } = this.candidateGroups.get(driver.deviceType)!;
       for (const candidate of candidates) {
@@ -493,33 +496,33 @@ export class SpecializedTelemetryRuntime implements SpecializedTelemetryDriverCo
    */
   adoptGlobalCargoByTask(task: string, claimingCargoKey: string): GeneratedCargoRuntimeEntry | null {
     if (!task) return null;
-    for (const [key, cargo] of [...this.state.stackerCargoMeshes]) {
+    for (const [key, cargo] of this.state.stackerCargoMeshes) {
       if (key !== claimingCargoKey && cargo.task === task) {
         return this.stackerDriver.detachClaimedCargoByKey(key);
       }
     }
-    for (const [key, cargo] of [...this.state.conveyorCargoMeshes]) {
+    for (const [key, cargo] of this.state.conveyorCargoMeshes) {
       if (key !== claimingCargoKey && cargo.task === task) {
         return this.conveyorDriver.detachClaimedCargoByKey(key);
       }
     }
-    for (const [key, cargo] of [...this.state.rgvCargoMeshes]) {
+    for (const [key, cargo] of this.state.rgvCargoMeshes) {
       if (key !== claimingCargoKey && cargo.task === task) {
         return this.rgvDriver.detachClaimedCargoByKey(key);
       }
     }
-    for (const [key, cargo] of [...this.state.rgvNlCargoMeshes]) {
+    for (const [key, cargo] of this.state.rgvNlCargoMeshes) {
       if (key !== claimingCargoKey && cargo.task === task && this.rgvNlDriver.isRgvNlCargoReadyForExternalPull(cargo)) {
         return this.rgvNlDriver.detachClaimedCargoByKey(key);
       }
     }
-    for (const [key, cargo] of [...this.state.shuttleCargoMeshes]) {
+    for (const [key, cargo] of this.state.shuttleCargoMeshes) {
       if (key !== claimingCargoKey && cargo.task === task
         && !this.shuttleDriver.isShuttleCargoPendingPlatformHandoff(cargo)) {
         return this.shuttleDriver.detachClaimedCargoByKey(key);
       }
     }
-    for (const [key, cargo] of [...this.state.liftCargoMeshes]) {
+    for (const [key, cargo] of this.state.liftCargoMeshes) {
       if (key !== claimingCargoKey && cargo.task === task
         && this.liftDriver.isLiftCargoReadyForExternalPull(cargo)) {
         return this.liftDriver.detachClaimedCargoByKey(key);
@@ -530,24 +533,24 @@ export class SpecializedTelemetryRuntime implements SpecializedTelemetryDriverCo
 
   /** 按货物实例引用摘除（不销毁）：扫全部专用货物表定位所属条目，交由对应 driver 清理遥测引用后取出。 */
   detachClaimedCargoByReference(cargo: GeneratedCargoRuntimeEntry): GeneratedCargoRuntimeEntry | null {
-    for (const [key, entry] of [...this.state.stackerCargoMeshes]) {
+    for (const [key, entry] of this.state.stackerCargoMeshes) {
       if (entry === cargo) return this.stackerDriver.detachClaimedCargoByKey(key);
     }
-    for (const [key, entry] of [...this.state.conveyorCargoMeshes]) {
+    for (const [key, entry] of this.state.conveyorCargoMeshes) {
       if (entry === cargo) return this.conveyorDriver.detachClaimedCargoByKey(key);
     }
-    for (const [key, entry] of [...this.state.rgvCargoMeshes]) {
+    for (const [key, entry] of this.state.rgvCargoMeshes) {
       if (entry === cargo) return this.rgvDriver.detachClaimedCargoByKey(key);
     }
-    for (const [key, entry] of [...this.state.rgvNlCargoMeshes]) {
+    for (const [key, entry] of this.state.rgvNlCargoMeshes) {
       if (entry === cargo && this.rgvNlDriver.isRgvNlCargoReadyForExternalPull(entry)) {
         return this.rgvNlDriver.detachClaimedCargoByKey(key);
       }
     }
-    for (const [key, entry] of [...this.state.shuttleCargoMeshes]) {
+    for (const [key, entry] of this.state.shuttleCargoMeshes) {
       if (entry === cargo) return this.shuttleDriver.detachClaimedCargoByKey(key);
     }
-    for (const [key, entry] of [...this.state.liftCargoMeshes]) {
+    for (const [key, entry] of this.state.liftCargoMeshes) {
       if (entry === cargo) return this.liftDriver.detachClaimedCargoByKey(key);
     }
     return null;
@@ -699,21 +702,12 @@ export class SpecializedTelemetryRuntime implements SpecializedTelemetryDriverCo
 
   // ===== 帧内私有方法 =====
 
-  /** 首载光电同步预扫描：在任一 task 边沿处理前先按光电物化存量货，避免起点设备先刷出幻影货。 */
+  /** 首载光电同步预扫描：直接复用帧首分桶结果，跳过禁用同步、已完成与冲突设备（避免重复码永久全扫）。 */
   private applyConveyorInitialSensorSync(nowMs: number): void {
-    let pending = false;
-    for (const { model } of this.host.collectModels()) {
-      if (model.telemetryBinding?.cargoInitialSync !== false && isConveyorRuntimeModel(model)
-        && !model.conveyorTelemetry.initialSyncDone) {
-        pending = true;
-        break;
-      }
-    }
-    if (!pending) return;
-    this.prepareFrameCandidates('conveyor');
     const { candidates, conflictKeys } = this.candidateGroups.get('conveyor')!;
     for (const candidate of candidates) {
       if (candidate.model.telemetryBinding?.cargoInitialSync === false) continue;
+      if (!isConveyorRuntimeModel(candidate.model) || candidate.model.conveyorTelemetry.initialSyncDone) continue;
       if (conflictKeys.has(candidate.binding.key)) continue;
       const snapshot = resolveSpecializedTelemetrySnapshot(deviceTelemetryStore, candidate.binding);
       if (!snapshot || snapshot.faulted) continue;
@@ -722,31 +716,68 @@ export class SpecializedTelemetryRuntime implements SpecializedTelemetryDriverCo
     }
   }
 
-  /** 保留每种驱动之前的检查边界，使同步订阅回调的绑定修改当帧生效；稳定帧复用候选与冲突集合。 */
-  private prepareFrameCandidates(deviceType: SpecializedTelemetryDeviceType): void {
-    const group = this.candidateGroups.get(deviceType)!;
-    group.count = 0;
-    group.changed = false;
+  /** 帧首单次遍历 collectModels 完成全驱动类型分桶（严守 drivers 注册序：hclift -> shuttle -> rgv）。 */
+  private prepareAllFrameCandidates(): void {
+    for (const group of this.candidateGroups.values()) {
+      group.count = 0;
+      group.changed = false;
+    }
     for (const { entityId, model } of this.host.collectModels()) {
       if (!model.assetHandle || !model.stackerTelemetryReady) continue;
-      // 显式绑定只可能进入对应驱动组，其它组无需重复解析脚本能力；不缓存可原位变化的绑定或脚本声明。
       const binding = model.telemetryBinding;
       if (binding?.enabled === false) continue;
-      const configuredDeviceType = binding?.deviceType.trim().toLowerCase();
-      if (configuredDeviceType && !matchesSpecializedDriverDeviceType(configuredDeviceType, deviceType)) continue;
-      if (this.resolveSpecializedTelemetryDeviceType(model) !== deviceType) continue;
+      const deviceType = this.resolveSpecializedTelemetryDeviceType(model);
+      if (!deviceType) continue;
       const candidate = this.getCachedCandidate(entityId, model, deviceType);
       if (!candidate) continue;
+      const group = this.candidateGroups.get(deviceType)!;
       if (group.candidates[group.count] !== candidate) {
         group.candidates[group.count] = candidate;
         group.changed = true;
       }
       group.count++;
     }
-    if (group.candidates.length !== group.count) group.changed = true;
-    group.candidates.length = group.count;
-    if (!group.changed) return;
-    group.conflictKeys = collectSpecializedTelemetryConflictKeys(group.candidates.map((candidate) => candidate.binding));
+    for (const group of this.candidateGroups.values()) {
+      if (group.candidates.length !== group.count) group.changed = true;
+      group.candidates.length = group.count;
+      if (!group.changed) continue;
+      group.conflictKeys = collectSpecializedTelemetryConflictKeys(group.candidates.map((candidate) => candidate.binding));
+      this.performanceMetrics.candidateRebuilds++;
+    }
+  }
+
+  /** 仅复查当前驱动桶内的绑定变更，使前序驱动同步改写后续驱动组 sourceId/绑定时当帧立即生效且避免重扫全场。 */
+  private refreshGroupCandidates(deviceType: SpecializedTelemetryDeviceType): void {
+    const group = this.candidateGroups.get(deviceType)!;
+    let writeIndex = 0;
+    let changed = false;
+    const candidates = group.candidates;
+    for (let readIndex = 0; readIndex < candidates.length; readIndex++) {
+      const existing = candidates[readIndex];
+      const { entityId, model } = existing;
+      if (!model.assetHandle || !model.stackerTelemetryReady || model.telemetryBinding?.enabled === false) {
+        changed = true;
+        continue;
+      }
+      if (this.resolveSpecializedTelemetryDeviceType(model) !== deviceType) {
+        changed = true;
+        continue;
+      }
+      const next = this.getCachedCandidate(entityId, model, deviceType);
+      if (!next) {
+        changed = true;
+        continue;
+      }
+      if (next !== existing || writeIndex !== readIndex) changed = true;
+      candidates[writeIndex++] = next;
+    }
+    if (writeIndex !== candidates.length) {
+      candidates.length = writeIndex;
+      changed = true;
+    }
+    if (!changed) return;
+    group.count = writeIndex;
+    group.conflictKeys = collectSpecializedTelemetryConflictKeys(candidates.map((candidate) => candidate.binding));
     this.performanceMetrics.candidateRebuilds++;
   }
 

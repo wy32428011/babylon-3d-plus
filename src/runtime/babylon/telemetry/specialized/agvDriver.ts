@@ -39,13 +39,41 @@ export function resolveAgvYawRadians(
   return (headingDegrees + FORWARD_AXIS_OFFSET_DEGREES[modelForwardAxis]) * Math.PI / 180;
 }
 
-function createAgvMapPlacementMatrix(placement: AgvMapPlacement): Matrix {
-  const { transform } = placement;
-  return Matrix.Compose(
-    new Vector3(transform.scale.x, transform.scale.y, transform.scale.z),
-    Quaternion.FromEulerAngles(transform.rotation.x, transform.rotation.y, transform.rotation.z),
-    new Vector3(transform.position.x, transform.position.y, transform.position.z),
+type CachedPlacementMatrices = {
+  px: number; py: number; pz: number;
+  rx: number; ry: number; rz: number;
+  sx: number; sy: number; sz: number;
+  matrix: Matrix;
+  inverse: Matrix;
+};
+
+const placementMatrixCache = new WeakMap<AgvMapPlacement, CachedPlacementMatrices>();
+
+function getAgvMapPlacementMatrices(placement: AgvMapPlacement): CachedPlacementMatrices {
+  const { position, rotation, scale } = placement.transform;
+  const cached = placementMatrixCache.get(placement);
+  if (
+    cached
+    && cached.px === position.x && cached.py === position.y && cached.pz === position.z
+    && cached.rx === rotation.x && cached.ry === rotation.y && cached.rz === rotation.z
+    && cached.sx === scale.x && cached.sy === scale.y && cached.sz === scale.z
+  ) {
+    return cached;
+  }
+  const matrix = Matrix.Compose(
+    new Vector3(scale.x, scale.y, scale.z),
+    Quaternion.FromEulerAngles(rotation.x, rotation.y, rotation.z),
+    new Vector3(position.x, position.y, position.z),
   );
+  const entry: CachedPlacementMatrices = {
+    px: position.x, py: position.y, pz: position.z,
+    rx: rotation.x, ry: rotation.y, rz: rotation.z,
+    sx: scale.x, sy: scale.y, sz: scale.z,
+    matrix,
+    inverse: matrix.clone().invert(),
+  };
+  placementMatrixCache.set(placement, entry);
+  return entry;
 }
 
 function readAgvMapCoordinate(point: Vector3, axis: AgvMapSceneAxis, scale: number): number {
@@ -64,8 +92,8 @@ function resolveAgvMapPosition(
     return new Vector3(x ?? currentPosition.x, currentPosition.y, y ?? currentPosition.z);
   }
 
-  const matrix = createAgvMapPlacementMatrix(placement);
-  const current = Vector3.TransformCoordinates(currentPosition, matrix.clone().invert());
+  const { matrix, inverse } = getAgvMapPlacementMatrices(placement);
+  const current = Vector3.TransformCoordinates(currentPosition, inverse);
   const mapped = mapAgvPointToScene({
     x: x ?? readAgvMapCoordinate(current, placement.map.xAxis, placement.map.scale),
     y: y ?? readAgvMapCoordinate(current, placement.map.yAxis, placement.map.scale),
@@ -108,6 +136,7 @@ type AgvLiftState = {
   nodes: TransformNode[];
   baselines: Map<TransformNode, Vector3>;
   offset: number;
+  appliedOffset: number;
   targetOffset: number;
 };
 
@@ -117,6 +146,40 @@ type AgvCargoConfig = {
   liftDistance: number;
   liftSpeed: number;
 };
+
+type AgvModelNodeCache = {
+  assetHandle: ModelRuntimeEntry['assetHandle'];
+  scriptRuntime: ModelRuntimeEntry['externalScriptRuntime'];
+  scriptSignature: string;
+  parameterSignature: string;
+  documentConfig: unknown;
+  meshesLength: number;
+  cargoConfig: AgvCargoConfig;
+  liftNodes: TransformNode[];
+  deckNodes: TransformNode[];
+  hasSupportPosition: boolean;
+  lastSupportPosition: Vector3;
+  lastSupportRootWorld: Float32Array;
+  lastSupportLiftOffset: number;
+};
+
+function matrixApproxEqual16(left: ArrayLike<number>, right: ArrayLike<number>): boolean {
+  for (let index = 0; index < 16; index += 1) {
+    if (Math.abs(left[index] - right[index]) > 1e-6) return false;
+  }
+  return true;
+}
+
+function copyMatrix16(source: ArrayLike<number>, target: Float32Array): void {
+  for (let index = 0; index < 16; index += 1) target[index] = source[index];
+}
+
+function hasDisposedNode(nodes: readonly TransformNode[]): boolean {
+  for (let index = 0; index < nodes.length; index += 1) {
+    if (nodes[index].isDisposed()) return true;
+  }
+  return false;
+}
 
 type AgvMotionState = {
   lastSnapshot: DeviceTelemetrySnapshot;
@@ -133,6 +196,10 @@ type AgvMotionState = {
   taskRoute: AgvMapRoute | null;
   taskRouteFull: AgvMapRoute | null;
   taskRouteHighlight: AgvTaskRouteHighlight | null;
+  lastRouteCheckX: number;
+  lastRouteCheckY: number;
+  lastRouteCheckKey: string | null;
+  lastRouteProgress: number;
 };
 
 const AGV_CARGO_LIFT_DISTANCE_DEFAULT = 0.1;
@@ -142,6 +209,7 @@ const AGV_CARGO_LIFT_SPEED_DEFAULT = 0.2;
 export class AgvTelemetryDriver {
   private motionStates = new WeakMap<ModelRuntimeEntry, AgvMotionState>();
   private liftStates = new WeakMap<ModelRuntimeEntry, AgvLiftState>();
+  private nodeCaches = new WeakMap<ModelRuntimeEntry, AgvModelNodeCache>();
   private readonly liftStateSet = new Set<AgvLiftState>();
   private readonly routeHighlights = new Set<AgvTaskRouteHighlight>();
   private readonly reportedCargoIssues = new Set<string>();
@@ -185,6 +253,10 @@ export class AgvTelemetryDriver {
         taskRoute: null,
         taskRouteFull: null,
         taskRouteHighlight: null,
+        lastRouteCheckX: NaN,
+        lastRouteCheckY: NaN,
+        lastRouteCheckKey: null,
+        lastRouteProgress: 0,
       };
       this.motionStates.set(model, state);
       model.root.onDisposeObservable.add(() => {
@@ -308,6 +380,46 @@ export class AgvTelemetryDriver {
     return cargo;
   }
 
+  private getModelNodeCache(model: ModelRuntimeEntry): AgvModelNodeCache {
+    const documentConfig = model.resolvedModelAsset?.dataDrivenConfig
+      ?? model.entitySnapshot?.components.modelAsset?.dataDrivenConfig;
+    const cached = this.nodeCaches.get(model);
+    if (
+      cached
+      && cached.assetHandle === model.assetHandle
+      && cached.scriptRuntime === model.externalScriptRuntime
+      && cached.scriptSignature === model.externalScriptSignature
+      && cached.parameterSignature === model.parameterSignature
+      && cached.documentConfig === documentConfig
+      && cached.meshesLength === (model.meshes?.length ?? 0)
+      && !hasDisposedNode(cached.liftNodes)
+      && !hasDisposedNode(cached.deckNodes)
+    ) {
+      return cached;
+    }
+    const cargoConfig = this.readCargoConfig(model);
+    const scene = this.context!.scene;
+    const liftNodes = cargoConfig.liftNodes.length > 0 ? findModelNodesByName(model, scene, cargoConfig.liftNodes) : [];
+    const deckNodes = cargoConfig.deckNodes.length > 0 ? findModelNodesByName(model, scene, cargoConfig.deckNodes) : [];
+    const next: AgvModelNodeCache = {
+      assetHandle: model.assetHandle,
+      scriptRuntime: model.externalScriptRuntime,
+      scriptSignature: model.externalScriptSignature,
+      parameterSignature: model.parameterSignature,
+      documentConfig,
+      meshesLength: model.meshes?.length ?? 0,
+      cargoConfig,
+      liftNodes,
+      deckNodes,
+      hasSupportPosition: false,
+      lastSupportPosition: Vector3.Zero(),
+      lastSupportRootWorld: new Float32Array(16),
+      lastSupportLiftOffset: NaN,
+    };
+    this.nodeCaches.set(model, next);
+    return next;
+  }
+
   private updateLift(
     model: ModelRuntimeEntry,
     snapshot: DeviceTelemetrySnapshot,
@@ -315,9 +427,10 @@ export class AgvTelemetryDriver {
     signalBits: number | null,
     deltaSeconds: number,
   ): void {
-    const config = this.readCargoConfig(model);
+    const cache = this.getModelNodeCache(model);
+    const config = cache.cargoConfig;
     if (config.liftNodes.length === 0) return;
-    const nodes = findModelNodesByName(model, this.context!.scene, config.liftNodes);
+    const nodes = cache.liftNodes;
     if (nodes.length !== new Set(config.liftNodes).size) return;
 
     let state = this.liftStates.get(model);
@@ -326,6 +439,7 @@ export class AgvTelemetryDriver {
         nodes,
         baselines: new Map(nodes.map(node => [node, node.position.clone()])),
         offset: 0,
+        appliedOffset: NaN,
         targetOffset: 0,
       };
       this.liftStates.set(model, state);
@@ -343,6 +457,8 @@ export class AgvTelemetryDriver {
     const remaining = state.targetOffset - state.offset;
     const step = Math.sign(remaining) * Math.min(Math.abs(remaining), config.liftSpeed * elapsed);
     state.offset += step;
+    if (Math.abs(step) <= 1e-7 && state.appliedOffset === state.offset) return;
+    state.appliedOffset = state.offset;
     const worldOffset = new Vector3(0, state.offset, 0);
     for (const node of state.nodes) {
       const baseline = state.baselines.get(node)!;
@@ -352,13 +468,27 @@ export class AgvTelemetryDriver {
   }
 
   private resolveCargoSupportPosition(model: ModelRuntimeEntry): Vector3 | null {
-    const nodeNames = this.readCargoConfig(model).deckNodes;
-    const nodes = findModelNodesByName(model, this.context!.scene, nodeNames);
+    const cache = this.getModelNodeCache(model);
+    const nodeNames = cache.cargoConfig.deckNodes;
+    const nodes = cache.deckNodes;
     if (nodeNames.length > 0 && nodes.length === new Set(nodeNames).size) {
+      const rootWorld = model.root.computeWorldMatrix(true).m;
+      const liftOffset = this.liftStates.get(model)?.offset ?? 0;
+      if (
+        cache.hasSupportPosition
+        && cache.lastSupportLiftOffset === liftOffset
+        && matrixApproxEqual16(rootWorld, cache.lastSupportRootWorld)
+      ) {
+        return cache.lastSupportPosition.clone();
+      }
       const bounds = getNodesWorldBounds(nodes);
       if (bounds) {
         const position = bounds.minimum.add(bounds.maximum).scale(0.5);
         position.y = bounds.maximum.y;
+        cache.lastSupportPosition.copyFrom(position);
+        copyMatrix16(rootWorld, cache.lastSupportRootWorld);
+        cache.lastSupportLiftOffset = liftOffset;
+        cache.hasSupportPosition = true;
         return position;
       }
     }
@@ -421,6 +551,7 @@ export class AgvTelemetryDriver {
     }
     this.liftStateSet.clear();
     this.liftStates = new WeakMap<ModelRuntimeEntry, AgvLiftState>();
+    this.nodeCaches = new WeakMap<ModelRuntimeEntry, AgvModelNodeCache>();
     for (const highlight of this.routeHighlights) highlight.dispose();
     this.routeHighlights.clear();
     this.motionStates = new WeakMap<ModelRuntimeEntry, AgvMotionState>();
@@ -499,43 +630,50 @@ export class AgvTelemetryDriver {
   ): void {
     const placement = model.agvMapPlacement;
     if (!placement) return;
-    const current = Vector3.TransformCoordinates(
-      model.root.position,
-      createAgvMapPlacementMatrix(placement).invert(),
-    );
+    const { inverse } = getAgvMapPlacementMatrices(placement);
+    const current = Vector3.TransformCoordinates(model.root.position, inverse);
     const mapPoint = {
       x: readAgvMapCoordinate(current, placement.map.xAxis, placement.map.scale),
       y: readAgvMapCoordinate(current, placement.map.yAxis, placement.map.scale),
     };
-    const map = placement.definition;
-    const fullRoute = state.taskRouteFull;
-    let projection = fullRoute ? projectAgvPointToRoute(fullRoute.points, mapPoint) : null;
-    if (map && state.taskRouteEndNodeId) {
-      const nodeRadius = (placement.map.nodeRadius ?? AGV_MAP_NODE_RADIUS_DEFAULT) / placement.map.scale;
-      const touchedNodeId = findAgvMapNodeWithinRadius(map, mapPoint, nodeRadius);
-      if (touchedNodeId && touchedNodeId !== state.taskRouteAnchorNodeId) {
-        const remainingRoute = fullRoute
-          ? sliceAgvMapRouteFromNode(map, fullRoute, touchedNodeId)
-          : null;
-        const followsCurrentRoute = projection !== null
-          && Math.hypot(mapPoint.x - projection.point.x, mapPoint.y - projection.point.y) <= nodeRadius;
-        if (remainingRoute) {
-          state.taskRouteAnchorNodeId = touchedNodeId;
-          state.taskRoute = remainingRoute;
-          if (remainingRoute.distance <= 0) this.disposeTaskRouteHighlight(state);
-        } else if (followsCurrentRoute) {
-          state.taskRouteAnchorNodeId = touchedNodeId;
-        } else {
-          this.replaceTaskRoute(model, state, touchedNodeId, state.taskRouteEndNodeId);
-          projection = state.taskRouteFull
-            ? projectAgvPointToRoute(state.taskRouteFull.points, mapPoint)
+    const unchangedPoint = state.lastRouteCheckKey === state.taskRouteKey
+      && Math.abs(mapPoint.x - state.lastRouteCheckX) <= 1e-4
+      && Math.abs(mapPoint.y - state.lastRouteCheckY) <= 1e-4;
+    if (!unchangedPoint) {
+      state.lastRouteCheckX = mapPoint.x;
+      state.lastRouteCheckY = mapPoint.y;
+      state.lastRouteCheckKey = state.taskRouteKey;
+      const map = placement.definition;
+      const fullRoute = state.taskRouteFull;
+      let projection = fullRoute ? projectAgvPointToRoute(fullRoute.points, mapPoint) : null;
+      if (map && state.taskRouteEndNodeId) {
+        const nodeRadius = (placement.map.nodeRadius ?? AGV_MAP_NODE_RADIUS_DEFAULT) / placement.map.scale;
+        const touchedNodeId = findAgvMapNodeWithinRadius(map, mapPoint, nodeRadius);
+        if (touchedNodeId && touchedNodeId !== state.taskRouteAnchorNodeId) {
+          const remainingRoute = fullRoute
+            ? sliceAgvMapRouteFromNode(map, fullRoute, touchedNodeId)
             : null;
+          const followsCurrentRoute = projection !== null
+            && Math.hypot(mapPoint.x - projection.point.x, mapPoint.y - projection.point.y) <= nodeRadius;
+          if (remainingRoute) {
+            state.taskRouteAnchorNodeId = touchedNodeId;
+            state.taskRoute = remainingRoute;
+            if (remainingRoute.distance <= 0) this.disposeTaskRouteHighlight(state);
+          } else if (followsCurrentRoute) {
+            state.taskRouteAnchorNodeId = touchedNodeId;
+          } else {
+            this.replaceTaskRoute(model, state, touchedNodeId, state.taskRouteEndNodeId);
+            projection = state.taskRouteFull
+              ? projectAgvPointToRoute(state.taskRouteFull.points, mapPoint)
+              : null;
+          }
         }
       }
+      state.lastRouteProgress = projection?.progress ?? 0;
     }
     const highlight = state.taskRouteHighlight;
     if (!highlight || !state.taskRouteFull) return;
-    highlight.update(projection?.progress ?? 0, deltaSeconds);
+    highlight.update(state.lastRouteProgress, deltaSeconds);
   }
 
   private disposeTaskRouteHighlight(state: AgvMotionState): void {

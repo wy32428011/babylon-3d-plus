@@ -95,6 +95,11 @@ export function readFetchRecordIsEmpty(record: FetchContainerRecord): boolean {
   return false;
 }
 
+export type FetchSharedMaterialPool = {
+  acquire: (sourceMaterial: Material, suffix: string) => Material | null;
+  release: (material: Material) => void;
+};
+
 /**
  * 定位线框 fetch 数据驱动的 thinInstance 渲染运行时。
  * 每个实例只服务一条定位线框：HTTP 请求编排由 SceneRuntime 负责，本类只接收本排 records
@@ -107,6 +112,7 @@ export class LocatorFetchRuntime {
   /** 内置货格留存货物的格口：设备放货后由设备侧长期渲染，fetch 不渲染也不在同步后解除。 */
   private retainedCellKeys = new Set<string>();
   private lastApplyContext: ApplyRecordsContext | null = null;
+  private batchVersion = 0;
   private disposed = false;
   private modelEntranceHidden = false;
   private missingGeneratorReported = false;
@@ -121,15 +127,39 @@ export class LocatorFetchRuntime {
   private readonly scene: Scene;
   private readonly locatorEntityId: string;
   private readonly onPushLog: (message: string) => void;
+  private readonly materialPool: FetchSharedMaterialPool | null;
 
   constructor(
     scene: Scene,
     locatorEntityId: string,
     onPushLog: (message: string) => void = () => undefined,
+    materialPool: FetchSharedMaterialPool | null = null,
   ) {
     this.scene = scene;
     this.locatorEntityId = locatorEntityId;
     this.onPushLog = onPushLog;
+    this.materialPool = materialPool;
+  }
+
+  /** 返回当前全部活跃且未释放的 ThinInstance 批次网格，供光照分类与仓储阴影过滤接入。 */
+  getActiveBatchMeshes(): Mesh[] {
+    const result: Mesh[] = [];
+    for (const batch of this.batches.values()) {
+      for (const mesh of batch.meshes) {
+        if (!mesh.isDisposed()) result.push(mesh);
+      }
+    }
+    return result;
+  }
+
+  /** 批次创建/矩阵更新/清空时递增，用于静态阴影缓存版本戳校验。 */
+  getBatchVersion(): number {
+    return this.batchVersion;
+  }
+
+  /** 返回当前定位器实体 ID。 */
+  getLocatorEntityId(): string {
+    return this.locatorEntityId;
   }
 
   /** 入场隐藏只影响渲染，库存同步继续维护真实实例数量。 */
@@ -151,7 +181,7 @@ export class LocatorFetchRuntime {
     generatorComponent: ModelGeneratorComponent | null,
     getLocatorBoxWorldMatrix: GetLocatorBoxWorldMatrix,
     loadModelTemplate: LoadModelTemplate,
-    options: { releaseAbsentSuppressedCells?: boolean; generatorId?: string | null } = {},
+    options: { releaseAbsentSuppressedCells?: boolean; clearSuppressedCells?: boolean; generatorId?: string | null } = {},
   ): Promise<void> {
     if (this.disposed) return;
     const generation = ++this.applyGeneration;
@@ -159,6 +189,9 @@ export class LocatorFetchRuntime {
     this.queueStatisticsChanged();
 
     const releaseAbsentSuppressedCells = options.releaseAbsentSuppressedCells === true;
+    if (options.clearSuppressedCells === true && this.suppressedCellKeys.size > 0) {
+      this.suppressedCellKeys.clear();
+    }
     this.lastApplyContext = {
       records,
       locatorEntry,
@@ -334,15 +367,25 @@ export class LocatorFetchRuntime {
         // 复制源 sideOrientation 正好与烘焙翻转抵消；缺了这步批次渲染内外面颠倒
         batchMesh.sideOrientation = part.sideOrientation;
         if (part.material) {
-          const clonedMaterial = part.material.clone(`${part.material.name}_fetch_batch_${index}`);
-          if (clonedMaterial) {
-            batchMesh.material = clonedMaterial;
-            materials.push(clonedMaterial);
+          const sharedMaterial = this.materialPool
+            ? this.materialPool.acquire(part.material, String(index))
+            : part.material.clone(`${part.material.name}_fetch_batch_${index}`);
+          if (sharedMaterial) {
+            batchMesh.material = sharedMaterial;
+            materials.push(sharedMaterial);
           }
         }
         batchMesh.doNotSerialize = true;
+        batchMesh.metadata = {
+          ...(batchMesh.metadata ?? {}),
+          generatedCargo: true,
+          locatorFetchBatch: true,
+          locatorEntityId: this.locatorEntityId,
+          locatorFetchBatchVersion: this.batchVersion,
+        };
         // thinInstance 矩阵是世界矩阵，Babylon 渲染时会再乘 mesh 自身世界矩阵，
         // 因此 batchMesh 必须保持单位变换，不能挂到 locator.root 下（否则双重变换）
+        batchMesh.freezeWorldMatrix(batchMesh.computeWorldMatrix(true));
         meshes.push(batchMesh);
         partGroups.push({ primaryMesh: batchMesh, partitionMeshes: [batchMesh] });
       }
@@ -531,6 +574,7 @@ export class LocatorFetchRuntime {
     }
 
     batch.instanceCount = matrices.length;
+    this.batchVersion += 1;
     const enabled = matrices.length > 0;
     const partitionBuffers = enabled ? partitionFetchMatrices(matrices) : [];
     const activeMeshes: Mesh[] = [];
@@ -561,6 +605,14 @@ export class LocatorFetchRuntime {
           sharedMaterial.sideOrientation = savedSide ?? null;
         }
         partitionMesh.doNotSerialize = true;
+        partitionMesh.metadata = {
+          ...(partitionMesh.metadata ?? {}),
+          generatedCargo: true,
+          locatorFetchBatch: true,
+          locatorEntityId: this.locatorEntityId,
+          locatorFetchBatchVersion: this.batchVersion,
+        };
+        partitionMesh.freezeWorldMatrix(partitionMesh.computeWorldMatrix(true));
         group.partitionMeshes.push(partitionMesh);
       }
 
@@ -568,6 +620,13 @@ export class LocatorFetchRuntime {
         const mesh = group.partitionMeshes[pIndex];
         const buffer = partitionBuffers[pIndex];
         mesh.setEnabled(!this.modelEntranceHidden);
+        mesh.metadata = {
+          ...(mesh.metadata ?? {}),
+          generatedCargo: true,
+          locatorFetchBatch: true,
+          locatorEntityId: this.locatorEntityId,
+          locatorFetchBatchVersion: this.batchVersion,
+        };
         mesh.thinInstanceSetBuffer('matrix', buffer, 16, true);
         mesh.thinInstanceEnablePicking = true;
         mesh.thinInstanceRefreshBoundingInfo?.(true);
@@ -747,7 +806,10 @@ export class LocatorFetchRuntime {
     for (const group of batch.partGroups) {
       for (const mesh of group.partitionMeshes) mesh.dispose(false, false);
     }
-    for (const material of batch.materials) material.dispose();
+    for (const material of batch.materials) {
+      if (this.materialPool) this.materialPool.release(material);
+      else material.dispose();
+    }
     this.batches.delete(signature);
     this.queueStatisticsChanged();
   }

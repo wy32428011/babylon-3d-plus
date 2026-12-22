@@ -437,8 +437,34 @@ function* iterateConveyorDataDrivenConfigs(model: ModelRuntimeEntry): Generator<
   }
 }
 
+type CachedConveyorConfigEntry<T> = {
+  entityConfig: unknown;
+  resolvedConfig: unknown;
+  scriptRuntime: ModelRuntimeEntry['externalScriptRuntime'];
+  scriptSignature: string;
+  parameterSignature: string;
+  value: T;
+};
+
+const conveyorTravelConfigCache = new WeakMap<ModelRuntimeEntry, CachedConveyorConfigEntry<ConveyorCargoTravelConfig>>();
+const conveyorSignalFieldsCache = new WeakMap<ModelRuntimeEntry, CachedConveyorConfigEntry<ConveyorCargoSignalFields>>();
+
+function matchesConveyorConfigCache<T>(entry: CachedConveyorConfigEntry<T> | undefined, model: ModelRuntimeEntry): entry is CachedConveyorConfigEntry<T> {
+  return Boolean(
+    entry
+    && entry.entityConfig === model.entitySnapshot?.components.modelAsset?.dataDrivenConfig
+    && entry.resolvedConfig === model.resolvedModelAsset?.dataDrivenConfig
+    && entry.scriptRuntime === model.externalScriptRuntime
+    && entry.scriptSignature === model.externalScriptSignature
+    && entry.parameterSignature === model.parameterSignature,
+  );
+}
+
 /** 读取模型脚本 dataDriven.cargo.travel 声明的货物走行配置，逐键归一化；conveyor 本体无自主动画，全部走行语义集中于此。 */
 export function readConveyorCargoTravelConfig(model: ModelRuntimeEntry): ConveyorCargoTravelConfig {
+  const cached = conveyorTravelConfigCache.get(model);
+  if (matchesConveyorConfigCache(cached, model)) return cached.value;
+  let value: ConveyorCargoTravelConfig | null = null;
   for (const dataDriven of iterateConveyorDataDrivenConfigs(model)) {
     const cargo = isPlainRecord(dataDriven.cargo) ? dataDriven.cargo : null;
     const travel = cargo && isPlainRecord(cargo.travel) ? cargo.travel : null;
@@ -453,11 +479,11 @@ export function readConveyorCargoTravelConfig(model: ModelRuntimeEntry): Conveyo
     const rawFallbackPattern = typeof travel.fallbackPattern === 'string' ? travel.fallbackPattern.trim() : '';
     const lift = cargo && isPlainRecord(cargo.lift) ? cargo.lift : null;
     const readLiftValue = (key: 'homeValue' | 'raisedValue' | 'loweringValue', fallback: number) => {
-      const value = Number(lift?.[key]);
-      return Number.isFinite(value) ? value : fallback;
+      const num = Number(lift?.[key]);
+      return Number.isFinite(num) ? num : fallback;
     };
 
-    return {
+    value = {
       axis,
       speed,
       nodes,
@@ -473,9 +499,9 @@ export function readConveyorCargoTravelConfig(model: ModelRuntimeEntry): Conveyo
         loweringValue: readLiftValue('loweringValue', 2),
       } } : {}),
     };
+    break;
   }
-
-  return {
+  const result: ConveyorCargoTravelConfig = value ?? {
     axis: 'x',
     speed: CONVEYOR_DEFAULT_TRANSLATE_SPEED_METERS_PER_SECOND,
     nodes: [],
@@ -483,6 +509,15 @@ export function readConveyorCargoTravelConfig(model: ModelRuntimeEntry): Conveyo
     fields: ['movement_x'],
     actionMap: readConveyorActionMap(undefined),
   };
+  conveyorTravelConfigCache.set(model, {
+    entityConfig: model.entitySnapshot?.components.modelAsset?.dataDrivenConfig,
+    resolvedConfig: model.resolvedModelAsset?.dataDrivenConfig,
+    scriptRuntime: model.externalScriptRuntime,
+    scriptSignature: model.externalScriptSignature,
+    parameterSignature: model.parameterSignature,
+    value: result,
+  });
+  return result;
 }
 
 /** 输送线货物生命周期信号字段名，缺省遵循 front_has_goods/back_has_goods 光电约定。 */
@@ -510,18 +545,30 @@ export function readConveyorCargoSurfaceOffset(model: ModelRuntimeEntry): number
 
 /** 读取模型脚本 dataDriven.cargo 声明的货物生命周期信号字段名，未声明时遵循默认约定。 */
 export function readConveyorCargoSignalFields(model: ModelRuntimeEntry): ConveyorCargoSignalFields {
+  const cached = conveyorSignalFieldsCache.get(model);
+  if (matchesConveyorConfigCache(cached, model)) return cached.value;
+  let value: ConveyorCargoSignalFields = DEFAULT_CONVEYOR_CARGO_SIGNAL_FIELDS;
   for (const dataDriven of iterateConveyorDataDrivenConfigs(model)) {
     const cargoConfig = isPlainRecord(dataDriven.cargo) ? dataDriven.cargo : null;
     if (!cargoConfig) continue;
 
     const front = typeof cargoConfig.frontHasGoodsField === 'string' ? cargoConfig.frontHasGoodsField.trim() : '';
     const back = typeof cargoConfig.backHasGoodsField === 'string' ? cargoConfig.backHasGoodsField.trim() : '';
-    return {
+    value = {
       frontHasGoods: front || DEFAULT_CONVEYOR_CARGO_SIGNAL_FIELDS.frontHasGoods,
       backHasGoods: back || DEFAULT_CONVEYOR_CARGO_SIGNAL_FIELDS.backHasGoods,
     };
+    break;
   }
-  return DEFAULT_CONVEYOR_CARGO_SIGNAL_FIELDS;
+  conveyorSignalFieldsCache.set(model, {
+    entityConfig: model.entitySnapshot?.components.modelAsset?.dataDrivenConfig,
+    resolvedConfig: model.resolvedModelAsset?.dataDrivenConfig,
+    scriptRuntime: model.externalScriptRuntime,
+    scriptSignature: model.externalScriptSignature,
+    parameterSignature: model.parameterSignature,
+    value,
+  });
+  return value;
 }
 
 /** 读取 movement 编码映射，缺省遵循 0=停、1=正向、2=反向。 */

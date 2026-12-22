@@ -110,7 +110,7 @@ export class EffectDataRuntime {
     if (binding.mode === 'http') return this.readHttp(binding, identity, active, now);
     if (binding.mode !== 'mqtt' && binding.mode !== 'inherit') return empty('invalid', '', '不支持的数据源类型。');
     const sourceId = identityText(resolved?.sourceId), deviceType = identityText(resolved?.deviceType).toLowerCase(), assetCode = identityText(resolved?.assetCode);
-    const key = JSON.stringify(['mqtt', sourceId, deviceType, assetCode]);
+    const key = `mqtt\0${sourceId}\0${deviceType}\0${assetCode}`;
     if (!sourceId || !deviceType || !assetCode) return empty('invalid', key, '请完整配置数据源、设备类型和资产编号，或绑定可继承数据身份的模型。');
     const snapshot = (this.options.telemetryStore ?? deviceTelemetryStore).getSnapshot(assetCode, deviceType, sourceId);
     if (!snapshot) return empty('waiting', key, '等待对应设备的 MQTT 数据。');
@@ -148,7 +148,7 @@ export class EffectDataRuntime {
         ...(binding.http.mode === 'data-source' ? { dataSourceId: binding.http.dataSourceId } : { namespace: binding.http.namespace, deviceType: identityText(binding.deviceType) || identity?.deviceType || '' }),
         timeoutMs: Math.round(bounded(binding.http.timeoutMs, 10000, 100, 30000)) });
     } catch (error) { return empty('invalid', '', error instanceof Error ? error.message : 'HTTP 配置无效。'); }
-    const key = JSON.stringify(['http', transportRevision, request.mode, request.dataSourceId ?? '', request.namespace ?? '', request.deviceType ?? '', request.assetCode]);
+    const key = `http\0${transportRevision}\0${request.mode}\0${request.dataSourceId ?? ''}\0${request.namespace ?? ''}\0${request.deviceType ?? ''}\0${request.assetCode}`;
     let entry = this.entries.get(key);
     if (!entry && !active) return empty('waiting', key, '进入运行预览后读取数据。');
     if (!entry) {

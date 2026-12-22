@@ -55,7 +55,7 @@ type Dependencies = {
   readonly variants: Pick<ParameterVariantHostPool, 'modelArrayParameterVariantByEntityId'>;
   readonly selection: Pick<ScenePickingAndSelectionController, 'selectedEntityIds' | 'localSlotHighlight' | 'externalSlotHighlight' | 'localSlotHighlightOverlay' | 'externalSlotHighlightOverlay' | 'isEntityHighlighted' | 'externalHighlightedEntityIds'>;
   readonly bounds: Pick<SceneWorldBoundsController, 'resolveModelArrayRenderModel'>;
-  readonly fetch: Pick<SceneLocatorFetchController, 'locatorFetchRuntimes' | 'disposeLocatorFetchRuntime' | 'modelEntranceHidden'>;
+  readonly fetch: Pick<SceneLocatorFetchController, 'locatorFetchRuntimes' | 'disposeLocatorFetchRuntime' | 'modelEntranceHidden' | 'sharedMaterialPool'>;
   readonly readiness: Pick<SceneTriangleAndReadinessController, 'invalidateModelStatistics'>;
   readonly transforms: Pick<SceneTransformPreviewController, 'clearEntityArrayPreviewIfSource'>;
   readonly telemetry: Pick<SceneTelemetryController, 'specializedTelemetryRuntime' | 'telemetryPreviewActive'>;
@@ -77,6 +77,8 @@ export class SceneLocatorController {
   private modelEntranceHidden = false;
   private readonly entranceLayerMasks = new Map<AbstractMesh, number>();
   private readonly disposedLocators = new WeakSet<LocatorRuntimeEntry>();
+  private readonly builtInSlotByHostEntityId = new Map<string, Set<LocatorRuntimeEntry>>();
+  private readonly builtInHostByLocatorEntityId = new Map<string, string>();
 
   /** 仅遮蔽定位器自身几何，避免禁用根节点影响挂载的货物和遥测。 */
   setModelEntranceHidden(hidden: boolean): void {
@@ -120,6 +122,8 @@ export class SceneLocatorController {
       runSceneRuntimeCleanup(this.context, `定位器 ${entityId}`, () => this.disposeLocator(entityId, locator));
     }
     this.locators.clear();
+    this.builtInSlotByHostEntityId.clear();
+    this.builtInHostByLocatorEntityId.clear();
     this.entranceLayerMasks.clear();
   }
 
@@ -366,11 +370,36 @@ export class SceneLocatorController {
 
   /** 按宿主实体 ID 找其内置货格运行时条目（无绑定返回 null）。 */
   public findBuiltInSlotLocatorForHostModel(hostEntityId: string): LocatorRuntimeEntry | null {
-    for (const entry of this.locators.values()) {
-      const binding = this.dependencies.document.syncedEntities.get(entry.entityId)?.components.locator?.builtInBinding;
-      if (binding?.hostEntityId === hostEntityId) return entry;
+    const entries = this.builtInSlotByHostEntityId.get(hostEntityId);
+    if (!entries) return null;
+    for (const entry of entries) {
+      if (!this.disposedLocators.has(entry) && this.locators.get(entry.entityId) === entry) {
+        return entry;
+      }
+      entries.delete(entry);
     }
+    if (entries.size === 0) this.builtInSlotByHostEntityId.delete(hostEntityId);
     return null;
+  }
+
+  private setBuiltInSlotHostIndex(locatorEntityId: string, locator: LocatorRuntimeEntry, hostEntityId: string | null): void {
+    const previousHostId = this.builtInHostByLocatorEntityId.get(locatorEntityId);
+    if (previousHostId && previousHostId !== hostEntityId) {
+      const previousSet = this.builtInSlotByHostEntityId.get(previousHostId);
+      if (previousSet) {
+        previousSet.delete(locator);
+        if (previousSet.size === 0) this.builtInSlotByHostEntityId.delete(previousHostId);
+      }
+      this.builtInHostByLocatorEntityId.delete(locatorEntityId);
+    }
+    if (!hostEntityId) return;
+    let set = this.builtInSlotByHostEntityId.get(hostEntityId);
+    if (!set) {
+      set = new Set();
+      this.builtInSlotByHostEntityId.set(hostEntityId, set);
+    }
+    set.add(locator);
+    this.builtInHostByLocatorEntityId.set(locatorEntityId, hostEntityId);
   }
 
   /** 反查内置货格的宿主模型与其货格条目（非内置货格或宿主非模型时返回 null）。 */
@@ -489,6 +518,7 @@ export class SceneLocatorController {
       runtimeLocator.signature = signature;
       this.locators.set(entity.id, runtimeLocator);
     }
+    this.setBuiltInSlotHostIndex(entity.id, runtimeLocator, binding?.hostEntityId ?? null);
 
     if (bound && binding && (hostEntry || arrayHostEntity)) {
       const offset = binding.originOffset;
@@ -621,7 +651,12 @@ export class SceneLocatorController {
 
     if (locator.fetchDrive?.enabled) {
       if (!this.dependencies.fetch.locatorFetchRuntimes.has(entity.id)) {
-        const fetchRuntime = new LocatorFetchRuntime(this.context.scene, entity.id, (message) => Reflect.apply(this.context.pushLog, this.context.callbackReceiver, [message]));
+        const fetchRuntime = new LocatorFetchRuntime(
+          this.context.scene,
+          entity.id,
+          (message) => Reflect.apply(this.context.pushLog, this.context.callbackReceiver, [message]),
+          this.dependencies.fetch.sharedMaterialPool,
+        );
         fetchRuntime.setModelEntranceHidden(this.dependencies.fetch.modelEntranceHidden);
         fetchRuntime.onStatisticsChanged = () => { if (!this.disposed) this.dependencies.readiness.invalidateModelStatistics(); };
         this.dependencies.fetch.locatorFetchRuntimes.set(entity.id, fetchRuntime);
@@ -993,6 +1028,7 @@ export class SceneLocatorController {
     if (this.disposedLocators.has(locator)) return;
     this.disposedLocators.add(locator);
     if (this.locators.get(entityId) === locator) this.locators.delete(entityId);
+    this.setBuiltInSlotHostIndex(entityId, locator, null);
     // 单实体删除仍通知协作领域；最终销毁已由协调器安排这些领域先收尾。
     if (!this.disposed) {
       runSceneRuntimeCleanup(this.context, `定位器阵列预览 ${entityId}`, () => this.dependencies.transforms.clearEntityArrayPreviewIfSource(entityId));

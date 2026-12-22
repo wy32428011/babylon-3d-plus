@@ -32,17 +32,20 @@ type IpcStatus = {
   lastError?: string;
 };
 
+type IpcMessageEvent = {
+  type: 'message';
+  sourceId: string;
+  subscription: ConfigureRequest['subscriptions'][number];
+  topic: string;
+  payloadText: string;
+  receivedAt: number;
+};
+
 type IpcEvent =
   | { type: 'status'; status: IpcStatus }
   | { type: 'log'; message: string; receivedAt: number }
-  | {
-      type: 'message';
-      sourceId: string;
-      subscription: ConfigureRequest['subscriptions'][number];
-      topic: string;
-      payloadText: string;
-      receivedAt: number;
-    };
+  | IpcMessageEvent
+  | { type: 'message-batch'; messages: IpcMessageEvent[] };
 
 test('ElectronMqttTelemetryClient 丢弃旧 configure Promise 和旧状态事件', async () => {
   const api = createControlledApi();
@@ -132,6 +135,74 @@ test('ElectronMqttTelemetryClient 丢弃 dispose 后旧 disconnect 返回和事�
 
   assert.equal(client.getConnectionState(), 'disabled');
   assert.equal(mqttRuntimeStatusStore.getSnapshot().state, 'disabled');
+});
+
+test('ElectronMqttTelemetryClient 按序消费 message-batch，且去重短路兼容乱序嵌套对象与心跳保活', async () => {
+  const api = createControlledApi();
+  const store = new DeviceTelemetryStore();
+  const client = new ElectronMqttTelemetryClient(() => {}, store, api);
+  const topic = 'dt/factory/logistics/stacker/EQ-BATCH/twindatadriven/joint';
+
+  try {
+    client.updateConfig(createConfig('mqtt://live', topic, 'batch-src'));
+    api.resolveConfigure(0, { state: 'connected', address: 'mqtt://live', subscriptions: api.configureRequests[0].subscriptions });
+    await flushMicrotasks();
+
+    const subscription = api.configureRequests[0].subscriptions[0];
+    api.emit({
+      type: 'message-batch',
+      messages: [
+        createMessageEvent(topic, 'batch-src', 'EQ-BATCH', subscription, 10) as IpcMessageEvent,
+        {
+          type: 'message',
+          sourceId: 'batch-src',
+          subscription,
+          topic,
+          payloadText: JSON.stringify({ seq: 11, data: [{ e: 'EQ-BATCH', p: 'speed', v: 2.5 }] }),
+          receivedAt: 1_700_000_000_011,
+        },
+      ],
+    });
+    assert.equal(store.getSnapshot('EQ-BATCH', 'stacker', 'batch-src')?.sequence, 11);
+    assert.equal(store.getSnapshot('EQ-BATCH', 'stacker', 'batch-src')?.fields.speed, 2.5);
+
+    const base = {
+      sourceId: 'batch-src',
+      topic,
+      deviceType: 'stacker',
+      assetCode: 'DUP-1',
+      payloadDeviceCode: null,
+      sourceTimestamp: null,
+      sequence: null,
+      receivedAt: 1000,
+      fields: { meta: { a: 1, b: 2 }, arr: [1, { x: 'ok', y: true }] },
+      currentLocationKey: null,
+      targetLocationKey: null,
+      hasTargetLocation: false,
+      faulted: false,
+      message: '',
+    };
+    assert.equal(store.upsert(base), true);
+    assert.equal(store.upsert({
+      ...base,
+      receivedAt: 1500,
+      fields: { meta: { b: 2, a: 1 }, arr: [1, { y: true, x: 'ok' }] },
+    }), false, '无时序但深层对象键序不同且值等价时应判定为重复并仅刷新 receivedAt');
+    assert.equal(store.getSnapshot('DUP-1', 'stacker', 'batch-src')?.receivedAt, 1500);
+    assert.equal(store.upsert({
+      ...base,
+      sequence: 1,
+      receivedAt: 1600,
+    }), true, '时序字段从空变非空时不得被误判为重复');
+    assert.equal(store.upsert({
+      ...base,
+      sequence: 2,
+      receivedAt: 1700,
+    }), true, 'sequence 递增时即使字段相同也必须放行');
+  } finally {
+    client.dispose();
+    mqttRuntimeStatusStore.update('disabled');
+  }
 });
 
 function createControlledApi() {

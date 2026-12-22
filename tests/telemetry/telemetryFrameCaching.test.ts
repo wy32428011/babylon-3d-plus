@@ -273,7 +273,7 @@ test('每帧新心跳的诊断只比较一次，并在通知订阅者前同步�
       return (stringify as (...args: unknown[]) => string)(value, ...args);
     }) as typeof JSON.stringify;
     for (let frame = 0; frame < 120; frame++) { data.receivedAt++; h.frame(); }
-    assert.equal(diagnosticSerializations, 240, '不能重复执行 current/input 两次诊断比较');
+    assert.equal(diagnosticSerializations, 0, '标量/时间滚动变化时不应再执行 JSON 诊断比较');
     assert.equal(notifications, 121);
     assert.equal(h.calls.length, 121);
     assert.equal(h.injections(), 1);
@@ -327,4 +327,62 @@ test('相同诊断不创建字段副本、不重复 JSON 序列化，变化仍�
   assert.equal(notifications, 2);
   input.lastReceivedAt = input.lastReceivedAt! + 1;
   assert.equal(store.upsert('one', input), true);
+});
+
+test('冲突输送机不会每帧触发重建，且保持 hclift -> shuttle -> rgv 顺序与 hclift 断流保活', () => {
+  const h = harness();
+  try {
+    const dup = h.makeModel('dup');
+    h.entries.push({ entityId: 'dup', model: dup });
+    const now = Date.now();
+    deviceTelemetryStore.upsert(snapshot({ movement_x: 0 }, now));
+    h.frame();
+    const afterFirst = h.runtime.getPerformanceMetrics().candidateRebuilds;
+    for (let i = 0; i < 10; i++) h.frame();
+    assert.equal(h.runtime.getPerformanceMetrics().candidateRebuilds, afterFirst, '1025/1026 重复码冲突不得每帧重建候选');
+
+    const order: string[] = [];
+    const hcliftModel = {
+      ...h.makeModel('hclift'),
+      conveyorCapable: false,
+      telemetryBinding: createDefaultTelemetryBinding('hclift'),
+    } as unknown as ModelRuntimeEntry;
+    const shuttleModel = {
+      ...h.makeModel('shuttle'),
+      conveyorCapable: false,
+      telemetryBinding: createDefaultTelemetryBinding('shuttle'),
+    } as unknown as ModelRuntimeEntry;
+    const rgvModel = {
+      ...h.makeModel('rgv'),
+      conveyorCapable: false,
+      telemetryBinding: createDefaultTelemetryBinding('rgv'),
+    } as unknown as ModelRuntimeEntry;
+    h.entries.splice(0, h.entries.length,
+      { entityId: 'rgv', model: rgvModel },
+      { entityId: 'shuttle', model: shuttleModel },
+      { entityId: 'hclift', model: hcliftModel },
+    );
+    const drivers = (h.runtime as unknown as {
+      drivers: { deviceType: string; isCapable: (m: ModelRuntimeEntry) => boolean; apply: () => void }[];
+    }).drivers;
+    for (const type of ['hclift', 'shuttle', 'rgv']) {
+      const driver = drivers.find((item) => item.deviceType === type)!;
+      driver.isCapable = (m) => m.telemetryBinding?.deviceType === type;
+      driver.apply = () => { order.push(type); };
+    }
+    deviceTelemetryStore.upsert({ ...snapshot({}, now), deviceType: 'hclift' });
+    deviceTelemetryStore.upsert({ ...snapshot({}, now), deviceType: 'shuttle' });
+    deviceTelemetryStore.upsert({ ...snapshot({}, now), deviceType: 'rgv' });
+    h.frame();
+    assert.deepEqual(order, ['hclift', 'shuttle', 'rgv']);
+
+    order.length = 0;
+    const staleNow = now - 60_000;
+    deviceTelemetryStore.clear();
+    deviceTelemetryStore.upsert({ ...snapshot({}, staleNow), deviceType: 'hclift' });
+    deviceTelemetryStore.upsert({ ...snapshot({}, staleNow), deviceType: 'shuttle' });
+    deviceTelemetryStore.upsert({ ...snapshot({}, staleNow), deviceType: 'rgv' });
+    h.frame();
+    assert.ok(order.includes('hclift'), '断流时 hclift 必须继续运行以续期台面高度发布');
+  } finally { h.dispose(); }
 });

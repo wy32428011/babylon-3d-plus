@@ -67,11 +67,25 @@ export class TelemetryRuntimeDiagnosticsStore {
     return true;
   }
 
-  /** 未变化的点位在构造快照前返回。 */
+  /** 未变化的点位在构造快照前返回；标量/数组/时间变化时直接短路，避免冗余 JSON 序列化。 */
   private isUnchanged(entityId: string, input: TelemetryRuntimeDiagnosticInput): boolean {
     const current = this.snapshots.get(entityId);
-    return !!current && (areDiagnosticValuesEqual(current, input, this.fieldKeys.get(current)!)
-      || createDiagnosticSignature(current) === createDiagnosticSignature(input));
+    if (!current || !areDiagnosticMetaAndArraysEqual(current, input)) return false;
+    const keys = this.fieldKeys.get(current)!;
+    if (areFlatTelemetryFieldsEqual(input.fields, current.fields, keys)) return true;
+    const nextKeys = Object.keys(input.fields);
+    if (nextKeys.length !== keys.length) return false;
+    for (let index = 0; index < keys.length; index++) {
+      const key = keys[index];
+      if (!Object.prototype.hasOwnProperty.call(input.fields, key)) return false;
+      const prevValue = current.fields[key];
+      const nextValue = input.fields[key];
+      if (Object.is(prevValue, nextValue)) continue;
+      if (typeof prevValue !== 'object' || prevValue === null || typeof nextValue !== 'object' || nextValue === null) {
+        return false;
+      }
+    }
+    return JSON.stringify(current.fields) === JSON.stringify(input.fields);
   }
 
   /** 按实体 ID 读取最新诊断；没有运行时诊断时返回 null。 */
@@ -107,35 +121,10 @@ export class TelemetryRuntimeDiagnosticsStore {
 
 export const telemetryRuntimeDiagnosticsStore = new TelemetryRuntimeDiagnosticsStore();
 
-/** 生成稳定内容签名，用于避免重复诊断触发无意义重渲染。 */
-function createDiagnosticSignature(snapshot: TelemetryRuntimeDiagnosticInput): string {
-  return JSON.stringify({
-    online: snapshot.online,
-    stale: snapshot.stale,
-    faulted: snapshot.faulted,
-    conflict: snapshot.conflict,
-    lastReceivedAt: snapshot.lastReceivedAt,
-    errors: snapshot.errors,
-    sourceId: snapshot.sourceId,
-    deviceType: snapshot.deviceType,
-    assetCode: snapshot.assetCode,
-    topic: snapshot.topic,
-    sequence: snapshot.sequence,
-    sourceTimestamp: snapshot.sourceTimestamp,
-    fields: snapshot.fields,
-    message: snapshot.message,
-    nodeTargets: snapshot.nodeTargets,
-    boneTargets: snapshot.boneTargets,
-    animationTargets: snapshot.animationTargets,
-    agvTaskRoute: snapshot.agvTaskRoute,
-  });
-}
-
-/** 相同的标量点位直接返回；复杂字段保留既有 JSON 比较语义。 */
-function areDiagnosticValuesEqual(
+/** 仅比对标量元数据、字符串数组与 AGV 路线，任意不等即可立即短路。 */
+function areDiagnosticMetaAndArraysEqual(
   current: TelemetryRuntimeDiagnosticSnapshot,
   next: TelemetryRuntimeDiagnosticInput,
-  keys: readonly string[],
 ): boolean {
   return current.online === next.online && current.stale === next.stale
     && current.faulted === next.faulted && current.conflict === next.conflict
@@ -147,8 +136,7 @@ function areDiagnosticValuesEqual(
     && areTelemetryStringArraysEqual(current.nodeTargets, next.nodeTargets)
     && areTelemetryStringArraysEqual(current.boneTargets, next.boneTargets)
     && areTelemetryStringArraysEqual(current.animationTargets, next.animationTargets)
-    && areAgvTaskRoutesEqual(current.agvTaskRoute, next.agvTaskRoute)
-    && areFlatTelemetryFieldsEqual(next.fields, current.fields, keys);
+    && areAgvTaskRoutesEqual(current.agvTaskRoute, next.agvTaskRoute);
 }
 
 function areAgvTaskRoutesEqual(

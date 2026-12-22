@@ -212,6 +212,7 @@ export function readBooleanField(fields: DeviceTelemetryFields, key: string): bo
 export class DeviceTelemetryStore {
   private readonly histories = new Map<string, DeviceTelemetrySnapshotHistory>();
   private readonly effectiveSnapshotsByKey = new Map<string, DeviceTelemetrySnapshot>();
+  private readonly snapshotKeysByDeviceType = new Map<string, Set<string>>();
   private readonly listeners = new Set<DeviceTelemetryListener>();
 
   /** 写入某个设备实例的最新遥测快照；乱序或重复数据返回 false。 */
@@ -232,6 +233,13 @@ export class DeviceTelemetryStore {
       current: snapshot,
     });
     this.effectiveSnapshotsByKey.set(key, snapshot);
+    const deviceType = snapshot.deviceType.toLowerCase();
+    let bucket = this.snapshotKeysByDeviceType.get(deviceType);
+    if (!bucket) {
+      bucket = new Set();
+      this.snapshotKeysByDeviceType.set(deviceType, bucket);
+    }
+    bucket.add(key);
     this.emitChange(snapshot);
     return true;
   }
@@ -286,10 +294,17 @@ export class DeviceTelemetryStore {
   /** 读取指定设备类型的快照，可传入 sourceId 精确筛选。 */
   getSnapshotsByDeviceType(deviceType: string, sourceId?: string): DeviceTelemetrySnapshot[] {
     const normalizedDeviceType = deviceType.toLowerCase();
-    return this.getSnapshots().filter(
-      (snapshot) =>
-        snapshot.deviceType === normalizedDeviceType && (sourceId === undefined || snapshot.sourceId === normalizeSourceId(sourceId)),
-    );
+    const bucket = this.snapshotKeysByDeviceType.get(normalizedDeviceType);
+    if (!bucket || bucket.size === 0) return [];
+    const normalizedSourceId = sourceId === undefined ? undefined : normalizeSourceId(sourceId);
+    const result: DeviceTelemetrySnapshot[] = [];
+    for (const key of bucket) {
+      const snapshot = this.effectiveSnapshotsByKey.get(key) ?? this.histories.get(key)?.current;
+      if (!snapshot) continue;
+      if (normalizedSourceId !== undefined && snapshot.sourceId !== normalizedSourceId) continue;
+      result.push(snapshot);
+    }
+    return result;
   }
 
   /** 读取当前所有 stacker 快照，用于旧调用方兼容。 */
@@ -307,6 +322,7 @@ export class DeviceTelemetryStore {
     if (this.histories.size === 0) return;
     this.histories.clear();
     this.effectiveSnapshotsByKey.clear();
+    this.snapshotKeysByDeviceType.clear();
     this.emitChange();
   }
 
@@ -316,6 +332,12 @@ export class DeviceTelemetryStore {
     let changed = false;
     for (const [key, history] of this.histories.entries()) {
       if (history.current?.sourceId === normalizedSourceId) {
+        const deviceType = history.current.deviceType.toLowerCase();
+        const bucket = this.snapshotKeysByDeviceType.get(deviceType);
+        if (bucket) {
+          bucket.delete(key);
+          if (bucket.size === 0) this.snapshotKeysByDeviceType.delete(deviceType);
+        }
         this.histories.delete(key);
         this.effectiveSnapshotsByKey.delete(key);
         changed = true;
@@ -688,47 +710,73 @@ function normalizeJsonPathRoot(trimmedPath: string): string | null {
   return trimmedPath.startsWith(jsonPathRoot + '.') ? trimmedPath.slice(2) : trimmedPath;
 }
 
-/** 生成不包含 receivedAt 的稳定快照内容签名，用于无序号遥测去重。 */
-function createSnapshotContentSignature(snapshot: DeviceTelemetrySnapshot): string {
-  return stableStringify({
-    sourceId: snapshot.sourceId,
-    topic: snapshot.topic,
-    deviceType: snapshot.deviceType,
-    assetCode: snapshot.assetCode,
-    payloadDeviceCode: snapshot.payloadDeviceCode,
-    fields: snapshot.fields,
-    currentLocationKey: snapshot.currentLocationKey,
-    targetLocationKey: snapshot.targetLocationKey,
-    hasTargetLocation: snapshot.hasTargetLocation,
-    faulted: snapshot.faulted,
-    message: snapshot.message,
-  });
+/** 零分配递归比较普通 JSON 值，保证对象键顺序无关且保留 undefined 属性忽略与非有限数值等价语义。 */
+function areJsonValuesEqual(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (typeof left === 'number' && typeof right === 'number') {
+    if (Number.isFinite(left) && Number.isFinite(right)) return false;
+    return JSON.stringify(left) === JSON.stringify(right);
+  }
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') {
+    return false;
+  }
+  const leftIsArray = Array.isArray(left);
+  if (leftIsArray !== Array.isArray(right)) return false;
+  if (leftIsArray) {
+    const leftArr = left as unknown[];
+    const rightArr = right as unknown[];
+    if (leftArr.length !== rightArr.length) return false;
+    for (let index = 0; index < leftArr.length; index += 1) {
+      const a = leftArr[index];
+      const b = rightArr[index];
+      if (!areJsonValuesEqual(a === undefined ? null : a, b === undefined ? null : b)) return false;
+    }
+    return true;
+  }
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  const leftKeys = Object.keys(leftRecord);
+  let leftDefinedCount = 0;
+  for (let index = 0; index < leftKeys.length; index += 1) {
+    const key = leftKeys[index];
+    const leftValue = leftRecord[key];
+    if (leftValue === undefined) continue;
+    leftDefinedCount += 1;
+    if (!Object.prototype.hasOwnProperty.call(rightRecord, key)) return false;
+    if (!areJsonValuesEqual(leftValue, rightRecord[key])) return false;
+  }
+  const rightKeys = Object.keys(rightRecord);
+  let rightDefinedCount = 0;
+  for (let index = 0; index < rightKeys.length; index += 1) {
+    if (rightRecord[rightKeys[index]] !== undefined) rightDefinedCount += 1;
+  }
+  return leftDefinedCount === rightDefinedCount;
 }
 
-/** 稳定序列化普通 JSON 值，保证对象键顺序不会影响内容签名。 */
-function stableStringify(value: unknown): string {
-  if (Array.isArray(value)) {
-    return '[' + value.map((item) => stableStringify(item)).join(',') + ']';
-  }
-  if (value && typeof value === 'object') {
-    const record = value as Record<string, unknown>;
-    return '{' + Object.keys(record)
-      .sort()
-      .map((key) => JSON.stringify(key) + ':' + stableStringify(record[key]))
-      .join(',') + '}';
-  }
-  return JSON.stringify(value);
-}
-
-/** 判断两条快照是否是同一时序点的重复内容；新序号/新源时间仍需刷新在线时间。 */
+/** 判断两条快照是否是同一时序点的重复内容；先按时序精确短路，再用零分配深等值比对。 */
 function isDuplicateSnapshot(next: DeviceTelemetrySnapshot, current: DeviceTelemetrySnapshot): boolean {
-  if (createSnapshotContentSignature(next) !== createSnapshotContentSignature(current)) return false;
-  if (next.sequence !== null && current.sequence !== null) return next.sequence === current.sequence;
-  if (next.sourceTimestamp !== null && current.sourceTimestamp !== null) return next.sourceTimestamp === current.sourceTimestamp;
-  return next.sequence === null
-    && current.sequence === null
-    && next.sourceTimestamp === null
-    && current.sourceTimestamp === null;
+  if (next.sequence !== null && current.sequence !== null) {
+    if (next.sequence !== current.sequence) return false;
+  } else if (next.sequence === null && current.sequence === null) {
+    if (next.sourceTimestamp !== null && current.sourceTimestamp !== null) {
+      if (next.sourceTimestamp !== current.sourceTimestamp) return false;
+    } else if (next.sourceTimestamp !== current.sourceTimestamp) {
+      return false;
+    }
+  } else {
+    return false;
+  }
+  return next.sourceId === current.sourceId
+    && next.topic === current.topic
+    && next.deviceType === current.deviceType
+    && next.assetCode === current.assetCode
+    && next.payloadDeviceCode === current.payloadDeviceCode
+    && next.currentLocationKey === current.currentLocationKey
+    && next.targetLocationKey === current.targetLocationKey
+    && next.hasTargetLocation === current.hasTargetLocation
+    && next.faulted === current.faulted
+    && next.message === current.message
+    && areJsonValuesEqual(next.fields, current.fields);
 }
 
 /** 判断快照是否缺少业务时序字段，只能依赖 receivedAt 维护在线状态。 */

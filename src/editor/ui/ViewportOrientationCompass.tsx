@@ -14,7 +14,6 @@ import {
 } from '../model/SceneDocument';
 import {
   STANDARD_CAMERA_VIEW_LABELS,
-  getShortestCameraAlphaDelta,
   getStandardCameraViewAccessibleLabel,
   resolveCompassAxisOffset,
 } from '../model/cameraOrientation';
@@ -158,18 +157,30 @@ export function ViewportOrientationCompass(props: ViewportOrientationCompassProp
 
     const transformed = new Vector3();
     const projectedVertices = FACE_DEFINITIONS.map((face) => face.vertices.map(() => new Vector3()));
-    let lastAlpha = Number.NaN;
-    let lastBeta = Number.NaN;
+    const lastRotation = new Float64Array(9);
+    let hasRotation = false;
 
     const update = (): void => {
-      if (Number.isFinite(lastAlpha)
-        && Math.abs(getShortestCameraAlphaDelta(lastAlpha, camera.alpha)) < 1e-5
-        && Math.abs(lastBeta - camera.beta) < 1e-5) {
+      const viewMatrix = camera.getViewMatrix();
+      const m = viewMatrix.m;
+      if (
+        hasRotation
+        && Math.abs(lastRotation[0] - m[0]) < 1e-4
+        && Math.abs(lastRotation[1] - m[1]) < 1e-4
+        && Math.abs(lastRotation[2] - m[2]) < 1e-4
+        && Math.abs(lastRotation[3] - m[4]) < 1e-4
+        && Math.abs(lastRotation[4] - m[5]) < 1e-4
+        && Math.abs(lastRotation[5] - m[6]) < 1e-4
+        && Math.abs(lastRotation[6] - m[8]) < 1e-4
+        && Math.abs(lastRotation[7] - m[9]) < 1e-4
+        && Math.abs(lastRotation[8] - m[10]) < 1e-4
+      ) {
         return;
       }
-      lastAlpha = camera.alpha;
-      lastBeta = camera.beta;
-      const viewMatrix = camera.getViewMatrix(true);
+      hasRotation = true;
+      lastRotation[0] = m[0]; lastRotation[1] = m[1]; lastRotation[2] = m[2];
+      lastRotation[3] = m[4]; lastRotation[4] = m[5]; lastRotation[5] = m[6];
+      lastRotation[6] = m[8]; lastRotation[7] = m[9]; lastRotation[8] = m[10];
 
       FACE_DEFINITIONS.forEach((face, faceIndex) => {
         const elements = faceElementsRef.current[face.orientation];

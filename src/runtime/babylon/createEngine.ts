@@ -698,6 +698,8 @@ function createViewportResources(
 
   const scene = new Scene(engine);
   scene.clearColor.set(0.08, 0.08, 0.09, 1);
+  // 无 ActionManager 与 pointer 监听时跳过 pointermove 自动拾取，挂载监听或 ActionManager 时每帧自动恢复。
+  scene.skipPointerMovePicking = true;
   // 仅配置本地解码器路径，保留 Babylon 按需懒加载，避免非 Draco 场景白拉 WASM。
   configureLocalBabylonDecoders();
 
@@ -749,6 +751,12 @@ function createViewportResources(
     resumeCameraControl: attachCameraControl,
   });
   const cameraPanScaleObserver = scene.onBeforeRenderObservable.add(() => {
+    const shouldSkipPointerMove = scene.actionManagers.length === 0
+      && !scene.onPointerObservable.hasObservers()
+      && !scene.onPointerMove;
+    if (scene.skipPointerMovePicking !== shouldSkipPointerMove) {
+      scene.skipPointerMovePicking = shouldSkipPointerMove;
+    }
     syncDigitalTwinCameraPanScale(camera);
   });
   const flyControls = createCameraFlyKeyControls(

@@ -66,12 +66,50 @@ export class RgvTelemetryDriver extends SpecializedKinematicDriverBase {
 
   // resetRgvTelemetryState 原地清理状态但替换位置基准，以该基准作为会话边界。
   private readonly motionStates = new WeakMap<Vector3, RgvMotionState>();
+  private readonly nodeCaches = new WeakMap<ModelRuntimeEntry, {
+    assetHandle: ModelRuntimeEntry['assetHandle'];
+    scriptRuntime: ModelRuntimeEntry['externalScriptRuntime'];
+    scriptSignature: string;
+    parameterSignature: string;
+    meshesLength: number;
+    fixedNodes: TransformNode[] | null;
+    travelNodes: TransformNode[] | null;
+    appliedBaselinesRef: Map<TransformNode, Vector3> | null;
+    tx: number; ty: number; tz: number; hasApplied: boolean;
+  }>();
+
+  private getRgvNodeCache(model: ModelRuntimeEntry) {
+    const cached = this.nodeCaches.get(model);
+    if (
+      cached
+      && cached.assetHandle === model.assetHandle
+      && cached.scriptRuntime === model.externalScriptRuntime
+      && cached.scriptSignature === model.externalScriptSignature
+      && cached.parameterSignature === model.parameterSignature
+      && cached.meshesLength === model.meshes.length
+    ) {
+      return cached;
+    }
+    const next = {
+      assetHandle: model.assetHandle,
+      scriptRuntime: model.externalScriptRuntime,
+      scriptSignature: model.externalScriptSignature,
+      parameterSignature: model.parameterSignature,
+      meshesLength: model.meshes.length,
+      fixedNodes: null,
+      travelNodes: null,
+      appliedBaselinesRef: null,
+      tx: 0, ty: 0, tz: 0, hasApplied: false,
+    };
+    this.nodeCaches.set(model, next);
+    return next;
+  }
 
   /** 对单台 RGV 应用车体行走和前后工位货箱交接的遥测驱动。 */
   applyToModel(model: ModelRuntimeEntry, snapshot: DeviceTelemetrySnapshot, deltaSeconds: number): void {
     deltaSeconds = Number.isFinite(deltaSeconds) && deltaSeconds > 0 ? deltaSeconds : 0;
     const motion = this.getRgvMotionState(model);
-    const deviceIdentity = JSON.stringify([snapshot.sourceId, snapshot.deviceType, snapshot.assetCode]);
+    const deviceIdentity = `${snapshot.sourceId}\0${snapshot.deviceType}\0${snapshot.assetCode}`;
     if (motion.deviceIdentity !== deviceIdentity) {
       // 重新绑定设备只清除箭头会话，不重置既有设备与货物驱动状态。
       motion.initialized = false;
@@ -269,20 +307,43 @@ export class RgvTelemetryDriver extends SpecializedKinematicDriverBase {
   /** 把车体行走偏移一次性写回车体节点，固定轨道节点保持不动。 */
   private applyRgvNodeMotionOffsets(model: ModelRuntimeEntry): void {
     const state = model.rgvTelemetry;
-    const travelWorldOffset = (state.rootPosition ?? state.rootBasePosition).subtract(state.rootBasePosition);
-    applyUniformWorldOffsetFromBaselines(state.nodeBaselines, this.findRgvTravelNodes(model), travelWorldOffset);
+    const base = state.rootPosition ?? state.rootBasePosition;
+    const tx = base.x - state.rootBasePosition.x;
+    const ty = base.y - state.rootBasePosition.y;
+    const tz = base.z - state.rootBasePosition.z;
+    const cache = this.getRgvNodeCache(model);
+    if (
+      cache.hasApplied
+      && cache.appliedBaselinesRef === state.nodeBaselines
+      && Math.abs(cache.tx - tx) <= 1e-6
+      && Math.abs(cache.ty - ty) <= 1e-6
+      && Math.abs(cache.tz - tz) <= 1e-6
+    ) {
+      return;
+    }
+    applyUniformWorldOffsetFromBaselines(state.nodeBaselines, this.findRgvTravelNodes(model), new Vector3(tx, ty, tz));
+    cache.appliedBaselinesRef = state.nodeBaselines;
+    cache.tx = tx; cache.ty = ty; cache.tz = tz;
+    cache.hasApplied = true;
   }
 
   /** 查找固定轨道节点（导轨/盖板）：优先模型脚本 dataDriven.fixedNodes 声明，缺失回退 A37~A46 命名匹配。 */
   private findRgvFixedNodes(model: ModelRuntimeEntry): TransformNode[] {
+    const cache = this.getRgvNodeCache(model);
+    if (cache.fixedNodes && cache.fixedNodes.every(node => !node.isDisposed())) return cache.fixedNodes;
     const configuredNames = readDataDrivenStringArray(model, ['fixedNodes']);
     const configuredNodes = configuredNames.length > 0 ? findModelNodesByName(model, this.scene, configuredNames) : [];
-    if (configuredNodes.length > 0) return configuredNodes;
-    return findModelNodes(model, this.scene, RGV_FALLBACK_FIXED_NODE_PATTERN);
+    const resolved = configuredNodes.length > 0
+      ? configuredNodes
+      : findModelNodes(model, this.scene, RGV_FALLBACK_FIXED_NODE_PATTERN);
+    cache.fixedNodes = resolved;
+    return resolved;
   }
 
   /** 查找随车行走的车体节点：全部模型节点剔除固定轨道节点及其祖先/子孙，避免轨道被行走带动。 */
   private findRgvTravelNodes(model: ModelRuntimeEntry, reportIssues = true): TransformNode[] {
+    const cache = this.getRgvNodeCache(model);
+    if (cache.travelNodes && cache.travelNodes.every(node => !node.isDisposed())) return cache.travelNodes;
     const fixedNodes = this.findRgvFixedNodes(model);
     if (fixedNodes.length === 0 && reportIssues) {
       this.reportRgvIssueOnce(
@@ -290,7 +351,9 @@ export class RgvTelemetryDriver extends SpecializedKinematicDriverBase {
         `RGV ${model.assetCode} 未识别到固定轨道节点（A37~A46），整车参与行走且不做轨道约束。`,
       );
     }
-    return findModelNodesExcludingSubtrees(model, this.scene, fixedNodes, true);
+    const resolved = findModelNodesExcludingSubtrees(model, this.scene, fixedNodes, true);
+    cache.travelNodes = resolved;
+    return resolved;
   }
 
   // ===== 货箱状态机 =====

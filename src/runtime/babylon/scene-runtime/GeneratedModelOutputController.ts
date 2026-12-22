@@ -38,6 +38,7 @@ import type { ModelParameterBindingController } from './ModelParameterBindingCon
 import type { ModelAssetRuntimeController } from './ModelAssetRuntimeController';
 import type { ScenePickingAndSelectionController } from './ScenePickingAndSelectionController';
 import type { SceneDocumentController } from './SceneDocumentController';
+import type { EnvironmentAndSkyboxController } from './EnvironmentAndSkyboxController';
 import { MODEL_GENERATOR_MARKER_COLOR, MODEL_GENERATOR_MARKER_ALPHA, DEVICE_SPAWNER_MARKER_COLOR, EDITOR_ENTITY_ID_METADATA_KEY, type ModelRuntimeEntry, type ModelGeneratorMarkerRuntimeEntry, type DeviceSpawnerMarkerRuntimeEntry, type ModelGeneratorMeshOutputRuntimeEntry, type ModelGeneratorCompositionMemberRuntimeEntry, type ModelGeneratorCompositionOutputRuntimeEntry, type ModelGeneratorOutputRuntimeEntry, COMPOSITION_ARRAY_MAX_INSTANCES, type GeneratedOutputOwnerRuntimeEntry, type ModelGeneratorRuntimeEntry, type ResolvedModelGeneratorTarget } from './sceneRuntimeTypes';
 
 /** 此领域仅能访问明确列出的协作能力，资源与缓存由所属 Controller 持有。 */
@@ -49,6 +50,7 @@ type Dependencies = {
   readonly assets: Pick<ModelAssetRuntimeController, 'createModelAssetSignature' | 'modelLoadSequence' | 'loadModelRuntimeAssets' | 'preloadModelRuntimeAsset' | 'parentTopLevelModelNodes' | 'refreshModelGeneratorModelMeshes' | 'normalizeModelContentOrigin' | 'syncModelGeneratorExternalScripts' | 'splitAssetUrl' | 'resolveVersionedRuntimeAssetUrl' | 'loadAssetContainer' | 'refreshModelMeshes' | 'models' | 'syncModelAssetExternalScripts'>;
   readonly selection: Pick<ScenePickingAndSelectionController, 'applyModelSelection' | 'selectedEntityIds' | 'localHighlightedEntityIds' | 'externalHighlightedEntityIds'>;
   readonly document: Pick<SceneDocumentController, 'isEntityVisible' | 'isEntityScenePickable' | 'shadowDocument' | 'disposed'>;
+  readonly environment?: Pick<EnvironmentAndSkyboxController, 'shadowRuntime'>;
 };
 
 
@@ -297,6 +299,7 @@ export class GeneratedModelOutputController {
   public syncModelGeneratorResolvedTarget(
     runtimeEntry: GeneratedOutputOwnerRuntimeEntry,
     resolution: ResolvedModelGeneratorTarget,
+    precomputedTargetSignature?: string,
   ): void {
     if (this.updatesStopped) return;
     runtimeEntry.activeSnapshot = resolution.snapshot;
@@ -311,7 +314,7 @@ export class GeneratedModelOutputController {
       return;
     }
 
-    const targetSignature = createModelGeneratorTargetSignature(target);
+    const targetSignature = precomputedTargetSignature ?? createModelGeneratorTargetSignature(target);
     if (runtimeEntry.failedTargetSignatures.has(targetSignature)) {
       if (resolution.role === 'conditional') {
         this.syncModelGeneratorResolvedTarget(runtimeEntry, {
@@ -386,6 +389,35 @@ export class GeneratedModelOutputController {
     );
     this.syncModelGeneratorResolvedTarget(owner, { target, role: 'default', snapshot: null });
     return owner;
+  }
+
+  /** 池化复用涂装小车时原子更新身份 metadata，避免重新实例化触发全场景阴影/光照重扫。 */
+  public rebindCarrierOutput(owner: GeneratedOutputOwnerRuntimeEntry, skidNo: string): Record<string, unknown> {
+    if (owner.metadata.carrier !== true) return {};
+    const nextUnitEntityId = createId('runtime_painting_line_carrier');
+    owner.entityName = `涂装线小车 ${skidNo}`;
+    owner.runtimeAssetCode = skidNo;
+    owner.metadata = {
+      ...owner.metadata,
+      sourceAssetCode: skidNo,
+      generatedUnitEntityId: nextUnitEntityId,
+    };
+    const patch = {
+      sourceAssetCode: skidNo,
+      generatedUnitEntityId: nextUnitEntityId,
+    };
+    if (owner.output?.kind === 'model') {
+      const model = owner.output.model;
+      model.assetCode = skidNo;
+      for (const mesh of model.meshes) {
+        if (mesh.isDisposed()) continue;
+        mesh.metadata = {
+          ...(mesh.metadata ?? {}),
+          ...patch,
+        };
+      }
+    }
+    return patch;
   }
 
   public disposeCarrierOutput(owner: GeneratedOutputOwnerRuntimeEntry): void {
@@ -834,14 +866,44 @@ export class GeneratedModelOutputController {
   /** 将当前 MQTT 快照作为只读运行上下文注入生成模型脚本。 */
   public updateModelGeneratorOutputRuntimeContext(runtimeEntry: GeneratedOutputOwnerRuntimeEntry): void {
     if (runtimeEntry.output?.kind !== 'model') return;
-    const telemetry = this.dependencies.telemetry.telemetryPreviewActive && runtimeEntry.activeSnapshot
-      ? this.dependencies.telemetry.createExternalScriptTelemetrySnapshot(runtimeEntry.activeSnapshot)
+    const model = runtimeEntry.output.model;
+    const mode = this.dependencies.telemetry.telemetryPreviewActive ? 'runtime' : 'edit';
+    const scriptRuntime = model.externalScriptRuntime;
+    const snapshot = this.dependencies.telemetry.telemetryPreviewActive ? runtimeEntry.activeSnapshot : null;
+    const runtimeTelemetryCleared = snapshot !== null && scriptRuntime?.hasRuntimeTelemetrySnapshot?.() === false;
+    if (
+      !runtimeTelemetryCleared
+      && runtimeEntry.lastRuntimeContextSnapshot === snapshot
+      && runtimeEntry.lastRuntimeContextMode === mode
+      && runtimeEntry.lastRuntimeContextRuntime === scriptRuntime
+    ) {
+      return;
+    }
+    const signature = snapshot
+      ? JSON.stringify({
+        deviceType: snapshot.deviceType,
+        assetCode: snapshot.assetCode,
+        faulted: snapshot.faulted,
+        fields: snapshot.fields,
+      })
       : null;
-    this.dependencies.telemetry.updateModelExternalScriptRuntimeContext(
-      runtimeEntry.output.model,
-      this.dependencies.telemetry.telemetryPreviewActive ? 'runtime' : 'edit',
-      telemetry,
-    );
+    if (
+      !runtimeTelemetryCleared
+      && runtimeEntry.lastRuntimeContextMode === mode
+      && runtimeEntry.lastRuntimeContextSignature === signature
+      && runtimeEntry.lastRuntimeContextRuntime === scriptRuntime
+    ) {
+      runtimeEntry.lastRuntimeContextSnapshot = snapshot;
+      return;
+    }
+    const telemetry = snapshot
+      ? this.dependencies.telemetry.createExternalScriptTelemetrySnapshot(snapshot)
+      : null;
+    this.dependencies.telemetry.updateModelExternalScriptRuntimeContext(model, mode, telemetry);
+    runtimeEntry.lastRuntimeContextMode = mode;
+    runtimeEntry.lastRuntimeContextSnapshot = snapshot;
+    runtimeEntry.lastRuntimeContextSignature = signature;
+    runtimeEntry.lastRuntimeContextRuntime = scriptRuntime;
   }
 
 
@@ -1003,7 +1065,7 @@ export class GeneratedModelOutputController {
     if (!owner.failedTargetSignatures.has(targetSignature)) {
       this.disposeGeneratedCargoFallback(cargo);
     }
-    this.syncModelGeneratorResolvedTarget(owner, resolution);
+    this.syncModelGeneratorResolvedTarget(owner, resolution, targetSignature);
     if (owner.output) this.disposeGeneratedCargoFallback(cargo);
   }
 
@@ -1024,13 +1086,48 @@ export class GeneratedModelOutputController {
 
   /** 设置普通自动货物世界支撑点、朝向和缩放（箱位含镜像时缩放保留负号）；root 无父级，不受 POI Transform 影响。首个稳定位姿（非交接插值中间态）建立全生命周期朝向锁定，之后转运/交接只平移不旋转。 */
   public setGeneratedCargoRootPose(cargo: GeneratedCargoRuntimeEntry, position: Vector3, rotation: Quaternion, scaling?: Vector3 | null): void {
-    cargo.root.position.copyFrom(position);
-    cargo.root.rotationQuaternion = rotation.clone();
     // handoff 插值期间不锁定：完结帧 resolveCargoHandoffPose 清除 handoff 并返回精确目标，锁定落到稳定朝向
     if (!cargo.handoff) cargo.lockedWorldRotation ??= rotation.clone();
-    cargo.root.scaling.copyFrom(scaling ?? Vector3.OneReadOnly);
-    cargo.root.computeWorldMatrix(true);
-    cargo.outputOwner && this.applyGeneratedOutputPresentation(cargo.outputOwner);
+    const targetScaling = scaling ?? Vector3.OneReadOnly;
+    const prev = cargo.lastAppliedPose;
+    const eps = 1e-5;
+    const poseUnchanged = prev !== undefined
+      && prev !== null
+      && Math.abs(cargo.root.position.x - position.x) <= eps
+      && Math.abs(cargo.root.position.y - position.y) <= eps
+      && Math.abs(cargo.root.position.z - position.z) <= eps
+      && Math.abs(prev.px - position.x) <= eps
+      && Math.abs(prev.py - position.y) <= eps
+      && Math.abs(prev.pz - position.z) <= eps
+      && Math.abs(prev.rx - rotation.x) <= eps
+      && Math.abs(prev.ry - rotation.y) <= eps
+      && Math.abs(prev.rz - rotation.z) <= eps
+      && Math.abs(prev.rw - rotation.w) <= eps
+      && Math.abs(prev.sx - targetScaling.x) <= eps
+      && Math.abs(prev.sy - targetScaling.y) <= eps
+      && Math.abs(prev.sz - targetScaling.z) <= eps;
+    if (!poseUnchanged) {
+      cargo.root.position.copyFrom(position);
+      if (cargo.root.rotationQuaternion) cargo.root.rotationQuaternion.copyFrom(rotation);
+      else cargo.root.rotationQuaternion = rotation.clone();
+      cargo.root.scaling.copyFrom(targetScaling);
+      cargo.root.computeWorldMatrix(true);
+      if (prev) {
+        prev.px = position.x; prev.py = position.y; prev.pz = position.z;
+        prev.rx = rotation.x; prev.ry = rotation.y; prev.rz = rotation.z; prev.rw = rotation.w;
+        prev.sx = targetScaling.x; prev.sy = targetScaling.y; prev.sz = targetScaling.z;
+      } else {
+        cargo.lastAppliedPose = {
+          px: position.x, py: position.y, pz: position.z,
+          rx: rotation.x, ry: rotation.y, rz: rotation.z, rw: rotation.w,
+          sx: targetScaling.x, sy: targetScaling.y, sz: targetScaling.z,
+        };
+      }
+    }
+    const owner = cargo.outputOwner;
+    if (owner?.output && owner.presentedOutput !== owner.output) {
+      this.applyGeneratedOutputPresentation(owner);
+    }
   }
 
 
@@ -1112,6 +1209,12 @@ export class GeneratedModelOutputController {
     const output = runtimeEntry.output;
     if (!output) return;
     runtimeEntry.output = null;
+    runtimeEntry.presentedOutput = null;
+    runtimeEntry.presentedMeshColor = null;
+    runtimeEntry.lastRuntimeContextSnapshot = undefined;
+    runtimeEntry.lastRuntimeContextSignature = undefined;
+    runtimeEntry.lastRuntimeContextMode = undefined;
+    runtimeEntry.lastRuntimeContextRuntime = undefined;
     try {
       if (output.kind === 'model') this.tryRetainGeneratedCargoModel(runtimeEntry, output.model);
     } finally {
@@ -1135,8 +1238,12 @@ export class GeneratedModelOutputController {
       this.generatedCargoInstancePool.recordRejection('selected-or-highlighted'); return null;
     }
     // 复用不会重发物理mesh/TransformNode added；未知订阅者可能持有旧业务身份，因此保守走新实例。
+    const shadowMeshAddedObserver = this.dependencies.environment?.shadowRuntime?.getMeshAddedObserver() ?? null;
     if (this.context.scene.onNewTransformNodeAddedObservable.hasObservers()
-      || this.context.scene.onNewMeshAddedObservable.observers.some(observer => observer !== this.dependencies.readiness.modelStatisticsMeshAddedObserver)) {
+      || this.context.scene.onNewMeshAddedObservable.observers.some(observer => (
+        observer !== this.dependencies.readiness.modelStatisticsMeshAddedObserver
+        && observer !== shadowMeshAddedObserver
+      ))) {
       this.generatedCargoInstancePool.recordRejection('unknown-scene-added-observer'); return null;
     }
     const templateKey = createModelAssetTemplateKey(asset);
@@ -1619,41 +1726,55 @@ export class GeneratedModelOutputController {
    */
   public applyGeneratedOutputPresentation(runtimeEntry: GeneratedOutputOwnerRuntimeEntry): void {
     if (runtimeEntry.output?.kind === 'mesh') {
-      runtimeEntry.output.mesh.isVisible = true;
-      runtimeEntry.output.mesh.isPickable = true;
-      runtimeEntry.output.material.diffuseColor = this.dependencies.presentation.readColor(runtimeEntry.output.target.materialColor);
-      runtimeEntry.output.material.emissiveColor = Color3.Black();
+      const color = runtimeEntry.output.target.materialColor;
+      if (runtimeEntry.presentedOutput !== runtimeEntry.output) {
+        runtimeEntry.output.mesh.isVisible = true;
+        runtimeEntry.output.mesh.isPickable = true;
+        runtimeEntry.presentedOutput = runtimeEntry.output;
+        runtimeEntry.presentedMeshColor = null;
+      }
+      if (runtimeEntry.presentedMeshColor !== color) {
+        runtimeEntry.output.material.diffuseColor = this.dependencies.presentation.readColor(color);
+        runtimeEntry.output.material.emissiveColor = Color3.Black();
+        runtimeEntry.presentedMeshColor = color;
+      }
       return;
     }
 
     if (runtimeEntry.output?.kind === 'model') {
-      runtimeEntry.output.model.root.setEnabled(true);
-      this.dependencies.selection.applyModelSelection(runtimeEntry.output.model, false);
-      for (const mesh of runtimeEntry.output.model.meshes) {
-        mesh.isPickable = true;
+      if (runtimeEntry.presentedOutput !== runtimeEntry.output) {
+        runtimeEntry.output.model.root.setEnabled(true);
+        this.dependencies.selection.applyModelSelection(runtimeEntry.output.model, false);
+        for (const mesh of runtimeEntry.output.model.meshes) {
+          mesh.isPickable = true;
+        }
+        runtimeEntry.presentedOutput = runtimeEntry.output;
       }
       this.updateModelGeneratorOutputRuntimeContext(runtimeEntry);
       return;
     }
 
     if (runtimeEntry.output?.kind === 'composition') {
-      for (const member of runtimeEntry.output.members) {
-        if (member.model) {
-          member.model.root.setEnabled(true);
-          for (const mesh of member.model.meshes) {
-            mesh.isPickable = true;
+      if (runtimeEntry.presentedOutput !== runtimeEntry.output) {
+        for (const member of runtimeEntry.output.members) {
+          if (member.model) {
+            member.model.root.setEnabled(true);
+            for (const mesh of member.model.meshes) {
+              mesh.isPickable = true;
+            }
+          }
+          if (member.mesh) {
+            member.mesh.isVisible = true;
+            member.mesh.isPickable = true;
+          }
+          if (member.arrayBatch) {
+            for (const mesh of member.arrayBatch.meshes) {
+              mesh.isPickable = true;
+              mesh.thinInstanceEnablePicking = true;
+            }
           }
         }
-        if (member.mesh) {
-          member.mesh.isVisible = true;
-          member.mesh.isPickable = true;
-        }
-        if (member.arrayBatch) {
-          for (const mesh of member.arrayBatch.meshes) {
-            mesh.isPickable = true;
-            mesh.thinInstanceEnablePicking = true;
-          }
-        }
+        runtimeEntry.presentedOutput = runtimeEntry.output;
       }
     }
   }

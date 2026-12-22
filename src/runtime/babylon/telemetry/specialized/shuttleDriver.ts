@@ -142,7 +142,67 @@ const HCLIFT_PLATFORM_SURFACE_STALE_MS = 2000;
  * - 两段货叉沿 X 比例联动：二段偏移 = forkOffset，一段 = forkOffset / 2，同步启动同步到位；
  * - Status=1 货从格到车（伸满绑定、收回完结），Status=3 货从车到格（伸满解绑落格、收回完结）。
  */
+type ShuttleNodeCache = {
+  assetHandle: ModelRuntimeEntry['assetHandle'];
+  scriptRuntime: ModelRuntimeEntry['externalScriptRuntime'];
+  scriptSignature: string;
+  parameterSignature: string;
+  meshesLength: number;
+  fixedNodes: TransformNode[] | null;
+  travelNodes: TransformNode[] | null;
+  forkStage1Nodes: TransformNode[] | null;
+  forkStage2Nodes: TransformNode[] | null;
+  cargoDeckNodes: TransformNode[] | null;
+  appliedOffsets: {
+    baselinesRef: Map<TransformNode, Vector3>;
+    tx: number; ty: number; tz: number; forkOffset: number; hasApplied: boolean;
+  };
+};
+
 export class ShuttleTelemetryDriver extends SpecializedKinematicDriverBase {
+  private readonly nodeCaches = new WeakMap<ModelRuntimeEntry, ShuttleNodeCache>();
+  private readonly pendingMotionModels = new WeakMap<ModelRuntimeEntry, boolean>();
+
+  hasPendingMotion(model: ModelRuntimeEntry): boolean {
+    const state = model.shuttleTelemetry;
+    if (!state) return false;
+    if (state.forkCatchUp || state.cargoPendingPlatformLocatorId !== null) return true;
+    if (Math.abs(state.forkOffset) > 1e-5) return true;
+    return this.pendingMotionModels.get(model) === true;
+  }
+
+  private getShuttleNodeCache(model: ModelRuntimeEntry): ShuttleNodeCache {
+    const cached = this.nodeCaches.get(model);
+    if (
+      cached
+      && cached.assetHandle === model.assetHandle
+      && cached.scriptRuntime === model.externalScriptRuntime
+      && cached.scriptSignature === model.externalScriptSignature
+      && cached.parameterSignature === model.parameterSignature
+      && cached.meshesLength === (model.meshes?.length ?? 0)
+    ) {
+      return cached;
+    }
+    const next: ShuttleNodeCache = {
+      assetHandle: model.assetHandle,
+      scriptRuntime: model.externalScriptRuntime,
+      scriptSignature: model.externalScriptSignature,
+      parameterSignature: model.parameterSignature,
+      meshesLength: model.meshes?.length ?? 0,
+      fixedNodes: null,
+      travelNodes: null,
+      forkStage1Nodes: null,
+      forkStage2Nodes: null,
+      cargoDeckNodes: null,
+      appliedOffsets: {
+        baselinesRef: model.shuttleTelemetry.nodeBaselines,
+        tx: 0, ty: 0, tz: 0, forkOffset: 0, hasApplied: false,
+      },
+    };
+    this.nodeCaches.set(model, next);
+    return next;
+  }
+
   /** 只读暴露实际驱动解析的运动节点，光照分类不另建名称猜测规则。 */
   getLightingMotionNodes(model: ModelRuntimeEntry): { moving: TransformNode[]; fixed: TransformNode[] } {
     return { moving: [...new Set([...this.findShuttleTravelNodes(model), ...this.findShuttleForkStage1Nodes(model), ...this.findShuttleForkStage2Nodes(model)])], fixed: this.findShuttleFixedNodes(model) };
@@ -172,14 +232,18 @@ export class ShuttleTelemetryDriver extends SpecializedKinematicDriverBase {
       : state.lastYFlashOffset ?? Vector3.Zero();
     if (target.cell) state.lastYFlashOffset = yFlashOffset.clone();
 
+    let travelMoving = false;
     if (status === SHUTTLE_STATUS.emergencyStop) {
       // 急停：冻结走行与货叉，保持当前姿态等待状态恢复
     } else if (state.forkCatchUp) {
       this.applyShuttleForkCatchUpRetract(model, deltaSeconds);
+      travelMoving = true;
     } else if (status !== null) {
       const travel = this.applyShuttleTravelMotion(model, snapshot, status, target.cell, deltaSeconds);
+      travelMoving = travel.moving;
       this.applyShuttleStatusPhase(model, snapshot, status, task, containerCode, target, travel, deltaSeconds);
     }
+    this.pendingMotionModels.set(model, status !== SHUTTLE_STATUS.emergencyStop && !snapshot.faulted && travelMoving);
     if (state.cargoPendingPlatformLocatorId !== null && state.forkOffset === 0) {
       this.completeShuttlePlace(model, target.cell?.locator ?? null, target.cell?.supportPosition ?? null);
     }
@@ -1483,14 +1547,32 @@ export class ShuttleTelemetryDriver extends SpecializedKinematicDriverBase {
   /** 将走行（含 Y 闪现）和两段货叉伸缩合成为每个节点的一次性世界偏移，避免重叠节点被后续动作覆盖。 */
   private applyShuttleNodeMotionOffsets(model: ModelRuntimeEntry, yFlashOffset: Vector3): void {
     const state = model.shuttleTelemetry;
-    const travelWorldOffset = (state.rootPosition ?? state.rootBasePosition)
-      .subtract(state.rootBasePosition)
-      .add(yFlashOffset);
+    const base = state.rootPosition ?? state.rootBasePosition;
+    const tx = base.x - state.rootBasePosition.x + yFlashOffset.x;
+    const ty = base.y - state.rootBasePosition.y + yFlashOffset.y;
+    const tz = base.z - state.rootBasePosition.z + yFlashOffset.z;
+    const cache = this.getShuttleNodeCache(model);
+    const applied = cache.appliedOffsets;
+    if (
+      applied.hasApplied
+      && applied.baselinesRef === state.nodeBaselines
+      && Math.abs(applied.tx - tx) <= 1e-6
+      && Math.abs(applied.ty - ty) <= 1e-6
+      && Math.abs(applied.tz - tz) <= 1e-6
+      && Math.abs(applied.forkOffset - state.forkOffset) <= 1e-6
+    ) {
+      return;
+    }
+    const travelWorldOffset = new Vector3(tx, ty, tz);
     const offsets = new Map<TransformNode, Vector3>();
 
     addWorldOffsetToMap(offsets, filterTopLevelMotionNodes(this.findShuttleTravelNodes(model)), travelWorldOffset);
     this.addShuttleForkMotionOffsets(model, offsets);
     applyWorldOffsetsFromBaselines(state.nodeBaselines, offsets);
+    applied.baselinesRef = state.nodeBaselines;
+    applied.tx = tx; applied.ty = ty; applied.tz = tz;
+    applied.forkOffset = state.forkOffset;
+    applied.hasApplied = true;
   }
 
   /**
@@ -1521,33 +1603,54 @@ export class ShuttleTelemetryDriver extends SpecializedKinematicDriverBase {
 
   /** 查找随车行走的车体节点：全部模型节点剔除固定轨道节点及其祖先/子孙；未声明 fixedNodes 时整车参与行走。 */
   private findShuttleTravelNodes(model: ModelRuntimeEntry): TransformNode[] {
-    return findModelNodesExcludingSubtrees(model, this.scene, this.findShuttleFixedNodes(model), true);
+    const cache = this.getShuttleNodeCache(model);
+    if (cache.travelNodes && cache.travelNodes.every(node => !node.isDisposed())) return cache.travelNodes;
+    const resolved = findModelNodesExcludingSubtrees(model, this.scene, this.findShuttleFixedNodes(model), true);
+    cache.travelNodes = resolved;
+    return resolved;
   }
 
   /** 查找固定轨道节点：仅认模型脚本 dataDriven.fixedNodes 声明（多穿无固定轨道时不做名称兜底猜测）。 */
   private findShuttleFixedNodes(model: ModelRuntimeEntry): TransformNode[] {
+    const cache = this.getShuttleNodeCache(model);
+    if (cache.fixedNodes && cache.fixedNodes.every(node => !node.isDisposed())) return cache.fixedNodes;
     const configuredNames = readDataDrivenStringArray(model, ['fixedNodes']);
-    return configuredNames.length > 0 ? findModelNodesByName(model, this.scene, configuredNames) : [];
+    const resolved = configuredNames.length > 0 ? findModelNodesByName(model, this.scene, configuredNames) : [];
+    cache.fixedNodes = resolved;
+    return resolved;
   }
 
   /** 查找二段货叉节点（载货段）：优先模型脚本 dataDriven.motion.fork.stage2Nodes 声明，缺失时按其 fallbackPattern 回退，再退硬编码正则。 */
   private findShuttleForkStage2Nodes(model: ModelRuntimeEntry): TransformNode[] {
+    const cache = this.getShuttleNodeCache(model);
+    if (cache.forkStage2Nodes && cache.forkStage2Nodes.every(node => !node.isDisposed())) return cache.forkStage2Nodes;
     const configuredNames = readDataDrivenStringArray(model, ['motion', 'fork', 'stage2Nodes']);
     const configuredNodes = configuredNames.length > 0 ? findModelNodesByName(model, this.scene, configuredNames) : [];
-    if (configuredNodes.length > 0) return configuredNodes;
-    return findModelNodes(model, this.scene, readDataDrivenMotionFallbackPattern(model, 'fork', /fork|叉|huocha|cha\d*/i));
+    const resolved = configuredNodes.length > 0
+      ? configuredNodes
+      : findModelNodes(model, this.scene, readDataDrivenMotionFallbackPattern(model, 'fork', /fork|叉|huocha|cha\d*/i));
+    cache.forkStage2Nodes = resolved;
+    return resolved;
   }
 
   /** 查找载货平面节点（环抱机构收回后承载货物底面的台面板件）：仅认模型脚本 dataDriven.motion.cargoDeckNodes 声明，未声明时回退二段叉顶面基准。 */
   private findShuttleCargoDeckNodes(model: ModelRuntimeEntry): TransformNode[] {
+    const cache = this.getShuttleNodeCache(model);
+    if (cache.cargoDeckNodes && cache.cargoDeckNodes.every(node => !node.isDisposed())) return cache.cargoDeckNodes;
     const nodes = readDataDrivenStringArray(model, ['motion', 'cargoDeckNodes']);
-    return nodes.length > 0 ? findModelNodesByName(model, this.scene, nodes) : [];
+    const resolved = nodes.length > 0 ? findModelNodesByName(model, this.scene, nodes) : [];
+    cache.cargoDeckNodes = resolved;
+    return resolved;
   }
 
   /** 查找一段货叉节点（半行程段）：仅认模型脚本 dataDriven.motion.fork.stage1Nodes 声明，未声明时无一段（退回单段叉）。 */
   private findShuttleForkStage1Nodes(model: ModelRuntimeEntry): TransformNode[] {
+    const cache = this.getShuttleNodeCache(model);
+    if (cache.forkStage1Nodes && cache.forkStage1Nodes.every(node => !node.isDisposed())) return cache.forkStage1Nodes;
     const configuredNames = readDataDrivenStringArray(model, ['motion', 'fork', 'stage1Nodes']);
-    return configuredNames.length > 0 ? findModelNodesByName(model, this.scene, configuredNames) : [];
+    const resolved = configuredNames.length > 0 ? findModelNodesByName(model, this.scene, configuredNames) : [];
+    cache.forkStage1Nodes = resolved;
+    return resolved;
   }
 
   // ===== 速度读取 =====

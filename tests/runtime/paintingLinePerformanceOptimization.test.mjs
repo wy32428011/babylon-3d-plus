@@ -2343,3 +2343,154 @@ test('合批停止器恢复单球高亮代理生命周期与聚焦世界包围�
     }
   });
 });
+
+test('PaintingLineCarrierBatchRenderer 稳定帧跳过模板重扫，同模式增删走 Swap-and-Pop 原地修补', () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const renderer = new PaintingLineCarrierBatchRenderer(scene);
+  try {
+    const sharedMat = new StandardMaterial('carrier_swap_mat', scene);
+    const sourceBox = MeshBuilder.CreateBox('carrier_swap_src', { size: 1 }, scene);
+    sourceBox.material = sharedMat;
+    sourceBox.setEnabled(false);
+    const makeCarrier = (key, x) => {
+      const root = new TransformNode(`root_${key}`, scene);
+      root.position.set(x, 0, 0);
+      const body = sourceBox.createInstance(`body_${key}`);
+      body.parent = root;
+      body.metadata = { generatedUnitId: key };
+      root.computeWorldMatrix(true);
+      body.computeWorldMatrix(true);
+      return {
+        key,
+        root,
+        dirty: true,
+        minimumWorld: new Vector3(x - 0.5, -0.5, -0.5),
+        maximumWorld: new Vector3(x + 0.5, 0.5, 0.5),
+      };
+    };
+
+    const c1 = makeCarrier('S1', 0);
+    const c2 = makeCarrier('S2', 4);
+    const c3 = makeCarrier('S3', 8);
+    const c4 = makeCarrier('S4', 12);
+
+    renderer.sync([c1, c2, c3]);
+    const initialBatch = scene.meshes.find(mesh => mesh.name.startsWith('painting_line_carrier_batch_'));
+    assert.ok(initialBatch);
+    assert.equal(initialBatch.thinInstanceCount, 3);
+
+    const origMatches = renderer.matchesTemplate;
+    let matchesCalls = 0;
+    renderer.matchesTemplate = (...args) => {
+      matchesCalls += 1;
+      return origMatches.apply(renderer, args);
+    };
+    renderer.sync([c1, c2, c3]);
+    assert.equal(matchesCalls, 0, '稳定布局且模板版本未变时应跳过 matchesTemplate 重扫');
+
+    // 移除中间车辆 c2 并追加 c4：复用同一批次 Mesh，槽位身份与矩阵同步精确一致。
+    renderer.sync([c1, c3, c4]);
+    const patchedBatch = scene.meshes.find(mesh => mesh.name.startsWith('painting_line_carrier_batch_'));
+    assert.equal(patchedBatch, initialBatch, '同模式少量增删应走 Swap-and-Pop 复用同一批次 Mesh');
+    assert.equal(patchedBatch.thinInstanceCount, 3);
+    const ids = patchedBatch.metadata.generatedUnitInstances.map(item => item.generatedUnitId);
+    assert.deepEqual(ids.sort(), ['S1', 'S3', 'S4']);
+    const matrices = patchedBatch.thinInstanceGetWorldMatrices();
+    assert.equal(matrices.length, 3);
+    const expectedXById = { S1: 0, S3: 8, S4: 12 };
+    for (let i = 0; i < 3; i += 1) {
+      const id = patchedBatch.metadata.generatedUnitInstances[i].generatedUnitId;
+      assert.ok(Math.abs(matrices[i].m[12] - expectedXById[id]) < 1e-4, `槽位 ${i}(${id}) X 坐标不匹配`);
+    }
+  } finally {
+    renderer.dispose();
+    scene.dispose();
+    engine.dispose();
+  }
+});
+
+test('SceneLocatorFetchController 并发多排合并补发请求，并跨排引用计数共享冻结批次材质', async () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const originalFetch = globalThis.fetch;
+  const requestedUrls = [];
+  let releaseFirst;
+  const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+  globalThis.fetch = async (url) => {
+    requestedUrls.push(String(url));
+    if (requestedUrls.length === 1) await firstGate;
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json; charset=utf-8' }),
+      text: async () => JSON.stringify({ data: { result: [] } }),
+      arrayBuffer: async () => new TextEncoder().encode(JSON.stringify({ data: { result: [] } })).buffer,
+    };
+  };
+
+  try {
+    const locators = new Map([
+      ['loc_1', { entityId: 'loc_1', rowNumber: 1 }],
+      ['loc_2', { entityId: 'loc_2', rowNumber: 2 }],
+      ['loc_3', { entityId: 'loc_3', rowNumber: 3 }],
+    ]);
+    const syncedEntities = new Map([
+      ['loc_1', { components: { locator: { rowNumber: 1, fetchDrive: { enabled: true } } } }],
+      ['loc_2', { components: { locator: { rowNumber: 2, fetchDrive: { enabled: true } } } }],
+      ['loc_3', { components: { locator: { rowNumber: 3, fetchDrive: { enabled: true } } } }],
+    ]);
+    const controller = new SceneLocatorFetchController(
+      { scene, pushLog: () => undefined, callbackReceiver: null },
+      {
+        assets: {},
+        outputs: { modelGenerators: new Map(), defaultCargoGeneratorId: null },
+        presentation: {},
+        document: { disposed: false, syncedEntities },
+        locators: { locators, getLocatorBoxWorldMatrix: () => Matrix.Identity() },
+        telemetry: {},
+        readiness: { invalidateModelStatistics: () => undefined },
+      },
+    );
+    controller.fetchConfigSnapshot = { url: 'http://127.0.0.1/inventory', method: 'GET', syncIntervalSeconds: 0 };
+
+    // 1. 并发触发 3 个排同步：第 1 排立即发出，第 2/3 排合并为 1 次补发（共 2 次请求而非 3 次）。
+    controller.handleFetchRowSync(1);
+    controller.handleFetchRowSync(2);
+    controller.handleFetchRowSync(3);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(requestedUrls.length, 1, '首排同步在途时其余排应进入队列合并');
+    releaseFirst();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(requestedUrls.length, 2, '队列中的第 2/3 排应合并为 1 次补发请求');
+    assert.match(requestedUrls[1], /rows=2/);
+    assert.match(requestedUrls[1], /rows=3/);
+
+    // 2. 验证 sharedMaterialPool 跨排引用计数共享冻结材质，归零后自动解冻并销毁。
+    const sourceMat = new StandardMaterial('shared_fetch_src', scene);
+    let disposeCalls = 0;
+    const origClone = sourceMat.clone.bind(sourceMat);
+    sourceMat.clone = (name) => {
+      const cloned = origClone(name);
+      const origDispose = cloned.dispose.bind(cloned);
+      cloned.dispose = (...args) => {
+        disposeCalls += 1;
+        return origDispose(...args);
+      };
+      return cloned;
+    };
+    const m1 = controller.sharedMaterialPool.acquire(sourceMat, '0');
+    const m2 = controller.sharedMaterialPool.acquire(sourceMat, '0');
+    assert.equal(m1, m2, '跨排应复用同一份共享批次材质');
+    assert.equal(m1.isFrozen, true, '无异步阻塞贴图的共享批次材质应自动冻结');
+    controller.sharedMaterialPool.release(m1);
+    assert.equal(disposeCalls, 0, '仍有引用时不得提前销毁共享材质');
+    controller.sharedMaterialPool.release(m2);
+    assert.equal(disposeCalls, 1, '引用归零后应自动解冻并销毁共享材质');
+    controller.dispose();
+  } finally {
+    globalThis.fetch = originalFetch;
+    scene.dispose();
+    engine.dispose();
+  }
+});

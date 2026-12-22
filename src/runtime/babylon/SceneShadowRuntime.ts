@@ -30,8 +30,9 @@ import {
   type ShadowAppearanceUniformState,
 } from './ShadowAppearanceMaterialPlugin.ts';
 import {
-  getPaintingLineCarrierSuppressionVersion,
+  getPaintingLineStaticSuppressionVersion,
   isPaintingLineCarrierSourceMeshSuppressed,
+  subscribePaintingLineSuppressionChange,
 } from './effects/painting-line/paintingLineBatchSuppression.ts';
 
 export const SCENE_SHADOW_SUN_NAME = '__SceneShadowSun';
@@ -181,6 +182,10 @@ function isShadowSurface(mesh: AbstractMesh): boolean {
   return metadata?.editorSkyboxSphere !== true
     && metadata?.runtimeSkybox !== true
     && metadata?.editorOverlay !== true
+    && metadata?.conveyorSurfaceArrow !== true
+    && metadata?.rgvMotionArrow !== true
+    && metadata?.stackerMotionArrow !== true
+    && metadata?.liftMotionArrow !== true
     && metadata?.paintingLineStopperBatch !== true
     && typeof metadata?.paintingLineDeviceId !== 'string'
     && typeof metadata?.paintingLineSegmentId !== 'string'
@@ -239,12 +244,14 @@ export class SceneShadowRuntime {
   private readonly hasMeshLifecycleObservers: boolean;
   private readonly pendingAddedMeshes = new Set<AbstractMesh>();
   private readonly pendingRemovedMeshes = new Set<AbstractMesh>();
+  private readonly pendingCarrierSuppressionMeshes = new Set<AbstractMesh>();
+  private readonly unsubscribeCarrierSuppression: () => void;
   private sceneMeshesDirty = true;
   private forceFullMeshSync = true;
   private lastSceneMeshCount = -1;
   private lastSceneFirstMeshId = -1;
   private lastSceneLastMeshId = -1;
-  private lastCarrierSuppressionVersion = getPaintingLineCarrierSuppressionVersion();
+  private lastStaticSuppressionVersion = getPaintingLineStaticSuppressionVersion();
   private readonly meshSyncObserver: Nullable<Observer<Scene>>;
   private readonly shadowPreparationObserver: Nullable<Observer<Scene>>;
   private shadowMembershipRevision = -1;
@@ -273,6 +280,13 @@ export class SceneShadowRuntime {
       this.sceneMeshesDirty = true;
     }) ?? null;
     this.hasMeshLifecycleObservers = Boolean(this.meshAddedObserver && this.meshRemovedObserver);
+    this.unsubscribeCarrierSuppression = subscribePaintingLineSuppressionChange((mesh, suppressed, scope) => {
+      if (this.disposed || scope !== 'carrier') return;
+      const candidate = mesh as AbstractMesh;
+      if (suppressed && !this.knownMeshes.has(candidate)) return;
+      this.pendingCarrierSuppressionMeshes.add(candidate);
+      this.sceneMeshesDirty = true;
+    });
     this.refreshPrimary();
     this.syncSceneMeshes(true);
     // 在各灯的原生刷新判定之前更新分类和完整 renderList；动态关闭表示移除投射物，而非冻结旧图。
@@ -297,6 +311,11 @@ export class SceneShadowRuntime {
     });
   }
 
+  /** 供生成货物复用池白名单校验本运行时的物理网格新增监听，不对外暴露可写引用。 */
+  getMeshAddedObserver(): Nullable<Observer<AbstractMesh>> {
+    return this.meshAddedObserver;
+  }
+
   /** 保留旧 global/local 请求兼容；实际始终采用原生整图失效，不写回场景配置。 */
   setCacheInvalidationMode(mode: HybridShadowInvalidationMode): void {
     if (this.disposed || this.cacheInvalidationMode === mode) return;
@@ -316,7 +335,7 @@ export class SceneShadowRuntime {
         || role.receiveShadows !== prior.receiveShadows;
     }) || nextOptions.cacheStaticShadows !== this.hybridOptions.cacheStaticShadows
       || nextOptions.dynamicShadows !== this.hybridOptions.dynamicShadows
-      || getPaintingLineCarrierSuppressionVersion() !== this.lastCarrierSuppressionVersion;
+      || getPaintingLineStaticSuppressionVersion() !== this.lastStaticSuppressionVersion;
     if (!changed) {
       this.hybridMaterialsDirty = true;
       return;
@@ -591,6 +610,8 @@ export class SceneShadowRuntime {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.unsubscribeCarrierSuppression();
+    this.pendingCarrierSuppressionMeshes.clear();
     if (this.meshAddedObserver) {
       this.scene.onNewMeshAddedObservable?.remove(this.meshAddedObserver);
     }
@@ -674,7 +695,13 @@ export class SceneShadowRuntime {
   }
 
   private canApplyIncrementalMeshSync(meshes: readonly AbstractMesh[]): boolean {
-    if (this.pendingAddedMeshes.size === 0 && this.pendingRemovedMeshes.size === 0) return false;
+    if (
+      this.pendingAddedMeshes.size === 0
+      && this.pendingRemovedMeshes.size === 0
+      && this.pendingCarrierSuppressionMeshes.size === 0
+    ) {
+      return false;
+    }
     let effectiveAdded = 0;
     for (const mesh of this.pendingAddedMeshes) {
       if (mesh.isDisposed()) return false;
@@ -732,11 +759,12 @@ export class SceneShadowRuntime {
     const sentinelChanged = meshCount !== this.lastSceneMeshCount
       || firstMeshId !== this.lastSceneFirstMeshId
       || lastMeshId !== this.lastSceneLastMeshId;
-    const carrierSuppressionVersion = getPaintingLineCarrierSuppressionVersion();
-    const carrierSuppressionChanged = carrierSuppressionVersion !== this.lastCarrierSuppressionVersion;
-    if (!force && !this.sceneMeshesDirty && !sentinelChanged && !carrierSuppressionChanged) return;
+    const staticSuppressionVersion = getPaintingLineStaticSuppressionVersion();
+    const staticSuppressionChanged = staticSuppressionVersion !== this.lastStaticSuppressionVersion;
+    const hasPendingCarrierSuppression = this.pendingCarrierSuppressionMeshes.size > 0;
+    if (!force && !this.sceneMeshesDirty && !sentinelChanged && !staticSuppressionChanged && !hasPendingCarrierSuppression) return;
 
-    const reRegisterExisting = force || this.forceFullMeshSync || carrierSuppressionChanged;
+    const reRegisterExisting = force || this.forceFullMeshSync || staticSuppressionChanged;
     const useIncrementalQueue = !reRegisterExisting
       && this.hasMeshLifecycleObservers
       && this.canApplyIncrementalMeshSync(meshes);
@@ -744,7 +772,7 @@ export class SceneShadowRuntime {
     this.lastSceneMeshCount = meshCount;
     this.lastSceneFirstMeshId = firstMeshId;
     this.lastSceneLastMeshId = lastMeshId;
-    this.lastCarrierSuppressionVersion = carrierSuppressionVersion;
+    this.lastStaticSuppressionVersion = staticSuppressionVersion;
     this.sceneMeshesDirty = false;
     this.forceFullMeshSync = false;
 
@@ -754,13 +782,32 @@ export class SceneShadowRuntime {
     if (useIncrementalQueue) {
       let mutated = false;
       let touchedInstanced = false;
+      let suppressedOnlyMutated = false;
       for (const removedMesh of this.pendingRemovedMeshes) {
+        this.pendingCarrierSuppressionMeshes.delete(removedMesh);
         if (!this.knownMeshes.has(removedMesh)) continue;
         mutated = true;
         if (removedMesh instanceof InstancedMesh || this.detachedInstanceSources.has(removedMesh as Mesh)) {
           touchedInstanced = true;
         }
         this.unregisterMesh(removedMesh, generators, renderListSets);
+      }
+      if (this.pendingCarrierSuppressionMeshes.size > 0) {
+        for (const target of this.pendingCarrierSuppressionMeshes) {
+          if (target.isDisposed()) continue;
+          if (isPaintingLineCarrierSourceMeshSuppressed(target)) {
+            if (!this.knownMeshes.has(target)) continue;
+            for (const generator of generators) {
+              generator.removeShadowCaster(target, false);
+              renderListSets.get(generator)?.delete(target);
+            }
+            suppressedOnlyMutated = true;
+          } else if (this.knownMeshes.has(target)) {
+            this.registerMesh(target, generators, renderListSets);
+            suppressedOnlyMutated = true;
+          }
+        }
+        this.pendingCarrierSuppressionMeshes.clear();
       }
       const addedList = [...this.pendingAddedMeshes];
       this.pendingRemovedMeshes.clear();
@@ -781,15 +828,28 @@ export class SceneShadowRuntime {
         this.knownMeshes.add(addedMesh);
         this.registerMesh(addedMesh, generators, renderListSets);
       }
-      if (!mutated) return;
+      if (!mutated && !suppressedOnlyMutated) return;
       if (touchedInstanced || this.detachedInstanceSources.size > 0) {
         this.syncDetachedInstanceSources(meshes);
       }
+      if (!mutated && suppressedOnlyMutated) {
+        if (this.isHybrid() && this.hybridCaches.size > 0) {
+          this.hybridMeshState.setMeshes(
+            meshes.filter(mesh => !this.renderSuppressedMeshes.has(mesh) && isShadowCaster(mesh)),
+            this.hybridMeshRoles,
+          );
+        } else if (!this.isHybrid() && this.isCachedProfile()) {
+          this.invalidateCachedShadow();
+        }
+        return;
+      }
     } else {
+      const suppressedTargets = [...this.pendingCarrierSuppressionMeshes];
       this.pendingAddedMeshes.clear();
       this.pendingRemovedMeshes.clear();
+      this.pendingCarrierSuppressionMeshes.clear();
       const currentMeshes = new Set(meshes);
-      let mutated = reRegisterExisting;
+      let mutated = reRegisterExisting || suppressedTargets.length > 0;
       let touchedInstanced = reRegisterExisting || this.detachedInstanceSources.size > 0;
       for (const knownMesh of [...this.knownMeshes]) {
         if (currentMeshes.has(knownMesh)) continue;
@@ -825,6 +885,10 @@ export class SceneShadowRuntime {
         for (const mesh of newlyAdded) {
           this.knownMeshes.add(mesh);
           this.registerMesh(mesh, generators, renderListSets);
+        }
+        for (const target of suppressedTargets) {
+          if (target.isDisposed() || !this.knownMeshes.has(target)) continue;
+          this.registerMesh(target, generators, renderListSets);
         }
       }
       if (touchedInstanced) this.syncDetachedInstanceSources(meshes, currentMeshes);

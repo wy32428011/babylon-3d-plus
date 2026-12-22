@@ -43,6 +43,7 @@ import type { ModelAssetRuntimeController } from './ModelAssetRuntimeController'
 import type { SceneTelemetryController } from './SceneTelemetryController';
 import type { ParameterVariantHostPool } from './ParameterVariantHostPool';
 import type { ModelArrayRuntimeController } from './ModelArrayRuntimeController';
+import type { SceneLocatorFetchController } from './SceneLocatorFetchController';
 import { type ModelRuntimeEntry, readRuntimeTimestampMs } from './sceneRuntimeTypes';
 import type { SceneLoadTraceScope } from '../SceneLoadDiagnostics.ts';
 import type { ProjectOpenSpanToken, ProjectOpenSpanOutcome, ProjectOpenTraceCode } from '../../../../electron/shared/projectOpenTrace.ts';
@@ -59,6 +60,7 @@ type Dependencies = {
   readonly telemetry: Pick<SceneTelemetryController, 'motionStaticBatchRuntime' | 'specializedTelemetryRuntime'>;
   readonly variants: Pick<ParameterVariantHostPool, 'modelArrayParameterVariants'>;
   readonly arrays: Pick<ModelArrayRuntimeController, 'modelArrayBatchByMeshUniqueId'>;
+  readonly fetch: Pick<SceneLocatorFetchController, 'locatorFetchRuntimes'>;
 };
 
 
@@ -672,6 +674,19 @@ export class EnvironmentAndSkyboxController {
           const sourceOwners = new Map<string, LightingSourceOwner>();
           const batchOwners = new Map<EntityArrayThinInstanceBatch, LightingBatchOwner>();
           appendGeneratedLightingSources(document, this.dependencies.outputs.generatedOutputOwners, { models, primitiveMeshes, batches, sourceOwners, batchOwners });
+          for (const [locatorEntityId, fetchRuntime] of this.dependencies.fetch.locatorFetchRuntimes) {
+            const ownerEntityId = document.entities[locatorEntityId] ? locatorEntityId : undefined;
+            const ownership: LightingSourceOwner = {
+              ...(ownerEntityId ? { ownerEntityId } : {}),
+              deviceType: 'cargo',
+              parentDynamic: false,
+            };
+            for (const mesh of fetchRuntime.getActiveBatchMeshes()) {
+              const key = `fetch:${locatorEntityId}:${mesh.uniqueId}`;
+              primitiveMeshes.set(key, mesh);
+              sourceOwners.set(key, ownership);
+            }
+          }
           const sources = collectLightingRuntimeSources({ scene: this.context.scene, document, models, primitiveMeshes,
             environment: this.environmentRuntime.getLightingSurfaces(), environmentSource: this.environmentRuntime.getLightingSourceReference(),
             batches, sourceOwners, batchOwners,
