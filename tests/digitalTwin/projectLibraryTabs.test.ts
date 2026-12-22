@@ -587,12 +587,16 @@ test('内置 POI、模型和主题库卡片全部配置缩略图，且 ResourceC
     const environmentLibrary = PROJECT_LIBRARIES.find((library) => library.key === 'environment')!;
     const compositionLibrary = PROJECT_LIBRARIES.find((library) => library.key === 'composition')!;
 
+    const projectPanelSource = readFileSync(PROJECT_PANEL_PATH, 'utf8');
+    assert.match(projectPanelSource, /item\.asset\.kind === 'skybox' \? 'resource-card skybox-resource-card' : undefined/);
+
     const projectSkyboxHtml = renderToStaticMarkup(createElement(ResourceCard, {
       item: skyboxItem,
       library: skyboxLibrary,
       className: 'skybox-resource-card',
       title: '测试天空盒',
     }));
+    assert.match(projectSkyboxHtml, /class="[^"]*\bresource-card\b/);
     assert.match(projectSkyboxHtml, /class="[^"]*\bskybox-resource-card\b/);
     assert.match(projectSkyboxHtml, /<img[^>]*class="resource-card-thumbnail"[^>]*src="[^"]*skybox-default[^"]*\.svg"/);
     assert.doesNotMatch(projectSkyboxHtml, /resource-card-prism-icon|resource-card-icon/);
@@ -603,7 +607,9 @@ test('内置 POI、模型和主题库卡片全部配置缩略图，且 ResourceC
       className: 'environment-resource-card skybox-resource-card',
       title: '选择天空盒',
     }));
+    assert.match(dialogSkyboxHtml, /class="[^"]*\benvironment-resource-card\b/);
     assert.match(dialogSkyboxHtml, /class="[^"]*\bskybox-resource-card\b/);
+    assert.doesNotMatch(dialogSkyboxHtml, /class="[^"]*(?:^|\s)resource-card(?:\s|")/);
     assert.match(dialogSkyboxHtml, /<img[^>]*class="resource-card-thumbnail"[^>]*src="[^"]*skybox-default[^"]*\.svg"/);
     assert.doesNotMatch(dialogSkyboxHtml, /resource-card-prism-icon|resource-card-icon/);
 

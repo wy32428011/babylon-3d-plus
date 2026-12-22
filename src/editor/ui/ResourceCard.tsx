@@ -65,11 +65,17 @@ export function ResourceCard({
   ].join('\n') : undefined;
   const description = [item.description, densityDetails].filter(Boolean).join('\n') || undefined;
   const highDensity = Boolean(density?.findings.length);
+  const classTokens = className ? className.trim().split(/\s+/).filter(Boolean) : [];
+  const baseClassName = classTokens.length === 0
+    ? 'resource-card'
+    : classTokens.includes('resource-card') || classTokens.includes('environment-resource-card')
+      ? classTokens.join(' ')
+      : `resource-card ${classTokens.join(' ')}`;
 
   return (
     <button
       className={[
-        className ?? 'resource-card',
+        baseClassName,
         !disabled ? 'resource-card-clickable' : '',
         focused ? 'resource-card-focused' : '',
       ].filter(Boolean).join(' ')}

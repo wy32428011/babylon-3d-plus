@@ -2295,7 +2295,7 @@ export function ProjectPanel(props: ProjectPanelProps) {
 
           return (
             <ProjectResourceCardRow
-              className={isImportedAsset && item.asset.kind === 'skybox' ? 'skybox-resource-card' : undefined}
+              className={isImportedAsset && item.asset.kind === 'skybox' ? 'resource-card skybox-resource-card' : undefined}
               disabled={isCardDisabled}
               displayItem={getDisplayResourceCardItem(item, isTheme)}
               draggable={!isCardDisabled && !isEnvironmentLight}
