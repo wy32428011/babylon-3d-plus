@@ -1,5 +1,4 @@
 import type { SceneOpeningAnimationSettings } from '../../../editor/model/sceneOpeningAnimation';
-import { getReferenceOpeningDuration } from '../../../editor/model/sceneOpeningReference';
 import { getReferenceStageStart } from '../referenceOpeningTimeline';
 import { REFERENCE_ASSET_URLS,REFERENCE_ATLAS_URL } from './referenceAssets';
 import { REFERENCE_DURATION_SECONDS,REFERENCE_STAGES } from './referenceStages';
@@ -12,7 +11,6 @@ import type { OpeningPackageStage } from '../../../shared/opening/openingPackage
 import { OpeningImageBudget } from '../openingImageBudget';
 import './referenceOpening.css';
 
-export { REFERENCE_DURATION_SECONDS,REFERENCE_STAGES } from './referenceStages';
 export type ReferenceRenderContext = {
   elapsedSeconds:number;
   totalDurationSeconds:number;
@@ -103,7 +101,7 @@ export function createReferenceOpening(container:HTMLElement,options:ReferenceOp
     }else heroTitle.appendChild(document.createTextNode(line));
   });
   const state:ReferenceOpeningState={ready:false,disposed:false,referenceSeconds:0,elapsedSeconds:0,
-    totalDurationSeconds:getReferenceOpeningDuration(reference),isPaused:false,stageIndex:0,
+    totalDurationSeconds:getReferenceStageStart(9,reference),isPaused:false,stageIndex:0,
     renderer:'loading',quality:reference.quality,showUI:reference.showUI,error:null};
   let context:ReferenceRenderContext={elapsedSeconds:0,totalDurationSeconds:state.totalDurationSeconds,isPaused:false,opacity:1};
   let renderer:ReferenceGlobeRenderer|null=null,painter:ReferencePainter|null=null;
@@ -163,7 +161,7 @@ export function createReferenceOpening(container:HTMLElement,options:ReferenceOp
   function renderAt(referenceSeconds:number,next:ReferenceRenderContext):void {
     if(state.disposed)return;
     state.referenceSeconds=Number.isFinite(referenceSeconds)?clamp(referenceSeconds,0,REFERENCE_DURATION_SECONDS):0;
-    const total=Number.isFinite(next.totalDurationSeconds)&&next.totalDurationSeconds>=0?next.totalDurationSeconds:getReferenceOpeningDuration(reference);
+    const total=Number.isFinite(next.totalDurationSeconds)&&next.totalDurationSeconds>=0?next.totalDurationSeconds:getReferenceStageStart(9,reference);
     state.totalDurationSeconds=total;
     state.elapsedSeconds=Number.isFinite(next.elapsedSeconds)?clamp(next.elapsedSeconds,0,total):0;
     state.isPaused=next.isPaused;
