@@ -497,12 +497,15 @@ export class SceneLocatorController {
       : locator;
     const signature = this.createLocatorSignature(effectiveLocator, bindingSteps);
 
+    const shouldShowColumnLabels = selected && !this.dependencies.telemetry.telemetryPreviewActive;
     let runtimeLocator = this.locators.get(entity.id);
     if (runtimeLocator && runtimeLocator.root.isDisposed()) {
       // 模型重载会递归销毁挂在模型根下的货格节点（重挂 parent 无法复活）；
       // 原地替换节点字段而不是换条目对象：locatorTargets/locatorDeviceIndex/fetch 上下文都持有条目引用，
       // 换对象会让索引滞留死节点直到下一次完整同步，期间遥测按死节点的脏矩阵解算库位。
-      const rebuilt = this.createLocator(entity.id, effectiveLocator, bindingSteps);
+      const rebuilt = this.createLocator(entity.id, effectiveLocator, bindingSteps, {
+        buildColumnLabels: shouldShowColumnLabels,
+      });
       runtimeLocator.material.dispose();
       runtimeLocator.root = rebuilt.root;
       runtimeLocator.fillMesh = rebuilt.fillMesh;
@@ -514,7 +517,9 @@ export class SceneLocatorController {
       runtimeLocator.signature = signature;
     }
     if (!runtimeLocator) {
-      runtimeLocator = this.createLocator(entity.id, effectiveLocator, bindingSteps);
+      runtimeLocator = this.createLocator(entity.id, effectiveLocator, bindingSteps, {
+        buildColumnLabels: shouldShowColumnLabels,
+      });
       runtimeLocator.signature = signature;
       this.locators.set(entity.id, runtimeLocator);
     }
@@ -627,7 +632,9 @@ export class SceneLocatorController {
         const rebuilt = this.buildLocatorGridMeshes(entity.id, effectiveLocator, runtimeLocator.root, runtimeLocator.material, cellSteps);
         runtimeLocator.fillMesh = rebuilt.fillMesh;
         runtimeLocator.edgeLines = rebuilt.edgeLines;
-        runtimeLocator.columnLabels = this.buildLocatorColumnLabels(entity.id, effectiveLocator, cellSteps, runtimeLocator.columnLabelsRoot);
+        runtimeLocator.columnLabels = shouldShowColumnLabels
+          ? this.buildLocatorColumnLabels(entity.id, effectiveLocator, cellSteps, runtimeLocator.columnLabelsRoot)
+          : [];
       }
       runtimeLocator.cellSteps = cellSteps;
       runtimeLocator.signature = signature;
@@ -667,7 +674,12 @@ export class SceneLocatorController {
   }
 
   /** 创建虚拟定位线框：根节点交给 Gizmo；填充面与边线各一个网格，整货架只产生两次 draw call。 */
-  public createLocator(entityId: string, locator: LocatorComponent, bindingSteps?: LocatorBindingSteps | null): LocatorRuntimeEntry {
+  public createLocator(
+    entityId: string,
+    locator: LocatorComponent,
+    bindingSteps?: LocatorBindingSteps | null,
+    options?: { buildColumnLabels?: boolean },
+  ): LocatorRuntimeEntry {
     const root = new TransformNode(`${entityId}_locatorRoot`, this.context.scene);
     const material = new StandardMaterial(`${entityId}_locatorMat`, this.context.scene);
 
@@ -685,7 +697,9 @@ export class SceneLocatorController {
     const columnLabelsRoot = new TransformNode(`${entityId}_locatorColumnLabelsRoot`, this.context.scene);
     columnLabelsRoot.parent = root;
     columnLabelsRoot.setEnabled(false);
-    const columnLabels = this.buildLocatorColumnLabels(entityId, locator, cellSteps, columnLabelsRoot);
+    const columnLabels = options?.buildColumnLabels === false
+      ? []
+      : this.buildLocatorColumnLabels(entityId, locator, cellSteps, columnLabelsRoot);
 
     return { entityId, root, fillMesh, edgeLines, columnLabelsRoot, columnLabels, cellSteps, cellSize: { length: locator.length, height: locator.height, width: locator.width }, material, assetId: '', signature: '', columns: locator.columns, layers: locator.layers, startColumn: locator.startColumn, startLayer: locator.startLayer, columnReversed: locator.columnReversed, deviceAssetCode: locator.deviceAssetCode, aisleCode: locator.aisleCode, rowNumber: locator.rowNumber, storageDepth: locator.storageDepth, kind: locator.builtInBinding?.kind === 'layerChangePlatform' ? 'layerChangePlatform' : 'slot', platformTrackEndWorld: null, retainCargo: locator.retainCargo === true };
   }
@@ -851,11 +865,13 @@ export class SceneLocatorController {
       this.context.scene,
     );
 
-    if (previous.startColumn === locator.startColumn && previous.columnReversed === locator.columnReversed) {
-      this.syncLocatorColumnLabelsInPlace(locator, cellSteps, runtimeLocator.columnLabels);
-    } else {
-      this.disposeLocatorColumnLabels(runtimeLocator);
-      runtimeLocator.columnLabels = this.buildLocatorColumnLabels(entityId, locator, cellSteps, runtimeLocator.columnLabelsRoot);
+    if (runtimeLocator.columnLabels.length > 0) {
+      if (previous.startColumn === locator.startColumn && previous.columnReversed === locator.columnReversed) {
+        this.syncLocatorColumnLabelsInPlace(locator, cellSteps, runtimeLocator.columnLabels);
+      } else {
+        this.disposeLocatorColumnLabels(runtimeLocator);
+        runtimeLocator.columnLabels = this.buildLocatorColumnLabels(entityId, locator, cellSteps, runtimeLocator.columnLabelsRoot);
+      }
     }
     return true;
   }
@@ -868,7 +884,7 @@ export class SceneLocatorController {
    */
   public buildLocatorColumnLabels(
     entityId: string,
-    locator: LocatorComponent,
+    locator: Pick<LocatorComponent, 'length' | 'height' | 'columns' | 'layers' | 'startColumn' | 'columnReversed'>,
     cellSteps: LocatorBindingSteps,
     labelsRoot: TransformNode,
   ): LocatorColumnLabel[] {
@@ -926,7 +942,7 @@ export class SceneLocatorController {
 
   /** 拓扑与文案不变时的列号标签原地更新：复用纹理/材质/网格，仅按新步距刷新锚点位置与缩放。 */
   public syncLocatorColumnLabelsInPlace(
-    locator: LocatorComponent,
+    locator: Pick<LocatorComponent, 'length' | 'height' | 'columns' | 'layers' | 'startColumn' | 'columnReversed'>,
     cellSteps: LocatorBindingSteps,
     labels: LocatorColumnLabel[],
   ): void {
@@ -1226,7 +1242,7 @@ export class SceneLocatorController {
     else this.dependencies.selection.externalSlotHighlightOverlay = overlay;
   }
 
-  /** 根据选中状态更新 locator 填充面与边线颜色；列号标签仅在选中高亮且非运行预览时启用。 */
+  /** 根据选中状态更新 locator 填充面与边线颜色；列号标签按需懒创建，取消选中或运行预览态立即释放。 */
   public applyLocatorStyle(entry: LocatorRuntimeEntry, selected: boolean): void {
     const color = selected ? SELECTED_MATERIAL_COLOR : LOCATOR_EDGE_COLOR;
     const color3 = Color3.FromHexString(color);
@@ -1235,7 +1251,30 @@ export class SceneLocatorController {
     entry.material.diffuseColor = color3;
     entry.material.emissiveColor = color3;
     entry.edgeLines.color = color3;
-    entry.columnLabelsRoot.setEnabled(selected && !this.dependencies.telemetry.telemetryPreviewActive);
+    const shouldShowLabels = selected && !this.dependencies.telemetry.telemetryPreviewActive;
+    if (shouldShowLabels) {
+      if (entry.columnLabels.length === 0 && entry.columns > 0) {
+        entry.columnLabels = this.buildLocatorColumnLabels(
+          entry.entityId,
+          {
+            length: entry.cellSize.length,
+            height: entry.cellSize.height,
+            columns: entry.columns,
+            layers: entry.layers,
+            startColumn: entry.startColumn,
+            columnReversed: entry.columnReversed,
+          },
+          entry.cellSteps,
+          entry.columnLabelsRoot,
+        );
+      }
+      entry.columnLabelsRoot.setEnabled(true);
+    } else {
+      entry.columnLabelsRoot.setEnabled(false);
+      if (entry.columnLabels.length > 0) {
+        this.disposeLocatorColumnLabels(entry);
+      }
+    }
   }
 
   /** 货架脚本更新布局 metadata 后，重同步其全部绑定货格的位置与网格步距。 */

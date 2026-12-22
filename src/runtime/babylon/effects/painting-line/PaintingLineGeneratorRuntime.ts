@@ -171,7 +171,7 @@ export class PaintingLineGeneratorRuntime {
     }
     this.direction = next.drive.direction;
     this.config = next;
-    this.traffic?.update(next.drive);
+    this.traffic?.update(next.drive, { skidTypeRules: next.skidTypeRules, cargoPaint: next.cargoPaint });
     if (next.route.kind === 'model') this.refreshModelTrack();
     this.syncStopperInteraction();
     this.applyPathVisibility();
@@ -365,6 +365,7 @@ export class PaintingLineGeneratorRuntime {
         this.carrierFactory,
         this.config.drive,
         this.config.defaultTarget,
+        { skidTypeRules: this.config.skidTypeRules, cargoPaint: this.config.cargoPaint },
       );
       this.trafficMapVersion = this.mapTransformVersion;
     }

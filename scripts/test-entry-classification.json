@@ -13870,7 +13870,7 @@
       "prerequisites": [
         "安装锁定依赖，使用独立 Node 进程和 Babylon NullEngine（合成几何，不依赖本机 SharedResources 资产）。"
       ],
-      "sha256": "3d5a529bcfd809c938aa194511cd41efe11d28cbbb9b387b274dfc7257071e61",
+      "sha256": "e49bd87af84a5d74219b886e0f3332ae1ef8ed2a919b6b3c9cc87440bb9ec572",
       "evidence": [
         {
           "line": 1,
@@ -13879,6 +13879,27 @@
         {
           "line": 319,
           "text": "test('PolylineTrack 邻域缓存、samplePositionToRef 与四轮运动学求解保持 1e-7m 精度等价', () => {"
+        }
+      ]
+    },
+    {
+      "file": "tests/telemetry/ledDisplayOptimization.test.ts",
+      "disposition": "node-contract",
+      "domain": "motion",
+      "command": "node scripts/telemetry-test.mjs ledDisplayOptimization.test.ts",
+      "purpose": "校验 LED 运行时屏幕渲染优化（共享 DynamicTexture 图集缓存与测量 Canvas 复用、LRU 淘汰、LedGpuScrollPlugin UBO UV 变换、运行态原地换图零材质克隆/零纹理包装泄漏、零 per-LED beforeRender 观察器、断流长文案协调器按需轮询及阵列宿主挂起/恢复顺序）",
+      "prerequisites": [
+        "安装锁定依赖，使用独立 Node 进程和 Babylon NullEngine（通过 scripts/telemetry-test.mjs 临时编译运行，不依赖真实场景资产）。"
+      ],
+      "sha256": "90cbdc701168fb8380fe6fb7aca8b3d4551349445733c76d6d463b1b62bbea65",
+      "evidence": [
+        {
+          "line": 1,
+          "text": "import assert from 'node:assert/strict';"
+        },
+        {
+          "line": 2,
+          "text": "import test from 'node:test';"
         }
       ]
     }

@@ -9,6 +9,7 @@ import { resolveModelTextureAssetUrl } from '../assets/modelTextureAssetUrl';
 import { resolveRuntimeAssetUrl } from '../assets/editorAssetUrl';
 import { readUtf8ResponseText } from '../../shared/text/strictUtf8';
 import { modelInitializationScheduler } from './modelInitializationScheduler';
+import type { LedScreenController } from './led/LedDisplayRuntime';
 
 type ExternalModelScriptInstance = {
   onStart?: () => void;
@@ -32,6 +33,8 @@ type InitializationContext = { scriptAsset: ModelScriptAsset; className: string 
 type ExternalModelScriptRuntimeOptions = {
   /** 仅来源容器认证后注入；摘要必须在执行脚本模块之前核对。 */
   expectedScriptHashes?: Readonly<Record<string, string>>;
+  /** 阵列 LED 运行时独立文字代理，跳过 Box009 几何检查与 shared-geometry 告警退避。 */
+  ledOverlayProxy?: boolean;
   onInitializationTiming?: (timing: ExternalModelScriptInitializationTiming) => void;
   /** 同步真实边界观察；返回的结束回调不等待脚本 Promise，也不改变旧计时回调。 */
   onInitializationStageStart?: (stage: ExternalModelScriptInitializationTiming['stage'], context: InitializationContext) => ((failed: boolean) => void) | undefined;
@@ -73,6 +76,27 @@ const scriptLoadDiagnostics = { readRequests: 0, sharedReads: 0, compileRequests
   precompiledHits: 0, compilerFallbacks: 0, compiledCacheHits: 0, compileElapsedMs: 0, initializationCount: 0, initializationQueueMs: 0,
   initializationMs: 0, maxInitializationMs: 0, cancelledInitializations: 0, diagnosticFailures: 0 };
 let typescriptModulePromise: Promise<typeof TypeScriptModule> | null = null;
+let ledDisplayRuntimeModulePromise: Promise<typeof import('./led/LedDisplayRuntime')> | null = null;
+
+function loadLedDisplayRuntimeModule(): Promise<typeof import('./led/LedDisplayRuntime')> {
+  return (ledDisplayRuntimeModulePromise ??= import('./led/LedDisplayRuntime'));
+}
+
+function isLedScriptCandidate(modelAsset: ModelAssetComponent, dataDriven: unknown): boolean {
+  const assetDevType = (
+    modelAsset.dataDrivenConfig?.device?.devType ??
+    modelAsset.deviceType ??
+    ''
+  )
+    .trim()
+    .toLowerCase();
+  if (assetDevType === 'led') return true;
+  if (isPlainObject(dataDriven) && isPlainObject(dataDriven.device)) {
+    const scriptDevType = dataDriven.device.devType;
+    return typeof scriptDevType === 'string' && scriptDevType.trim().toLowerCase() === 'led';
+  }
+  return false;
+}
 
 /** 只读 renderer 会话计数；编译耗时包含首次等待 TypeScript 模块的时间。 */
 export function getExternalModelScriptLoadDiagnostics() {
@@ -84,6 +108,8 @@ export function getExternalModelScriptLoadDiagnostics() {
 /** 管理单个导入模型上的外置参数化脚本生命周期。 */
 export class ExternalModelScriptRuntime {
   private readonly instances: ExternalModelScriptInstance[] = [];
+  private readonly ledControllers: LedScreenController[] = [];
+  private ledDisplaySuspended = false;
   private readonly dataDrivenConfigs: unknown[] = [];
   private parameterValues: ModelParameterValues = {};
   private assetCode: string;
@@ -170,6 +196,14 @@ export class ExternalModelScriptRuntime {
     }
   }
 
+  /** 挂起或恢复标准 LED 运行时屏幕资源（阵列宿主运行态由独立代理接管时释放图集）。 */
+  setLedDisplaySuspended(suspended: boolean): void {
+    this.ledDisplaySuspended = suspended;
+    for (const controller of this.ledControllers) {
+      controller.setSuspended(suspended);
+    }
+  }
+
   /** 停止脚本并恢复脚本自己维护的运行态资源。 */
   dispose(): void {
     if (this.disposed) return;
@@ -178,6 +212,10 @@ export class ExternalModelScriptRuntime {
     for (const instance of [...this.instances].reverse()) {
       this.callLifecycle(instance, 'onStop');
     }
+    for (const controller of [...this.ledControllers].reverse()) {
+      controller.dispose();
+    }
+    this.ledControllers.length = 0;
     this.instances.length = 0;
   }
 
@@ -193,6 +231,11 @@ export class ExternalModelScriptRuntime {
       if (compiledScript.dataDriven !== undefined) {
         this.dataDrivenConfigs.push(compiledScript.dataDriven);
       }
+
+      const ledRuntimeModule = isLedScriptCandidate(this.modelAsset, compiledScript.dataDriven)
+        ? await loadLedDisplayRuntimeModule()
+        : null;
+      if (this.disposed) return;
 
       const queuedAt = performance.now();
       await modelInitializationScheduler.run(() => {
@@ -215,6 +258,16 @@ export class ExternalModelScriptRuntime {
               const endedAt = constructorStartedAt === null ? undefined : performance.now();
               finishTrace?.(failed);
               this.reportInitializationTiming('scriptConstructor', timingContext, constructorStartedAt, failed, endedAt);
+            }
+            const ledController = ledRuntimeModule?.attachOptimizedLedRuntime(
+              instance,
+              this.node,
+              this.modelAsset,
+              { overlayProxy: this.options.ledOverlayProxy },
+            );
+            if (ledController) {
+              this.ledControllers.push(ledController);
+              if (this.ledDisplaySuspended) ledController.setSuspended(true);
             }
             this.assignParameterValues(instance);
             this.instances.push(instance);

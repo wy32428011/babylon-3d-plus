@@ -5,6 +5,7 @@ import { FreeCamera, MeshBuilder, NullEngine, Scene, ShaderStore, Vector3 } from
 import {
   clearSceneSelectionHighlight,
   createSceneSelectionHighlightLayer,
+  getSelectionDepthCullingMetrics,
   SCENE_SELECTION_GLOW_BLUR_PIXELS,
   SCENE_SELECTION_GLOW_COLOR_HEX,
   setSceneSelectionHighlightGroups,
@@ -192,6 +193,60 @@ test('光晕 Shader 失败时降级为单次深红细描边并只记录一次诊
       internalLayer._thinEffectLayer._mergeDrawWrapper[0]?.effect._fragmentSourceCode?.includes('fragment:selectionOutline'),
       true,
     );
+  } finally {
+    layer.dispose();
+    scene.dispose();
+    engine.dispose();
+  }
+});
+
+test('选中局部物体时 DepthRenderer 仅保留重叠选区 NDC 矩形的活跃遮挡物，清空后解绑释放', async () => {
+  const engine = new NullEngine({ renderWidth: 1600, renderHeight: 900 });
+  const scene = new Scene(engine);
+  const camera = new FreeCamera('selection-depth-cull-camera', new Vector3(0, 0, -25), scene);
+  camera.fov = 1.2;
+  camera.setTarget(Vector3.Zero());
+  scene.activeCamera = camera;
+
+  const selectedBox = MeshBuilder.CreateBox('selected-box', { size: 1 }, scene);
+  selectedBox.position.set(0, 0, 0);
+  const occluderBox = MeshBuilder.CreateBox('occluder-box', { size: 1 }, scene);
+  occluderBox.position.set(0.2, 0.1, -3);
+  const unrelatedBox = MeshBuilder.CreateBox('unrelated-box', { size: 1 }, scene);
+  unrelatedBox.position.set(16, 0, 0);
+
+  const layer = createSceneSelectionHighlightLayer(scene, 'selection-depth-cull-layer');
+  const readinessDeadline = Date.now() + 2_000;
+  try {
+    setSceneSelectionHighlightGroups(layer, [[selectedBox]]);
+    while (!layer.isLayerReady() && Date.now() < readinessDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    scene.render();
+
+    const depthMap = (
+      scene as unknown as {
+        _depthRenderer?: Record<string, { getDepthMap: () => { getCustomRenderList: ((a: number, b: unknown, c: number) => unknown[] | null) | null } }>;
+      }
+    )._depthRenderer?.[String(camera.uniqueId)]?.getDepthMap();
+    assert.ok(depthMap && typeof depthMap.getCustomRenderList === 'function', 'DepthRenderer 必须绑定 getCustomRenderList');
+
+    const filtered = depthMap.getCustomRenderList(0, null, 0);
+    assert.ok(Array.isArray(filtered), '局部选区应返回裁剪后的深度渲染列表');
+    assert.equal(filtered.includes(selectedBox), true, '选中网格本身必须保留在深度列表中');
+    assert.equal(filtered.includes(occluderBox), true, '重叠选区的前景遮挡物必须保留');
+    assert.equal(filtered.includes(unrelatedBox), false, '屏幕远处不重叠的无关网格应被裁剪');
+
+    const metrics = getSelectionDepthCullingMetrics(scene);
+    assert.equal(metrics.bound, true);
+    assert.equal(metrics.lastTightRectApplied, true);
+    assert.equal(metrics.lastCulledCount >= 1, true);
+    assert.equal(metrics.lastRenderedCount, filtered.length);
+
+    clearSceneSelectionHighlight(layer, scene);
+    const releasedMetrics = getSelectionDepthCullingMetrics(scene);
+    assert.equal(releasedMetrics.bound, false, '清空选区后必须解绑自定义深度列表');
+    assert.equal(depthMap.getCustomRenderList, null, '清空选区后必须恢复原 getCustomRenderList');
   } finally {
     layer.dispose();
     scene.dispose();

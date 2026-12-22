@@ -32,6 +32,8 @@ await writeFile(entry, [
   "export { ScenePickingAndSelectionController } from '../../src/runtime/babylon/scene-runtime/ScenePickingAndSelectionController.ts';",
   "export { resolvePaintingLineSourceSegmentId } from '../../src/editor/model/paintingLineSourceSelection.ts';",
   "export { PROJECT_LIBRARIES, createPoiEffectLibraryItems } from '../../src/editor/assets/projectLibrary.ts';",
+  "export { refreshSceneModelAssetsFromImportedAssets } from '../../src/editor/store/slices/projectAssetRefresh.ts';",
+  "export { createDeploymentSceneSummary } from '../../src/editor/deployment/deploymentExport.ts';",
 ].join('\n'));
 await build({
   configFile: false, publicDir: false, logLevel: 'silent',
@@ -44,6 +46,7 @@ const {
   createDefaultPaintingLineGeneratorConfig, PROJECT_LIBRARIES, createPoiEffectLibraryItems,
   sanitizePaintingLineRigDeclaration, getPaintingLineMapDeclaration, paintingLineOverlayStore,
   ScenePickingAndSelectionController, resolvePaintingLineSourceSegmentId,
+  refreshSceneModelAssetsFromImportedAssets, createDeploymentSceneSummary,
 } = await import(pathToFileURL(path.join(temporaryRoot, 'ssr/modules.mjs')).href);
 store = useEditorStore;
 originalState = store.getState();
@@ -398,4 +401,121 @@ test('同时复制产生器和小车会重映射目标，旧版特效结构只�
   const reopened = deserializeScene(JSON.stringify(raw));
   assert.equal(reopened.entities[generatorId].components.poiEffect, undefined);
   assert.deepEqual(reopened.entities[generatorId].components.paintingLineGenerator, legacyConfig);
+});
+
+test('车型规则与货物颜色配置支持清洗、撤销重做和保存重开，旧配置补齐默认', () => {
+  const generatorId = addGenerator();
+  const initial = selectedComponent();
+  assert.deepEqual(initial.skidTypeRules, []);
+  assert.equal(initial.cargoPaint.enabled, true);
+  assert.equal(initial.cargoPaint.defaultColor, null);
+  assert.ok(initial.cargoPaint.meshKeywords.includes('运输'));
+
+  const legacy = structuredClone(initial);
+  delete legacy.skidTypeRules;
+  delete legacy.cargoPaint;
+  store.getState().updateSelectedPaintingLineGenerator(legacy, '读取旧版涂装线配置');
+  assert.deepEqual(selectedComponent().skidTypeRules, []);
+  assert.equal(selectedComponent().cargoPaint.defaultColor, null);
+
+  const ruleTarget = {
+    kind: 'model', assetId: 'painting-type-a', displayName: 'A 型小车',
+    modelAsset: {
+      sourcePath: carrierAsset.path, sourceUrl: carrierAsset.sourceUrl, lengthUnit: 'meter', unitScaleToMeters: 1,
+      metaExtensions: { paintingLineRig: carrierMetadata.paintingLineRig },
+    },
+  };
+  const noRigTarget = {
+    kind: 'model', assetId: 'no-rig', displayName: '无装配声明',
+    modelAsset: {
+      sourcePath: 'fixtures/no-rig.glb', sourceUrl: 'editor-asset://local/no-rig.glb', lengthUnit: 'meter', unitScaleToMeters: 1,
+    },
+  };
+  const next = structuredClone(selectedComponent());
+  next.skidTypeRules = [
+    { id: 'same', workpieceType: ' 1 ', target: ruleTarget },
+    { id: 'same', workpieceType: 2, target: noRigTarget },
+    { id: '', workpieceType: '', target: null },
+  ];
+  next.cargoPaint = {
+    enabled: true,
+    defaultColor: '#ABC',
+    meshKeywords: ['运输', ' Chain ', '运输', ''],
+    colorRules: [
+      { id: 'c1', value: 7, color: '#FF0000' },
+      { id: 'c2', value: 'bad-color-entry', color: 'not-a-color' },
+    ],
+  };
+  store.getState().updateSelectedPaintingLineGenerator(next, '配置车型与货物颜色');
+  const sanitized = selectedComponent();
+  assert.equal(sanitized.skidTypeRules.length, 3);
+  assert.equal(sanitized.skidTypeRules[0].workpieceType, '1');
+  assert.equal(sanitized.skidTypeRules[0].target.displayName, 'A 型小车');
+  assert.equal(sanitized.skidTypeRules[1].workpieceType, '2');
+  assert.equal(sanitized.skidTypeRules[1].target, null, '缺少 paintingLineRig 的规则目标清洗为 null 回退');
+  assert.equal(new Set(sanitized.skidTypeRules.map(rule => rule.id)).size, 3, '重复或空规则 ID 清洗后保持唯一');
+  assert.equal(sanitized.cargoPaint.defaultColor, '#aabbcc');
+  assert.deepEqual(sanitized.cargoPaint.meshKeywords, ['运输', 'Chain']);
+  assert.deepEqual(sanitized.cargoPaint.colorRules, [{ id: 'c1', value: '7', color: '#ff0000' }]);
+
+  const expectedEntity = { ...structuredClone(store.getState().scene.entities[generatorId]), isFolder: false };
+  const reopened = deserializeScene(serializeScene(store.getState().scene));
+  assert.deepEqual(reopened.entities[generatorId], expectedEntity, '序列化重开后配置完全一致');
+
+  store.getState().undo();
+  assert.deepEqual(selectedComponent().skidTypeRules, []);
+  store.getState().redo();
+  assert.deepEqual(selectedComponent(), sanitized);
+
+  const tampered = JSON.parse(serializeScene(store.getState().scene));
+  tampered.scene.entities[generatorId].components.paintingLineGenerator.skidTypeRules = 'bad-rules';
+  assert.throws(() => deserializeScene(JSON.stringify(tampered)));
+  tampered.scene.entities[generatorId].components.paintingLineGenerator.skidTypeRules = [
+    { id: 'x', workpieceType: '1', target: { kind: 'mesh', meshKind: 'box' } },
+  ];
+  assert.throws(() => deserializeScene(JSON.stringify(tampered)));
+});
+
+test('车型规则模板参与导入资产刷新与 Web 导出资源摘要统计', () => {
+  const generatorId = addGenerator();
+  store.getState().importPaintingLineCarrier(generatorId, carrierAsset, { x: 0, y: 0, z: 0 });
+  const baseTarget = structuredClone(selectedComponent().defaultTarget);
+  const makeTarget = (id, file, url) => ({
+    ...structuredClone(baseTarget),
+    assetId: id,
+    displayName: id,
+    modelAsset: {
+      ...structuredClone(baseTarget.modelAsset),
+      sourcePath: file,
+      sourceUrl: url,
+      assetRevision: undefined,
+    },
+  });
+  const next = structuredClone(selectedComponent());
+  next.skidTypeRules = [
+    { id: 't1', workpieceType: '1', target: makeTarget('rule-model-a', 'fixtures-rule-a/rule-a.glb', 'editor-asset://local/rule-a.glb') },
+    { id: 't2', workpieceType: '2', target: makeTarget('rule-model-b', 'fixtures-rule-b/rule-b.glb', 'editor-asset://local/rule-b.glb') },
+    { id: 't3', workpieceType: '3', target: structuredClone(baseTarget) },
+  ];
+  store.getState().updateSelectedPaintingLineGenerator(next, '配置多车型模板资源');
+
+  const summary = createDeploymentSceneSummary(store.getState().scene);
+  assert.equal(summary.modelCount, 3, '共享模板与两个去重后的规则模型计入导出摘要，重复模板不重复计数');
+
+  const updatedAssetA = {
+    ...carrierAsset,
+    id: 'rule-model-a',
+    name: 'rule-a-v2.glb',
+    path: 'fixtures-rule-a/rule-a.glb',
+    sourceUrl: 'editor-asset://local/rule-a-v2.glb',
+    assetRevision: 'rev-a-v2',
+  };
+  const refreshed = refreshSceneModelAssetsFromImportedAssets(store.getState().scene, [updatedAssetA]);
+  assert.equal(refreshed.refreshedCount, 1);
+  const rulesAfter = refreshed.scene.entities[generatorId].components.paintingLineGenerator.skidTypeRules;
+  assert.equal(rulesAfter[0].target.modelAsset.sourceUrl, 'editor-asset://local/rule-a-v2.glb');
+  assert.equal(rulesAfter[0].target.modelAsset.assetRevision, 'rev-a-v2');
+  assert.equal(rulesAfter[1].target.modelAsset.sourceUrl, 'editor-asset://local/rule-b.glb', '未匹配的规则模板不被改写');
+  assert.equal(rulesAfter[2].target.modelAsset.sourceUrl, carrierAsset.sourceUrl, '共享模板规则不被无关资产改写');
+  assert.ok(rulesAfter[0].target.modelAsset.metaExtensions.paintingLineRig, '刷新后的规则模板保留 paintingLineRig 声明');
 });

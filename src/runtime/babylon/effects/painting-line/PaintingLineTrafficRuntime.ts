@@ -1,7 +1,22 @@
+import { Color3 } from '@babylonjs/core/Maths/math.color.js';
 import { Vector3 } from '@babylonjs/core/Maths/math.vector.js';
+import { MultiMaterial } from '@babylonjs/core/Materials/multiMaterial.js';
+import type { Material } from '@babylonjs/core/Materials/material.js';
+import type { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import type { Scene } from '@babylonjs/core/scene.js';
-import type { PaintingLineGeneratorConfig } from '../../../../editor/model/paintingLineGenerator';
+import {
+  resolvePaintingLineSkidTypeTarget,
+  type PaintingLineGeneratorConfig,
+  type PaintingLineSkidTypeRule,
+} from '../../../../editor/model/paintingLineGenerator';
+import {
+  createDefaultPaintingLineCargoPaintConfig,
+  matchesPaintingLineCargoMesh,
+  normalizePaintingLineCargoKeywords,
+  resolvePaintingLineCargoColor,
+  type PaintingLineCargoPaintConfig,
+} from '../../../../editor/model/paintingLineCargoPaint';
 import type { ModelGeneratorModelTarget } from '../../../../editor/model/components';
 import type { PaintingLineRigDeclaration } from '../../../../editor/model/paintingLineRig';
 import {
@@ -9,7 +24,7 @@ import {
   encodePaintingLinePath,
   type PaintingLineMapDeclaration,
 } from '../../../../../electron/shared/paintingLineMapContract';
-import { deviceTelemetryStore, type DeviceTelemetrySnapshot } from '../../../mqtt/deviceTelemetry';
+import { deviceTelemetryStore, type DeviceTelemetryFields, type DeviceTelemetrySnapshot } from '../../../mqtt/deviceTelemetry';
 import type { CarrierDistances } from './paintingLineKinematics';
 import { solvePaintingLineCarrier } from './paintingLineKinematics';
 import { PaintingLineRig } from './PaintingLineRig';
@@ -51,6 +66,16 @@ type VehicleVisual = PaintingLineCarrierBatchEntry & {
   appliedOwnerVersion: number;
   envelopeRadius: number;
   envelopeBaseScale: number;
+  targetKey: string;
+  modelAssetKey: string;
+  materialVersion: number;
+  materialOverrides: Map<AbstractMesh, Material>;
+  appliedCargoKey: string;
+};
+
+export type PaintingLineTrafficAppearanceOptions = {
+  skidTypeRules?: readonly PaintingLineSkidTypeRule[];
+  cargoPaint?: PaintingLineCargoPaintConfig;
 };
 
 export type PaintingLineTrafficRuntimeStatus = {
@@ -68,7 +93,7 @@ export class PaintingLineTrafficRuntime {
   private readonly maxPooledVehicles = 128;
   private readonly visualList: VehicleVisual[] = [];
   private readonly errors = new Map<string, string>();
-  private readonly telemetryQueues = new Map<string, readonly string[]>();
+  private readonly telemetryQueues = new Map<string, string>();
   private readonly stopperStates = new Map<string, PaintingLineStopperState>();
   private readonly stopperReceivedAt = new Map<string, number>();
   private readonly dirtyStopperSnapshots = new Map<string, DeviceTelemetrySnapshot>();
@@ -81,6 +106,12 @@ export class PaintingLineTrafficRuntime {
   private appliedVehicleCount = 0;
   private telemetrySyncCount = 0;
   private receivedStopperCount = 0;
+  private skidTypeRules: readonly PaintingLineSkidTypeRule[];
+  private cargoPaint: PaintingLineCargoPaintConfig;
+  private cargoKeywordsLower: string[] = [];
+  private cargoKeywordsKey = '';
+  private readonly tintedMaterials = new Map<string, Material>();
+  private readonly staleVisuals: PaintingLineTrafficVehicle[] = [];
 
   constructor(
     private readonly scene: Scene,
@@ -89,6 +120,7 @@ export class PaintingLineTrafficRuntime {
     private readonly factory: PaintingLineCarrierModelFactory | null,
     drive: PaintingLineGeneratorConfig['drive'],
     private readonly target: ModelGeneratorModelTarget,
+    appearance?: PaintingLineTrafficAppearanceOptions,
   ) {
     this.batchRenderer = new PaintingLineCarrierBatchRenderer(scene);
     this.controller = new PaintingLineStopperTrafficController(
@@ -100,6 +132,9 @@ export class PaintingLineTrafficRuntime {
       },
       { speedMetersPerSecond: drive.speedMetersPerSecond, gapMeters: drive.vehicleGapMeters },
     );
+    this.skidTypeRules = appearance?.skidTypeRules ?? [];
+    this.cargoPaint = appearance?.cargoPaint ?? createDefaultPaintingLineCargoPaintConfig();
+    this.updateCargoKeywords();
     const runtimes = PaintingLineTrafficRuntime.sceneRuntimes.get(scene) ?? new Set<PaintingLineTrafficRuntime>();
     runtimes.add(this);
     PaintingLineTrafficRuntime.sceneRuntimes.set(scene, runtimes);
@@ -111,18 +146,23 @@ export class PaintingLineTrafficRuntime {
         return;
       }
       if (snapshot.deviceType !== 'stopper_tz') return;
-      const previous = this.telemetryQueues.get(snapshot.assetCode);
-      if (sameNormalizedStopperQueue(snapshot.fields.occupiedSkidNos, previous)) return;
+      const signature = createStopperSnapshotSignature(snapshot.fields);
+      if (this.telemetryQueues.get(snapshot.assetCode) === signature) return;
       this.dirtyStopperSnapshots.set(snapshot.assetCode, snapshot);
       this.telemetryDirty = true;
     });
   }
 
-  update(drive: PaintingLineGeneratorConfig['drive']): void {
+  update(drive: PaintingLineGeneratorConfig['drive'], appearance?: PaintingLineTrafficAppearanceOptions): void {
     this.controller.updateOptions({
       speedMetersPerSecond: drive.speedMetersPerSecond,
       gapMeters: drive.vehicleGapMeters,
     });
+    if (appearance?.skidTypeRules) this.skidTypeRules = appearance.skidTypeRules;
+    if (appearance?.cargoPaint) {
+      this.cargoPaint = appearance.cargoPaint;
+      this.updateCargoKeywords();
+    }
   }
 
   tick(deltaSeconds: number): PaintingLineTrafficRuntimeStatus {
@@ -134,14 +174,27 @@ export class PaintingLineTrafficRuntime {
       this.ownerTransformVersion += 1;
     }
     const ownerVersion = this.ownerTransformVersion;
+    const staleVisuals = this.staleVisuals;
+    staleVisuals.length = 0;
+    for (const [vehicle, visual] of this.visuals) {
+      const target = resolvePaintingLineSkidTypeTarget(vehicle.workpieceType, this.skidTypeRules, this.target);
+      if (target && this.targetKeyFor(target) !== visual.targetKey) staleVisuals.push(vehicle);
+    }
+    for (let index = 0; index < staleVisuals.length; index += 1) {
+      const vehicle = staleVisuals[index];
+      if (!this.visuals.has(vehicle)) continue;
+      this.disposeVehicle(vehicle);
+      this.createVehicle(vehicle);
+    }
     for (const [vehicle, visual] of this.visuals) this.prepareVehicle(vehicle, visual, ownerVersion);
     this.controller.tick(deltaSeconds);
     this.appliedVehicleCount = 0;
     const visualList = this.visualList;
     visualList.length = 0;
     for (const [vehicle, visual] of this.visuals) {
+      this.applyCargoAppearance(vehicle, visual);
       this.applyVehicle(vehicle, visual, ownerVersion);
-      visualList.push(visual);
+      if (vehicle.positionInitialized) visualList.push(visual);
     }
     this.batchRenderer.sync(visualList);
     if (this.errors.size > 0) {
@@ -185,6 +238,8 @@ export class PaintingLineTrafficRuntime {
     this.stopperStates.clear();
     this.stopperReceivedAt.clear();
     this.batchRenderer.dispose();
+    for (const material of this.tintedMaterials.values()) material.dispose(false, false);
+    this.tintedMaterials.clear();
     this.controller.dispose();
     this.visuals.clear();
     for (let index = 0; index < this.pooledVisuals.length; index += 1) {
@@ -222,7 +277,7 @@ export class PaintingLineTrafficRuntime {
         if ((this.stopperReceivedAt.get(state.assetCode) ?? -Infinity) > snapshot.receivedAt) continue;
         this.stopperStates.set(state.assetCode, state);
         this.stopperReceivedAt.set(state.assetCode, snapshot.receivedAt);
-        this.telemetryQueues.set(state.assetCode, state.occupiedSkidNos);
+        this.telemetryQueues.set(state.assetCode, createStopperSnapshotSignature(snapshot.fields));
       }
       this.receivedStopperCount = this.stopperStates.size;
       this.controller.sync([...this.stopperStates.values()]);
@@ -235,16 +290,36 @@ export class PaintingLineTrafficRuntime {
       if ((this.stopperReceivedAt.get(assetCode) ?? -Infinity) > snapshot.receivedAt) continue;
       this.stopperStates.set(assetCode, state);
       this.stopperReceivedAt.set(assetCode, snapshot.receivedAt);
-      this.telemetryQueues.set(assetCode, state.occupiedSkidNos);
+      this.telemetryQueues.set(assetCode, createStopperSnapshotSignature(snapshot.fields));
     }
     this.dirtyStopperSnapshots.clear();
     this.receivedStopperCount = this.stopperStates.size;
     this.controller.sync([...this.stopperStates.values()]);
   }
 
+  private updateCargoKeywords(): void {
+    this.cargoKeywordsLower = normalizePaintingLineCargoKeywords(this.cargoPaint.meshKeywords);
+    this.cargoKeywordsKey = JSON.stringify(this.cargoKeywordsLower);
+  }
+
+  private targetKeyFor(target: ModelGeneratorModelTarget): string {
+    if (!target?.modelAsset) return `${target?.assetId ?? 'default'}`;
+    return [
+      target.assetId,
+      target.modelAsset.sourcePath,
+      target.modelAsset.sourceUrl,
+      target.modelAsset.assetRevision ?? '',
+    ].join('|');
+  }
+
   private createVehicle(vehicle: PaintingLineTrafficVehicle): void {
     if (!this.factory) {
       this.errors.set(vehicle.skidNo, '当前运行时未接入涂装线小车生成模板。');
+      return;
+    }
+    const target = resolvePaintingLineSkidTypeTarget(vehicle.workpieceType, this.skidTypeRules, this.target);
+    if (!target) {
+      this.errors.set(vehicle.skidNo, '当前运行时未配置涂装线小车模板。');
       return;
     }
     try {
@@ -271,7 +346,7 @@ export class PaintingLineTrafficRuntime {
       }
       this.visuals.set(vehicle, {
         key: vehicle.skidNo,
-        handle: this.factory(vehicle.skidNo, this.target),
+        handle: this.factory(vehicle.skidNo, target),
         rig: new PaintingLineRig(this.scene),
         root: null,
         dirty: true,
@@ -284,6 +359,11 @@ export class PaintingLineTrafficRuntime {
         appliedOwnerVersion: -1,
         envelopeRadius: 2.5,
         envelopeBaseScale: 1,
+        targetKey: this.targetKeyFor(target),
+        modelAssetKey: target.modelAsset?.sourcePath ?? String(target.assetId ?? ''),
+        materialVersion: 0,
+        materialOverrides: new Map(),
+        appliedCargoKey: '',
       });
       this.errors.delete(vehicle.skidNo);
     } catch (error) {
@@ -313,6 +393,61 @@ export class PaintingLineTrafficRuntime {
     }
     visual.rig.dispose();
     visual.handle.dispose();
+  }
+
+  private applyCargoAppearance(vehicle: PaintingLineTrafficVehicle, visual: VehicleVisual): void {
+    if (!visual.root || visual.root.isDisposed()) return;
+    const hex = resolvePaintingLineCargoColor(vehicle.paintColorValue, this.cargoPaint);
+    const signature = `${hex ?? ''}|${this.cargoKeywordsKey}`;
+    if (signature === visual.appliedCargoKey) return;
+    visual.appliedCargoKey = signature;
+    const overrides = visual.materialOverrides;
+    overrides.clear();
+    if (hex && this.cargoKeywordsLower.length > 0) {
+      const meshes = visual.root.getChildMeshes(false);
+      for (let index = 0; index < meshes.length; index += 1) {
+        const mesh = meshes[index];
+        if (mesh.isDisposed() || mesh.getTotalVertices() <= 0) continue;
+        const material = mesh.material;
+        if (!material || material instanceof MultiMaterial) continue;
+        if (!matchesPaintingLineCargoMesh(mesh.name, material.name, this.cargoKeywordsLower)) continue;
+        const tinted = this.getTintedMaterial(material, hex, visual.modelAssetKey);
+        if (tinted) overrides.set(mesh, tinted);
+      }
+    }
+    visual.materialVersion += 1;
+    visual.dirty = true;
+  }
+
+  private getTintedMaterial(baseMaterial: Material, hex: string, modelAssetKey: string): Material | null {
+    const texture = (baseMaterial as Material & { albedoTexture?: { url?: string | null; name?: string } | null }).albedoTexture;
+    const textureKey = texture ? `${texture.url ?? ''}|${texture.name ?? ''}` : '';
+    // 生产生成链按车克隆源材质实例（uniqueId 不同）；按模型资产与材质身份缓存，保证同色货物跨车共享批次。
+    const key = `${modelAssetKey}|${baseMaterial.getClassName()}|${baseMaterial.name}|${textureKey}|${hex}`;
+    const cached = this.tintedMaterials.get(key);
+    if (cached) return cached;
+    if (this.tintedMaterials.size >= 512) this.pruneUnusedTintedMaterials();
+    const cloned = baseMaterial.clone(`${baseMaterial.name}_paint_${hex}`);
+    if (!cloned) return null;
+    const color = Color3.FromHexString(hex);
+    const colorTarget = cloned as Material & { albedoColor?: Color3; diffuseColor?: Color3 };
+    colorTarget.albedoColor?.copyFrom(color);
+    colorTarget.diffuseColor?.copyFrom(color);
+    this.tintedMaterials.set(key, cloned);
+    return cloned;
+  }
+
+  private pruneUnusedTintedMaterials(): void {
+    const inUse = new Set<Material>();
+    for (const visual of this.visuals.values()) {
+      for (const material of visual.materialOverrides.values()) inUse.add(material);
+    }
+    for (const [key, material] of this.tintedMaterials) {
+      if (this.tintedMaterials.size < 512) break;
+      if (inUse.has(material)) continue;
+      material.dispose(false, false);
+      this.tintedMaterials.delete(key);
+    }
   }
 
   private prepareVehicle(vehicle: PaintingLineTrafficVehicle, visual: VehicleVisual, ownerVersion: number): void {
@@ -416,6 +551,14 @@ export class PaintingLineTrafficRuntime {
     this.controller.markPositionInitialized(vehicle);
     this.errors.delete(vehicle.skidNo);
   }
+}
+
+function createStopperSnapshotSignature(fields: DeviceTelemetryFields): string {
+  return JSON.stringify([
+    fields.occupiedSkidNos ?? null,
+    fields.occupiedSkidWorkpieceTypes ?? null,
+    fields.occupiedSkidPaintColors ?? null,
+  ]);
 }
 
 export function transformPaintingLineTrafficDeclaration(

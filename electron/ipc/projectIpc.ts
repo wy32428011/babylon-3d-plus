@@ -436,6 +436,12 @@ function authorizeModelAssetsFromSceneContent(content: string): void {
         authorizeSceneModelGenerator(entity.components.modelGenerator);
         if (isPlainObject(entity.components.paintingLineGenerator)) {
           authorizeSceneModelGeneratorTarget(entity.components.paintingLineGenerator.defaultTarget);
+          const skidTypeRules = entity.components.paintingLineGenerator.skidTypeRules;
+          if (Array.isArray(skidTypeRules)) {
+            for (const rule of skidTypeRules) {
+              if (isPlainObject(rule)) authorizeSceneModelGeneratorTarget(rule.target);
+            }
+          }
         }
         const alarm = entity.components.alarmManager;
         if (isPlainObject(alarm)) {

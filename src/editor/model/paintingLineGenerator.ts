@@ -1,17 +1,41 @@
 import type { Entity } from './Entity';
 import type { ModelGeneratorModelTarget } from './components';
 import { sanitizeModelGeneratorTarget } from './modelGenerator';
+import {
+  createDefaultPaintingLineCargoPaintConfig,
+  sanitizePaintingLineCargoPaint,
+  type PaintingLineCargoPaintConfig,
+} from './paintingLineCargoPaint';
 import { getPaintingLineRigDeclaration } from './paintingLineRig';
 import { isPaintingLineMapEntity } from './paintingLineMap';
 import type { SceneDocument } from './SceneDocument';
+
+export type {
+  PaintingLineCargoColorRule,
+  PaintingLineCargoPaintConfig,
+} from './paintingLineCargoPaint';
 
 export type PaintingLineRouteKind = 'straight' | 's-curve' | 'oval' | 'model';
 export type PaintingLineDriveMode = 'demo' | 'external' | 'stopper';
 export type PaintingLinePlaybackMode = 'once' | 'loop' | 'ping-pong';
 
+export type PaintingLineSkidTypeRule = {
+  id: string;
+  /** 匹配 occupiedSkidWorkpieceTypes 的元素（trim 后忽略大小写精确匹配）。 */
+  workpieceType: string;
+  /** 该类型使用的小车模型模板；null 表示回退共享生成模板。 */
+  target: ModelGeneratorModelTarget | null;
+};
+
+export const PAINTING_LINE_MAX_SKID_TYPE_RULES = 64;
+
 export type PaintingLineGeneratorConfig = {
   /** 与模型生成器共用的资产模板；当前模拟仍通过 targetEntityId 借用一辆场景小车。 */
   defaultTarget: ModelGeneratorModelTarget | null;
+  /** 停止器模式按 occupiedSkidWorkpieceTypes 选择小车模型；未命中时使用 defaultTarget。 */
+  skidTypeRules: PaintingLineSkidTypeRule[];
+  /** 停止器模式按 occupiedSkidPaintColors 给货物网格着色。 */
+  cargoPaint: PaintingLineCargoPaintConfig;
   targetEntityId: string | null;
   route: {
     kind: PaintingLineRouteKind;
@@ -42,6 +66,8 @@ export function createDefaultPaintingLineGeneratorConfig(
 ): PaintingLineGeneratorConfig {
   return {
     defaultTarget: null,
+    skidTypeRules: [],
+    cargoPaint: createDefaultPaintingLineCargoPaintConfig(),
     targetEntityId: null,
     route: {
       kind: routeKind,
@@ -81,6 +107,8 @@ export function sanitizePaintingLineGeneratorConfig(
     : null;
   return {
     defaultTarget,
+    skidTypeRules: sanitizePaintingLineSkidTypeRules(value?.skidTypeRules),
+    cargoPaint: sanitizePaintingLineCargoPaint(value?.cargoPaint),
     targetEntityId: typeof value?.targetEntityId === 'string' && value.targetEntityId.trim()
       ? value.targetEntityId
       : null,
@@ -116,6 +144,46 @@ export function isPaintingLineCarrierSource(source: {
   metaExtensions?: Record<string, unknown>;
 }): boolean {
   return getPaintingLineRigDeclaration(source) !== null;
+}
+
+export function sanitizePaintingLineSkidTypeRules(value: unknown): PaintingLineSkidTypeRule[] {
+  if (!Array.isArray(value)) return [];
+  const rules: PaintingLineSkidTypeRule[] = [];
+  const usedIds = new Set<string>();
+  for (let index = 0; index < value.length && rules.length < PAINTING_LINE_MAX_SKID_TYPE_RULES; index += 1) {
+    const item = value[index];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    const target = sanitizeModelGeneratorTarget(record.target);
+    const modelTarget = target?.kind === 'model' && isPaintingLineCarrierSource(target.modelAsset)
+      ? target
+      : null;
+    const rawType = record.workpieceType;
+    const workpieceType = typeof rawType === 'string' ? rawType.trim().slice(0, 128)
+      : typeof rawType === 'number' && Number.isFinite(rawType) ? String(rawType).slice(0, 128) : '';
+    const baseId = typeof record.id === 'string' && record.id.trim()
+      ? record.id.trim().slice(0, 64) : `skid_type_rule_${index}`;
+    let id = baseId;
+    while (usedIds.has(id)) id = `${baseId}_${index}`;
+    usedIds.add(id);
+    rules.push({ id, workpieceType, target: modelTarget });
+  }
+  return rules;
+}
+
+export function resolvePaintingLineSkidTypeTarget(
+  workpieceType: string | null | undefined,
+  rules: readonly PaintingLineSkidTypeRule[],
+  fallback: ModelGeneratorModelTarget | null,
+): ModelGeneratorModelTarget | null {
+  const key = workpieceType?.trim().toLowerCase() ?? '';
+  if (key) {
+    for (const rule of rules) {
+      if (!rule.target || rule.workpieceType.trim().toLowerCase() !== key) continue;
+      return rule.target;
+    }
+  }
+  return fallback;
 }
 
 export function isPaintingLineCarrierEntity(entity: Entity | undefined): boolean {
