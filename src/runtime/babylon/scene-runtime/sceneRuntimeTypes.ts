@@ -575,11 +575,21 @@ export function isChainConveyorModelAsset(modelAsset: ModelAssetComponent): bool
 export function readGeneratedUnitClickTarget(mesh: AbstractMesh, thinInstanceIndex?: number | null): GeneratedUnitClickHit | null {
   const baseMetadata = mesh.metadata as Record<string, unknown> | null | undefined;
   if (!baseMetadata) return null;
-  const instanceMetadata = (baseMetadata.paintingLineCarrierBatch === true || baseMetadata.paintingLineStopperBatch === true)
-    && Array.isArray(baseMetadata.generatedUnitInstances)
-    ? baseMetadata.generatedUnitInstances[typeof thinInstanceIndex === 'number' ? thinInstanceIndex : 0] as Record<string, unknown> | undefined
-    : undefined;
-  const metadata = instanceMetadata ?? baseMetadata;
+  const isBatch = baseMetadata.paintingLineCarrierBatch === true || baseMetadata.paintingLineStopperBatch === true;
+  let metadata = baseMetadata;
+  if (isBatch) {
+    if (!Array.isArray(baseMetadata.generatedUnitInstances)) return null;
+    const resolvedIndex = thinInstanceIndex === undefined
+      ? 0
+      : typeof thinInstanceIndex === 'number' && Number.isInteger(thinInstanceIndex) && thinInstanceIndex >= 0
+        ? thinInstanceIndex
+        : -1;
+    const instanceMetadata = resolvedIndex >= 0
+      ? baseMetadata.generatedUnitInstances[resolvedIndex] as Record<string, unknown> | undefined
+      : undefined;
+    if (!instanceMetadata) return null;
+    metadata = instanceMetadata;
+  }
 
   if (metadata.paintingLineStopperId) return stopperClickAdapter.r(metadata);
 

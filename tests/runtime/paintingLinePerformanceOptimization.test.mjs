@@ -15,6 +15,7 @@ import { PBRMaterial } from '@babylonjs/core/Materials/PBR/pbrMaterial.js';
 import { RenderTargetTexture } from '@babylonjs/core/Materials/Textures/renderTargetTexture.js';
 import { Constants } from '@babylonjs/core/Engines/constants.js';
 import { Mesh } from '@babylonjs/core/Meshes/mesh.js';
+import '@babylonjs/core/Culling/ray.js';
 import '@babylonjs/core/Meshes/thinInstanceMesh.js';
 
 const SOURCE_ROOT = new URL('../../src/', import.meta.url);
@@ -33,7 +34,14 @@ const hooks = registerHooks({
         return nextResolve(typescriptCandidate.href, context);
       }
     }
-    return nextResolve(specifier, context);
+    try {
+      return nextResolve(specifier, context);
+    } catch (error) {
+      if (specifier.startsWith('@babylonjs/') && !specifier.endsWith('.js')) {
+        return nextResolve(`${specifier}.js`, context);
+      }
+      throw error;
+    }
   },
   load(url, context, nextLoad) {
     if (isProjectSource(url) && /\.(png|svg|jpg|webp)$/.test(url)) {
@@ -60,7 +68,16 @@ let PaintingLineCarrierBatchRenderer;
 let PaintingLineDeviceMarkerRuntime;
 let EditorPaintingLineDeviceRuntime;
 let PaintingLineStopperInteractionRuntime;
+let createPaintingLineStopperRuntimeEntityId;
 let PaintingLineGeneratorRuntime;
+let PoiEffectRuntime;
+let loadPaintingLineRuntime;
+let readGeneratedUnitClickTarget;
+let ScenePickingAndSelectionController;
+let SceneWorldBoundsController;
+let buildClickEventAssetClickedPayload;
+let resolveGeneratedUnitClick;
+let isDigitalTwinClickPayload;
 let PaintingLineTrafficRuntime;
 let PaintingLineTrafficGraph;
 let PaintingLineStopperTrafficController;
@@ -137,7 +154,7 @@ try {
     'editor/panels/scene-view/EditorPaintingLineDeviceRuntime.ts',
     SOURCE_ROOT,
   ).href));
-  ({ PaintingLineStopperInteractionRuntime } = await import(new URL(
+  ({ PaintingLineStopperInteractionRuntime, createPaintingLineStopperRuntimeEntityId } = await import(new URL(
     'runtime/babylon/effects/painting-line/PaintingLineStopperInteractionRuntime.ts',
     SOURCE_ROOT,
   ).href));
@@ -145,6 +162,31 @@ try {
     'runtime/babylon/effects/painting-line/PaintingLineGeneratorRuntime.ts',
     SOURCE_ROOT,
   ).href));
+  ({ PoiEffectRuntime, loadPaintingLineRuntime } = await import(new URL(
+    'runtime/babylon/effects/PoiEffectRuntime.ts',
+    SOURCE_ROOT,
+  ).href));
+  ({ readGeneratedUnitClickTarget } = await import(new URL(
+    'runtime/babylon/scene-runtime/sceneRuntimeTypes.ts',
+    SOURCE_ROOT,
+  ).href));
+  ({ ScenePickingAndSelectionController } = await import(new URL(
+    'runtime/babylon/scene-runtime/ScenePickingAndSelectionController.ts',
+    SOURCE_ROOT,
+  ).href));
+  ({ SceneWorldBoundsController } = await import(new URL(
+    'runtime/babylon/scene-runtime/SceneWorldBoundsController.ts',
+    SOURCE_ROOT,
+  ).href));
+  ({ buildClickEventAssetClickedPayload, resolveGeneratedUnitClick } = await import(new URL(
+    'editor/model/clickEventBinding.ts',
+    SOURCE_ROOT,
+  ).href));
+  ({ isDigitalTwinClickPayload } = await import(new URL(
+    'shared/digitalTwinBridgeProtocolCore.ts',
+    SOURCE_ROOT,
+  ).href));
+  await loadPaintingLineRuntime();
   ({ PaintingLineTrafficGraph, PaintingLineStopperTrafficController } = await import(new URL(
     'runtime/babylon/effects/painting-line/paintingLineStopperTraffic.ts',
     SOURCE_ROOT,
@@ -1957,4 +1999,347 @@ test('PaintingLineStopperTrafficController 离站路线缓存与 replanMovingVeh
   const cachedRoute = graph.createDepartureRoute('ST1', 'A', controller.getStates());
   assert.equal(cachedRoute, initialRoute, 'PaintingLineTrafficGraph 应对同起终点离站路线复用缓存');
   controller.dispose();
+});
+
+test('readGeneratedUnitClickTarget 对批次索引做非负整数边界保护，负数/越界/null 安全返回 null', () => {
+  const batchMesh = {
+    metadata: {
+      paintingLineStopperBatch: true,
+      generatedUnitInstances: [
+        {
+          generatorEntityId: 'gen-1',
+          paintingLineStopperId: 'ST1',
+          paintingLineMapEntityId: 'map-1',
+          generatedUnitEntityId: createPaintingLineStopperRuntimeEntityId('gen-1', 'ST1'),
+          sourceAssetCode: 'ST1',
+        },
+        {
+          generatorEntityId: 'gen-1',
+          paintingLineStopperId: 'ST2',
+          paintingLineMapEntityId: 'map-1',
+          generatedUnitEntityId: createPaintingLineStopperRuntimeEntityId('gen-1', 'ST2'),
+          sourceAssetCode: 'ST2',
+        },
+      ],
+    },
+  };
+  // 预筛选调用（不传索引）兼容读取首项
+  assert.equal(readGeneratedUnitClickTarget(batchMesh)?.stopperId, 'ST1');
+  assert.equal(readGeneratedUnitClickTarget(batchMesh, 0)?.stopperId, 'ST1');
+  assert.equal(readGeneratedUnitClickTarget(batchMesh, 1)?.stopperId, 'ST2');
+  // 负数、越界、小数、NaN、null 均安全返回 null，不得误回退索引 0
+  for (const invalid of [-1, -5, 2, 99, 0.5, Number.NaN, Number.POSITIVE_INFINITY, null]) {
+    assert.equal(readGeneratedUnitClickTarget(batchMesh, invalid), null, `invalid=${String(invalid)}`);
+  }
+  // 缺少实例数组（例如高亮代理）安全返回 null
+  assert.equal(
+    readGeneratedUnitClickTarget({ metadata: { paintingLineStopperBatch: true, paintingLineStopperHighlightProxy: true } }),
+    null,
+  );
+});
+
+test('点击合批停止器广告牌文字标签（thinInstanceIndex=-1, faceId>=0）与球体/拾取盒均命中对应 ST 并生成合法 event.assetClicked', () => {
+  withMockOffscreenCanvas(() => {
+    const engine = new NullEngine();
+    const scene = new Scene(engine);
+    const camera = new FreeCamera('stopper_pick_cam', new Vector3(10, 1.2, -5), scene);
+    camera.setTarget(new Vector3(10, 1.2, 0));
+    const mapRoot = new TransformNode('stopper_pick_map', scene);
+    const declaration = createSyntheticDeclaration();
+    const poiRuntime = new PoiEffectRuntime(scene, () => null, () => true, false, {
+      resolvePaintingLineMap: id => (id === 'map-1' ? { root: mapRoot, declaration } : null),
+    });
+    const generatorConfig = createDefaultPaintingLineGeneratorConfig('model');
+    generatorConfig.route.mapEntityId = 'map-1';
+    generatorConfig.route.trackId = 'main';
+    const clickEventBinding = {
+      deviceSlots: [],
+      events: [{
+        id: 'stopper-click',
+        eventType: 'click',
+        target: 'painting-line-stopper',
+        effects: ['highlight', 'focus', 'show-chart'],
+        chart: { id: 'chart-stopper', projectId: 'proj-1', screenId: 'scr-1', name: '停止器大屏' },
+      }],
+    };
+    const sceneDocument = {
+      entityIds: ['gen-1'],
+      entities: {
+        'gen-1': {
+          id: 'gen-1',
+          name: '涂装线产生器',
+          components: {
+            paintingLineGenerator: generatorConfig,
+            clickEventBinding,
+            transform: {
+              position: { x: 0, y: 0, z: 0 },
+              rotation: { x: 0, y: 0, z: 0 },
+              scale: { x: 1, y: 1, z: 1 },
+            },
+          },
+        },
+      },
+    };
+    const selectionController = new ScenePickingAndSelectionController(
+      { scene },
+      {
+        document: { hasGeneratedUnitClickBinding: () => true },
+      },
+    );
+    const canvas = {
+      getBoundingClientRect: () => ({
+        left: 0,
+        top: 0,
+        right: engine.getRenderWidth(),
+        bottom: engine.getRenderHeight(),
+      }),
+    };
+    try {
+      poiRuntime.syncPaintingLine(sceneDocument.entities['gen-1'], false, true, true);
+      scene.onBeforeRenderObservable.notifyObservers(scene);
+      scene.render();
+
+      const labelMesh = scene.getMeshByName('gen-1_paintingLineStopperLabels_0');
+      const pickMesh = scene.getMeshByName('gen-1_paintingLineStopperPicks');
+      const pinMesh = scene.getMeshByName('gen-1_paintingLineStopperMarkers');
+      assert.ok(labelMesh && pickMesh && pinMesh);
+      assert.equal(labelMesh.metadata?.paintingLineStopperFaceMapped, true);
+
+      const project = (point) => Vector3.Project(
+        point,
+        Matrix.Identity(),
+        scene.getTransformMatrix(),
+        camera.viewport.toGlobal(engine.getRenderWidth(), engine.getRenderHeight()),
+      );
+
+      // 1) 点击 ST2 (x=20, y=0, z=0) 的广告牌文字标签 (y+1.2)
+      camera.position.set(20, 1.2, -5);
+      camera.setTarget(new Vector3(20, 1.2, 0));
+      scene.onBeforeRenderObservable.notifyObservers(scene);
+      scene.render();
+      const st2LabelScreen = project(new Vector3(20, 1.2, 0));
+      const rawLabelPicks = scene.multiPick(st2LabelScreen.x, st2LabelScreen.y, mesh => mesh === labelMesh) ?? [];
+      assert.equal(rawLabelPicks.length, 1);
+      assert.equal(rawLabelPicks[0].thinInstanceIndex, -1, 'Babylon 非 thinInstance 标签网格应返回 thinInstanceIndex=-1');
+      assert.ok(rawLabelPicks[0].faceId >= 0);
+
+      const labelPicked = selectionController.pickGeneratedUnitClickTargetAtCanvasPoint(
+        st2LabelScreen.x,
+        st2LabelScreen.y,
+        canvas,
+      );
+      assert.ok(labelPicked, '点击停止器文字标签必须命中对应停止器');
+      assert.equal(labelPicked.hit.stopperId, 'ST2');
+      assert.equal(labelPicked.hit.assetCode, 'ST2');
+      assert.equal(labelPicked.hit.unitKind, 'painting-line-stopper');
+      assert.equal(labelPicked.hit.highlightEntityId, createPaintingLineStopperRuntimeEntityId('gen-1', 'ST2'));
+
+      const resolution = resolveGeneratedUnitClick(sceneDocument, labelPicked.hit);
+      assert.ok(resolution && resolution.kind === 'trigger');
+      const payload = buildClickEventAssetClickedPayload(sceneDocument, resolution);
+      assert.deepEqual(payload, {
+        assetCode: 'ST2',
+        entityId: createPaintingLineStopperRuntimeEntityId('gen-1', 'ST2'),
+        deviceType: 'stopper_tz',
+        chartId: 'chart-stopper',
+        unit: { kind: 'painting-line-stopper', assetCode: 'ST2' },
+      });
+      assert.equal(isDigitalTwinClickPayload(payload), true);
+
+      // 2) 点击 ST1 (x=10, y=0, z=0) 的文字标签与球体/拾取盒
+      camera.position.set(10, 1.0, -5);
+      camera.setTarget(new Vector3(10, 1.0, 0));
+      scene.onBeforeRenderObservable.notifyObservers(scene);
+      scene.render();
+      const st1LabelScreen = project(new Vector3(10, 1.2, 0));
+      const st1LabelHit = selectionController.pickGeneratedUnitClickTargetAtCanvasPoint(
+        st1LabelScreen.x,
+        st1LabelScreen.y,
+        canvas,
+      );
+      assert.equal(st1LabelHit?.hit.stopperId, 'ST1');
+
+      const st1PinScreen = project(new Vector3(10, 0.7, 0));
+      const st1PinHit = selectionController.pickGeneratedUnitClickTargetAtCanvasPoint(
+        st1PinScreen.x,
+        st1PinScreen.y,
+        canvas,
+      );
+      assert.equal(st1PinHit?.hit.stopperId, 'ST1');
+      assert.equal(st1PinHit?.hit.assetCode, 'ST1');
+    } finally {
+      poiRuntime.dispose();
+      scene.dispose();
+      engine.dispose();
+    }
+  });
+});
+
+test('合批停止器恢复单球高亮代理生命周期与聚焦世界包围盒', () => {
+  withMockOffscreenCanvas(() => {
+    const engine = new NullEngine();
+    const scene = new Scene(engine);
+    const camera = new FreeCamera('stopper_hl_cam', new Vector3(0, 8, -20), scene);
+    camera.setTarget(new Vector3(10, 0, 0));
+    const mapRoot = new TransformNode('stopper_hl_map', scene);
+    mapRoot.position.set(5, 2, -3);
+    mapRoot.scaling.set(2, 2, 2);
+    const declaration = createSyntheticDeclaration();
+    const poiRuntime = new PoiEffectRuntime(scene, () => null, () => true, false, {
+      resolvePaintingLineMap: id => (id === 'map-1' ? { root: mapRoot, declaration } : null),
+    });
+    const generatorConfig = createDefaultPaintingLineGeneratorConfig('model');
+    generatorConfig.route.mapEntityId = 'map-1';
+    generatorConfig.route.trackId = 'main';
+    const entity = {
+      id: 'gen-1',
+      name: '涂装线产生器',
+      components: {
+        paintingLineGenerator: generatorConfig,
+        clickEventBinding: {
+          deviceSlots: [],
+          events: [{ id: 'e1', eventType: 'click', target: 'painting-line-stopper', effects: ['highlight', 'focus'] }],
+        },
+        transform: {
+          position: { x: 0, y: 0, z: 0 },
+          rotation: { x: 0, y: 0, z: 0 },
+          scale: { x: 1, y: 1, z: 1 },
+        },
+      },
+    };
+
+    const recordedGroups = [];
+    let clearedCount = 0;
+    const selectionController = new ScenePickingAndSelectionController(
+      { scene },
+      {
+        document: {
+          syncedEntities: new Map(),
+          appendBuiltInSlotEntityIdsForHost: () => {},
+          syncEntityPresentation: () => {},
+          resolveSpawnedDeviceModel: () => null,
+        },
+        presentation: { meshes: new Map() },
+        arrays: {
+          modelArrayTelemetryProxies: new Map(),
+          resolveModelArrayBatchForEntityId: () => null,
+        },
+        assets: { models: new Map() },
+        outputs: { generatedOutputOwners: new Map() },
+        effects: { poiEffectRuntime: poiRuntime },
+        environment: { lightingRuntime: { getSelectionMeshes: (_id, meshes) => meshes ?? [] } },
+        telemetry: {
+          motionStaticBatchRuntime: {
+            isSuspended: () => false,
+            getBatchesForEntity: () => [],
+          },
+        },
+      },
+    );
+    selectionController.modelSelectionOutlineLayer = {
+      setSelectionGroups: groups => {
+        // 确认提交给描边层的网格在更新期间尚未被提前 dispose
+        assert.ok(groups.every(group => group.every(mesh => !mesh.isDisposed())));
+        recordedGroups.push(groups.map(group => group.map(mesh => mesh.name)));
+      },
+      clearSelection: () => { clearedCount += 1; },
+      dispose: () => {},
+    };
+
+    const boundsController = new SceneWorldBoundsController(
+      { scene },
+      {
+        assets: { models: new Map() },
+        arrays: { modelArrayInstanceEntities: new Map() },
+        document: {
+          resolveRuntimeModelByEntityId: () => null,
+          syncedEntities: new Map(),
+          resolveSpawnedDeviceModel: () => null,
+        },
+        locators: { locators: new Map() },
+        outputs: {
+          modelGenerators: new Map(),
+          generatedOutputOwners: new Map(),
+          deviceSpawnerMarkers: new Map(),
+        },
+        cad: { cadReferences: new Map() },
+        presentation: { meshes: new Map(), lights: new Map() },
+        environment: { skyboxRuntime: { hasEntity: () => false } },
+        effects: {
+          poiEffectRuntime: poiRuntime,
+          clickEventBindingRuntime: { getWorldBoundsMeshes: () => [] },
+        },
+        patrol: { manualRoamSpawnRuntime: { getWorldBoundsMeshes: () => [] } },
+        variants: { modelArrayParameterVariantByEntityId: new Map() },
+      },
+    );
+
+    const st1RuntimeId = createPaintingLineStopperRuntimeEntityId('gen-1', 'ST1');
+    const st2RuntimeId = createPaintingLineStopperRuntimeEntityId('gen-1', 'ST2');
+
+    try {
+      poiRuntime.syncPaintingLine(entity, false, true, true);
+      scene.onBeforeRenderObservable.notifyObservers(scene);
+      scene.render();
+
+      // 未选中时无高亮代理网格
+      assert.equal(scene.meshes.some(mesh => mesh.metadata?.paintingLineStopperHighlightProxy === true), false);
+
+      // 聚焦包围盒：ST2 局部 (20, 0.7, 0) 经 scaling=(2,2,2) + position=(5,2,-3) -> 世界 (45, 3.4, -3)
+      assert.equal(boundsController.isEntityWorldBoundsReady(st2RuntimeId), true);
+      const focusBounds = boundsController.getEntitiesFocusBounds([st2RuntimeId]);
+      assert.ok(focusBounds);
+      assert.equal(focusBounds.geometryReady, true);
+      assert.ok(Math.abs(focusBounds.center.x - 45) < 1e-4, JSON.stringify(focusBounds.center));
+      assert.ok(Math.abs(focusBounds.center.y - 3.4) < 1e-4, JSON.stringify(focusBounds.center));
+      assert.ok(Math.abs(focusBounds.center.z - (-3)) < 1e-4, JSON.stringify(focusBounds.center));
+
+      // 选中 ST2 -> 仅创建 1 个单球高亮代理并送入描边层，命名与旧 _marker 隔离
+      selectionController.setLocalHighlightEntityIds([st2RuntimeId]);
+      assert.equal(scene.getMeshByName(`${st2RuntimeId}_marker`), null);
+      const st2Proxy = scene.getMeshByName(`${st2RuntimeId}_highlight_proxy`);
+      assert.ok(st2Proxy && !st2Proxy.isDisposed());
+      assert.equal(st2Proxy.isPickable, false);
+      assert.equal(st2Proxy.receiveShadows, false);
+      assert.equal(st2Proxy.metadata?.paintingLineStopperBatch, true);
+      assert.deepEqual(recordedGroups.at(-1), [[`${st2RuntimeId}_highlight_proxy`]]);
+
+      // 保持 ST2 选中高亮态下隐藏线体 -> 聚焦包围盒立即不可用，重刷选区后代理被回收且描边层清空
+      mapRoot.setEnabled(false);
+      scene.onBeforeRenderObservable.notifyObservers(scene);
+      assert.equal(boundsController.isEntityWorldBoundsReady(st2RuntimeId), false);
+      assert.equal(boundsController.getEntitiesFocusBounds([st2RuntimeId]), null);
+      const clearedBeforeHiddenRebuild = clearedCount;
+      selectionController.rebuildModelSelectionOutline();
+      assert.equal(st2Proxy.isDisposed(), true);
+      assert.equal(clearedCount, clearedBeforeHiddenRebuild + 1);
+      assert.equal(scene.meshes.some(mesh => mesh.metadata?.paintingLineStopperHighlightProxy === true), false);
+
+      // 恢复线体可见并重刷选区 -> 高亮代理与聚焦包围盒恢复
+      mapRoot.setEnabled(true);
+      scene.onBeforeRenderObservable.notifyObservers(scene);
+      selectionController.rebuildModelSelectionOutline();
+      const restoredSt2Proxy = scene.getMeshByName(`${st2RuntimeId}_highlight_proxy`);
+      assert.ok(restoredSt2Proxy && !restoredSt2Proxy.isDisposed() && restoredSt2Proxy.isEnabled());
+      assert.equal(boundsController.isEntityWorldBoundsReady(st2RuntimeId), true);
+      assert.deepEqual(recordedGroups.at(-1), [[`${st2RuntimeId}_highlight_proxy`]]);
+
+      // 切换到 ST1 -> 旧 ST2 代理在描边层更新后释放，仅保留 ST1 代理
+      selectionController.setLocalHighlightEntityIds([st1RuntimeId]);
+      assert.equal(restoredSt2Proxy.isDisposed(), true);
+      const st1Proxy = scene.getMeshByName(`${st1RuntimeId}_highlight_proxy`);
+      assert.ok(st1Proxy && !st1Proxy.isDisposed());
+      assert.deepEqual(recordedGroups.at(-1), [[`${st1RuntimeId}_highlight_proxy`]]);
+
+      // 取消选择 -> 代理释放、描边层清空、场景无残留代理
+      selectionController.setLocalHighlightEntityIds([]);
+      assert.equal(st1Proxy.isDisposed(), true);
+      assert.ok(clearedCount >= 2);
+      assert.equal(scene.meshes.some(mesh => mesh.metadata?.paintingLineStopperHighlightProxy === true), false);
+    } finally {
+      poiRuntime.dispose();
+      scene.dispose();
+      engine.dispose();
+    }
+  });
 });

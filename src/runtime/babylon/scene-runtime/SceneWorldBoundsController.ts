@@ -249,7 +249,8 @@ export class SceneWorldBoundsController {
       || this.dependencies.environment.skyboxRuntime.hasEntity(entityId)
       || this.dependencies.locators.locators.has(entityId)
       || this.dependencies.presentation.lights.has(entityId)
-      || this.context.scene.getMeshByName(`${entityId}_marker`) !== null
+      || Boolean(this.dependencies.effects.poiEffectRuntime.getPaintingLineStopperWorldBounds?.(entityId))
+      || this.resolveLegacyStopperMarkerMesh(entityId) !== null
       || this.dependencies.effects.poiEffectRuntime.has(entityId)
       || Boolean(this.dependencies.document.syncedEntities.get(entityId)?.components.autoPatrol);
   }
@@ -318,7 +319,10 @@ export class SceneWorldBoundsController {
     );
     if (clickEventBindingBounds) return clickEventBindingBounds;
 
-    const stopperMesh = this.context.scene.getMeshByName(`${entityId}_marker`);
+    const stopperBounds = this.dependencies.effects.poiEffectRuntime.getPaintingLineStopperWorldBounds?.(entityId);
+    if (stopperBounds) return stopperBounds;
+
+    const stopperMesh = this.resolveLegacyStopperMarkerMesh(entityId);
     const poiEffectBounds = mergeMeshesWorldBounds([
       ...(stopperMesh ? [stopperMesh] : []),
       ...this.dependencies.effects.poiEffectRuntime.getWorldBoundsMeshes(entityId),
@@ -326,6 +330,14 @@ export class SceneWorldBoundsController {
     if (poiEffectBounds) return poiEffectBounds;
 
     return null;
+  }
+
+  /** 兼容合批前按 `${entityId}_marker` 命名的旧停止器网格，并隔离隐藏态与合批高亮代理。 */
+  private resolveLegacyStopperMarkerMesh(entityId: string): AbstractMesh | null {
+    const mesh = this.context.scene.getMeshByName(`${entityId}_marker`);
+    if (!mesh || mesh.isDisposed() || !mesh.isEnabled()) return null;
+    if (mesh.metadata?.paintingLineStopperHighlightProxy === true) return null;
+    return mesh;
   }
 
   /** 检查 Mesh 自身和模型内部祖先；实体根可能因显隐或矩阵批次被禁用，不作为几何失效依据。 */

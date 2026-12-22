@@ -161,7 +161,9 @@ export class ScenePickingAndSelectionController {
         && Number.isInteger(picked.faceId) && picked.faceId >= 0
         ? Math.floor(picked.faceId / 2)
         : null;
-      const instanceIndex = typeof picked.thinInstanceIndex === 'number' ? picked.thinInstanceIndex : faceIndex;
+      const instanceIndex = typeof picked.thinInstanceIndex === 'number' && picked.thinInstanceIndex >= 0
+        ? picked.thinInstanceIndex
+        : faceIndex;
       const hit = picked.pickedMesh ? readGeneratedUnitClickTarget(picked.pickedMesh, instanceIndex) : null;
       if (hit) return { hit, distance: picked.distance };
     }
@@ -602,6 +604,9 @@ export class ScenePickingAndSelectionController {
       this.localHighlightedEntityIds,
       this.externalHighlightedEntityIds,
     );
+    const stopperHighlights = this.dependencies.effects.poiEffectRuntime.syncPaintingLineStopperHighlights?.(
+      highlightedEntityIds,
+    );
     const addHighlight = (entityId: string, meshes: readonly AbstractMesh[]): void => {
       const visible = meshes.filter(mesh => !mesh.isDisposed() && mesh.getTotalVertices() > 0);
       if (visible.length > 0) {
@@ -634,7 +639,13 @@ export class ScenePickingAndSelectionController {
 
       // 生成货物与线体停止器使用合成 id，高亮目标是运行实例自身。
       const generatedOwner = this.dependencies.outputs.generatedOutputOwners.get(entityId);
-      const stopperMesh = this.context.scene.getMeshByName(`${entityId}_marker`);
+      const rawLegacyStopperMesh = this.context.scene.getMeshByName(`${entityId}_marker`);
+      const legacyStopperMesh = rawLegacyStopperMesh
+        && rawLegacyStopperMesh.isEnabled()
+        && rawLegacyStopperMesh.metadata?.paintingLineStopperHighlightProxy !== true
+        ? rawLegacyStopperMesh
+        : null;
+      const stopperMesh = stopperHighlights?.meshes.get(entityId) ?? legacyStopperMesh;
       const generatedMeshes = generatedOwner
         ? collectGeneratedOutputMeshes(generatedOwner.output)
         : stopperMesh ? [stopperMesh] : [];
@@ -692,22 +703,26 @@ export class ScenePickingAndSelectionController {
       ...selectedModelGroups,
       ...selectedArrayGroups.map((group) => group.meshes),
     ];
-    if (selectedGlowGroups.length === 0) {
-      // 选择效果会为遮挡正确的描边延迟启用全场景 DepthRenderer；空选区必须主动释放。
-      clearSceneSelectionHighlight(this.modelSelectionOutlineLayer, this.context.scene);
+    try {
+      if (selectedGlowGroups.length === 0) {
+        // 选择效果会为遮挡正确的描边延迟启用全场景 DepthRenderer；空选区必须主动释放。
+        clearSceneSelectionHighlight(this.modelSelectionOutlineLayer, this.context.scene);
+        this.outlinedModelArrayBatches = nextOutlinedModelArrayBatches;
+        return;
+      }
+
+      prepareInstancedMeshesForSelectionOutline(selectedGlowGroups.flat());
+      setSceneSelectionHighlightGroups(this.modelSelectionOutlineLayer, selectedGlowGroups);
+
+      for (const group of selectedArrayGroups) {
+        // addSelection() 会临时把整个 thinInstance 批次改为选中；再次绑定权威缓冲只保留目标实体。
+        group.batch.setSelectionMask(group.selectedEntityIds, group.selectionId);
+      }
+
       this.outlinedModelArrayBatches = nextOutlinedModelArrayBatches;
-      return;
+    } finally {
+      stopperHighlights?.releaseStale();
     }
-
-    prepareInstancedMeshesForSelectionOutline(selectedGlowGroups.flat());
-    setSceneSelectionHighlightGroups(this.modelSelectionOutlineLayer, selectedGlowGroups);
-
-    for (const group of selectedArrayGroups) {
-      // addSelection() 会临时把整个 thinInstance 批次改为选中；再次绑定权威缓冲只保留目标实体。
-      group.batch.setSelectionMask(group.selectedEntityIds, group.selectionId);
-    }
-
-    this.outlinedModelArrayBatches = nextOutlinedModelArrayBatches;
   }
   /** 按原构造顺序连接此领域的资源与回调。 */
   initializeModelSelectionOutlineLayer(): void {
