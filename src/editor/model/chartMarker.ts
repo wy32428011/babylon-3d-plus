@@ -3,7 +3,6 @@ import type { Entity } from './Entity';
 import type { ChartMarkerClickAction, ChartMarkerClickEvent, ChartMarkerComponent, ChartMarkerThemeScreen, TransformComponent } from './components';
 import type { Vector3Data } from './math';
 import { createId } from '../../shared/ids';
-import { DATA_PLATFORM_SCREEN_DEFAULT_HEIGHT_METERS, DATA_PLATFORM_SCREEN_DEFAULT_WIDTH_METERS } from './dataPlatformScreen';
 
 export const CHART_MARKER_MAX_IMAGE_LENGTH = 3 * 1024 * 1024;
 
@@ -266,6 +265,10 @@ export function convertLegacyChartMarkerTransform(transform: TransformComponent)
   };
 }
 
+/** 新建立标默认物理尺寸（米），与 dataPlatformScreen.ts 保持一致；避免未使用的编辑器工厂在 Viewer 规划期引入跨 chunk 环。 */
+const CHART_MARKER_DEFAULT_WIDTH_METERS = 4;
+const CHART_MARKER_DEFAULT_HEIGHT_METERS = 2.25;
+
 /** 空立标也具有完整实体身份，底边落在拖入场景的地面点。 */
 export function createChartMarkerEntity(position: Vector3Data): Entity {
   return {
@@ -277,9 +280,9 @@ export function createChartMarkerEntity(position: Vector3Data): Entity {
     childrenIds: [],
     components: {
       transform: {
-        position: { ...position, y: position.y + DATA_PLATFORM_SCREEN_DEFAULT_HEIGHT_METERS / 2 },
+        position: { ...position, y: position.y + CHART_MARKER_DEFAULT_HEIGHT_METERS / 2 },
         rotation: { x: 0, y: 0, z: 0 },
-        scale: { x: DATA_PLATFORM_SCREEN_DEFAULT_WIDTH_METERS / 2, y: DATA_PLATFORM_SCREEN_DEFAULT_HEIGHT_METERS / 2, z: 1 },
+        scale: { x: CHART_MARKER_DEFAULT_WIDTH_METERS / 2, y: CHART_MARKER_DEFAULT_HEIGHT_METERS / 2, z: 1 },
       },
       meshRenderer: { meshKind: 'plane', materialColor: '#101827' },
       chartMarker: { ...CHART_MARKER_DEFAULTS, clickEvents: [] },

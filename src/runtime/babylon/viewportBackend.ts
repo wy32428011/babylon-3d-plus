@@ -6,6 +6,8 @@ export type WebGpuSnapshotRenderingMode = 'off' | 'standard' | 'fast';
 export type ViewportBackendResolveOptions = {
   allowNativeShadows?: boolean;
   allowStaticChartMarkers?: boolean;
+  webgpuViewerShowcaseMode?: boolean;
+  allowManagedSelectionOutline?: boolean;
 };
 export type WebGpuCompatibilityReport = {
   readonly nativeShadowsEnabled: boolean;
@@ -15,6 +17,8 @@ export type WebGpuCompatibilityReport = {
   readonly snapshotRenderingEligible: boolean;
   readonly hardBlockers: readonly string[];
   readonly experimentalOverrides: readonly string[];
+  readonly showcaseModeEligible?: boolean;
+  readonly managedSelectionOutlineAllowed?: boolean;
 };
 export type ViewportBackendDecision = {
   requested: ViewportBackend;
@@ -37,11 +41,14 @@ export function readRequestedWebGpuSnapshotMode(search = globalThis.location?.se
 
 /** 从 URL 查询参数读取实验性 WebGPU 兼容覆写开关（默认全 false）。 */
 export function readRequestedWebGpuOptions(search = globalThis.location?.search ?? ''): ViewportBackendResolveOptions {
-  const params = new URLSearchParams(search);
-  return {
-    allowNativeShadows: params.get('webgpuAllowShadows') === '1',
-    allowStaticChartMarkers: params.get('webgpuAllowStaticChartMarkers') === '1',
+  const p = new URLSearchParams(search);
+  const o: ViewportBackendResolveOptions = {
+    allowNativeShadows: p.get('webgpuAllowShadows') === '1',
+    allowStaticChartMarkers: p.get('webgpuAllowStaticChartMarkers') === '1',
   };
+  if (p.get('webgpuViewerShowcaseMode') === '1') o.webgpuViewerShowcaseMode = true;
+  if (p.get('webgpuAllowSelectionOutline') === '1') o.allowManagedSelectionOutline = true;
+  return o;
 }
 
 /** 只放行可明确识别的原生 glTF 资产；未知包内脚本不能靠加载后报错来判兼容。 */
@@ -68,14 +75,17 @@ export function resolveViewportBackend(
   let hasUnsupportedEffects = false;
   let hasScriptModels = false;
 
+  const showcase = options?.webgpuViewerShowcaseMode === true;
+  const allowOutline = (options?.allowManagedSelectionOutline === true || showcase) && !bakedGiEnabled;
   // 当前 EnvironmentAndSkyboxController 将已启用的阴影统一接入 hybrid 缓存。
   if (nativeShadowsEnabled) {
-    if (options?.allowNativeShadows === true && !bakedGiEnabled) {
+    if ((options?.allowNativeShadows === true || showcase) && !bakedGiEnabled) {
       experimentalOverrides.add('实验性允许无烘焙 GI 场景在 WebGPU 下使用原生阴影');
     } else {
       reasons.add('混合阴影缓存需要 WebGL');
     }
   }
+  if (allowOutline) experimentalOverrides.add('允许受管 SelectionOutlineLayer');
   if (bakedGiEnabled) reasons.add('烘焙光照插件及有限 Mip 贴图需要 WebGL');
   if (document.sceneSettings.modelEntrance?.enabled) {
     hasUnsupportedEffects = true;
@@ -138,6 +148,8 @@ export function resolveViewportBackend(
     snapshotRenderingEligible: backend === 'webgpu' && !hasUnsupportedEffects && !hasScriptModels,
     hardBlockers,
     experimentalOverrides: [...experimentalOverrides],
+    showcaseModeEligible: !bakedGiEnabled && !hasUnsupportedEffects && !hasScriptModels,
+    managedSelectionOutlineAllowed: allowOutline,
   };
   return { requested, backend, reasons: hardBlockers, compatibilityReport };
 }

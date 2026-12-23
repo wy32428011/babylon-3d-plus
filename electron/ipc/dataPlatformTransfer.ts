@@ -1,21 +1,31 @@
 import type { Net } from 'electron';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { decodeUtf8Text, readUtf8File } from '../shared/strictUtf8.js';
-import { parseDataPlatformJson } from '../shared/dataPlatformJson.js';
+import { parseDataPlatformJson } from '../shared/dataPlatformJson.ts';
 import type { FileDownloadProgress } from '../shared/remoteDownloadProgress.js';
-import { isPlainObject, replaceFileSafely } from './ipcSharedUtils.ts';
+import { isPlainObject, replaceFileSafely, sha256File } from './ipcSharedUtils.ts';
 
 const require = createRequire(import.meta.url);
 
 const MAX_ERROR_RESPONSE_BYTES = 32 * 1024;
 const MAX_JSON_RESPONSE_BYTES = 5 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRY_COUNT = 100_000;
+const EXTRACT_ZIP_CONCURRENCY = 10;
+const PROBE_METADATA_DEFAULT_TIMEOUT_MS = 15_000;
 const MIN_FREE_DISK_RESERVE_BYTES = 64n * 1024n * 1024n;
 const FILE_SYSTEM_ENTRY_OVERHEAD_BYTES = 16n * 1024n;
+const SHA256_HEX_HEADER_PATTERN = /^[0-9a-f]{64}$/i;
+const DIRECT_SHA256_HEADER_NAMES = [
+  'x-content-sha256',
+  'x-package-sha256',
+  'x-file-sha256',
+  'x-checksum-sha256',
+  'content-sha256',
+] as const;
 
 export type DownloadRemoteFileOptions = {
   baseUrl: string;
@@ -32,6 +42,8 @@ export type DownloadRemoteFileOptions = {
   onBytes?: (bytes: number) => void;
   /** 写入完成后的文件绝对字节进度，包含续传前缀；总大小未知时为null。 */
   onProgress?: (progress: FileDownloadProgress) => void;
+  /** 开启后在流式落盘期间顺带计算完整文件 SHA-256（断点续传场景下对落盘完整文件补算）。 */
+  computeSha256?: boolean;
   fetchImpl?: typeof globalThis.fetch;
 };
 
@@ -40,7 +52,24 @@ export type DownloadRemoteFileResult = {
   contentType: string;
   finalUrl: string;
   etag: string | null;
+  contentSha256: string | null;
+  sha256?: string;
   resumedBytes: number;
+};
+
+export type ProbeRemoteFileMetadataOptions = {
+  baseUrl: string;
+  remoteUrl: string;
+  signal: AbortSignal;
+  timeoutMs?: number;
+  fetchImpl?: typeof globalThis.fetch;
+};
+
+export type RemoteFileHeadMetadata = {
+  etag: string | null;
+  contentSha256: string | null;
+  contentLength: number | null;
+  finalUrl: string;
 };
 
 type UnzipEntry = {
@@ -300,6 +329,8 @@ export async function downloadRemoteFile(options: DownloadRemoteFileOptions): Pr
     handle = await fs.open(partialPath, resumed ? 'a' : 'wx');
     let totalBytes = resumedBytes;
     let streamedBytes = 0n;
+    const responseContentSha256 = extractTrustedRemoteSha256(response.headers);
+    const streamHasher = options.computeSha256 && resumedBytes === 0 ? createHash('sha256') : null;
     options.onProgress?.({ downloadedBytes: totalBytes, totalBytes: expectedTotalBytes });
     bodyConsumed = true;
     for await (const rawChunk of response.body as unknown as AsyncIterable<Uint8Array>) {
@@ -312,6 +343,7 @@ export async function downloadRemoteFile(options: DownloadRemoteFileOptions): Pr
       streamedBytes += BigInt(chunk.byteLength);
       assertWithinDiskWriteBudget(streamedBytes, diskWriteBudget, options.context);
       await writeBufferFully(handle, chunk);
+      streamHasher?.update(chunk);
       options.onChunk?.(chunk);
       options.onBytes?.(chunk.byteLength);
       options.onProgress?.({ downloadedBytes: totalBytes,
@@ -323,12 +355,21 @@ export async function downloadRemoteFile(options: DownloadRemoteFileOptions): Pr
     handle = null;
     await replaceFileSafely(partialPath, options.destinationPath, { windowsRetry: true });
     await fs.rm(metadataPath, { force: true });
+    const computedSha256 = options.computeSha256
+      ? (streamHasher
+        ? streamHasher.digest('hex')
+        : await sha256File(options.destinationPath, options.signal, () => {
+          if (options.signal.aborted) throw createCanceledError();
+        }))
+      : undefined;
     options.onProgress?.({ downloadedBytes: totalBytes, totalBytes });
     return {
       bytes: totalBytes,
       contentType: response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() ?? '',
       finalUrl: response.url || remoteUrl.toString(),
       etag: responseEtag,
+      contentSha256: responseContentSha256,
+      ...(computedSha256 ? { sha256: computedSha256 } : {}),
       resumedBytes,
     };
   } catch (error) {
@@ -365,7 +406,60 @@ async function assertDownloadResponse(response: Response, context: string): Prom
   throw new Error(`${context}返回 HTTP ${response.status}${detail ? `：${detail}` : ''}`);
 }
 
-/** 安全展开 ZIP：预检目录项、路径和符号链接，再逐项流式写入。 */
+/**
+ * 发起轻量 HEAD 探测，仅提取强 ETag、可信 SHA-256 头与 Content-Length。
+ * 服务端不支持 HEAD、返回非 2xx 或网络超时时安全返回 null，由调用方回退完整 GET 下载；
+ * 仅在外部 signal 主动取消时抛出取消错误。
+ */
+export async function probeRemoteFileMetadata(
+  options: ProbeRemoteFileMetadataOptions,
+): Promise<RemoteFileHeadMetadata | null> {
+  if (options.signal.aborted) throw createCanceledError();
+  const remoteUrl = resolveDataPlatformRemoteUrl(options.baseUrl, options.remoteUrl);
+  const fetchImpl = options.fetchImpl ?? await resolveElectronFetch();
+  const requestController = new AbortController();
+  const abortFromParent = () => requestController.abort();
+  options.signal.addEventListener('abort', abortFromParent, { once: true });
+  const timeout = setTimeout(
+    () => requestController.abort(),
+    options.timeoutMs ?? PROBE_METADATA_DEFAULT_TIMEOUT_MS,
+  );
+
+  try {
+    if (options.signal.aborted) throw createCanceledError();
+    const response = await fetchImpl(remoteUrl.toString(), {
+      method: 'HEAD',
+      redirect: 'error',
+      headers: { Accept: '*/*', 'Cache-Control': 'no-store' },
+      signal: requestController.signal,
+    });
+    await response.body?.cancel().catch(() => undefined);
+    if (!response.ok) return null;
+
+    const encoding = response.headers.get('content-encoding');
+    const contentLengthHeader = response.headers.get('content-length');
+    let contentLength: number | null = null;
+    if (contentLengthHeader !== null && (!encoding || encoding.toLowerCase() === 'identity')) {
+      const parsed = Number(contentLengthHeader);
+      if (Number.isSafeInteger(parsed) && parsed >= 0) contentLength = parsed;
+    }
+
+    return {
+      etag: normalizeStrongEtag(response.headers.get('etag')),
+      contentSha256: extractTrustedRemoteSha256(response.headers),
+      contentLength,
+      finalUrl: response.url || remoteUrl.toString(),
+    };
+  } catch {
+    if (options.signal.aborted) throw createCanceledError();
+    return null;
+  } finally {
+    clearTimeout(timeout);
+    options.signal.removeEventListener('abort', abortFromParent);
+  }
+}
+
+/** 安全展开 ZIP：预检目录项、路径和符号链接，去重创建目录后受控并发流式写入（临时目录内不做逐文件 fsync）。 */
 export async function extractZipSecurely(archivePath: string, destinationRoot: string, signal: AbortSignal): Promise<void> {
   if (signal.aborted) throw createCanceledError();
   const archiveStat = await fs.stat(archivePath);
@@ -385,6 +479,8 @@ export async function extractZipSecurely(archivePath: string, destinationRoot: s
 
   const normalizedEntries: Array<{ entry: UnzipEntry; relativePath: string }> = [];
   const seenPaths = new Set<string>();
+  const filePathKeys = new Set<string>();
+  const requiredDirectoryPaths = new Set<string>();
   let declaredTotal = 0n;
 
   for (const entry of directory.files) {
@@ -407,56 +503,119 @@ export async function extractZipSecurely(archivePath: string, destinationRoot: s
     if (!Number.isSafeInteger(entry.uncompressedSize) || entry.uncompressedSize < 0) {
       throw new Error(`工程包条目大小无效：${relativePath}`);
     }
+    if (entry.type === 'File') filePathKeys.add(collisionKey);
     declaredTotal += BigInt(entry.uncompressedSize);
     normalizedEntries.push({ entry, relativePath });
   }
 
-  await fs.mkdir(destinationRoot, { recursive: true });
+  // 预检文件与目录祖先冲突，并按需去重待创建目录（避免并发写盘时数千次冗余 mkdir 与竞争）。
+  const fileEntries: Array<{ entry: UnzipEntry; relativePath: string; targetPath: string }> = [];
+  const normalizedDestinationRoot = path.resolve(destinationRoot);
+  for (const { entry, relativePath } of normalizedEntries) {
+    const segments = relativePath.split('/');
+    for (let depth = 1; depth < segments.length; depth += 1) {
+      const ancestor = segments.slice(0, depth).join('/');
+      const ancestorKey = process.platform === 'win32' ? ancestor.toLowerCase() : ancestor;
+      if (filePathKeys.has(ancestorKey)) {
+        throw new Error(`工程包包含路径冲突：${relativePath}`);
+      }
+    }
+    const targetPath = path.resolve(normalizedDestinationRoot, ...segments);
+    assertPathInside(normalizedDestinationRoot, targetPath, '工程包条目路径');
+    if (entry.type === 'Directory') {
+      requiredDirectoryPaths.add(targetPath);
+    } else {
+      const parentDirectory = path.dirname(targetPath);
+      if (parentDirectory !== normalizedDestinationRoot) requiredDirectoryPaths.add(parentDirectory);
+      fileEntries.push({ entry, relativePath, targetPath });
+    }
+  }
+
+  await fs.mkdir(normalizedDestinationRoot, { recursive: true });
   const estimatedExtractedBytes = declaredTotal
     + BigInt(normalizedEntries.length) * FILE_SYSTEM_ENTRY_OVERHEAD_BYTES;
-  await assertDiskWriteCapacity(destinationRoot, estimatedExtractedBytes, '展开工程包');
+  await assertDiskWriteCapacity(normalizedDestinationRoot, estimatedExtractedBytes, '展开工程包');
 
-  for (const { entry, relativePath } of normalizedEntries) {
+  const orderedDirectories = [...requiredDirectoryPaths].sort((left, right) => left.length - right.length);
+  for (const directoryPath of orderedDirectories) {
     if (signal.aborted) throw createCanceledError();
-    const targetPath = path.resolve(destinationRoot, ...relativePath.split('/'));
-    assertPathInside(destinationRoot, targetPath, '工程包条目路径');
+    await fs.mkdir(directoryPath, { recursive: true });
+  }
 
-    if (entry.type === 'Directory') {
-      await fs.mkdir(targetPath, { recursive: true });
-      continue;
-    }
+  if (fileEntries.length === 0) return;
 
-    await fs.mkdir(path.dirname(targetPath), { recursive: true });
+  const extractController = new AbortController();
+  const abortExtraction = () => extractController.abort();
+  signal.addEventListener('abort', abortExtraction, { once: true });
+
+  let nextIndex = 0;
+  let firstError: unknown = null;
+  let hasError = false;
+  const workerCount = Math.min(EXTRACT_ZIP_CONCURRENCY, fileEntries.length);
+
+  const extractSingleFile = async (
+    item: { entry: UnzipEntry; relativePath: string; targetPath: string },
+  ): Promise<void> => {
+    if (signal.aborted) throw createCanceledError();
+    if (extractController.signal.aborted) return;
+
     let handle: Awaited<ReturnType<typeof fs.open>> | null = null;
     let entryBytes = 0;
-    const stream = entry.stream();
+    const stream = item.entry.stream();
 
     try {
-      handle = await fs.open(targetPath, 'wx');
+      handle = await fs.open(item.targetPath, 'wx');
       for await (const rawChunk of stream as unknown as AsyncIterable<Uint8Array>) {
         if (signal.aborted) {
           stream.destroy(createCanceledError());
           throw createCanceledError();
         }
+        if (extractController.signal.aborted) {
+          stream.destroy();
+          throw new Error('同批次工程包解压任务已中止。');
+        }
         const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
         entryBytes += chunk.byteLength;
-        if (entryBytes > entry.uncompressedSize) {
-          throw new Error(`工程包条目实际大小与目录记录不一致：${relativePath}`);
+        if (entryBytes > item.entry.uncompressedSize) {
+          throw new Error(`工程包条目实际大小与目录记录不一致：${item.relativePath}`);
         }
         await writeBufferFully(handle, chunk);
       }
-      if (entryBytes !== entry.uncompressedSize) {
-        throw new Error(`工程包条目实际大小与目录记录不一致：${relativePath}`);
+      if (entryBytes !== item.entry.uncompressedSize) {
+        throw new Error(`工程包条目实际大小与目录记录不一致：${item.relativePath}`);
       }
-      await handle.sync();
+      // 解压目标位于独立暂存目录，完成后经原子目录 promote 与关键事务清单落盘保证一致性，无需逐文件 fsync。
       await handle.close();
       handle = null;
     } catch (error) {
       stream.destroy();
       if (handle) await handle.close().catch(() => undefined);
-      await fs.rm(targetPath, { force: true }).catch(() => undefined);
+      await fs.rm(item.targetPath, { force: true }).catch(() => undefined);
       throw error;
     }
+  };
+
+  try {
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (!hasError && !extractController.signal.aborted && nextIndex < fileEntries.length) {
+        const currentIndex = nextIndex;
+        nextIndex += 1;
+        try {
+          await extractSingleFile(fileEntries[currentIndex]);
+        } catch (error) {
+          if (!hasError) {
+            hasError = true;
+            firstError = error;
+            extractController.abort();
+          }
+        }
+      }
+    });
+    await Promise.all(workers);
+    if (signal.aborted) throw createCanceledError();
+    if (hasError) throw firstError;
+  } finally {
+    signal.removeEventListener('abort', abortExtraction);
   }
 }
 
@@ -556,11 +715,58 @@ async function readResumeMetadata(
   }
 }
 
-function normalizeStrongEtag(value: unknown): string | null {
+/** 仅接受标准强 ETag（带双引号、非 W/ 弱前缀），拒绝弱 ETag 与非法格式。 */
+export function normalizeStrongEtag(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const normalized = value.trim();
   if (!normalized || /^W\//i.test(normalized) || !/^"[^"\r\n]+"$/.test(normalized)) return null;
   return normalized;
+}
+
+/** 从 HTTP 响应头提取受控 64 位小写 SHA-256 摘要；若多个摘要头互相冲突则返回 null。 */
+export function extractTrustedRemoteSha256(headers: Pick<Headers, 'get'>): string | null {
+  const candidates = new Set<string>();
+  for (const headerName of DIRECT_SHA256_HEADER_NAMES) {
+    const raw = headers.get(headerName)?.trim();
+    if (!raw) continue;
+    if (SHA256_HEX_HEADER_PATTERN.test(raw)) {
+      candidates.add(raw.toLowerCase());
+    }
+  }
+
+  const reprDigest = headers.get('repr-digest');
+  if (reprDigest) {
+    for (const part of reprDigest.split(',')) {
+      const match = /^sha-256=:([A-Za-z0-9+/=]+):$/i.exec(part.trim());
+      if (!match) continue;
+      const decoded = decodeBase64Sha256(match[1]);
+      if (decoded) candidates.add(decoded);
+    }
+  }
+
+  const legacyDigest = headers.get('digest');
+  if (legacyDigest) {
+    for (const part of legacyDigest.split(',')) {
+      const match = /^sha-256=([A-Za-z0-9+/=]+)$/i.exec(part.trim());
+      if (!match) continue;
+      const decoded = decodeBase64Sha256(match[1]);
+      if (decoded) candidates.add(decoded);
+    }
+  }
+
+  if (candidates.size !== 1) return null;
+  return [...candidates][0] ?? null;
+}
+
+function decodeBase64Sha256(value: string): string | null {
+  try {
+    const buffer = Buffer.from(value, 'base64');
+    if (buffer.byteLength !== 32) return null;
+    if (buffer.toString('base64').replace(/=+$/, '') !== value.replace(/=+$/, '')) return null;
+    return buffer.toString('hex');
+  } catch {
+    return null;
+  }
 }
 
 function isMatchingContentRange(value: string | null, expectedStart: number): boolean {

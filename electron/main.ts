@@ -2,6 +2,7 @@ import { configureModelScriptPersistentCache, precompileModelScriptBytes } from 
 import { assertLightingBakeResourceFile } from './ipc/sceneLightingBakeResources.js';
 import { registerCompositionIpc } from './ipc/compositionIpc.js';
 import { registerAppInstanceIpc } from './ipc/appInstanceIpc.js';
+import { registerGpuProcessMemoryIpc } from './ipc/gpuProcessMemoryIpc.js';
 import { registerEntityClipboardIpc } from './ipc/entityClipboardIpc.js';
 import {
   EDITOR_NEW_INSTANCE_ARG,
@@ -327,7 +328,9 @@ function registerEditorAssetProtocol(): void {
         if (!/\.ts$/i.test(filePath)) return new Response('仅支持模型 TypeScript 脚本。', { status: 400 });
         const artifact = await precompileModelScriptBytes(await handle.readFile(), request.signal);
         return new Response(JSON.stringify(artifact), { headers: {
-          'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Zending-Model-Script-Source-Verified': 'live-source',
         } });
       }
       const decision = resolveEditorAssetProtocolResponse({
@@ -356,6 +359,7 @@ if (instanceMode !== 'quit-for-deep-link') app.whenReady().then(() => {
   registerWindowCloseIpc();
   registerEditorAssetProtocol();
   registerAppInstanceIpc();
+  registerGpuProcessMemoryIpc();
   registerEntityClipboardIpc();
   registerProjectIpc();
   registerCompositionIpc();

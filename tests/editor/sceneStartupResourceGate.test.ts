@@ -286,7 +286,7 @@ test('天空盒仍在加载时即使 98 个模型均就绪也不能完成，失�
     const ready = runInNewContext(condition, { settledModels: 98, totalSceneModels: 98,
       batchedEntities: 12, expectedBatchedEntities: 12, skyboxReadiness: { phase },
       runtimeMetrics: { loading: { cargoPreload: { pendingCount } } } });
-    assert.equal(ready, phase !== 'loading' && pendingCount === 0, '天空盒与生成货物预载必须都已收敛');
+    assert.equal(ready, phase !== 'loading', '天空盒未收敛前不能完成，动态货物预载已与编辑器首屏门控解耦');
   }
 });
 

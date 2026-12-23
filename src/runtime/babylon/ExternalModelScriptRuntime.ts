@@ -1,6 +1,16 @@
 import { resolveBabylonScriptRuntimeNamespace, type BabylonScriptRuntimeNamespace } from './babylonScriptRuntimeNamespace.js';
-import { digestModelScriptText, normalizePrecompiledModelScript, prepareModelScriptCompilation, MODEL_SCRIPT_CACHE_MAX_BYTES } from '../../../electron/shared/modelScriptCompilation.js';
-import { fetchRuntimeAsset } from '../assets/runtimeAssetFetch';
+import {
+  digestModelScriptText,
+  normalizePrecompiledModelScript,
+  prepareModelScriptCompilation,
+  MODEL_SCRIPT_CACHE_MAX_BYTES,
+  type PrecompiledModelScript,
+} from '../../../electron/shared/modelScriptCompilation.js';
+import { fetchRuntimeAsset, getPublishedAssetCache } from '../assets/runtimeAssetFetch';
+import { MultiMaterial } from '@babylonjs/core/Materials/multiMaterial.js';
+import { PBRMaterial } from '@babylonjs/core/Materials/PBR/pbrMaterial.js';
+import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial.js';
+import { Scene } from '@babylonjs/core/scene.js';
 import type { TransformNode } from '@babylonjs/core';
 import type * as TypeScriptModule from 'typescript';
 import type { ModelAssetComponent, ModelScriptAsset } from '../../editor/model/components';
@@ -74,13 +84,17 @@ const DEFAULT_RUNTIME_CLASS_NAMES = [
 const sourceHashRequests = new Map<string, Promise<string>>();
 const compiledScriptCache = new Map<string, CompiledExternalModelScript>();
 const scriptTextRequests = new Map<string, Promise<string>>();
+const precompiledScriptRequests = new Map<string, Promise<unknown>>();
 const compiledScriptRequests = new Map<string, Promise<CompiledExternalModelScript>>();
-const scriptLoadDiagnostics = { readRequests: 0, sharedReads: 0, compileRequests: 0, sharedCompiles: 0,
-  precompiledHits: 0, compilerFallbacks: 0, compiledCacheHits: 0, compileElapsedMs: 0, initializationCount: 0, initializationQueueMs: 0,
-  initializationMs: 0, maxInitializationMs: 0, cancelledInitializations: 0, diagnosticFailures: 0 };
+const scriptLoadDiagnostics = { readRequests: 0, sharedReads: 0, sharedPrecompiledReads: 0, compileRequests: 0, sharedCompiles: 0,
+  precompiledHits: 0, singleRequestPrecompiledHits: 0, compilerFallbacks: 0, compiledCacheHits: 0, compileElapsedMs: 0,
+  initializationCount: 0, initializationQueueMs: 0, initializationMs: 0, maxInitializationMs: 0,
+  cancelledInitializations: 0, diagnosticFailures: 0 };
 let scriptStartMaterialDirtyGuardEnabled = false;
 let scriptStartGuardedStarts = 0;
 let scriptStartFlushedMaterialCount = 0;
+let scriptStartSkippedGuardStarts = 0;
+const sceneMaterialDirtyGuardOverrides = new WeakMap<object, boolean>();
 
 /** 控制准备期内单脚本构造/onStart 是否启用同步材质脏检查保护（默认关闭）。 */
 export function setScriptStartMaterialDirtyGuardEnabled(enabled: boolean): void {
@@ -92,17 +106,114 @@ export function isScriptStartMaterialDirtyGuardEnabled(): boolean {
   return scriptStartMaterialDirtyGuardEnabled;
 }
 
+/** 为指定 Scene 实例设置或清除准备期材质脏检查保护覆盖，隔离多场景及 A/B 对照。 */
+export function setSceneScriptStartMaterialDirtyGuardEnabled(
+  scene: object | null | undefined,
+  enabled: boolean | null,
+): void {
+  if (!scene || typeof scene !== 'object') return;
+  if (enabled === null) {
+    sceneMaterialDirtyGuardOverrides.delete(scene);
+    return;
+  }
+  sceneMaterialDirtyGuardOverrides.set(scene, Boolean(enabled));
+}
+
+/** 查询指定 Scene 当前生效的准备期材质脏检查保护开关状态（无场景覆盖时回退模块全局开关）。 */
+export function isSceneScriptStartMaterialDirtyGuardEnabled(
+  scene?: object | null,
+): boolean {
+  if (scene && typeof scene === 'object') {
+    const override = sceneMaterialDirtyGuardOverrides.get(scene);
+    if (override !== undefined) return override;
+  }
+  return scriptStartMaterialDirtyGuardEnabled;
+}
+
 /** 读取准备期单脚本材质脏检查保护累计指标。 */
-export function getScriptStartMaterialDirtyGuardMetrics(): Readonly<{
+export function getScriptStartMaterialDirtyGuardMetrics(scene?: object | null): Readonly<{
   enabled: boolean;
   guardedStarts: number;
   flushedMaterialCount: number;
+  skippedStarts: number;
 }> {
   return Object.freeze({
-    enabled: scriptStartMaterialDirtyGuardEnabled,
+    enabled: isSceneScriptStartMaterialDirtyGuardEnabled(scene),
     guardedStarts: scriptStartGuardedStarts,
     flushedMaterialCount: scriptStartFlushedMaterialCount,
+    skippedStarts: scriptStartSkippedGuardStarts,
   });
+}
+
+function collectNodeMaterials(node: TransformNode): Set<unknown> {
+  const materials = new Set<unknown>();
+  const addMaterial = (material: unknown): void => {
+    if (!material || typeof material !== 'object' || materials.has(material)) return;
+    materials.add(material);
+    const subMaterials = (material as { subMaterials?: unknown[] }).subMaterials;
+    if (Array.isArray(subMaterials)) {
+      for (const sub of subMaterials) addMaterial(sub);
+    }
+  };
+  if (typeof (node as { material?: unknown })?.material === 'object') {
+    addMaterial((node as { material?: unknown }).material);
+  }
+  const childMeshes = typeof node?.getChildMeshes === 'function' ? node.getChildMeshes(false) : [];
+  for (const mesh of childMeshes) {
+    addMaterial((mesh as { material?: unknown }).material);
+  }
+  return materials;
+}
+
+function isUntamperedNativeMaterial(material: unknown): boolean {
+  if (!material || typeof material !== 'object') return false;
+  if (Object.hasOwn(material, 'clone') || Object.hasOwn(material, 'markDirty')) return false;
+  const descriptors = Object.getOwnPropertyDescriptors(material);
+  for (const descriptor of Object.values(descriptors)) {
+    if (!('value' in descriptor)) return false;
+  }
+  const prototype = Object.getPrototypeOf(material);
+  const hasNativeConstructors =
+    typeof PBRMaterial === 'function'
+    && typeof StandardMaterial === 'function'
+    && typeof MultiMaterial === 'function';
+  if (!hasNativeConstructors) return true;
+  return (
+    prototype === PBRMaterial.prototype
+    || prototype === StandardMaterial.prototype
+    || prototype === MultiMaterial.prototype
+  );
+}
+
+/** 仅在原生场景、无外层嵌套阻断、无新建材质/纹理监听且宿主未挂载定制材质时允许准备期脏检查保护。 */
+function canGuardScriptStartMaterials(node: TransformNode, scene: Scene): boolean {
+  if (
+    !scene
+    || typeof scene._forceBlockMaterialDirtyMechanism !== 'function'
+    || typeof scene.blockMaterialDirtyMechanism !== 'boolean'
+    || !Array.isArray(scene.materials)
+  ) {
+    return false;
+  }
+  if (scene.blockMaterialDirtyMechanism) return false;
+  if (typeof Scene === 'function' && scene instanceof Scene) {
+    if (
+      Object.hasOwn(scene, 'blockMaterialDirtyMechanism')
+      || Object.hasOwn(scene, '_forceBlockMaterialDirtyMechanism')
+    ) {
+      return false;
+    }
+    if (
+      scene.onNewMaterialAddedObservable?.hasObservers?.()
+      || scene.onNewTextureAddedObservable?.hasObservers?.()
+    ) {
+      return false;
+    }
+  }
+  for (const material of collectNodeMaterials(node)) {
+    if (!isUntamperedNativeMaterial(material)) return false;
+  }
+  return true;
 }
 let typescriptModulePromise: Promise<typeof TypeScriptModule> | null = null;
 let ledDisplayRuntimeModulePromise: Promise<typeof import('./led/LedDisplayRuntime')> | null = null;
@@ -277,13 +388,15 @@ export class ExternalModelScriptRuntime {
             if (!ScriptClass) continue;
 
             const timingContext = { scriptAsset, className };
-            const scene = scriptStartMaterialDirtyGuardEnabled && this.options.isScenePreparing?.() === true
-              && typeof this.node?.getScene === 'function'
-              ? this.node.getScene()
-              : null;
+            const rawScene = typeof this.node?.getScene === 'function' ? this.node.getScene() : null;
+            const guardEnabled = isSceneScriptStartMaterialDirtyGuardEnabled(rawScene);
+            const scene = guardEnabled && this.options.isScenePreparing?.() === true ? rawScene : null;
             const shouldGuardDirty = Boolean(
-              scene && typeof scene._forceBlockMaterialDirtyMechanism === 'function',
+              scene && canGuardScriptStartMaterials(this.node, scene),
             );
+            if (scene && !shouldGuardDirty) {
+              scriptStartSkippedGuardStarts += 1;
+            }
             const runSingleClassStart = (): void => {
               const finishTrace = this.beginInitializationStage('scriptConstructor', timingContext);
               const constructorStartedAt = this.options.onInitializationTiming ? performance.now() : null;
@@ -312,16 +425,37 @@ export class ExternalModelScriptRuntime {
             };
             if (shouldGuardDirty && scene) {
               const materialsBefore = new Set(scene.materials);
+              const hostMaterialsBefore = collectNodeMaterials(this.node);
               try {
                 withNewMaterialDirtyGuard(scene, () => {
                   runSingleClassStart();
                 });
               } finally {
                 scriptStartGuardedStarts += 1;
+                const flushed = new Set<unknown>();
+                const flushMaterial = (material: unknown): void => {
+                  if (!material || flushed.has(material)) return;
+                  flushed.add(material);
+                  const candidate = material as {
+                    isDisposed?: boolean;
+                    markDirty?: (force?: boolean) => void;
+                  };
+                  if (candidate.isDisposed === true || typeof candidate.markDirty !== 'function') return;
+                  try {
+                    candidate.markDirty(true);
+                    scriptStartFlushedMaterialCount += 1;
+                  } catch (error) {
+                    console.warn('[Babylon] 准备期脚本材质脏标记补发失败。', error);
+                  }
+                };
                 for (const material of scene.materials) {
-                  if (materialsBefore.has(material)) continue;
-                  material.markDirty(true);
-                  scriptStartFlushedMaterialCount += 1;
+                  if (!materialsBefore.has(material)) flushMaterial(material);
+                }
+                for (const material of collectNodeMaterials(this.node)) {
+                  if (scene.materials.includes(material as never)) flushMaterial(material);
+                }
+                for (const material of hostMaterialsBefore) {
+                  if (scene.materials.includes(material as never)) flushMaterial(material);
                 }
               }
             } else {
@@ -435,20 +569,165 @@ export class ExternalModelScriptRuntime {
   }
 }
 
+const PRECOMPILED_FETCH_ENVELOPE_FLAG = '__zendingPrecompiledFetchEnvelope';
+
+function digestCachedScriptText(text: string): Promise<string> {
+  let hashRequest = sourceHashRequests.get(text);
+  if (!hashRequest) {
+    hashRequest = digestModelScriptText(text);
+    sourceHashRequests.set(text, hashRequest);
+    if (sourceHashRequests.size > 128) sourceHashRequests.delete(sourceHashRequests.keys().next().value!);
+  }
+  return hashRequest;
+}
+
+function resolvePrecompiledModelScriptUrl(
+  sourceUrl: string,
+): { url: string; isLocalProtocol: boolean } {
+  const isLocalProtocol =
+    sourceUrl.startsWith('editor-asset://local/') || sourceUrl.startsWith('/__editor_asset__/');
+  const suffix = sourceUrl.search(/[?#]/);
+  const url = isLocalProtocol
+    ? sourceUrl + (sourceUrl.includes('?') ? '&' : '?') + 'modelScriptCompiled=1'
+    : suffix < 0
+      ? sourceUrl + '.compiled.json'
+      : sourceUrl.slice(0, suffix) + '.compiled.json' + sourceUrl.slice(suffix);
+  return { url, isLocalProtocol };
+}
+
+function unwrapPrecompiledFetchResult(
+  value: unknown,
+): { payload: unknown; sourceVerified: boolean; isLocalProtocol: boolean } {
+  if (isPlainObject(value) && value[PRECOMPILED_FETCH_ENVELOPE_FLAG] === true) {
+    return {
+      payload: value.payload,
+      sourceVerified: value.sourceVerified === true,
+      isLocalProtocol: value.isLocalProtocol === true,
+    };
+  }
+  return { payload: value, sourceVerified: false, isLocalProtocol: false };
+}
+
+/** 从预编译代码的 __babylon 注入前导语句还原等效 import 声明，避免单请求路径额外拉取原 TS 文本。 */
+function extractBabylonImportPreludeFromCompiledCode(code: string): string {
+  const namedCore = new Set<string>();
+  const namedProject = new Set<string>();
+  let namespaceAlias: string | null = null;
+  const pattern =
+    /^\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*__babylon(?:\[\s*"([A-Za-z_$][\w$]*)"\s*\])?\s*;?\s*$/gm;
+  for (const match of code.matchAll(pattern)) {
+    const localName = match[1];
+    const importedName = match[2];
+    if (!importedName) {
+      namespaceAlias ??= localName;
+    } else if (importedName === 'cloneDetachedModelMaterial') {
+      namedProject.add(importedName);
+    } else {
+      namedCore.add(importedName);
+    }
+  }
+  const lines: string[] = [];
+  if (namespaceAlias) lines.push(`import * as ${namespaceAlias} from "@babylonjs/core";`);
+  if (namedCore.size > 0) lines.push(`import { ${[...namedCore].join(', ')} } from "@babylonjs/core";`);
+  if (namedProject.size > 0) {
+    lines.push(`import { ${[...namedProject].join(', ')} } from "zending-3d-runtime";`);
+  }
+  return lines.join('\n');
+}
+
+function shouldPreferSingleRequestPrecompiled(
+  scriptAsset: ModelScriptAsset,
+  assetRevision: string | undefined,
+): boolean {
+  if (fetchPrecompiledModelScript.length < 2) return false;
+  const versionedUrl = createVersionedRuntimeAssetUrl(scriptAsset.sourceUrl, assetRevision);
+  const { url, isLocalProtocol } = resolvePrecompiledModelScriptUrl(versionedUrl);
+  if (isLocalProtocol) return true;
+  return typeof getPublishedAssetCache === 'function'
+    && getPublishedAssetCache()?.accepts(url) === true;
+}
+
+async function instantiatePrecompiledExternalModelScript(
+  cached: PrecompiledModelScript,
+): Promise<CompiledExternalModelScript> {
+  const syntheticImports = extractBabylonImportPreludeFromCompiledCode(cached.code);
+  const babylon = await resolveBabylonScriptRuntimeNamespace(syntheticImports);
+  const factory = new Function('__babylon', '__decorator', cached.code) as (
+    babylon: BabylonScriptRuntimeNamespace,
+    decorator: () => PropertyDecorator,
+  ) => CompiledExternalModelScript;
+  return {
+    ...factory(babylon, createNoopDecorator),
+    ...(cached.initializationError ? { initializationError: cached.initializationError } : {}),
+  };
+}
+
 /** 加载并缓存已经转译好的外置脚本。 */
 async function loadCompiledExternalModelScript(
   scriptAsset: ModelScriptAsset,
   assetRevision: string | undefined,
   expectedSourceHash?: string,
 ): Promise<CompiledExternalModelScript> {
-  const sourceText = await fetchScriptText(scriptAsset, assetRevision);
-  let hashRequest = sourceHashRequests.get(sourceText);
-  if (!hashRequest) {
-    hashRequest = digestModelScriptText(sourceText);
-    sourceHashRequests.set(sourceText, hashRequest);
-    if (sourceHashRequests.size > 128) sourceHashRequests.delete(sourceHashRequests.keys().next().value!);
+  let prefetchedPrecompiled: unknown;
+  let hasPrefetchedPrecompiled = false;
+  if (shouldPreferSingleRequestPrecompiled(scriptAsset, assetRevision)) {
+    const raw = await fetchPrecompiledModelScript(scriptAsset, assetRevision);
+    const fetched = unwrapPrecompiledFetchResult(raw);
+    prefetchedPrecompiled = fetched.payload;
+    hasPrefetchedPrecompiled = true;
+    const cached = normalizePrecompiledModelScript(fetched.payload);
+    if (fetched.sourceVerified && cached) {
+      if (expectedSourceHash !== undefined && cached.sourceSha256 !== expectedSourceHash) {
+        if (fetched.isLocalProtocol) {
+          throw new Error(`只读模型脚本内容已改变，请重新导入模型：${scriptAsset.name}`);
+        }
+        // 非实时本地协议若与预期摘要不符，不直接执行，回退读取原始 TS 执行权威校验。
+      } else {
+        const cacheKey = `${scriptAsset.sourceUrl}:${cached.sourceSha256}`;
+        const cachedScript = compiledScriptCache.get(cacheKey);
+        if (cachedScript) {
+          scriptLoadDiagnostics.compiledCacheHits += 1;
+          scriptLoadDiagnostics.singleRequestPrecompiledHits += 1;
+          return cachedScript;
+        }
+        const pendingCompiled = compiledScriptRequests.get(cacheKey);
+        if (pendingCompiled) {
+          scriptLoadDiagnostics.sharedCompiles += 1;
+          return pendingCompiled;
+        }
+        if ((await digestCachedScriptText(cached.code)) === cached.codeSha256) {
+          const cachedAfterHash = compiledScriptCache.get(cacheKey);
+          if (cachedAfterHash) {
+            scriptLoadDiagnostics.compiledCacheHits += 1;
+            scriptLoadDiagnostics.singleRequestPrecompiledHits += 1;
+            return cachedAfterHash;
+          }
+          const pendingAfterHash = compiledScriptRequests.get(cacheKey);
+          if (pendingAfterHash) {
+            scriptLoadDiagnostics.sharedCompiles += 1;
+            return pendingAfterHash;
+          }
+          scriptLoadDiagnostics.compileRequests += 1;
+          const startedAt = performance.now();
+          const request = instantiatePrecompiledExternalModelScript(cached);
+          compiledScriptRequests.set(cacheKey, request);
+          try {
+            const compiledScript = await request;
+            compiledScriptCache.set(cacheKey, compiledScript);
+            scriptLoadDiagnostics.precompiledHits += 1;
+            scriptLoadDiagnostics.singleRequestPrecompiledHits += 1;
+            return compiledScript;
+          } finally {
+            if (compiledScriptRequests.get(cacheKey) === request) compiledScriptRequests.delete(cacheKey);
+            scriptLoadDiagnostics.compileElapsedMs += Math.max(0, performance.now() - startedAt);
+          }
+        }
+      }
+    }
   }
-  const sourceHash = await hashRequest;
+
+  const sourceText = await fetchScriptText(scriptAsset, assetRevision);
+  const sourceHash = await digestCachedScriptText(sourceText);
   if (expectedSourceHash !== undefined && sourceHash !== expectedSourceHash) {
     throw new Error(`只读模型脚本内容已改变，请重新导入模型：${scriptAsset.name}`);
   }
@@ -467,7 +746,13 @@ async function loadCompiledExternalModelScript(
   // 首次 compiler import 会让多个实例同时等待，在 await 前登记任务才可避免重复转译。
   scriptLoadDiagnostics.compileRequests += 1;
   const startedAt = performance.now();
-  const request = compileExternalModelScript(sourceText, scriptAsset, assetRevision, sourceHash);
+  const request = compileExternalModelScript(
+    sourceText,
+    scriptAsset,
+    assetRevision,
+    sourceHash,
+    hasPrefetchedPrecompiled ? { payload: prefetchedPrecompiled } : undefined,
+  );
   compiledScriptRequests.set(cacheKey, request);
   try {
     const compiledScript = await request;
@@ -514,18 +799,46 @@ function createVersionedRuntimeAssetUrl(sourceUrl: string, assetRevision: string
 /** 只从既有授权协议或 Viewer 资源读取派生产物，绝不执行 scene 内的 inline code。 */
 async function fetchPrecompiledModelScript(scriptAsset: ModelScriptAsset, assetRevision: string | undefined): Promise<unknown> {
   const sourceUrl = createVersionedRuntimeAssetUrl(scriptAsset.sourceUrl, assetRevision);
-  const local = sourceUrl.startsWith('editor-asset://local/') || sourceUrl.startsWith('/__editor_asset__/');
-  const suffix = sourceUrl.search(/[?#]/);
-  const url = local
-    ? sourceUrl + (sourceUrl.includes('?') ? '&' : '?') + 'modelScriptCompiled=1'
-    : (suffix < 0 ? sourceUrl + '.compiled.json' : sourceUrl.slice(0, suffix) + '.compiled.json' + sourceUrl.slice(suffix));
+  const { url, isLocalProtocol } = resolvePrecompiledModelScriptUrl(sourceUrl);
+  const pending = precompiledScriptRequests.get(url);
+  if (pending) {
+    scriptLoadDiagnostics.sharedPrecompiledReads += 1;
+    return pending;
+  }
+  const request = (async () => {
+    try {
+      const response = await fetchRuntimeAsset(url, undefined, undefined, MODEL_SCRIPT_CACHE_MAX_BYTES);
+      if (!response.ok) return undefined;
+      const parsed = JSON.parse(await readUtf8ResponseText(response, '模型脚本预转译缓存')) as unknown;
+      const verifiedHeader = response.headers?.get?.('x-zending-model-script-source-verified');
+      const hasLiveFileSha256 =
+        isPlainObject(parsed)
+        && typeof parsed.sourceFileSha256 === 'string'
+        && /^[a-f0-9]{64}$/.test(parsed.sourceFileSha256);
+      const publishedCacheVerified =
+        !isLocalProtocol
+        && typeof getPublishedAssetCache === 'function'
+        && getPublishedAssetCache()?.accepts(url) === true;
+      const sourceVerified =
+        verifiedHeader === 'live-source'
+        || (isLocalProtocol && hasLiveFileSha256)
+        || publishedCacheVerified;
+      return {
+        [PRECOMPILED_FETCH_ENVELOPE_FLAG]: true,
+        payload: parsed,
+        sourceVerified,
+        isLocalProtocol,
+      };
+    } catch {
+      // 旧包、开发服务器或损坏派生缓存不阻断已经授权的原 TS 兼容读取。
+      return undefined;
+    }
+  })();
+  precompiledScriptRequests.set(url, request);
   try {
-    const response = await fetchRuntimeAsset(url, undefined, undefined, MODEL_SCRIPT_CACHE_MAX_BYTES);
-    if (!response.ok) return undefined;
-    return JSON.parse(await readUtf8ResponseText(response, '模型脚本预转译缓存'));
-  } catch {
-    // 旧包、开发服务器或损坏派生缓存不阻断已经授权的原 TS 兼容读取。
-    return undefined;
+    return await request;
+  } finally {
+    if (precompiledScriptRequests.get(url) === request) precompiledScriptRequests.delete(url);
   }
 }
 
@@ -535,11 +848,15 @@ async function compileExternalModelScript(
   scriptAsset: ModelScriptAsset,
   assetRevision: string | undefined,
   sourceHash: string,
+  prefetched?: { payload: unknown },
 ): Promise<CompiledExternalModelScript> {
-  const cached = normalizePrecompiledModelScript(await fetchPrecompiledModelScript(scriptAsset, assetRevision));
+  const rawPrecompiled = prefetched
+    ? prefetched.payload
+    : unwrapPrecompiledFetchResult(await fetchPrecompiledModelScript(scriptAsset, assetRevision)).payload;
+  const cached = normalizePrecompiledModelScript(rawPrecompiled);
   let code: string;
   let initializationError: string | undefined;
-  if (cached && cached.sourceSha256 === sourceHash && await digestModelScriptText(cached.code) === cached.codeSha256) {
+  if (cached && cached.sourceSha256 === sourceHash && await digestCachedScriptText(cached.code) === cached.codeSha256) {
     code = cached.code;
     initializationError = cached.initializationError;
     scriptLoadDiagnostics.precompiledHits += 1;

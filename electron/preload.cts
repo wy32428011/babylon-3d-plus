@@ -372,6 +372,8 @@ if (isTrustedPreloadPage()) contextBridge.exposeInMainWorld('editorApi', {
     return () => ipcRenderer.removeListener('app-update:state', listener);
   },
   openNewEditorInstance: (): Promise<OpenNewEditorInstanceResult> => ipcRenderer.invoke('app:openNewEditorInstance'),
+  getGpuProcessMemoryMetrics: (): Promise<import('./ipc/gpuProcessMemoryIpc.js').GpuProcessMemoryMetrics> =>
+    ipcRenderer.invoke('system:get-gpu-process-memory'),
   writeEntityClipboard: (request: WriteEntityClipboardRequest): Promise<WriteEntityClipboardResult> =>
     ipcRenderer.invoke('clipboard:writeEntities', request),
   hasEntityClipboard: (): Promise<boolean> => ipcRenderer.invoke('clipboard:hasEntities'),

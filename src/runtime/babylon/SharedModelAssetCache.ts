@@ -1,9 +1,17 @@
-import { collectReadonlyModelMaterials, verifyModelTemplateCapabilities } from './modelRuntimeCapabilities.ts';
+import {
+  collectReadonlyModelMaterialsWithDiagnostics,
+  verifyModelTemplateCapabilitiesWithReason,
+} from './modelRuntimeCapabilities.ts';
 import { ReadonlyMaterialOwnership } from './readonlyMaterialOwnership.ts';
 import { normalizeModelRuntimeCapabilities, type ModelRuntimeCapabilities } from '../../../electron/shared/modelRuntimeCapabilities.ts';
 import type { AssetContainer, InstantiatedEntries } from '@babylonjs/core';
 import type { ModelAssetComponent } from '../../editor/model/components';
-import { cloneModelAssetContainer, estimateModelAssetContainerBytes, prepareModelAssetTemplate } from './cloneModelAssetContainer.ts';
+import {
+  cloneModelAssetContainer,
+  estimateModelAssetContainerBytes,
+  prepareModelAssetTemplate,
+  type ModelContainerCloneStats,
+} from './cloneModelAssetContainer.ts';
 import { refreshDetachedSourceMeshes } from './refreshDetachedInstanceSourceMaterials.ts';
 import { beginSceneAssetTrace, type SceneAssetTrace } from './SceneLoadDiagnostics.ts';
 import type { ProjectOpenSpanRef } from '../../../electron/shared/projectOpenTrace.ts';
@@ -60,6 +68,14 @@ export class SharedModelAssetCache {
   private sharedMaterialCloneCount = 0;
   private capabilityFallbackCount = 0;
   private readonlyGeometrySharingEnabled = true;
+  private sharedMaterialHitCount = 0;
+  private sharedInstanceMaterialHitCount = 0;
+  private ownedClonedMaterialCount = 0;
+  private intraCloneMaterialReuseCount = 0;
+  private writableExcludedMaterialCount = 0;
+  private unsupportedExcludedMaterialCount = 0;
+  private readonly capabilityFallbackReasons = new Map<string, number>();
+  private readonly readonlyMaterialFallbackReasons = new Map<string, number>();
   private idleOrder = 0;
 
   constructor(options: { maxIdleEntries?: number; maxIdleBytes?: number } = {}) {
@@ -72,13 +88,50 @@ export class SharedModelAssetCache {
 
   getMetrics() {
     const idleEntries = [...this.entries.values()].filter(entry => entry.referenceCount === 0);
-    return { hits: this.hits, misses: this.misses, entries: this.entries.size,
-      instantiationCount: this.instantiationCount, instantiationMs: this.instantiationMs,
-      ownedCloneCount: this.ownedCloneCount, ownedCloneMs: this.ownedCloneMs,
-      sharedGeometryCloneCount: this.sharedGeometryCloneCount, sharedMaterialCloneCount: this.sharedMaterialCloneCount,
+    return {
+      hits: this.hits,
+      misses: this.misses,
+      entries: this.entries.size,
+      instantiationCount: this.instantiationCount,
+      instantiationMs: this.instantiationMs,
+      ownedCloneCount: this.ownedCloneCount,
+      ownedCloneMs: this.ownedCloneMs,
+      sharedGeometryCloneCount: this.sharedGeometryCloneCount,
+      sharedMaterialCloneCount: this.sharedMaterialCloneCount,
       capabilityFallbackCount: this.capabilityFallbackCount,
       readonlyGeometrySharingEnabled: this.readonlyGeometrySharingEnabled,
-      idleEntries: idleEntries.length, idleBytes: idleEntries.reduce((bytes, entry) => bytes + entry.estimatedBytes, 0) };
+      sharedMaterialHitCount: this.sharedMaterialHitCount,
+      sharedInstanceMaterialHitCount: this.sharedInstanceMaterialHitCount,
+      ownedClonedMaterialCount: this.ownedClonedMaterialCount,
+      intraCloneMaterialReuseCount: this.intraCloneMaterialReuseCount,
+      writableExcludedMaterialCount: this.writableExcludedMaterialCount,
+      unsupportedExcludedMaterialCount: this.unsupportedExcludedMaterialCount,
+      capabilityFallbackReasons: Object.fromEntries(this.capabilityFallbackReasons),
+      readonlyMaterialFallbackReasons: Object.fromEntries(this.readonlyMaterialFallbackReasons),
+      idleEntries: idleEntries.length,
+      idleBytes: idleEntries.reduce((bytes, entry) => bytes + entry.estimatedBytes, 0),
+    };
+  }
+
+  /** 返回精确的运行时材质碎片治理诊断快照（只读数据，不触发场景遍历）。 */
+  getMaterialFragmentationDiagnostics() {
+    const totalSharedMaterialHits = this.sharedMaterialHitCount + this.sharedInstanceMaterialHitCount;
+    const totalMaterialBindings = totalSharedMaterialHits + this.ownedClonedMaterialCount;
+    return {
+      sharedReadonlyMaterialHits: this.sharedMaterialHitCount,
+      sharedInstanceMaterialHits: this.sharedInstanceMaterialHitCount,
+      totalSharedMaterialHits,
+      ownedClonedMaterialCount: this.ownedClonedMaterialCount,
+      intraCloneMaterialReuseCount: this.intraCloneMaterialReuseCount,
+      writableExcludedMaterialCount: this.writableExcludedMaterialCount,
+      unsupportedExcludedMaterialCount: this.unsupportedExcludedMaterialCount,
+      sharedMaterialHitRatio: totalMaterialBindings > 0 ? totalSharedMaterialHits / totalMaterialBindings : 0,
+      sharedGeometryCloneCount: this.sharedGeometryCloneCount,
+      sharedMaterialCloneCount: this.sharedMaterialCloneCount,
+      capabilityFallbackCount: this.capabilityFallbackCount,
+      capabilityFallbackReasons: Object.fromEntries(this.capabilityFallbackReasons),
+      readonlyMaterialFallbackReasons: Object.fromEntries(this.readonlyMaterialFallbackReasons),
+    };
   }
 
   /** 仅控制后续创建的候选实例；既有实例的所有权与 lease 不随开关改变。 */
@@ -135,7 +188,7 @@ export class SharedModelAssetCache {
       const startedAt = performance.now();
       let failed = true;
       try {
-        const container = cloneModelAssetContainer(source);
+        const container = cloneModelAssetContainer(source, false, undefined, stats => this.recordCloneStats(stats));
         this.ownedCloneCount += 1;
         this.ownedCloneMs += performance.now() - startedAt;
         failed = false;
@@ -160,11 +213,13 @@ export class SharedModelAssetCache {
     let retained = false;
     try {
       const source = await this.waitForSource(entry, signal, trace);
-      const capability = await verifyModelTemplateCapabilities(source, asset);
+      const verification = await verifyModelTemplateCapabilitiesWithReason(source, asset);
+      const capability = verification.capability;
       this.assertAvailable(signal);
       if (entry.disposed) throw new Error('共享模型解析模板已失效。');
       const sharedGeometry = this.readonlyGeometrySharingEnabled && capability?.geometry === 'shared-readonly';
-      const readonlyMaterials = collectReadonlyModelMaterials(source, asset, capability);
+      const materialCollection = collectReadonlyModelMaterialsWithDiagnostics(source, asset, capability);
+      const readonlyMaterials = materialCollection.readonlyMaterials;
       const sharedMaterials = readonlyMaterials.size > 0;
       if (sharedMaterials) {
         entry.readonlyMaterialOwnership ??= new ReadonlyMaterialOwnership(source.scene);
@@ -176,11 +231,28 @@ export class SharedModelAssetCache {
       const startedAt = performance.now();
       let failed = true;
       try {
-        const container = cloneModelAssetContainer(source, sharedGeometry, readonlyMaterials);
+        const container = cloneModelAssetContainer(
+          source,
+          sharedGeometry,
+          readonlyMaterials,
+          stats => this.recordCloneStats(stats),
+        );
         this.ownedCloneCount++;
         if (sharedGeometry) this.sharedGeometryCloneCount++;
         if (sharedMaterials) this.sharedMaterialCloneCount++;
-        if (!shared) this.capabilityFallbackCount++;
+        this.writableExcludedMaterialCount += materialCollection.writableMaterialCount;
+        this.unsupportedExcludedMaterialCount += materialCollection.unsupportedMaterialCount;
+        if (capability?.materials === 'shared-readonly' && !sharedMaterials) {
+          this.incrementReasonCount(this.readonlyMaterialFallbackReasons, materialCollection.reason);
+        }
+        if (!shared) {
+          this.capabilityFallbackCount++;
+          const reason = verification.fallbackReason
+            ?? (capability?.geometry === 'shared-readonly' && !this.readonlyGeometrySharingEnabled
+              ? 'readonly-geometry-disabled'
+              : materialCollection.reason);
+          this.incrementReasonCount(this.capabilityFallbackReasons, reason);
+        }
         retained = shared;
         let disposed = false;
         failed = false;
@@ -228,7 +300,9 @@ export class SharedModelAssetCache {
       let failed = true;
       try {
         // 即使组件没有脚本元数据，GLB 仍可能自带动画；动画目标必须指向独立资源。
-        const animatedContainer = container.animationGroups.length > 0 ? cloneModelAssetContainer(container) : null;
+        const animatedContainer = container.animationGroups.length > 0
+          ? cloneModelAssetContainer(container, false, undefined, stats => this.recordCloneStats(stats))
+          : null;
         if (animatedContainer) {
           for (const root of animatedContainer.rootNodes) {
             for (const node of [root, ...root.getDescendants()]) node.name = nameFunction(node.name);
@@ -243,6 +317,10 @@ export class SharedModelAssetCache {
           animationGroups: animatedContainer.animationGroups,
           dispose: () => animatedContainer.dispose(),
         } : container.instantiateModelsToScene(nameFunction, false, { doNotInstantiate: false });
+        if (!animatedContainer) {
+          const sharedSourceMaterials = new Set(container.meshes.map(mesh => mesh.material).filter(Boolean));
+          this.sharedInstanceMaterialHitCount += sharedSourceMaterials.size;
+        }
         this.instantiationCount += 1;
         this.instantiationMs += performance.now() - startedAt;
         failed = false;
@@ -348,6 +426,16 @@ export class SharedModelAssetCache {
       entry.idleOrder = ++this.idleOrder;
       this.trimIdleEntries();
     }
+  }
+
+  private recordCloneStats(stats: ModelContainerCloneStats): void {
+    this.sharedMaterialHitCount += stats.sharedReadonlyMaterialCount;
+    this.ownedClonedMaterialCount += stats.ownedClonedMaterialCount;
+    this.intraCloneMaterialReuseCount += stats.intraCloneMaterialReuseCount;
+  }
+
+  private incrementReasonCount(counter: Map<string, number>, reason: string): void {
+    counter.set(reason, (counter.get(reason) ?? 0) + 1);
   }
 
   private observeClone(callback: CloneObserver | undefined, durationMs: number, failed: boolean, timing: AssetCloneTiming): void {

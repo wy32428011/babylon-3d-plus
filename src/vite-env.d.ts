@@ -732,6 +732,7 @@ interface Window {
     installAppUpdate?: () => Promise<boolean>;
     onAppUpdateState?: (handler: (state: import('../electron/shared/appUpdate').AppUpdateState) => void) => () => void;
     openNewEditorInstance?: () => Promise<import('../electron/types').OpenNewEditorInstanceResult>;
+    getGpuProcessMemoryMetrics?: () => Promise<import('../electron/ipc/gpuProcessMemoryIpc').GpuProcessMemoryMetrics>;
     writeEntityClipboard?: (request: import('../electron/types').WriteEntityClipboardRequest) => Promise<import('../electron/types').WriteEntityClipboardResult>;
     hasEntityClipboard?: () => Promise<boolean>;
     readEntityClipboard?: () => Promise<import('../electron/types').ReadEntityClipboardResult>;

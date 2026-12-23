@@ -208,7 +208,10 @@
     "test:phase2-open-protocol": "node --max-old-space-size=2048 --experimental-transform-types --test --test-concurrency=1 tests/runtime/sceneOpenPairedPlan.test.mjs tests/runtime/sceneOpenReadOnlyGuard.test.mjs tests/runtime/sceneOpenManifestPrepare.test.mjs tests/runtime/phase2ProjectOpenTrace.test.ts tests/runtime/phase2ProjectOpenTraceStore.test.ts tests/runtime/phase2ProjectOpenTraceIpc.test.mjs tests/runtime/phase2ProjectOpenRuntimeTrace.test.ts tests/runtime/phase2ProjectOpenCacheTrace.test.ts tests/runtime/phase2ProjectOpenRendererTrace.test.mjs tests/runtime/sceneOpenLogicalImages.test.mjs",
     "test:large-scene-p0": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/largeSceneP0Optimization.test.mjs",
     "test:large-scene-p1": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/largeSceneP1Optimization.test.mjs",
-    "test:large-scene-p2": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/largeSceneP2Optimization.test.mjs"
+    "test:large-scene-p2": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/largeSceneP2Optimization.test.mjs",
+    "test:p0-optimization": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/p0RenderHotpathOptimization.test.mjs tests/runtime/p0StartupOptimization.test.ts tests/dataPlatform/dataPlatformWarmOpen.test.ts",
+    "test:p1-optimization": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/p1MaterialAndStaticDtx.test.ts tests/runtime/p1MeshBvhAndGpuPicking.test.ts tests/runtime/p1ShaderShadowOptimization.test.ts tests/runtime/p1VramAndGpuMonitor.test.ts tests/runtime/p1CacheAndOpfs.test.ts",
+    "test:p2-optimization": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/p2SpatialGridPvs.test.ts tests/runtime/p2ChunkStreamingAndColdHot.test.ts tests/runtime/p2WorkerMotionMatrices.test.ts tests/runtime/p2WebGpuFrameGraphAndTiles.test.ts tests/runtime/p2GovernanceAndBridge.test.ts"
   },
   "engines": {
     "node": "^22.15.0 || >=24.0.0"

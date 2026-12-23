@@ -1,9 +1,11 @@
 import {
   STACKER_SIMULATION_SCENARIOS,
-  type MqttAdapterConfig,
-  type MqttConfig,
-  type MqttSubscriptionConfig,
   type StackerSimulationScenario,
+} from '../editor/model/stackerSimulation';
+import type {
+  MqttAdapterConfig,
+  MqttConfig,
+  MqttSubscriptionConfig,
 } from '../editor/model/SceneDocument';
 import { assertNoSensitiveRuntimeConfig, isSensitiveRuntimeConfigKey } from './runtimeConfigSecurity';
 import {

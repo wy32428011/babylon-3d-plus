@@ -164,6 +164,53 @@ void main() {
 
 const STEM_DIAMETER_METERS = 0.028;
 
+/** 将矩阵按 float32 精度写入目标缓冲，仅在任一元素确实变化时返回 true，避免静止帧重复 GPU 上传。 */
+function writeMatrixIfChanged(target: Float32Array, offset: number, matrix: Matrix): boolean {
+  const source = matrix.m;
+  let changed = false;
+  for (let i = 0; i < 16; i += 1) {
+    const next = Math.fround(source[i]);
+    if (target[offset + i] !== next) {
+      target[offset + i] = next;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/** 将 vec4 按 float32 精度写入目标缓冲，仅在任一分量变化时返回 true。 */
+function writeFloat4IfChanged(
+  target: Float32Array,
+  offset: number,
+  x: number,
+  y: number,
+  z: number,
+  w: number,
+): boolean {
+  const fx = Math.fround(x);
+  const fy = Math.fround(y);
+  const fz = Math.fround(z);
+  const fw = Math.fround(w);
+  let changed = false;
+  if (target[offset] !== fx) {
+    target[offset] = fx;
+    changed = true;
+  }
+  if (target[offset + 1] !== fy) {
+    target[offset + 1] = fy;
+    changed = true;
+  }
+  if (target[offset + 2] !== fz) {
+    target[offset + 2] = fz;
+    changed = true;
+  }
+  if (target[offset + 3] !== fw) {
+    target[offset + 3] = fw;
+    changed = true;
+  }
+  return changed;
+}
+
 /**
  * 移动设备跟随立标运行时（Phase 3 核心引擎）：
  * - 按 deviceType 规则自动发现静态与动态产生器设备；
@@ -203,6 +250,18 @@ export class DeviceFloatingBoardRuntime {
   private lastMatchedDevices = 0;
   private lastVisibleCards = 0;
   private lastVisibleStems = 0;
+
+  // GPU ThinInstance 缓冲绑定与脏状态追踪：静止帧跳过全部重传与 subarray 分配
+  private cardBuffersBound = false;
+  private stemBuffersBound = false;
+  private committedCardCount = 0;
+  private committedStemCount = 0;
+  private cardMatrixDirtyPending = false;
+  private cardAnchorDirtyPending = false;
+  private cardSizeDirtyPending = false;
+  private cardUvDirtyPending = false;
+  private stemMatrixDirtyPending = false;
+  private lastStemAccentColor: string | null = null;
 
   constructor(
     private readonly scene: Scene,
@@ -365,6 +424,11 @@ export class DeviceFloatingBoardRuntime {
     let cardCount = 0;
     let stemCount = 0;
     let stemAccentColor: string | null = null;
+    let cardMatrixDirty = false;
+    let cardAnchorDirty = false;
+    let cardSizeDirty = false;
+    let cardUvDirty = false;
+    let stemMatrixDirty = false;
 
     for (const { entity, config } of this.rules) {
       const ruleVisible = config.enabled && this.host.isRuleVisible(entity.id);
@@ -398,7 +462,9 @@ export class DeviceFloatingBoardRuntime {
         if (!matchesDeviceFloatingBoardTarget(config, { deviceType: device.deviceType, modelAsset: device.modelAsset })) continue;
 
         const topOffset = this.resolveCachedTopOffset(device);
-        device.root.computeWorldMatrix(false);
+        if (!device.root.isSynchronized() || (device.root as unknown as { _isDirty?: boolean })._isDirty) {
+          device.root.computeWorldMatrix(true);
+        }
         const rootWorld = device.root.getAbsolutePosition();
         const anchorX = rootWorld.x + topOffset.offsetX;
         const anchorY = rootWorld.y + topOffset.topY;
@@ -504,23 +570,31 @@ export class DeviceFloatingBoardRuntime {
             this.scratchPos.set(item.centerX, item.centerY, item.centerZ);
             this.scratchScale.set(displayW, displayH, 1);
             Matrix.ComposeToRef(this.scratchScale, this.scratchQuat, this.scratchPos, this.scratchMatrix);
-            this.scratchMatrix.copyToArray(this.cardMatrixBuffer, cardCount * 16);
+            if (writeMatrixIfChanged(this.cardMatrixBuffer, cardCount * 16, this.scratchMatrix)) {
+              cardMatrixDirty = true;
+            }
 
             const base4 = cardCount * 4;
-            this.cardAnchorBuffer[base4] = item.centerX;
-            this.cardAnchorBuffer[base4 + 1] = item.centerY;
-            this.cardAnchorBuffer[base4 + 2] = item.centerZ;
-            this.cardAnchorBuffer[base4 + 3] = config.faceCamera === 'y' ? 1 : 0;
+            if (
+              writeFloat4IfChanged(
+                this.cardAnchorBuffer,
+                base4,
+                item.centerX,
+                item.centerY,
+                item.centerZ,
+                config.faceCamera === 'y' ? 1 : 0,
+              )
+            ) {
+              cardAnchorDirty = true;
+            }
 
-            this.cardSizeBuffer[base4] = displayW;
-            this.cardSizeBuffer[base4 + 1] = displayH;
-            this.cardSizeBuffer[base4 + 2] = 1;
-            this.cardSizeBuffer[base4 + 3] = 0;
+            if (writeFloat4IfChanged(this.cardSizeBuffer, base4, displayW, displayH, 1, 0)) {
+              cardSizeDirty = true;
+            }
 
-            this.cardUvBuffer[base4] = uv.uMin;
-            this.cardUvBuffer[base4 + 1] = uv.vMin;
-            this.cardUvBuffer[base4 + 2] = uv.uSize;
-            this.cardUvBuffer[base4 + 3] = uv.vSize;
+            if (writeFloat4IfChanged(this.cardUvBuffer, base4, uv.uMin, uv.vMin, uv.uSize, uv.vSize)) {
+              cardUvDirty = true;
+            }
 
             nextSlotInfos.push({
               key: item.key,
@@ -543,7 +617,9 @@ export class DeviceFloatingBoardRuntime {
           this.scratchPos.set(item.anchorX, stemMidY, item.anchorZ);
           this.scratchScale.set(STEM_DIAMETER_METERS, config.floatHeight, STEM_DIAMETER_METERS);
           Matrix.ComposeToRef(this.scratchScale, this.scratchQuat, this.scratchPos, this.scratchMatrix);
-          this.scratchMatrix.copyToArray(this.stemMatrixBuffer, stemCount * 16);
+          if (writeMatrixIfChanged(this.stemMatrixBuffer, stemCount * 16, this.scratchMatrix)) {
+            stemMatrixDirty = true;
+          }
           if (!stemAccentColor) stemAccentColor = config.appearanceColor;
           stemCount += 1;
         }
@@ -565,8 +641,8 @@ export class DeviceFloatingBoardRuntime {
     this.lastVisibleCards = cardCount;
     this.lastVisibleStems = stemCount;
 
-    this.commitCardInstances(cardCount);
-    this.commitStemInstances(stemCount, stemAccentColor);
+    this.commitCardInstances(cardCount, cardMatrixDirty, cardAnchorDirty, cardSizeDirty, cardUvDirty);
+    this.commitStemInstances(stemCount, stemAccentColor, stemMatrixDirty);
   }
 
   private resolveCachedTopOffset(device: FloatingBoardRuntimeDevice): CachedTopOffset {
@@ -623,34 +699,126 @@ export class DeviceFloatingBoardRuntime {
     this.stemMatrixBuffer = nextStem;
 
     this.capacity = next;
+    // 扩容后缓冲对象已替换，下次提交时须重新绑定完整缓冲到 GPU。
+    this.cardBuffersBound = false;
+    this.stemBuffersBound = false;
   }
 
-  private commitCardInstances(count: number): void {
+  private commitCardInstances(
+    count: number,
+    matrixDirty: boolean,
+    anchorDirty: boolean,
+    sizeDirty: boolean,
+    uvDirty: boolean,
+  ): void {
+    if (matrixDirty) this.cardMatrixDirtyPending = true;
+    if (anchorDirty) this.cardAnchorDirtyPending = true;
+    if (sizeDirty) this.cardSizeDirtyPending = true;
+    if (uvDirty) this.cardUvDirtyPending = true;
+
     if (count <= 0 || this.modelEntranceHidden) {
-      this.quadMesh.thinInstanceCount = 0;
-      this.quadMesh.setEnabled(false);
+      if (this.quadMesh.thinInstanceCount !== 0) this.quadMesh.thinInstanceCount = 0;
+      if (this.quadMesh.isEnabled()) this.quadMesh.setEnabled(false);
+      this.committedCardCount = 0;
       return;
     }
-    this.quadMesh.thinInstanceSetBuffer('matrix', this.cardMatrixBuffer.subarray(0, count * 16), 16, false);
-    this.quadMesh.thinInstanceSetBuffer('boardAnchor', this.cardAnchorBuffer.subarray(0, count * 4), 4, false);
-    this.quadMesh.thinInstanceSetBuffer('boardSize', this.cardSizeBuffer.subarray(0, count * 4), 4, false);
-    this.quadMesh.thinInstanceSetBuffer('boardUv', this.cardUvBuffer.subarray(0, count * 4), 4, false);
-    this.quadMesh.thinInstanceCount = count;
-    this.quadMesh.setEnabled(true);
+
+    if (!this.cardBuffersBound) {
+      this.quadMesh.thinInstanceSetBuffer('matrix', this.cardMatrixBuffer, 16, false);
+      this.quadMesh.thinInstanceSetBuffer('boardAnchor', this.cardAnchorBuffer, 4, false);
+      this.quadMesh.thinInstanceSetBuffer('boardSize', this.cardSizeBuffer, 4, false);
+      this.quadMesh.thinInstanceSetBuffer('boardUv', this.cardUvBuffer, 4, false);
+      this.quadMesh.thinInstanceCount = count;
+      this.quadMesh.thinInstanceRefreshBoundingInfo(false);
+      this.cardBuffersBound = true;
+      this.cardMatrixDirtyPending = false;
+      this.cardAnchorDirtyPending = false;
+      this.cardSizeDirtyPending = false;
+      this.cardUvDirtyPending = false;
+      this.committedCardCount = count;
+      if (!this.quadMesh.isEnabled()) this.quadMesh.setEnabled(true);
+      return;
+    }
+
+    const countChanged = count !== this.committedCardCount;
+    const countExpanded = count > this.committedCardCount;
+    if (countChanged) {
+      this.quadMesh.thinInstanceCount = count;
+    }
+    if (this.cardMatrixDirtyPending || countExpanded) {
+      this.quadMesh.thinInstanceBufferUpdated('matrix');
+      if (this.quadMesh._thinInstanceDataStorage) {
+        this.quadMesh._thinInstanceDataStorage.worldMatrices = null;
+      }
+      this.quadMesh.thinInstanceRefreshBoundingInfo(false);
+      this.cardMatrixDirtyPending = false;
+    } else if (countChanged) {
+      if (this.quadMesh._thinInstanceDataStorage) {
+        this.quadMesh._thinInstanceDataStorage.worldMatrices = null;
+      }
+      this.quadMesh.thinInstanceRefreshBoundingInfo(false);
+    }
+    if (this.cardAnchorDirtyPending) {
+      this.quadMesh.thinInstanceBufferUpdated('boardAnchor');
+      this.cardAnchorDirtyPending = false;
+    }
+    if (this.cardSizeDirtyPending) {
+      this.quadMesh.thinInstanceBufferUpdated('boardSize');
+      this.cardSizeDirtyPending = false;
+    }
+    if (this.cardUvDirtyPending) {
+      this.quadMesh.thinInstanceBufferUpdated('boardUv');
+      this.cardUvDirtyPending = false;
+    }
+    this.committedCardCount = count;
+    if (!this.quadMesh.isEnabled()) this.quadMesh.setEnabled(true);
   }
 
-  private commitStemInstances(count: number, accentColor: string | null): void {
+  private commitStemInstances(count: number, accentColor: string | null, matrixDirty: boolean): void {
+    if (matrixDirty) this.stemMatrixDirtyPending = true;
+
     if (count <= 0 || this.modelEntranceHidden) {
-      this.stemMesh.thinInstanceCount = 0;
-      this.stemMesh.setEnabled(false);
+      if (this.stemMesh.thinInstanceCount !== 0) this.stemMesh.thinInstanceCount = 0;
+      if (this.stemMesh.isEnabled()) this.stemMesh.setEnabled(false);
+      this.committedStemCount = 0;
       return;
     }
-    if (accentColor && /^#[0-9a-f]{6}$/i.test(accentColor)) {
+    if (accentColor && accentColor !== this.lastStemAccentColor && /^#[0-9a-f]{6}$/i.test(accentColor)) {
       this.stemMaterial.emissiveColor = Color3.FromHexString(accentColor);
+      this.lastStemAccentColor = accentColor;
     }
-    this.stemMesh.thinInstanceSetBuffer('matrix', this.stemMatrixBuffer.subarray(0, count * 16), 16, false);
-    this.stemMesh.thinInstanceCount = count;
-    this.stemMesh.setEnabled(true);
+
+    if (!this.stemBuffersBound) {
+      this.stemMesh.thinInstanceSetBuffer('matrix', this.stemMatrixBuffer, 16, false);
+      this.stemMesh.thinInstanceCount = count;
+      this.stemMesh.thinInstanceRefreshBoundingInfo(false);
+      this.stemBuffersBound = true;
+      this.stemMatrixDirtyPending = false;
+      this.committedStemCount = count;
+      if (!this.stemMesh.isEnabled()) this.stemMesh.setEnabled(true);
+      return;
+    }
+
+    const countChanged = count !== this.committedStemCount;
+    const countExpanded = count > this.committedStemCount;
+    if (countChanged) {
+      this.stemMesh.thinInstanceCount = count;
+    }
+    if (this.stemMatrixDirtyPending || countExpanded) {
+      this.stemMesh.thinInstanceBufferUpdated('matrix');
+      if (this.stemMesh._thinInstanceDataStorage) {
+        this.stemMesh._thinInstanceDataStorage.worldMatrices = null;
+      }
+      this.stemMesh.thinInstanceRefreshBoundingInfo(false);
+      this.stemMatrixDirtyPending = false;
+    } else if (countChanged) {
+      if (this.stemMesh._thinInstanceDataStorage) {
+        this.stemMesh._thinInstanceDataStorage.worldMatrices = null;
+      }
+      this.stemMesh.thinInstanceRefreshBoundingInfo(false);
+    }
+    this.committedStemCount = count;
+    if (!this.stemMesh.isEnabled()) this.stemMesh.setEnabled(true);
   }
 
   private clearVisuals(): void {
@@ -659,10 +827,12 @@ export class DeviceFloatingBoardRuntime {
     this.lastMatchedDevices = 0;
     this.lastVisibleCards = 0;
     this.lastVisibleStems = 0;
+    this.committedCardCount = 0;
+    this.committedStemCount = 0;
     this.atlas.releaseUnused(new Set());
-    this.quadMesh.thinInstanceCount = 0;
-    this.quadMesh.setEnabled(false);
-    this.stemMesh.thinInstanceCount = 0;
-    this.stemMesh.setEnabled(false);
+    if (this.quadMesh.thinInstanceCount !== 0) this.quadMesh.thinInstanceCount = 0;
+    if (this.quadMesh.isEnabled()) this.quadMesh.setEnabled(false);
+    if (this.stemMesh.thinInstanceCount !== 0) this.stemMesh.thinInstanceCount = 0;
+    if (this.stemMesh.isEnabled()) this.stemMesh.setEnabled(false);
   }
 }

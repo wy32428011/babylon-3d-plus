@@ -1,5 +1,5 @@
 import type { ClickEventBindingComponent, ClickEventBindingDeviceSlot, ClickEventBindingDeviceType, ClickEventBindingEffect, ClickEventBindingEvent, ClickEventBindingEventType } from './components';
-import { normalizeDataPlatformScreenUrl } from './dataPlatformScreen';
+import { normalizeDataPlatformScreenUrl } from './dataPlatformScreenUrl';
 import { buildDeviceContext, type ModelDeviceContext } from './deviceContext';
 import type { SceneDocument } from './SceneDocument';
 import { getSceneClickEventBindingEntities } from './sceneDerivedIndex';

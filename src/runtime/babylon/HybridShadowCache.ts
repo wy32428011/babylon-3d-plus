@@ -1,8 +1,8 @@
 import {
+  HybridShadowMapStateSnapshot,
   HybridShadowNumericSignature,
   isVersionedStaticFetchBatch,
   legacyHybridShadowSignature,
-  readStaticFetchBatchVersion,
 } from './hybridShadowSignatures.ts';
 import { registerGeometryUpdateDelegate } from './lightingGeometryUpdates.ts';
 import {
@@ -29,7 +29,54 @@ export type HybridShadowMeshRole = {
   receiveShadows: boolean;
 };
 export type HybridShadowOptions = { cacheStaticShadows?: boolean; dynamicShadows?: boolean };
-export type NativeShadowRefreshPolicy = 'every-frame' | 'render-once';
+export type NativeShadowRefreshPolicy = 'every-frame' | 'render-once' | 'throttled';
+const MAX_DYNAMIC_SHADOW_REFRESH_INTERVAL = 16;
+
+function normalizeDynamicRefreshInterval(frames: number): number {
+  if (!Number.isFinite(frames) || frames < 1) {
+    throw new RangeError('动态阴影刷新间隔必须为大于等于 1 的有限正整数。');
+  }
+  return Math.min(MAX_DYNAMIC_SHADOW_REFRESH_INTERVAL, Math.floor(frames));
+}
+
+type SceneShadowRefreshEntry = {
+  dynamicRefreshInterval: number;
+  caches: Set<HybridShadowCache>;
+};
+
+const sceneShadowRefreshRegistry = new WeakMap<Scene, SceneShadowRefreshEntry>();
+
+function getOrCreateSceneShadowRefreshEntry(scene: Scene): SceneShadowRefreshEntry {
+  let entry = sceneShadowRefreshRegistry.get(scene);
+  if (!entry) {
+    entry = { dynamicRefreshInterval: 1, caches: new Set() };
+    sceneShadowRefreshRegistry.set(scene, entry);
+  }
+  return entry;
+}
+
+/** 设置当前场景全部原生动态阴影图的刷新分频（默认 1 为逐帧；设为 2 或 3 可降载 50%–66%）。 */
+export function setSceneDynamicShadowRefreshInterval(scene: Scene, frames: number): void {
+  const interval = normalizeDynamicRefreshInterval(frames);
+  const entry = getOrCreateSceneShadowRefreshEntry(scene);
+  entry.dynamicRefreshInterval = interval;
+  for (const cache of entry.caches) {
+    cache.setDynamicShadowRefreshInterval(interval);
+  }
+}
+
+export function getSceneDynamicShadowRefreshInterval(scene: Scene): number {
+  return sceneShadowRefreshRegistry.get(scene)?.dynamicRefreshInterval ?? 1;
+}
+
+/** 强制当前场景全部原生阴影图在下一帧立即刷新一次（例如瞬移相机或关键业务跳变后）。 */
+export function forceSceneShadowRefreshNextFrame(scene: Scene): void {
+  const entry = sceneShadowRefreshRegistry.get(scene);
+  if (!entry) return;
+  for (const cache of entry.caches) {
+    cache.forceRefreshNextFrame();
+  }
+}
 export type NativeShadowCacheDiagnostics = {
   backend: 'babylon-native';
   cacheScope: 'whole-map';
@@ -338,6 +385,8 @@ export class HybridShadowCache {
     localInvalidations: 0, localCacheHits: 0, globalFallbacks: 0,
     globalFallbackReasons: {} as Partial<Record<HybridShadowFallbackReason, number>>,
     refreshPolicy: 'every-frame' as NativeShadowRefreshPolicy,
+    dynamicRefreshInterval: 1,
+    throttledSkippedFrames: 0,
     unsupportedCacheReason: null as string | null,
   };
   private readonly scene: Scene;
@@ -353,11 +402,13 @@ export class HybridShadowCache {
   private nativeRender: RenderTargetTexture['customRenderFunction'] | null = null;
   private nativeReadiness: RenderTargetTexture['customIsReadyFunction'] | null = null;
   private enabled = true;
+  private dynamicShadowRefreshInterval = 1;
+  private forceDynamicRefreshNextFrame = false;
   private invalidationMode: HybridShadowInvalidationMode = 'global';
   private disposed = false;
   private contextLost = false;
   private revision = 0;
-  private cachedSignature: string | null = null;
+  private readonly mapSnapshot = new HybridShadowMapStateSnapshot();
   private renderedFaces = 0;
   private lastRenderedFrame = -1;
   private preparedFrame = -1;
@@ -367,6 +418,10 @@ export class HybridShadowCache {
   constructor(private readonly generator: ShadowGenerator, private readonly state: HybridShadowMeshState) {
     this.scene = generator.getLight().getScene();
     this.engine = this.scene.getEngine();
+    const sceneEntry = getOrCreateSceneShadowRefreshEntry(this.scene);
+    this.dynamicShadowRefreshInterval = sceneEntry.dynamicRefreshInterval;
+    this.metrics.dynamicRefreshInterval = this.dynamicShadowRefreshInterval;
+    sceneEntry.caches.add(this);
     this.bindShadowMap();
     // RTT 的 shouldRender 先于 onBeforeBind；失效检测必须在场景提交 render targets 前运行。
     this.prepareObserver = this.scene.onBeforeRenderTargetsRenderObservable.add(() => this.prepare());
@@ -374,11 +429,15 @@ export class HybridShadowCache {
       const frame = this.scene.getFrameId(), light = this.generator.getLight();
       if (this.countedFrame === frame) return;
       this.countedFrame = frame;
-      if (this.preparedFrame === frame && this.cachedSignature !== null && this.lastRenderedFrame !== frame
-        && this.metrics.refreshPolicy === 'render-once' && this.scene.renderTargetsEnabled && this.scene.shadowsEnabled
-        && light.isEnabled() && light.shadowEnabled && !this.contextLost) {
+      const canReuse = this.preparedFrame === frame && this.lastRenderedFrame !== frame
+        && this.scene.renderTargetsEnabled && this.scene.shadowsEnabled
+        && light.isEnabled() && light.shadowEnabled && !this.contextLost;
+      if (!canReuse) return;
+      if (this.mapSnapshot.isValid() && this.metrics.refreshPolicy === 'render-once') {
         this.metrics.cacheHits++;
         this.reusableFaces = light.needCube() ? 6 : 1;
+      } else if (this.metrics.refreshPolicy === 'throttled' && this.dynamicShadowRefreshInterval > 1) {
+        this.metrics.throttledSkippedFrames++;
       }
     });
     // 原生事件在实际提交 subMesh/实例批次后触发，不伪造静态/动态分阶段渲染次数。
@@ -401,27 +460,59 @@ export class HybridShadowCache {
   setInvalidationMode(mode: HybridShadowInvalidationMode): void { this.invalidationMode = mode; }
   getInvalidationMode(): HybridShadowInvalidationMode { return this.invalidationMode; }
 
+  /**
+   * 配置动态实时阴影的 Babylon 原生刷新分频间隔（帧数）。
+   * 默认为 1（保持旧场景逐帧刷新不变）；设为 2 或 3 时在动态模式下使用原生 RenderTargetTexture.refreshRate = N。
+   */
+  setDynamicShadowRefreshInterval(frames: number): void {
+    const interval = normalizeDynamicRefreshInterval(frames);
+    if (this.disposed) return;
+    if (this.dynamicShadowRefreshInterval === interval) return;
+    this.dynamicShadowRefreshInterval = interval;
+    this.metrics.dynamicRefreshInterval = interval;
+    if (this.metrics.refreshPolicy !== 'render-once') {
+      this.applyDynamicRefreshPolicy();
+      this.shadowMap?.resetRefreshCounter();
+    }
+  }
+
+  getDynamicShadowRefreshInterval(): number {
+    return this.dynamicShadowRefreshInterval;
+  }
+
+  /** 手动请求下一帧强制刷新阴影图一次（不改变已配置的分频策略）。 */
+  forceRefreshNextFrame(): void {
+    if (this.disposed) return;
+    if (this.metrics.refreshPolicy === 'render-once') {
+      this.invalidate();
+      return;
+    }
+    this.forceDynamicRefreshNextFrame = true;
+    this.shadowMap?.resetRefreshCounter();
+  }
+
   setEnabled(enabled: boolean): void {
     if (this.disposed || this.enabled === enabled) return;
     this.enabled = enabled;
     this.invalidate();
-    // 开启缓存仍要先证明静态条件；关闭时立即恢复每帧整图，不能留下冻结旧姿态。
-    this.setRefreshPolicy('every-frame');
+    // 开启缓存仍要先证明静态条件；关闭时立即恢复原生逐帧或动态分频，不能留下冻结旧姿态。
+    this.applyDynamicRefreshPolicy();
   }
 
   invalidate(): void {
     if (this.disposed) return;
     this.revision++;
-    this.clearCachedSignature();
+    this.clearCachedSignature(true);
   }
 
   /** 只是原生 RTT 中可复用的面数，不代表额外分配的缓存面。 */
-  get cachedFaces(): number { return this.cachedSignature === null ? 0 : this.reusableFaces; }
+  get cachedFaces(): number { return this.mapSnapshot.isValid() ? this.reusableFaces : 0; }
   get textureBytes(): number { return 0; }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    sceneShadowRefreshRegistry.get(this.scene)?.caches.delete(this);
     this.scene.onBeforeRenderTargetsRenderObservable.remove(this.prepareObserver);
     this.scene.onAfterRenderObservable.remove(this.frameObserver);
     this.generator.onAfterShadowMapRenderMeshObservable.remove(this.submissionObserver);
@@ -430,7 +521,7 @@ export class HybridShadowCache {
     this.detachShadowMap?.();
     this.detachShadowMap = null;
     this.shadowMap = null;
-    this.cachedSignature = null;
+    this.mapSnapshot.dispose();
     this.reusableFaces = 0;
     this.nativeRender = null;
     this.nativeReadiness = null;
@@ -444,7 +535,7 @@ export class HybridShadowCache {
     this.detachShadowMap?.();
     this.detachShadowMap = null;
     this.shadowMap = map;
-    this.cachedSignature = null;
+    this.mapSnapshot.invalidate();
     this.reusableFaces = 0;
     this.nativeRender = null;
     this.nativeReadiness = null;
@@ -454,7 +545,7 @@ export class HybridShadowCache {
     const originalRefreshRate = map.refreshRate;
     this.nativeRender = map.customRenderFunction;
     this.nativeReadiness = map.customIsReadyFunction;
-    this.setRefreshPolicy('every-frame');
+    this.applyDynamicRefreshPolicy();
     const bindObserver = map.onBeforeBindObservable.add(() => { this.renderedFaces = 0; });
     // readiness 预热也会发 before/after render、bind/unbind，只有原生 clear 表示真正开始写图。
     const clearObserver = map.onClearObservable.add(() => { this.renderedFaces++; });
@@ -483,17 +574,31 @@ export class HybridShadowCache {
     };
   }
 
-  private setRefreshPolicy(policy: NativeShadowRefreshPolicy): void {
-    this.metrics.refreshPolicy = policy;
-    const rate = policy === 'render-once' ? RenderTargetTexture.REFRESHRATE_RENDER_ONCE : RenderTargetTexture.REFRESHRATE_RENDER_ONEVERYFRAME;
-    if (this.shadowMap && this.shadowMap.refreshRate !== rate) this.shadowMap.refreshRate = rate;
+  private applyDynamicRefreshPolicy(): void {
+    const useThrottle = this.dynamicShadowRefreshInterval > 1 && !this.engine.snapshotRendering;
+    this.setRefreshPolicy(useThrottle ? 'throttled' : 'every-frame');
   }
 
-  private clearCachedSignature(): void {
-    if (this.cachedSignature !== null) this.metrics.cacheInvalidations++;
-    this.cachedSignature = null;
+  private setRefreshPolicy(policy: NativeShadowRefreshPolicy): void {
+    this.metrics.refreshPolicy = policy;
+    const rate = policy === 'render-once'
+      ? RenderTargetTexture.REFRESHRATE_RENDER_ONCE
+      : policy === 'throttled'
+        ? this.dynamicShadowRefreshInterval
+        : RenderTargetTexture.REFRESHRATE_RENDER_ONEVERYFRAME;
+    if (this.shadowMap && this.shadowMap.refreshRate !== rate) {
+      this.shadowMap.refreshRate = rate;
+    }
+  }
+
+  private clearCachedSignature(resetCounter = true): void {
+    const wasValid = this.mapSnapshot.isValid();
+    if (wasValid) this.metrics.cacheInvalidations++;
+    this.mapSnapshot.invalidate();
     this.reusableFaces = 0;
-    this.shadowMap?.resetRefreshCounter();
+    if (resetCounter || wasValid) {
+      this.shadowMap?.resetRefreshCounter();
+    }
   }
 
   private prepare(): void {
@@ -507,18 +612,29 @@ export class HybridShadowCache {
     const reason = this.enabled ? this.getRealtimeReason() : null;
     this.metrics.unsupportedCacheReason = reason;
     if (!this.enabled || reason) {
-      this.setRefreshPolicy('every-frame');
-      this.clearCachedSignature();
+      const wasStatic = this.metrics.refreshPolicy === 'render-once' || this.mapSnapshot.isValid();
+      this.applyDynamicRefreshPolicy();
+      const shouldReset = wasStatic || this.forceDynamicRefreshNextFrame || this.dynamicShadowRefreshInterval === 1;
+      this.forceDynamicRefreshNextFrame = false;
+      this.clearCachedSignature(shouldReset);
       return;
     }
+    this.forceDynamicRefreshNextFrame = false;
     this.setRefreshPolicy('render-once');
-    const signature = this.getSignature();
-    if (signature === null) {
+    const matchStatus = this.mapSnapshot.matches({
+      cacheRevision: this.revision,
+      stateRevision: this.state.revision,
+      generator: this.generator,
+      map,
+      scene: this.scene,
+      engine: this.engine,
+    });
+    if (matchStatus === 'non-finite') {
       this.metrics.unsupportedCacheReason = '投影包含非有限值，使用原生整图实时阴影。';
-      this.setRefreshPolicy('every-frame');
-      this.clearCachedSignature();
-    } else if (signature !== this.cachedSignature) {
-      this.clearCachedSignature();
+      this.applyDynamicRefreshPolicy();
+      this.clearCachedSignature(true);
+    } else if (matchStatus === 'changed') {
+      this.clearCachedSignature(true);
     }
   }
 
@@ -531,12 +647,26 @@ export class HybridShadowCache {
     this.reusableFaces = 0;
     this.lastRenderedFrame = this.scene.getFrameId();
     if (this.metrics.refreshPolicy !== 'render-once' || this.contextLost) return;
-    if (this.getRealtimeReason()) { this.setRefreshPolicy('every-frame'); this.clearCachedSignature(); return; }
-    if (faces !== (this.generator.getLight().needCube() ? 6 : 1)) { this.clearCachedSignature(); return; }
+    if (this.getRealtimeReason()) {
+      this.applyDynamicRefreshPolicy();
+      this.clearCachedSignature(true);
+      return;
+    }
+    if (faces !== (this.generator.getLight().needCube() ? 6 : 1)) {
+      this.clearCachedSignature(true);
+      return;
+    }
     // 未就绪时原生生成器会重置刷新计数器；解绑后不能再调用阴影 readiness，避免污染相机 pass 的 effect。
-    // 原生方向光可能在首次绘图中更新自动范围，cube 也会切换到最后一面；记录完成后的投影。
-    this.cachedSignature = this.getSignature();
-    if (this.cachedSignature === null) map.resetRefreshCounter();
+    // 原生方向光可能在首次绘图中更新自动范围，cube 也会切换到最后一面；记录完成后的零分配数值快照。
+    const captured = this.mapSnapshot.capture({
+      cacheRevision: this.revision,
+      stateRevision: this.state.revision,
+      generator: this.generator,
+      map,
+      scene: this.scene,
+      engine: this.engine,
+    });
+    if (!captured) map.resetRefreshCounter();
   }
 
   private getRealtimeReason(): string | null {
@@ -592,45 +722,5 @@ export class HybridShadowCache {
       }
     }
     return null;
-  }
-
-  /** CPU 签名只读取公共灯光/相机/材质状态；绘制、过滤和深度资源全部归 Babylon。 */
-  private getSignature(): string | null {
-    const generator = this.generator, map = this.shadowMap!, light = generator.getLight();
-    light.parent?.computeWorldMatrix(true);
-    const world = light.computeWorldMatrix(true);
-    const matrix = generator.getTransformMatrix().asArray();
-    if (!Array.from(matrix).every(Number.isFinite)) return null;
-    const size = map.getSize();
-    const cameras = [...new Set([this.scene.activeCamera, generator.camera, map.activeCamera])];
-    const cameraSignature = cameras.map(camera => camera
-      ? [camera.uniqueId, camera.minZ, camera.maxZ, camera.layerMask, ...camera.getViewMatrix().asArray(), ...camera.getProjectionMatrix().asArray()].join(',') : '').join(';');
-    const projection = light instanceof DirectionalLight
-      ? [light.shadowFrustumSize, light.shadowOrthoScale, light.autoUpdateExtends, light.autoCalcShadowZBounds,
-        light.orthoLeft, light.orthoRight, light.orthoTop, light.orthoBottom]
-      : light instanceof PointLight ? [light.shadowAngle] : light instanceof SpotLight ? [light.angle, light.shadowAngleScale] : [];
-    const materialSignature = (map.renderList ?? []).map(mesh => {
-      const source = mesh instanceof InstancedMesh ? mesh.sourceMesh : mesh instanceof Mesh ? mesh : null;
-      const fetchBatchVersion = isVersionedStaticFetchBatch(mesh) ? readStaticFetchBatchVersion(mesh) : 0;
-      return [mesh.uniqueId, mesh.isBlocked, mesh.layerMask, fetchBatchVersion, source?.overrideMaterialSideOrientation, source?.useVertexColors, source?.hasVertexAlpha,
-      ...(mesh.subMeshes ?? []).map(subMesh => {
-        const material = subMesh.getMaterial(), texture = material?.getAlphaTestTexture();
-        return [material?.uniqueId, material?.disableDepthWrite, material?.disableColorWrite, material?.needDepthPrePass,
-          material?.useLogarithmicDepth, texture?.getInternalTexture()?.uniqueId, (texture as Texture | null)?.url,
-          texture?.hasAlpha, texture?.getAlphaFromRGB, texture?.level, texture?.wrapU, texture?.wrapV, texture?.samplingMode,
-          ...[material?.clipPlane, material?.clipPlane2, material?.clipPlane3, material?.clipPlane4, material?.clipPlane5, material?.clipPlane6]
-            .map(plane => plane ? [...plane.normal.asArray(), plane.d].join(',') : '')].join(',');
-      })].join(':');
-    }).join(';');
-    const rendered = generator.getShadowMapForRendering();
-    return [this.revision, this.state.revision, map.uniqueId, map.getInternalTexture()?.uniqueId, rendered?.uniqueId, rendered?.getInternalTexture()?.uniqueId, size.width, size.height, map.samples,
-      ...matrix, light.uniqueId, ...world.asArray(), ...light.position.asArray(), ...(light.direction?.asArray() ?? []),
-      light.range, light.shadowMinZ, light.shadowMaxZ, light.getDepthMinZ(this.scene.activeCamera), light.getDepthMaxZ(this.scene.activeCamera),
-      ...projection, cameraSignature, materialSignature, generator.bias, generator.normalBias, generator.filter, generator.filteringQuality,
-      generator.transparencyShadow, generator.forceBackFacesOnly, generator.depthScale, generator.enableSoftTransparentShadow,
-      generator.useKernelBlur, generator.blurScale, generator.blurKernel, generator.blurBoxOffset, generator.contactHardeningLightSizeUVRatio,
-      this.engine.useReverseDepthBuffer, this.engine.isNDCHalfZRange, this.scene.useRightHandedSystem, ...this.scene.floatingOriginOffset.asArray(),
-      ...[this.scene.clipPlane, this.scene.clipPlane2, this.scene.clipPlane3, this.scene.clipPlane4, this.scene.clipPlane5, this.scene.clipPlane6]
-        .map(plane => plane ? [...plane.normal.asArray(), plane.d].join(',') : '')].join(',');
   }
 }
