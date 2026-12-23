@@ -721,7 +721,12 @@ function createViewportResources(
     options.onLog?.(message);
   }
 
-  const scene = new Scene(engine);
+  // 显式开启三项查表索引，保障大场景销毁/卸载与材质/几何查找为 O(1)，不改变渲染行为。
+  const scene = new Scene(engine, {
+    useMaterialMeshMap: true,
+    useClonedMeshMap: true,
+    useGeometryUniqueIdsMap: true,
+  });
   scene.clearColor.set(0.08, 0.08, 0.09, 1);
   // 无 ActionManager 与 pointer 监听时跳过 pointermove 自动拾取，挂载监听或 ActionManager 时每帧自动恢复。
   scene.skipPointerMovePicking = true;

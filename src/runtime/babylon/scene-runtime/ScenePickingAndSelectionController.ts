@@ -3,6 +3,7 @@ import { getChartMarkerClickEvents } from '../../../editor/model/chartMarker';
 import { Plane } from '@babylonjs/core/Maths/math.plane.js';
 import { Matrix, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
 import { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh.js';
+import type { Ray } from '@babylonjs/core/Culling/ray.js';
 
 import { collectFolderRuntimeEntityIds } from '../../../editor/model/entityHierarchy';
 import type { Vector3Data } from '../../../editor/model/math';
@@ -11,8 +12,18 @@ import { type AutoPatrolMarkerPick } from '../EditorAutoPatrolRuntime';
 import { intersectWorldRayWithModelDisplayBounds } from '../modelPickBounds';
 import { prepareInstancedMeshesForSelectionOutline } from '../instancedSelectionBuffers';
 import { EntityArrayThinInstanceBatch } from '../EntityArrayThinInstanceBatch';
-import { HybridGpuPickingController } from '../HybridGpuPickingController';
+import type {
+  HybridGpuPickingMetrics,
+  HybridGpuPickingOptions,
+  StaticBatchPickResolver,
+} from '../HybridGpuPickingController';
 import { readStaticDtxBatchFromMesh } from '../StaticGeometryDataTextureBatch';
+import type {
+  DetailedScenePickHit,
+  MeshBvhPickingMetrics,
+  MeshBvhPickingRuntime,
+  SingleMeshLocalRaycastResult,
+} from '../spatial/meshBvhPickingRuntime';
 import { mergeSceneRuntimeHighlightEntityIds } from '../sceneRuntimeHighlight';
 import { clearSceneSelectionHighlight, createSceneSelectionHighlightLayer, setSceneSelectionHighlightGroups, type SceneSelectionHighlightLayer } from '../sceneSelectionHighlight';
 import { excludeFixedTrackMeshes, getFixedTrackNodes } from '../fixedTrackHighlightNodes';
@@ -45,12 +56,54 @@ type Dependencies = {
 };
 
 
+export type { DetailedScenePickHit, MeshBvhPickingMetrics };
+
+export type ScenePickingControllerOptions = {
+  readonly hybridGpuPicking?: HybridGpuPickingOptions;
+  readonly meshBvhMinTriangles?: number;
+  readonly staticBatchPickResolver?: StaticBatchPickResolver | null;
+};
+
+type MeshBvhPickingRuntimeModule = typeof import('../spatial/meshBvhPickingRuntime');
+let pickingRuntimeModulePromise: Promise<MeshBvhPickingRuntimeModule> | null = null;
+
+function loadPickingRuntimeModule(): Promise<MeshBvhPickingRuntimeModule> {
+  return (pickingRuntimeModulePromise ??= import('../spatial/meshBvhPickingRuntime.ts'));
+}
+
+const DEFAULT_MESH_BVH_MIN_TRIANGLES = 2048;
+const EMPTY_GPU_PICK_METRICS: Readonly<HybridGpuPickingMetrics> = Object.freeze({
+  enabled: false, active: false, loaded: false, pickableMeshCount: 0, gpuPickCount: 0,
+  cpuFallbackCount: 0, staticBatchGpuHitCount: 0, staticBatchLocalRaycastCount: 0, lastPickDurationMs: 0,
+});
+const EMPTY_BVH_CACHE_METRICS = Object.freeze({
+  cachedEntries: 0, hits: 0, misses: 0, builds: 0, asyncBuilds: 0,
+  invalidations: 0, totalTriangles: 0, totalMemoryBytes: 0,
+});
+
 /** ScenePickingAndSelectionController 的资源、状态及取消/释放操作在同一领域内维护。 */
 export class ScenePickingAndSelectionController {
-  public readonly hybridGpuPicking: HybridGpuPickingController;
+  private readonly hybridGpuPickingOptions?: HybridGpuPickingOptions;
+  private pickingRuntime: MeshBvhPickingRuntime | null = null;
+  private pickingRuntimePromise: Promise<MeshBvhPickingRuntime | null> | null = null;
+  private hybridGpuPickingEnabled = false;
+  private meshBvhPickingEnabled = false;
+  private meshBvhMinTriangles: number;
+  private staticBatchPickResolver: StaticBatchPickResolver | null;
 
-  constructor(private readonly context: SceneRuntimeContext, private readonly dependencies: Dependencies) {
-    this.hybridGpuPicking = new HybridGpuPickingController(context.scene);
+  constructor(
+    private readonly context: SceneRuntimeContext,
+    private readonly dependencies: Dependencies,
+    options: ScenePickingControllerOptions = {},
+  ) {
+    this.meshBvhMinTriangles = Math.max(
+      1,
+      Math.floor(options.meshBvhMinTriangles ?? DEFAULT_MESH_BVH_MIN_TRIANGLES),
+    );
+    this.hybridGpuPickingOptions = options.hybridGpuPicking;
+    this.staticBatchPickResolver = options.staticBatchPickResolver
+      ?? options.hybridGpuPicking?.staticBatchPickResolver
+      ?? null;
   }
 
   public selectedEntityIds = new Set<string>();
@@ -83,9 +136,17 @@ export class ScenePickingAndSelectionController {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.hybridGpuPickingEnabled = false;
+    this.meshBvhPickingEnabled = false;
     this.clearSlotHighlights();
-    runSceneRuntimeCleanup(this.context, '混合 GPU 拾取器', () => this.hybridGpuPicking.dispose());
+    const runtime = this.pickingRuntime;
+    this.pickingRuntime = null;
+    this.pickingRuntimePromise = null;
+    if (runtime) {
+      runSceneRuntimeCleanup(this.context, '混合 GPU 与 BVH 拾取运行时', () => runtime.dispose());
+    }
     runSceneRuntimeCleanup(this.context, '模型选择描边', () => this.modelSelectionOutlineLayer.dispose());
+    this.staticBatchPickResolver = null;
     this.selectedEntityIds.clear();
     this.localHighlightedEntityIds.clear();
     this.externalHighlightedEntityIds.clear();
@@ -122,47 +183,190 @@ export class ScenePickingAndSelectionController {
     return this.pickSceneEntityHitAtCanvasPoint(clientX, clientY, canvas, 'editable')?.entityId ?? null;
   }
 
+  private ensurePickingRuntime(): Promise<MeshBvhPickingRuntime | null> {
+    if (this.disposed || this.context.scene.isDisposed) return Promise.resolve(null);
+    if (this.pickingRuntime) return Promise.resolve(this.pickingRuntime);
+    if (this.pickingRuntimePromise) return this.pickingRuntimePromise;
+    const loading = loadPickingRuntimeModule()
+      .then((mod) => {
+        if (this.disposed || this.context.scene.isDisposed) return null;
+        this.pickingRuntime ??= new mod.MeshBvhPickingRuntime(
+          {
+            scene: this.context.scene,
+            collectPickableMeshes: (mode, isCand) => this.collectInteractivePickableMeshes(mode, isCand),
+            createCandidatePredicate: (mode) => this.createCandidatePredicate(mode),
+            readEntityIdFromMesh: (m, t, f) => this.readEntityIdFromMesh(m, t ?? null, f ?? null),
+            resolveStaticBatchEntityId: (m, f) => this.resolveStaticBatchEntityId(m, f),
+            fallbackCpuPickDetailed: (cx, cy, cv, md) => this.pickDetailedSceneEntityHitAtCanvasPoint(cx, cy, cv, md),
+          },
+          {
+            hybridGpuPickingOptions: this.hybridGpuPickingOptions,
+            hybridGpuPickingEnabled: this.hybridGpuPickingEnabled,
+            meshBvhPickingEnabled: this.meshBvhPickingEnabled,
+            meshBvhMinTriangles: this.meshBvhMinTriangles,
+          },
+        );
+        return this.pickingRuntime;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (this.pickingRuntimePromise === loading) this.pickingRuntimePromise = null;
+      });
+    return (this.pickingRuntimePromise = loading);
+  }
+
   setHybridGpuPickingEnabled(enabled: boolean): void {
-    this.hybridGpuPicking.setEnabled(enabled);
+    if (this.disposed) return;
+    this.hybridGpuPickingEnabled = Boolean(enabled);
+    if (this.pickingRuntime) this.pickingRuntime.setHybridGpuPickingEnabled(this.hybridGpuPickingEnabled);
+    else if (this.hybridGpuPickingEnabled) void this.ensurePickingRuntime();
   }
 
-  getHybridGpuPickingMetrics() {
-    return this.hybridGpuPicking.getMetrics();
+  getHybridGpuPickingMetrics(): Readonly<HybridGpuPickingMetrics> {
+    return this.pickingRuntime?.getHybridGpuPickingMetrics()
+      ?? Object.freeze({ ...EMPTY_GPU_PICK_METRICS, enabled: this.hybridGpuPickingEnabled });
   }
 
-  /**
-   * 混合异步拾取入口（默认未启用时自动回退同步 CPU 拾取；不改变原有同步接口）。
-   * 仅调用 GPUPicker 单点 pickAsync 并严格保留合法 thinInstanceIndex = 0。
-   */
-  async pickEntityIdAtCanvasPointAsync(
+  /** 注册兼容 P1-2 独立静态设备 DTX 批次的 faceId -> entityId 解析器。 */
+  setStaticBatchPickResolver(resolver: StaticBatchPickResolver | null): void {
+    this.staticBatchPickResolver = resolver;
+    this.pickingRuntime?.setStaticBatchPickResolver(resolver);
+  }
+
+  /** 开关静态高模 CPU 射线回退路径的 MeshBvh 加速（默认关闭，不写入 .scene.json）。 */
+  setMeshBvhPickingEnabled(enabled: boolean, options?: { minTriangles?: number }): void {
+    if (this.disposed) return;
+    this.meshBvhPickingEnabled = Boolean(enabled);
+    if (typeof options?.minTriangles === 'number' && Number.isFinite(options.minTriangles)) {
+      this.meshBvhMinTriangles = Math.max(1, Math.floor(options.minTriangles));
+    }
+    if (this.pickingRuntime) {
+      this.pickingRuntime.setMeshBvhPickingEnabled(this.meshBvhPickingEnabled, this.meshBvhMinTriangles);
+    } else if (this.meshBvhPickingEnabled) {
+      void this.ensurePickingRuntime();
+    }
+  }
+
+  isMeshBvhPickingEnabled(): boolean {
+    return this.meshBvhPickingEnabled;
+  }
+
+  getMeshBvhPickingMetrics(): MeshBvhPickingMetrics {
+    return this.pickingRuntime?.getMeshBvhPickingMetrics() ?? {
+      enabled: this.meshBvhPickingEnabled,
+      minTriangles: this.meshBvhMinTriangles,
+      singleMeshRaycastCount: 0,
+      cpuAcceleratedMeshCount: 0,
+      cache: { ...EMPTY_BVH_CACHE_METRICS },
+    };
+  }
+
+  async prewarmMeshBvhAsync(
+    meshes?: readonly AbstractMesh[],
+    signal?: AbortSignal,
+  ): Promise<{ built: number; skipped: number }> {
+    if (this.disposed || signal?.aborted) return { built: 0, skipped: 0 };
+    const runtime = await this.ensurePickingRuntime();
+    return runtime ? runtime.prewarmMeshBvhAsync(meshes, signal) : { built: 0, skipped: 0 };
+  }
+
+  private async runHybridPickAsync<T>(
+    clientX: number,
+    clientY: number,
+    canvas: HTMLCanvasElement,
+    runGpu: (runtime: MeshBvhPickingRuntime, point: { x: number; y: number }) => Promise<T | null>,
+    runCpu: () => T | null,
+  ): Promise<T | null> {
+    const point = this.getCanvasPickPoint(clientX, clientY, canvas);
+    if (!point) return null;
+    if (!this.hybridGpuPickingEnabled) return runCpu();
+    const runtime = await this.ensurePickingRuntime();
+    return runtime && this.hybridGpuPickingEnabled ? runGpu(runtime, point) : runCpu();
+  }
+
+  /** 混合异步拾取入口（默认关闭时零加载回退同步 CPU 拾取）。 */
+  pickEntityIdAtCanvasPointAsync(
     clientX: number,
     clientY: number,
     canvas: HTMLCanvasElement,
     mode: 'editable' | 'runtime-model' = 'editable',
   ): Promise<string | null> {
-    const point = this.getCanvasPickPoint(clientX, clientY, canvas);
-    if (!point) return null;
-    const isCandidate = (entityId: string): boolean => mode === 'runtime-model'
-      ? this.dependencies.document.isRuntimeModelSceneSelectable(entityId)
-      : this.dependencies.document.isEntityScenePickable(entityId) && this.isEntityPickableFromActiveCamera(entityId);
-    const { result } = await this.hybridGpuPicking.pickAsync(point.x, point.y, {
-      collectPickableMeshes: () => this.context.scene.meshes.filter((mesh) => {
-        if (mesh.isDisposed() || !mesh.isEnabled() || !mesh.isVisible || mesh.visibility <= 0) return false;
-        const batch = this.dependencies.arrays.modelArrayBatchByMeshUniqueId.get(mesh.uniqueId);
-        if (batch) return mode === 'runtime-model' || (mesh.isPickable && batch.hasPickableEntities());
-        const staticDtxBatch = readStaticDtxBatchFromMesh(mesh);
-        if (staticDtxBatch) return mode === 'runtime-model' || (mesh.isPickable && staticDtxBatch.hasPickableEntities());
-        if (mode === 'editable' && !mesh.isPickable) return false;
-        const entityId = this.readEntityIdFromMesh(mesh);
-        return entityId !== null && isCandidate(entityId);
-      }),
-      resolveHit: (mesh, thinInstanceIndex) => {
-        const entityId = this.readEntityIdFromMesh(mesh, thinInstanceIndex);
-        return entityId && isCandidate(entityId) ? entityId : null;
-      },
-      fallbackCpuPick: () => this.pickSceneEntityHitAtCanvasPoint(clientX, clientY, canvas, mode)?.entityId ?? null,
-    });
-    return result;
+    return this.runHybridPickAsync(
+      clientX,
+      clientY,
+      canvas,
+      (rt, pt) => rt.pickEntityIdAtCanvasPointAsync(pt, clientX, clientY, canvas, mode),
+      () => this.pickSceneEntityHitAtCanvasPoint(clientX, clientY, canvas, mode)?.entityId ?? null,
+    );
+  }
+
+  /** 大场景交互精确命中补查入口（GPU 命中单网格时仅走单网格 MeshBvh 局部求交，不扫全场景）。 */
+  pickDetailedAtCanvasPointAsync(
+    clientX: number,
+    clientY: number,
+    canvas: HTMLCanvasElement,
+    mode: 'editable' | 'runtime-model' = 'editable',
+  ): Promise<DetailedScenePickHit | null> {
+    return this.runHybridPickAsync(
+      clientX,
+      clientY,
+      canvas,
+      (rt, pt) => rt.pickDetailedAtCanvasPointAsync(pt, clientX, clientY, canvas, mode),
+      () => this.pickDetailedSceneEntityHitAtCanvasPoint(clientX, clientY, canvas, mode),
+    );
+  }
+
+  public raycastSingleMeshWithWorldRay(
+    mesh: AbstractMesh,
+    worldRay: Ray,
+    thinInstanceIndex: number | null = null,
+    bvhMinTriangles = 1,
+  ): SingleMeshLocalRaycastResult | null {
+    return this.pickingRuntime?.raycastSingleMeshWithWorldRay(mesh, worldRay, thinInstanceIndex, bvhMinTriangles) ?? null;
+  }
+
+  private createCandidatePredicate(mode: 'editable' | 'runtime-model'): (entityId: string) => boolean {
+    return (entityId: string): boolean => (
+      mode === 'runtime-model'
+        ? this.dependencies.document.isRuntimeModelSceneSelectable(entityId)
+        : this.dependencies.document.isEntityScenePickable(entityId)
+          && this.isEntityPickableFromActiveCamera(entityId)
+    );
+  }
+
+  private isMeshInteractivePickCandidate(
+    mesh: AbstractMesh,
+    mode: 'editable' | 'runtime-model',
+    isCandidate: (entityId: string) => boolean,
+  ): boolean {
+    if (mesh.isDisposed() || !mesh.isEnabled() || !mesh.isVisible || mesh.visibility <= 0) return false;
+    const batch = this.dependencies.arrays.modelArrayBatchByMeshUniqueId.get(mesh.uniqueId);
+    if (batch) return mode === 'runtime-model' || (mesh.isPickable && batch.hasPickableEntities());
+    const staticDtxBatch = readStaticDtxBatchFromMesh(mesh);
+    if (staticDtxBatch) return mode === 'runtime-model' || (mesh.isPickable && staticDtxBatch.hasPickableEntities());
+    const meta = mesh.metadata as { staticDeviceDtxBatch?: boolean; motionStaticDtxBatch?: boolean } | null | undefined;
+    if (meta?.staticDeviceDtxBatch === true || meta?.motionStaticDtxBatch === true) {
+      return mode === 'runtime-model' || mesh.isPickable;
+    }
+    if (mode === 'editable' && !mesh.isPickable) return false;
+    const entityId = this.readEntityIdFromMesh(mesh);
+    return entityId !== null && isCandidate(entityId);
+  }
+
+  private collectInteractivePickableMeshes(
+    mode: 'editable' | 'runtime-model',
+    isCandidate: (entityId: string) => boolean,
+  ): AbstractMesh[] {
+    return this.context.scene.meshes.filter((mesh) => this.isMeshInteractivePickCandidate(mesh, mode, isCandidate));
+  }
+
+  private resolveStaticBatchEntityId(mesh: AbstractMesh, faceId: number): string | null {
+    if (!Number.isInteger(faceId) || faceId < 0) return null;
+    if (this.staticBatchPickResolver) {
+      const resolved = this.staticBatchPickResolver(mesh, faceId);
+      if (resolved) return resolved;
+    }
+    return readStaticDtxBatchFromMesh(mesh)?.resolvePickByFaceId(faceId, mesh)?.entityId ?? null;
   }
 
   /** 运行预览和发布 Viewer 只读拾取真实业务模型；locked 不影响查看，但隐藏和辅助对象仍被过滤。 */
@@ -388,37 +592,74 @@ export class ScenePickingAndSelectionController {
     canvas: HTMLCanvasElement,
     mode: 'editable' | 'runtime-model',
   ): { entityId: string; distance: number; precise: boolean } | null {
+    const detailed = this.pickDetailedSceneEntityHitAtCanvasPoint(clientX, clientY, canvas, mode);
+    if (!detailed) return null;
+    return {
+      entityId: detailed.entityId,
+      distance: detailed.distance,
+      precise: detailed.precise,
+    };
+  }
+
+  /**
+   * 同步 CPU 精确拾取路径（返回完整世界坐标与 faceId）：
+   * - 默认关闭 MeshBvh 时 100% 沿用 Babylon 原生 multiPick，保持旧行为零变化；
+   * - 启用 MeshBvh 加速后，面数达到门槛（默认 >= 2048）的静态单网格走世界 AABB 粗筛 + MeshBvh O(log N) 求交，
+   *   其余低模 / ThinInstance / 骨骼网格走原生 multiPick，最后统一按世界距离取最近命中。
+   */
+  public pickDetailedSceneEntityHitAtCanvasPoint(
+    clientX: number,
+    clientY: number,
+    canvas: HTMLCanvasElement,
+    mode: 'editable' | 'runtime-model',
+  ): DetailedScenePickHit | null {
     const point = this.getCanvasPickPoint(clientX, clientY, canvas);
     if (!point) return null;
-    const isCandidate = (entityId: string): boolean => mode === 'runtime-model'
-      ? this.dependencies.document.isRuntimeModelSceneSelectable(entityId)
-      : this.dependencies.document.isEntityScenePickable(entityId) && this.isEntityPickableFromActiveCamera(entityId);
+    const isCandidate = this.createCandidatePredicate(mode);
+    const camera = this.context.scene.cameraToUseForPointers ?? this.context.scene.activeCamera;
+
+    const bvhPass = this.meshBvhPickingEnabled && this.pickingRuntime
+      ? this.pickingRuntime.pickHighPolyBvhMeshes(point, mode, isCandidate)
+      : null;
+    let bestHit: DetailedScenePickHit | null = bvhPass?.bestHit ?? null;
+    const bvhAcceleratedMeshIds = bvhPass?.acceleratedMeshIds ?? null;
 
     const picks = this.context.scene.multiPick(point.x, point.y, (mesh) => {
+      if (bvhAcceleratedMeshIds?.has(mesh.uniqueId)) return false;
       // Babylon 传入自定义 predicate 后会跳过默认的 enabled / visible / pickable 判断。
       // 运行态故意忽略 authoring lock 导致的 isPickable=false，但仍保留真实显隐约束。
-      if (mesh.isDisposed() || !mesh.isEnabled() || !mesh.isVisible || mesh.visibility <= 0) return false;
-      const batch = this.dependencies.arrays.modelArrayBatchByMeshUniqueId.get(mesh.uniqueId);
-      if (batch) return mode === 'runtime-model' || (mesh.isPickable && batch.hasPickableEntities());
-      const staticDtxBatch = readStaticDtxBatchFromMesh(mesh);
-      if (staticDtxBatch) return mode === 'runtime-model' || (mesh.isPickable && staticDtxBatch.hasPickableEntities());
-      if (mode === 'editable' && !mesh.isPickable) return false;
-      const entityId = this.readEntityIdFromMesh(mesh);
-      return entityId !== null && isCandidate(entityId);
+      return this.isMeshInteractivePickCandidate(mesh, mode, isCandidate);
     }) ?? [];
     picks.sort((left, right) => left.distance - right.distance);
 
     for (const picked of picks) {
-      const entityId = this.readEntityIdFromMesh(
-        picked.pickedMesh ?? null,
-        typeof picked.thinInstanceIndex === 'number' ? picked.thinInstanceIndex : null,
-        typeof picked.faceId === 'number' ? picked.faceId : null,
-      );
-      if (entityId && isCandidate(entityId)) return { entityId, distance: picked.distance, precise: true };
+      const thinIndex = typeof picked.thinInstanceIndex === 'number' && picked.thinInstanceIndex >= 0
+        ? picked.thinInstanceIndex
+        : null;
+      const faceId = typeof picked.faceId === 'number' && picked.faceId >= 0 ? picked.faceId : null;
+      const entityId = this.readEntityIdFromMesh(picked.pickedMesh ?? null, thinIndex, faceId);
+      if (entityId && isCandidate(entityId)) {
+        if (!bestHit || picked.distance < bestHit.distance) {
+          bestHit = {
+            entityId,
+            distance: picked.distance,
+            precise: true,
+            source: 'cpu',
+            pickedPoint: picked.pickedPoint
+              ? { x: picked.pickedPoint.x, y: picked.pickedPoint.y, z: picked.pickedPoint.z }
+              : null,
+            faceId,
+            thinInstanceIndex: thinIndex,
+            pickedMesh: picked.pickedMesh ?? null,
+          };
+        }
+        break;
+      }
     }
 
-    const camera = this.context.scene.cameraToUseForPointers ?? this.context.scene.activeCamera;
+    if (bestHit) return bestHit;
     if (!camera) return null;
+
     const ray = this.context.scene.createPickingRay(point.x, point.y, Matrix.Identity(), camera);
     let nearestEntityId: string | null = null;
     let nearestDistance = Number.POSITIVE_INFINITY;
@@ -435,7 +676,18 @@ export class ScenePickingAndSelectionController {
       nearestDistance = distance;
     }
 
-    return nearestEntityId ? { entityId: nearestEntityId, distance: nearestDistance, precise: false } : null;
+    if (!nearestEntityId) return null;
+    const hitPoint = ray.origin.add(ray.direction.scale(nearestDistance));
+    return {
+      entityId: nearestEntityId,
+      distance: nearestDistance,
+      precise: false,
+      source: 'cpu',
+      pickedPoint: { x: hitPoint.x, y: hitPoint.y, z: hitPoint.z },
+      faceId: null,
+      thinInstanceIndex: null,
+      pickedMesh: null,
+    };
   }
 
   /** 将画布客户端坐标投射到世界 y=0 地面平面，用于拖拽释放时按鼠标位置放置模型。 */
@@ -621,9 +873,9 @@ export class ScenePickingAndSelectionController {
       return modelArrayBatch.getEntityIdForThinInstance(mesh, thinInstanceIndex);
     }
 
-    const staticDtxBatch = readStaticDtxBatchFromMesh(mesh);
-    if (staticDtxBatch && faceId !== null) {
-      return staticDtxBatch.resolvePickByFaceId(faceId, mesh)?.entityId ?? null;
+    if (faceId !== null) {
+      const staticBatchEntityId = this.resolveStaticBatchEntityId(mesh, faceId);
+      if (staticBatchEntityId) return staticBatchEntityId;
     }
 
     const metadata = mesh.metadata as EditorMeshMetadata | null | undefined;

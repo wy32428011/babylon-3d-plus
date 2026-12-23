@@ -316,17 +316,20 @@ test('MobileBlobShadowRuntime 仅跟踪移动设备并在关闭或释放后彻�
   assert.equal(blobMesh.isPickable, false);
   assert.equal(blobMesh.receiveShadows, false);
   assert.equal(blobMesh.metadata?.editorShadowCatcher, true);
-  assert.ok(Math.abs(blobMesh.position.x - 2) < 1e-4);
-  assert.ok(Math.abs(blobMesh.position.z - 4) < 1e-4);
+  assert.equal(blobMesh.thinInstanceCount, 1);
+  const readBlobPos = () => blobMesh.thinInstanceGetWorldMatrices()[0].getTranslation();
+  assert.ok(Math.abs(readBlobPos().x - 2) < 1e-4);
+  assert.ok(Math.abs(readBlobPos().z - 4) < 1e-4);
 
   agvRoot.position.set(9, 0, -3);
   scene.onBeforeRenderObservable.notifyObservers(scene);
-  assert.ok(Math.abs(blobMesh.position.x - 9) < 1e-4);
-  assert.ok(Math.abs(blobMesh.position.z - (-3)) < 1e-4);
+  assert.ok(Math.abs(readBlobPos().x - 9) < 1e-4);
+  assert.ok(Math.abs(readBlobPos().z - (-3)) < 1e-4);
 
   agvRoot.setEnabled(false);
   scene.onBeforeRenderObservable.notifyObservers(scene);
   assert.equal(runtime.getActiveBlobCount(), 0);
+  assert.equal(blobMesh.isEnabled(), false);
 
   runtime.sync(false, () => models as never);
   assert.equal(scene.meshes.length, initialMeshes);
@@ -473,7 +476,8 @@ test('多层建筑（1F/2F 楼板 + 屋顶 + 显式规则）在防屋顶挡光�
   }] as never);
   const blobMesh = scene.meshes.find(mesh => mesh.name === '__MobileBlobShadow');
   assert.ok(blobMesh);
-  assert.ok(Math.abs(blobMesh.position.y - 6.162) < 0.02, `2F AGV 软影应在 2F 高度，实际 Y=${blobMesh.position.y}`);
+  const blobPos2F = blobMesh.thinInstanceGetWorldMatrices()[0].getTranslation();
+  assert.ok(Math.abs(blobPos2F.y - 6.162) < 0.02, `2F AGV 软影应在 2F 高度，实际 Y=${blobPos2F.y}`);
 });
 
 test('离场共享实例模板不发生无谓代理拆散且正常同步 receiveShadows', t => {

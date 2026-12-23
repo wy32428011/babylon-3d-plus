@@ -10,6 +10,7 @@ import { PBRMaterial } from '@babylonjs/core/Materials/PBR/pbrMaterial.js';
 import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial.js';
 import { RenderTargetTexture } from '@babylonjs/core/Materials/Textures/renderTargetTexture.js';
 import { Color3 } from '@babylonjs/core/Maths/math.color.js';
+import { Vector3 } from '@babylonjs/core/Maths/math.vector.js';
 import { LIGHTING_UV_ATTRIBUTE } from './BakedLightingMaterialPlugin.ts';
 import { InstancedMesh } from '@babylonjs/core/Meshes/instancedMesh.js';
 import { LinesMesh } from '@babylonjs/core/Meshes/linesMesh.js';
@@ -261,6 +262,13 @@ export class SceneShadowRuntime {
   private primaryGenerator: ShadowGenerator | null = null;
   private cascadeCameraMinZ = NaN;
   private cascadeCameraMaxZ = NaN;
+  private readonly cascadeFrozenMin = new Vector3();
+  private readonly cascadeFrozenMax = new Vector3();
+  private cascadeHasFrozenBounds = false;
+  private cascadeBoundsDirty = true;
+  private cascadeFrozenStaticRevision = -1;
+  private cascadeFrozenMembershipRevision = -1;
+  private cascadeFrozenRenderListLength = -1;
   private settings: SceneShadowSettings = { ...DEFAULT_SHADOW_SETTINGS };
   private disposed = false;
 
@@ -293,11 +301,16 @@ export class SceneShadowRuntime {
     this.shadowPreparationObserver = scene.onBeforeRenderTargetsRenderObservable.add(() => {
       if (this.disposed || !this.usesRealtimeShadows() || !this.isHybrid() || this.hybridCaches.size === 0) return;
       this.hybridMeshState.refreshForFrame(this.scene.getRenderId());
-      if (this.shadowMembershipRevision === this.hybridMeshState.membershipRevision) return;
-      this.shadowMembershipRevision = this.hybridMeshState.membershipRevision;
-      const generators = this.collectActiveGenerators();
-      const renderListSets = this.buildGeneratorRenderListSets(generators);
-      for (const mesh of this.knownMeshes) this.registerMesh(mesh, generators, renderListSets);
+      if (this.shadowMembershipRevision !== this.hybridMeshState.membershipRevision) {
+        this.shadowMembershipRevision = this.hybridMeshState.membershipRevision;
+        this.cascadeBoundsDirty = true;
+        const generators = this.collectActiveGenerators();
+        const renderListSets = this.buildGeneratorRenderListSets(generators);
+        for (const mesh of this.knownMeshes) this.registerMesh(mesh, generators, renderListSets);
+      }
+      if (this.primaryGenerator instanceof CascadedShadowGenerator) {
+        this.syncCascadeCasterBoundingInfo(this.primaryGenerator);
+      }
     }, -1, true);
     this.meshSyncObserver = scene.onBeforeRenderObservable.add(() => {
       if (!this.usesRealtimeShadows()) {
@@ -308,6 +321,9 @@ export class SceneShadowRuntime {
       if (this.isHybrid()) this.syncSecondaryDirectionals();
       this.updateHybridMaterialLights();
       if (!this.isCachedProfile() || this.isHybrid()) this.updateShadowDistance();
+      if (this.primaryGenerator instanceof CascadedShadowGenerator) {
+        this.syncCascadeCasterBoundingInfo(this.primaryGenerator);
+      }
     });
   }
 
@@ -344,6 +360,7 @@ export class SceneShadowRuntime {
     this.hybridOptions = nextOptions;
     this.forceFullMeshSync = true;
     this.sceneMeshesDirty = true;
+    this.cascadeBoundsDirty = true;
     for (const cache of this.hybridCaches.values()) cache.setEnabled(this.isHybrid() && nextOptions.cacheStaticShadows);
     if (this.isHybrid() && this.settings.enabled) this.syncSceneMeshes(true);
   }
@@ -353,6 +370,7 @@ export class SceneShadowRuntime {
     const next = new Set(meshes);
     if (next.size === this.renderSuppressedMeshes.size && [...next].every(mesh => this.renderSuppressedMeshes.has(mesh))) return;
     this.renderSuppressedMeshes = next;
+    this.cascadeBoundsDirty = true;
     this.syncSceneMeshes(true);
     this.invalidateCachedShadow();
   }
@@ -895,6 +913,7 @@ export class SceneShadowRuntime {
     }
 
     this.updateCatcherBounds();
+    this.cascadeBoundsDirty = true;
     this.invalidateCachedShadow();
     if (this.isHybrid()) { this.hybridMaterialsDirty = true; this.updateHybridMaterialLights(); }
     if (this.shadowAppearanceState.enabled) this.syncShadowAppearancePlugins();
@@ -1121,7 +1140,93 @@ export class SceneShadowRuntime {
     this.updateCascadeShadowDistance(generator);
     this.configureShadowMapRefresh(generator);
     this.attachHybridCache(generator);
+    this.resetCascadeBoundsTracking();
     return generator;
+  }
+
+  private resetCascadeBoundsTracking(): void {
+    this.cascadeHasFrozenBounds = false;
+    this.cascadeBoundsDirty = true;
+    this.cascadeFrozenStaticRevision = -1;
+    this.cascadeFrozenMembershipRevision = -1;
+    this.cascadeFrozenRenderListLength = -1;
+  }
+
+  /**
+   * 仅使用 Babylon 原生 CascadedShadowGenerator.freezeShadowCastersBoundingInfo 管理 CSM 外框：
+   * - 在 hybrid 模式且已有投射集合时冻结，避免每帧全量遍历全部静态投射体；
+   * - 若投射列表变化、静态版本递增或任一动态投射体世界包围盒超出已冻结外框，立即重算刷新，确保零阴影裁切；
+   * - 非 hybrid 模式缺少动静分类时保持原生未冻结状态。
+   */
+  private syncCascadeCasterBoundingInfo(generator: CascadedShadowGenerator): void {
+    const renderList = generator.getShadowMap()?.renderList;
+    if (!this.isHybrid() || !renderList || renderList.length === 0) {
+      if (generator.freezeShadowCastersBoundingInfo) {
+        generator.freezeShadowCastersBoundingInfo = false;
+      }
+      this.resetCascadeBoundsTracking();
+      return;
+    }
+
+    this.hybridMeshState.refreshForFrame(this.scene.getRenderId());
+
+    let needsRecompute = !generator.freezeShadowCastersBoundingInfo
+      || !this.cascadeHasFrozenBounds
+      || this.cascadeBoundsDirty
+      || this.cascadeFrozenStaticRevision !== this.hybridMeshState.revision
+      || this.cascadeFrozenMembershipRevision !== this.hybridMeshState.membershipRevision
+      || this.cascadeFrozenRenderListLength !== renderList.length;
+
+    if (!needsRecompute && this.hybridOptions.dynamicShadows && this.hybridMeshState.dynamicMeshes.size > 0) {
+      const fMin = this.cascadeFrozenMin;
+      const fMax = this.cascadeFrozenMax;
+      for (const mesh of this.hybridMeshState.dynamicMeshes) {
+        if (mesh.isDisposed() || !mesh.isEnabled() || !mesh.isVisible) continue;
+        if (!mesh.isSynchronized() || (mesh as unknown as { _isDirty?: boolean })._isDirty) {
+          mesh.computeWorldMatrix(true);
+        }
+        const boundingBox = mesh.getBoundingInfo().boundingBox;
+        const min = boundingBox.minimumWorld;
+        const max = boundingBox.maximumWorld;
+        if (
+          min.x < fMin.x - 1e-4 || min.y < fMin.y - 1e-4 || min.z < fMin.z - 1e-4
+          || max.x > fMax.x + 1e-4 || max.y > fMax.y + 1e-4 || max.z > fMax.z + 1e-4
+        ) {
+          needsRecompute = true;
+          break;
+        }
+      }
+    }
+
+    if (!needsRecompute) return;
+
+    for (let i = 0; i < renderList.length; i += 1) {
+      const mesh = renderList[i];
+      if (!mesh || mesh.isDisposed()) continue;
+      if (!mesh.isSynchronized() || (mesh as unknown as { _isDirty?: boolean })._isDirty) {
+        mesh.computeWorldMatrix(true);
+      }
+    }
+    // 赋值给原生属性会立即执行一次 _computeShadowCastersBoundingInfo 并停用每帧全表扫描 observer。
+    generator.freezeShadowCastersBoundingInfo = true;
+    const frozenBounds = generator.shadowCastersBoundingInfo;
+    const min = frozenBounds.minimum;
+    const max = frozenBounds.maximum;
+    if (
+      Number.isFinite(min.x) && Number.isFinite(min.y) && Number.isFinite(min.z)
+      && Number.isFinite(max.x) && Number.isFinite(max.y) && Number.isFinite(max.z)
+      && min.x <= max.x && min.y <= max.y && min.z <= max.z
+    ) {
+      this.cascadeFrozenMin.copyFrom(min);
+      this.cascadeFrozenMax.copyFrom(max);
+      this.cascadeHasFrozenBounds = true;
+    } else {
+      this.cascadeHasFrozenBounds = false;
+    }
+    this.cascadeBoundsDirty = false;
+    this.cascadeFrozenStaticRevision = this.hybridMeshState.revision;
+    this.cascadeFrozenMembershipRevision = this.hybridMeshState.membershipRevision;
+    this.cascadeFrozenRenderListLength = renderList.length;
   }
 
   /** 在不支持 CSM 时仍使用方向光阴影，并限制 shadowMaxZ 以避免厂房尺度下贴图分辨率不足。 */
@@ -1602,7 +1707,7 @@ export class SceneShadowRuntime {
   }
 
   private disposePrimaryGenerator(): void {
-
+    this.resetCascadeBoundsTracking();
     if (!this.primaryGenerator) {
       this.primaryLight = null;
       return;

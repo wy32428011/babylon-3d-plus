@@ -24,18 +24,35 @@ const clampByte = (value: number): number => {
   return Math.max(0, Math.min(255, Math.round(value * 255)));
 };
 
+export type StaticBatchSlotState = {
+  readonly visible: boolean;
+  readonly tint: readonly [number, number, number];
+  readonly highlight: readonly [number, number, number, number];
+};
+
+export type StaticBatchDirtySlotRange = {
+  readonly minSlot: number;
+  readonly maxSlot: number;
+  readonly count: number;
+};
+
 /**
- * 借鉴 xeokit Data Texture 思路的跨形状静态合批状态插件。
+ * 借鉴 xeokit / iTwin.js Data Texture 思路的跨形状静态合批状态插件。
  * 使用宽度为 slotCapacity、高度为 2 的 RGBA8 RawTexture（NEAREST、无 mipmap）：
  * - Row 0 (v = 0.25): R/G/B = tint 色调乘法，A = 显隐 (< 0.5 时 discard)
  * - Row 1 (v = 0.75): R/G/B = highlight 高亮色，A = 高亮混合强度
  * 全程在片元着色器采样，仅由顶点着色器传递 varying float，避免部分核显无顶点纹理单元。
+ * 状态数组始终原地写入并仅在发生真实变更且显式 flush() 时上传，零帧循环轮询。
  */
 export class StaticBatchDataTexturePlugin extends MaterialPluginBase {
   private readonly slotCapacity: number;
   private readonly stateData: Uint8Array;
   private readonly stateTexture: RawTexture;
   private dirty = false;
+  private dirtyMinSlot = Number.POSITIVE_INFINITY;
+  private dirtyMaxSlot = -1;
+  private uploadCount = 0;
+  private slotWriteCount = 0;
   private disposed = false;
 
   constructor(material: PBRMaterial | StandardMaterial, scene: Scene, slotCount: number) {
@@ -88,17 +105,55 @@ export class StaticBatchDataTexturePlugin extends MaterialPluginBase {
     return Uint8Array.from(this.stateData);
   }
 
-  setSlotVisible(slot: number, visible: boolean): void {
-    if (!this.isValidSlot(slot)) return;
-    const offset = slot * 4 + 3;
-    const next = visible ? 255 : 0;
-    if (this.stateData[offset] === next) return;
-    this.stateData[offset] = next;
-    this.dirty = true;
+  hasPendingChanges(): boolean {
+    return !this.disposed && this.dirty;
   }
 
-  setSlotTint(slot: number, r: number, g: number, b: number): void {
-    if (!this.isValidSlot(slot)) return;
+  getDirtySlotRange(): StaticBatchDirtySlotRange | null {
+    if (!this.dirty || this.dirtyMaxSlot < this.dirtyMinSlot) return null;
+    return {
+      minSlot: this.dirtyMinSlot,
+      maxSlot: this.dirtyMaxSlot,
+      count: this.dirtyMaxSlot - this.dirtyMinSlot + 1,
+    };
+  }
+
+  getUploadCount(): number {
+    return this.uploadCount;
+  }
+
+  getSlotWriteCount(): number {
+    return this.slotWriteCount;
+  }
+
+  getSlotState(slot: number): StaticBatchSlotState | null {
+    if (!this.isValidSlot(slot)) return null;
+    const row0 = slot * 4;
+    const row1 = (this.slotCapacity + slot) * 4;
+    return {
+      visible: this.stateData[row0 + 3] >= 128,
+      tint: [this.stateData[row0] / 255, this.stateData[row0 + 1] / 255, this.stateData[row0 + 2] / 255],
+      highlight: [
+        this.stateData[row1] / 255,
+        this.stateData[row1 + 1] / 255,
+        this.stateData[row1 + 2] / 255,
+        this.stateData[row1 + 3] / 255,
+      ],
+    };
+  }
+
+  setSlotVisible(slot: number, visible: boolean): boolean {
+    if (!this.isValidSlot(slot)) return false;
+    const offset = slot * 4 + 3;
+    const next = visible ? 255 : 0;
+    if (this.stateData[offset] === next) return false;
+    this.stateData[offset] = next;
+    this.markSlotDirty(slot);
+    return true;
+  }
+
+  setSlotTint(slot: number, r: number, g: number, b: number): boolean {
+    if (!this.isValidSlot(slot)) return false;
     const offset = slot * 4;
     const nr = clampByte(r);
     const ng = clampByte(g);
@@ -108,16 +163,17 @@ export class StaticBatchDataTexturePlugin extends MaterialPluginBase {
       this.stateData[offset + 1] === ng &&
       this.stateData[offset + 2] === nb
     ) {
-      return;
+      return false;
     }
     this.stateData[offset] = nr;
     this.stateData[offset + 1] = ng;
     this.stateData[offset + 2] = nb;
-    this.dirty = true;
+    this.markSlotDirty(slot);
+    return true;
   }
 
-  setSlotHighlight(slot: number, r: number, g: number, b: number, strength: number): void {
-    if (!this.isValidSlot(slot)) return;
+  setSlotHighlight(slot: number, r: number, g: number, b: number, strength: number): boolean {
+    if (!this.isValidSlot(slot)) return false;
     const row1Offset = (this.slotCapacity + slot) * 4;
     const nr = clampByte(r);
     const ng = clampByte(g);
@@ -129,26 +185,33 @@ export class StaticBatchDataTexturePlugin extends MaterialPluginBase {
       this.stateData[row1Offset + 2] === nb &&
       this.stateData[row1Offset + 3] === na
     ) {
-      return;
+      return false;
     }
     this.stateData[row1Offset] = nr;
     this.stateData[row1Offset + 1] = ng;
     this.stateData[row1Offset + 2] = nb;
     this.stateData[row1Offset + 3] = na;
-    this.dirty = true;
+    this.markSlotDirty(slot);
+    return true;
   }
 
-  /** 仅在存在未上传变更时更新 GPU RawTexture。 */
+  /** 仅在存在未上传变更时更新 GPU RawTexture（原地更新现有纹理缓冲，不重新分配贴图）。 */
   flush(): boolean {
     if (this.disposed || !this.dirty) return false;
     this.dirty = false;
+    this.dirtyMinSlot = Number.POSITIVE_INFINITY;
+    this.dirtyMaxSlot = -1;
     this.stateTexture.update(this.stateData);
+    this.uploadCount += 1;
     return true;
   }
 
   override dispose(doNotRecurse?: boolean): void {
     if (!this.disposed) {
       this.disposed = true;
+      this.dirty = false;
+      this.dirtyMinSlot = Number.POSITIVE_INFINITY;
+      this.dirtyMaxSlot = -1;
       this.stateTexture.dispose();
     }
     super.dispose(doNotRecurse);
@@ -225,6 +288,13 @@ ${outputVar}.rgb = mix(${outputVar}.rgb, zendingDtxRow1.rgb, zendingDtxRow1.a);
       CUSTOM_FRAGMENT_MAIN_BEGIN: fragmentMainBegin,
       CUSTOM_FRAGMENT_BEFORE_FRAGCOLOR: fragmentBeforeFragColor,
     };
+  }
+
+  private markSlotDirty(slot: number): void {
+    this.dirty = true;
+    this.slotWriteCount += 1;
+    if (slot < this.dirtyMinSlot) this.dirtyMinSlot = slot;
+    if (slot > this.dirtyMaxSlot) this.dirtyMaxSlot = slot;
   }
 
   private isValidSlot(slot: number): boolean {

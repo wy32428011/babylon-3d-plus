@@ -39,6 +39,10 @@ import {
 } from './telemetryBinding';
 import { normalizeBuiltInSlotBindingConfig, normalizeLayerChangePlatformBindingConfig } from './builtInSlotBinding';
 import {
+  STACKER_SIMULATION_SCENARIOS,
+  type StackerSimulationScenario,
+} from './stackerSimulation';
+import {
   normalizeDataPlatformViewportScreen,
   type DataPlatformViewportScreenComponent,
 } from './dataPlatformScreen';
@@ -104,9 +108,7 @@ export const SCENE_ENVIRONMENT_SCALE_MIN = 0.001;
 export const SCENE_ENVIRONMENT_SCALE_MAX = 1000;
 export const SCENE_ENVIRONMENT_SCALE_DEFAULT = 1;
 
-export const STACKER_SIMULATION_SCENARIOS = ['cycle', 'target', 'movement', 'fault'] as const;
-
-export type StackerSimulationScenario = (typeof STACKER_SIMULATION_SCENARIOS)[number];
+export { STACKER_SIMULATION_SCENARIOS, type StackerSimulationScenario };
 
 export const STANDARD_SCENE_CAMERA_ORIENTATIONS = ['top', 'bottom', 'front', 'back', 'left', 'right'] as const;
 export type StandardSceneCameraOrientation = (typeof STANDARD_SCENE_CAMERA_ORIENTATIONS)[number];

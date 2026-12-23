@@ -1,6 +1,7 @@
 import type { Entity } from './Entity';
 import type { Vector3Data } from './math';
 import { createId } from '../../shared/ids';
+import { normalizeDataPlatformScreenUrl } from './dataPlatformScreenUrl';
 import type { DataPlatformScreenComponent, DataPlatformScreenRenderMode } from './components';
 
 export const DATA_PLATFORM_SCREEN_DEFAULT_WIDTH_METERS = 4;
@@ -55,19 +56,7 @@ function normalizeIdentifier(value: unknown): string | null {
   return normalized || null;
 }
 
-/** 大屏内容只能从公开 HTTP(S) 地址加载，避免场景文件携带脚本协议。 */
-export function normalizeDataPlatformScreenUrl(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const normalized = value.trim().slice(0, 2048);
-  if (!normalized) return undefined;
-
-  try {
-    const url = new URL(normalized);
-    return url.protocol === 'http:' || url.protocol === 'https:' ? normalized : undefined;
-  } catch {
-    return undefined;
-  }
-}
+export { normalizeDataPlatformScreenUrl };
 
 function normalizeScreenSize(value: unknown, fallback: number): number | null {
   if (value === undefined) return fallback;

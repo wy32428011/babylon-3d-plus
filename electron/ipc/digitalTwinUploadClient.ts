@@ -13,6 +13,36 @@ const COMMIT_TIMEOUT_MS = 10 * 60_000;
 const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
 const MAX_UPLOAD_CHUNK_BYTES = 64 * 1024 * 1024;
 const RETRY_DELAYS_MS = [500, 1_000, 2_000] as const;
+const MIN_EXPECTED_UPLOAD_BYTES_PER_SEC = 512 * 1024;
+const CHUNK_TIMEOUT_OVERHEAD_MS = 15_000;
+const MAX_CHUNK_UPLOAD_TIMEOUT_MS = 5 * 60_000;
+export const DEFAULT_UPLOAD_CHUNK_CONCURRENCY = 4;
+const MAX_UPLOAD_CHUNK_CONCURRENCY = 8;
+
+export type DigitalTwinUploadClientOptions = {
+  /** 分片上传受控并发度（默认 4，范围 1-8）。 */
+  chunkConcurrency?: number;
+  /** 基础请求超时（毫秒，默认 30_000）；分片上传将按分片字节数动态上浮下限。 */
+  requestTimeoutMs?: number;
+};
+
+/**
+ * 按分片字节数自适应计算上传请求超时下限：
+ * 避免 64 MiB 等大分片在普通办公网被固定 30s 超时打断并反复重传，同时限制上限以防死连接长期挂起。
+ */
+export function computeChunkUploadTimeoutMs(
+  chunkBytes: number,
+  baseTimeoutMs = REQUEST_TIMEOUT_MS,
+): number {
+  const safeBase = Number.isFinite(baseTimeoutMs) && baseTimeoutMs > 0
+    ? Math.floor(baseTimeoutMs)
+    : REQUEST_TIMEOUT_MS;
+  const safeBytes = Number.isFinite(chunkBytes) && chunkBytes > 0 ? chunkBytes : 0;
+  const estimatedTransferMs = Math.ceil((safeBytes / MIN_EXPECTED_UPLOAD_BYTES_PER_SEC) * 1000)
+    + CHUNK_TIMEOUT_OVERHEAD_MS;
+  const ceiling = Math.max(safeBase, MAX_CHUNK_UPLOAD_TIMEOUT_MS);
+  return Math.min(ceiling, Math.max(safeBase, estimatedTransferMs));
+}
 
 export type DigitalTwinUploadSession = {
   uploadId: string;
@@ -124,7 +154,25 @@ export class DigitalTwinApiError extends Error {
 
 /** 数据中台数字孪生发布 API 客户端，Long 主键始终以字符串传输和解析。 */
 export class DigitalTwinUploadClient {
-  constructor(private readonly baseUrl: string) {}
+  private readonly chunkConcurrency: number;
+  private readonly requestTimeoutMs: number;
+
+  constructor(
+    private readonly baseUrl: string,
+    options: DigitalTwinUploadClientOptions = {},
+  ) {
+    const requestedConcurrency = options.chunkConcurrency ?? DEFAULT_UPLOAD_CHUNK_CONCURRENCY;
+    this.chunkConcurrency = Math.max(
+      1,
+      Math.min(
+        MAX_UPLOAD_CHUNK_CONCURRENCY,
+        Number.isFinite(requestedConcurrency) ? Math.floor(requestedConcurrency) : DEFAULT_UPLOAD_CHUNK_CONCURRENCY,
+      ),
+    );
+    this.requestTimeoutMs = Number.isFinite(options.requestTimeoutMs) && (options.requestTimeoutMs ?? 0) > 0
+      ? Math.floor(options.requestTimeoutMs!)
+      : REQUEST_TIMEOUT_MS;
+  }
 
   async captureResourceSnapshot(projectId: string, resources: { modelIds: string[]; comboModelIds: string[]; envModelIds: string[]; modelVersions?: Array<{ modelId: string; versionId: string }> }, signal: AbortSignal): Promise<DigitalTwinResourceSnapshot> {
     return this.resourceSnapshot('capture', { projectId, ...resources }, signal);
@@ -165,25 +213,77 @@ export class DigitalTwinUploadClient {
     let current = await this.uploadDetail(session.uploadId, signal);
     assertMatchingUploadSession(session, current);
     const pending = createPendingChunkIndexes(stat.size, current.chunkSize, current.uploadedChunks);
-    let uploadedBytes = Math.min(current.receivedBytes, stat.size);
+    const uploadedChunkSet = new Set<number>(current.uploadedChunks);
+    let uploadedBytes = Math.min(
+      Math.max(current.receivedBytes, sumUploadedChunkBytes(uploadedChunkSet, stat.size, current.chunkSize)),
+      stat.size,
+    );
     onProgress(uploadedBytes, stat.size);
     const handle = await fs.open(filePath, 'r');
     try {
-      for (const chunkIndex of pending) {
-        throwIfAborted(signal);
+      const uploadOneChunk = async (chunkIndex: number, activeSignal: AbortSignal): Promise<void> => {
+        throwIfAborted(activeSignal);
         const offset = chunkIndex * current.chunkSize;
         const expectedBytes = Math.min(current.chunkSize, stat.size - offset);
         const buffer = Buffer.allocUnsafe(expectedBytes);
         const read = await handle.read(buffer, 0, expectedBytes, offset);
         if (read.bytesRead !== expectedBytes) throw new Error(`读取上传分片 ${chunkIndex} 不完整。`);
         const updated = await retryTransient(
-          () => this.uploadChunk(current.uploadId, chunkIndex, buffer, signal),
-          signal,
+          () => this.uploadChunk(current.uploadId, chunkIndex, buffer, activeSignal),
+          activeSignal,
         );
         assertMatchingUploadSession(session, updated);
         current = updated;
-        uploadedBytes = Math.min(current.receivedBytes, stat.size);
-        onProgress(uploadedBytes, stat.size);
+        uploadedChunkSet.add(chunkIndex);
+        for (const serverChunk of updated.uploadedChunks) uploadedChunkSet.add(serverChunk);
+        const localReceived = sumUploadedChunkBytes(uploadedChunkSet, stat.size, current.chunkSize);
+        const nextUploaded = Math.min(Math.max(uploadedBytes, updated.receivedBytes, localReceived), stat.size);
+        if (nextUploaded >= uploadedBytes) {
+          uploadedBytes = nextUploaded;
+          onProgress(uploadedBytes, stat.size);
+        }
+      };
+
+      if (pending.length > 0) {
+        // 先上传首片探测会话可用性，避免服务端故障或立即取消时并发发送多片大块载荷。
+        await uploadOneChunk(pending[0], signal);
+      }
+      if (pending.length > 1) {
+        const remaining = pending.slice(1);
+        const batchController = new AbortController();
+        const onParentAbort = (): void => batchController.abort();
+        if (signal.aborted) batchController.abort();
+        else signal.addEventListener('abort', onParentAbort, { once: true });
+        let nextCursor = 0;
+        let failed = false;
+        let firstError: unknown;
+        try {
+          const workerCount = Math.min(this.chunkConcurrency, remaining.length);
+          await Promise.all(Array.from({ length: workerCount }, async () => {
+            while (!failed && !batchController.signal.aborted) {
+              const currentIndex = nextCursor;
+              nextCursor += 1;
+              if (currentIndex >= remaining.length) return;
+              try {
+                await uploadOneChunk(remaining[currentIndex], batchController.signal);
+              } catch (error) {
+                if (!failed) {
+                  failed = true;
+                  firstError = error;
+                  batchController.abort();
+                }
+                return;
+              }
+            }
+          }));
+        } finally {
+          signal.removeEventListener('abort', onParentAbort);
+          batchController.abort();
+        }
+        if (failed) {
+          if (signal.aborted) throw createAbortError();
+          throw firstError;
+        }
       }
     } finally {
       await handle.close();
@@ -254,6 +354,7 @@ export class DigitalTwinUploadClient {
       'PUT',
       new Uint8Array(body.buffer, body.byteOffset, body.byteLength),
       signal,
+      computeChunkUploadTimeoutMs(body.byteLength, this.requestTimeoutMs),
     ));
   }
 
@@ -262,7 +363,7 @@ export class DigitalTwinUploadClient {
     method: 'GET' | 'POST' | 'PUT',
     body: unknown,
     signal: AbortSignal,
-    timeoutMs = REQUEST_TIMEOUT_MS,
+    timeoutMs = this.requestTimeoutMs,
   ): Promise<unknown> {
     throwIfAborted(signal);
     const endpoint = resolveDataPlatformRemoteUrl(this.baseUrl, endpointPath);
@@ -319,6 +420,20 @@ export class DigitalTwinUploadClient {
       signal.removeEventListener('abort', abort);
     }
   }
+}
+
+function sumUploadedChunkBytes(
+  uploadedChunks: ReadonlySet<number>,
+  fileSize: number,
+  chunkSize: number,
+): number {
+  let total = 0;
+  for (const chunkIndex of uploadedChunks) {
+    const offset = chunkIndex * chunkSize;
+    if (offset >= fileSize) continue;
+    total += Math.min(chunkSize, fileSize - offset);
+  }
+  return Math.min(total, fileSize);
 }
 
 async function retryTransient<T>(operation: () => Promise<T>, signal: AbortSignal): Promise<T> {

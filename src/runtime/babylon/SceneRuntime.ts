@@ -28,7 +28,10 @@ import { type SceneModelEntranceSettings } from '../../editor/model/sceneModelEn
 import { createStackerFocusView } from './stackerFocusBounds';
 import { type AlarmActivation } from './AlarmManagerRuntime';
 import type { GeneratedUnitClickHit } from '../../editor/model/clickEventBinding';
-import { configureLocalBabylonDecoders } from './localDecoderConfiguration';
+import {
+  configureLocalBabylonDecoders,
+  scheduleLocalBabylonDecoderWarmup,
+} from './localDecoderConfiguration';
 import { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import { Scene } from '@babylonjs/core/scene.js';
@@ -52,15 +55,54 @@ import {
 } from './cloneDetachedModelMaterial';
 import {
   getScriptStartMaterialDirtyGuardMetrics,
-  isScriptStartMaterialDirtyGuardEnabled,
-  setScriptStartMaterialDirtyGuardEnabled,
+  isSceneScriptStartMaterialDirtyGuardEnabled,
+  setSceneScriptStartMaterialDirtyGuardEnabled,
 } from './ExternalModelScriptRuntime';
-import { ClusteredLightingController } from './ClusteredLightingController';
-import { SceneFrameGraphController } from './SceneFrameGraphController';
-import { WebGpuSnapshotRenderingController } from './WebGpuSnapshotRenderingController';
+import type {
+  ClusteredLightingController,
+  ClusteredLightingMetrics,
+} from './ClusteredLightingController';
+import type {
+  FrameGraphCompatibilityReport,
+  SceneFrameGraphController,
+  SceneFrameGraphMetrics,
+} from './SceneFrameGraphController';
+import type {
+  WebGpuSnapshotRenderingController,
+  WebGpuSnapshotRenderingMetrics,
+} from './WebGpuSnapshotRenderingController';
 import type { WebGpuSnapshotRenderingMode } from './viewportBackend';
+import type {
+  StaticDeviceDataTextureBatchController,
+  StaticDeviceDtxMetrics,
+} from './StaticDeviceDataTextureBatchController';
+import {
+  VramBudgetLedger,
+  type VramBudgetSnapshot,
+} from '../assets/vramBudgetLedger';
+import type { AssetContainerVramBreakdown } from '../assets/vramBudgetEstimator';
+import type {
+  EnvironmentCacheEvictOptions,
+  EnvironmentCacheEvictionResult,
+} from './environmentAssetContainerCache';
+import type { GpuProcessMemoryMetrics } from '../../../electron/ipc/gpuProcessMemoryIpc';
+import type { SceneMaterialsWarmupOptions, SceneMaterialsWarmupResult } from './SceneShaderWarmup';
+import type { SceneSsaoQualityBudget } from './SceneSsaoRuntime';
+import type {
+  SceneP2OptimizationMetrics,
+  SceneP2OptimizationsBridge,
+} from './sceneP2OptimizationsBridge';
 
 configureLocalBabylonDecoders();
+
+const EMPTY_P2_METRICS: Readonly<SceneP2OptimizationMetrics> = Object.freeze({
+  loaded: false,
+  spatialGridPvs: null,
+  chunkStreaming: null,
+  motionMatrixWorker: null,
+  externalTileset3D: null,
+  optionalDistanceLod: null,
+});
 
 /** 各领域相互借用资源；门面协调构造与释放阶段，不维护子控制器的内部清理清单。 */
 export class SceneRuntime {
@@ -69,6 +111,8 @@ export class SceneRuntime {
   private preparationClassificationEnabled = false;
   private preparationClassificationReleased = false;
   private preparationClassificationSession: string | null = null;
+  private scriptStartMaterialDirtyGuardOverride: boolean | null = null;
+  private cancelDecoderWarmup: (() => void) | null = null;
   private readonly document: SceneDocumentController;
   private readonly assets: ModelAssetRuntimeController;
   private readonly parameters: ModelParameterBindingController;
@@ -87,9 +131,23 @@ export class SceneRuntime {
   private readonly patrol: ScenePatrolAndRoamController;
   private readonly readiness: SceneTriangleAndReadinessController;
   private readonly presentation: SceneMeshPresentationController;
-  private readonly webGpuSnapshotController: WebGpuSnapshotRenderingController;
-  private readonly clusteredLightingController: ClusteredLightingController;
-  private readonly frameGraphController: SceneFrameGraphController;
+  private webGpuSnapshotMode: WebGpuSnapshotRenderingMode = 'off';
+  private webGpuSnapshotController: WebGpuSnapshotRenderingController | null = null;
+  private webGpuSnapshotLoadPromise: Promise<WebGpuSnapshotRenderingController | null> | null = null;
+  private clusteredLightingEnabled = false;
+  private clusteredLightingController: ClusteredLightingController | null = null;
+  private clusteredLightingLoadPromise: Promise<ClusteredLightingController | null> | null = null;
+  private frameGraphController: SceneFrameGraphController | null = null;
+  private frameGraphLoadPromise: Promise<SceneFrameGraphController | null> | null = null;
+  private staticDeviceDtxEnabled = false;
+  private staticDeviceDtxController: StaticDeviceDataTextureBatchController | null = null;
+  private staticDeviceDtxLoadPromise: Promise<StaticDeviceDataTextureBatchController | null> | null = null;
+  private readonly vramBudgetLedger: VramBudgetLedger;
+  private sceneVramEstimator: ((scene: Scene) => AssetContainerVramBreakdown) | null = null;
+  private sceneVramEstimatorLoading = false;
+  /** P2 按需优化桥接实例及加载中 Promise（短命名压缩首屏体积）。 */
+  private p2?: SceneP2OptimizationsBridge | null;
+  private p2p?: Promise<SceneP2OptimizationsBridge | null> | null;
 
   constructor(
     private readonly scene: Scene,
@@ -346,9 +404,15 @@ export class SceneRuntime {
     this.telemetry.initializeMotionStaticBatchRuntime();
     this.environment.initializeLightingRuntime();
     this.telemetry.captureControlledSceneObservers();
-    this.webGpuSnapshotController = new WebGpuSnapshotRenderingController(scene);
-    this.clusteredLightingController = new ClusteredLightingController(scene);
-    this.frameGraphController = new SceneFrameGraphController(scene);
+    this.vramBudgetLedger = new VramBudgetLedger();
+    this.environment.environmentAssetCache.attachVramBudgetLedger(this.vramBudgetLedger);
+    const engine = scene.getEngine?.();
+    const isHeadlessNullEngine = !engine
+      || engine.constructor?.name === 'NullEngine'
+      || (typeof engine.getRenderingCanvas === 'function' && engine.getRenderingCanvas() === null);
+    if (!isHeadlessNullEngine) {
+      this.cancelDecoderWarmup = scheduleLocalBabylonDecoderWarmup({ includeMeshopt: true });
+    }
   }
 
   isAlarmActive(managerId: string, targetId: string): boolean { return this.effects.isAlarmActive(managerId, targetId); }
@@ -362,6 +426,7 @@ export class SceneRuntime {
     if (sessionId !== this.preparationClassificationSession) {
       this.preparationClassificationSession = sessionId;
       this.preparationClassificationReleased = false;
+      this.syncPreparationMaterialDirtyGuard?.();
     }
     if (this.readiness.loadDiagnostics.captureTrace()?.recorder !== recorder) this.environment.endProjectOpenSkyboxTrace('stale', 'scene-stale');
     this.readiness.loadDiagnostics.beginProjectOpenTrace(recorder, sessionId);
@@ -409,6 +474,7 @@ export class SceneRuntime {
   ): Promise<void> {
     if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException('首帧准备已取消。', 'AbortError'));
     this.preparationClassificationReleased = true;
+    this.syncPreparationMaterialDirtyGuard();
     this.environment.lightingRuntime?.finishPreparationClassification();
     return this.readiness.waitForInitialRenderReady(signal, options);
   }
@@ -421,17 +487,41 @@ export class SceneRuntime {
     this.assets.setAssetLoadConcurrency(concurrency);
   }
 
-  setPreparationClassificationGate(gate: () => boolean): void { this.preparationClassificationGate = gate; }
-  setPreparationClassificationEnabled(enabled: boolean): void { this.preparationClassificationEnabled = enabled; }
+  private syncPreparationMaterialDirtyGuard(): void {
+    if (this.scriptStartMaterialDirtyGuardOverride !== null) {
+      setSceneScriptStartMaterialDirtyGuardEnabled(
+        this.scene,
+        this.scriptStartMaterialDirtyGuardOverride,
+      );
+      return;
+    }
+    const shouldActivate =
+      this.preparationClassificationEnabled
+      && !this.preparationClassificationReleased
+      && this.preparationClassificationGate !== null;
+    setSceneScriptStartMaterialDirtyGuardEnabled(this.scene, shouldActivate ? true : null);
+  }
+
+  setPreparationClassificationGate(gate: () => boolean): void {
+    this.preparationClassificationGate = gate;
+    this.syncPreparationMaterialDirtyGuard();
+  }
+
+  setPreparationClassificationEnabled(enabled: boolean): void {
+    this.preparationClassificationEnabled = enabled;
+    this.syncPreparationMaterialDirtyGuard();
+  }
+
   getPreparationClassificationMetrics() { return { enabled: this.preparationClassificationEnabled,
     released: this.preparationClassificationReleased, deferredFrames: this.environment.lightingRuntime?.getPreparationDeferredFrames() ?? 0 }; }
 
   setScriptStartMaterialDirtyGuardEnabled(enabled: boolean): void {
-    setScriptStartMaterialDirtyGuardEnabled(enabled);
+    this.scriptStartMaterialDirtyGuardOverride = Boolean(enabled);
+    this.syncPreparationMaterialDirtyGuard();
   }
 
   isScriptStartMaterialDirtyGuardEnabled(): boolean {
-    return isScriptStartMaterialDirtyGuardEnabled();
+    return isSceneScriptStartMaterialDirtyGuardEnabled(this.scene);
   }
 
   setEnvironmentSelectionOctreeEnabled(enabled: boolean): void {
@@ -446,19 +536,108 @@ export class SceneRuntime {
     this.assets.setViewportPriorityLoadingEnabled(enabled);
   }
 
+  private isWebGpuSnapshotSupported(): boolean {
+    const engine = this.scene.getEngine?.() as {
+      isWebGPU?: boolean;
+      snapshotRenderingReset?: unknown;
+    } | null | undefined;
+    return Boolean(engine?.isWebGPU && typeof engine.snapshotRenderingReset === 'function');
+  }
+
+  private getWebGpuSnapshotMetrics(): Readonly<WebGpuSnapshotRenderingMetrics> {
+    if (this.webGpuSnapshotController) {
+      return this.webGpuSnapshotController.getMetrics();
+    }
+    return {
+      mode: this.webGpuSnapshotMode,
+      active: false,
+      supported: this.isWebGpuSnapshotSupported(),
+      resetCount: 0,
+      lastResetReason: null,
+    };
+  }
+
   setWebGpuSnapshotRenderingMode(mode: WebGpuSnapshotRenderingMode): boolean {
-    return this.webGpuSnapshotController.setMode(mode);
+    if (this.document.disposed) return false;
+    this.webGpuSnapshotMode = mode;
+    if (mode === 'off') {
+      if (!this.webGpuSnapshotController) return false;
+      return this.webGpuSnapshotController.setMode('off');
+    }
+    if (!this.isWebGpuSnapshotSupported()) return false;
+    if (this.webGpuSnapshotController) {
+      return this.webGpuSnapshotController.setMode(mode);
+    }
+    if (!this.webGpuSnapshotLoadPromise) {
+      this.webGpuSnapshotLoadPromise = import('./WebGpuSnapshotRenderingController')
+        .then(({ WebGpuSnapshotRenderingController: Controller }) => {
+          if (this.document.disposed) return null;
+          if (!this.webGpuSnapshotController) {
+            this.webGpuSnapshotController = new Controller(this.scene);
+          }
+          this.webGpuSnapshotController.setMode(this.webGpuSnapshotMode);
+          return this.webGpuSnapshotController;
+        })
+        .catch(() => {
+          this.webGpuSnapshotLoadPromise = null;
+          return null;
+        });
+    }
+    return true;
   }
 
   invalidateWebGpuSnapshot(reason?: string): void {
-    this.webGpuSnapshotController.invalidateSnapshot(reason);
+    this.webGpuSnapshotController?.invalidateSnapshot(reason);
   }
 
-  setClusteredLightingEnabled(enabled: boolean): Promise<boolean> {
-    return this.clusteredLightingController.setEnabled(enabled);
+  private ensureClusteredLightingController(): Promise<ClusteredLightingController | null> {
+    if (this.document.disposed) return Promise.resolve(null);
+    if (this.clusteredLightingController) return Promise.resolve(this.clusteredLightingController);
+    if (!this.clusteredLightingLoadPromise) {
+      this.clusteredLightingLoadPromise = import('./ClusteredLightingController')
+        .then(({ ClusteredLightingController: Controller }) => {
+          if (this.document.disposed) return null;
+          if (!this.clusteredLightingController) {
+            this.clusteredLightingController = new Controller(this.scene);
+          }
+          return this.clusteredLightingController;
+        })
+        .catch((error) => {
+          this.clusteredLightingLoadPromise = null;
+          throw error;
+        });
+    }
+    return this.clusteredLightingLoadPromise;
   }
 
-  syncClusteredLighting(): Promise<boolean> {
+  private getClusteredLightingMetrics(): ClusteredLightingMetrics {
+    if (this.clusteredLightingController) {
+      return this.clusteredLightingController.getMetrics();
+    }
+    return {
+      enabled: this.clusteredLightingEnabled,
+      active: false,
+      supported: null,
+      clusteredLightCount: 0,
+      candidateLightCount: 0,
+      minLightThreshold: 8,
+    };
+  }
+
+  async setClusteredLightingEnabled(enabled: boolean): Promise<boolean> {
+    const nextEnabled = Boolean(enabled);
+    this.clusteredLightingEnabled = nextEnabled;
+    if (!nextEnabled) {
+      if (!this.clusteredLightingController) return false;
+      return this.clusteredLightingController.setEnabled(false);
+    }
+    const controller = await this.ensureClusteredLightingController();
+    if (!controller || this.document.disposed) return false;
+    return controller.setEnabled(this.clusteredLightingEnabled);
+  }
+
+  async syncClusteredLighting(): Promise<boolean> {
+    if (!this.clusteredLightingController) return false;
     return this.clusteredLightingController.sync();
   }
 
@@ -475,19 +654,91 @@ export class SceneRuntime {
     return this.selection.pickEntityIdAtCanvasPointAsync(clientX, clientY, canvas, mode);
   }
 
-  evaluateFrameGraphCompatibility() {
-    return this.frameGraphController.evaluateCompatibility();
+  /** 混合异步精确拾取：GPU 命中后仅对命中的单网格走 MeshBvh 局部求交，返回精确落点。 */
+  pickDetailedAtCanvasPointAsync(
+    clientX: number,
+    clientY: number,
+    canvas: HTMLCanvasElement,
+    mode: 'editable' | 'runtime-model' = 'editable',
+  ) {
+    return this.selection.pickDetailedAtCanvasPointAsync(clientX, clientY, canvas, mode);
   }
 
-  setExperimentalFrameGraphEnabled(
+  /** 开关静态高模 CPU 拾取 MeshBvh 加速（默认关闭，不写 .scene.json）。 */
+  setMeshBvhPickingEnabled(enabled: boolean, options?: { minTriangles?: number }): void {
+    this.selection.setMeshBvhPickingEnabled(enabled, options);
+  }
+
+  isMeshBvhPickingEnabled(): boolean {
+    return this.selection.isMeshBvhPickingEnabled();
+  }
+
+  prewarmMeshBvhAsync(
+    meshes?: readonly AbstractMesh[],
+    signal?: AbortSignal,
+  ): Promise<{ built: number; skipped: number }> {
+    return this.selection.prewarmMeshBvhAsync(meshes, signal);
+  }
+
+  getMeshBvhPickingMetrics() {
+    return this.selection.getMeshBvhPickingMetrics();
+  }
+
+  private ensureFrameGraphController(): Promise<SceneFrameGraphController | null> {
+    if (this.document.disposed) return Promise.resolve(null);
+    if (this.frameGraphController) return Promise.resolve(this.frameGraphController);
+    if (!this.frameGraphLoadPromise) {
+      this.frameGraphLoadPromise = import('./SceneFrameGraphController')
+        .then(({ SceneFrameGraphController: Controller }) => {
+          if (this.document.disposed) return null;
+          if (!this.frameGraphController) {
+            this.frameGraphController = new Controller(this.scene);
+          }
+          return this.frameGraphController;
+        })
+        .catch((error) => {
+          this.frameGraphLoadPromise = null;
+          throw error;
+        });
+    }
+    return this.frameGraphLoadPromise;
+  }
+
+  private getFrameGraphMetrics(): SceneFrameGraphMetrics {
+    if (this.frameGraphController) {
+      return this.frameGraphController.getMetrics();
+    }
+    return {
+      enabled: false,
+      active: false,
+      taskCount: 0,
+      lastReasons: [],
+    };
+  }
+
+  evaluateFrameGraphCompatibility(): FrameGraphCompatibilityReport {
+    if (this.frameGraphController) {
+      return this.frameGraphController.evaluateCompatibility();
+    }
+    return {
+      compatible: false,
+      reasons: ['实验性 FrameGraph 管线尚未激活加载。'],
+    };
+  }
+
+  async setExperimentalFrameGraphEnabled(
     enabled: boolean,
     options?: { force?: boolean },
   ): Promise<{ active: boolean; reasons: string[] }> {
     if (!enabled) {
-      this.frameGraphController.disable();
-      return Promise.resolve({ active: false, reasons: [] });
+      this.frameGraphController?.disable();
+      return { active: false, reasons: [] };
     }
-    return this.frameGraphController.activate(options);
+    const controller = await this.ensureFrameGraphController();
+    if (!controller || this.document.disposed) {
+      return { active: false, reasons: ['场景或控制器已释放。'] };
+    }
+    return controller.activate(options);
   }
 
   getLargeSceneOptimizationMetrics() {
@@ -499,12 +750,204 @@ export class SceneRuntime {
         pending: this.assets.assetLoadScheduler.getPendingCount(),
         active: this.assets.assetLoadScheduler.getActiveCount(),
       },
-      scriptStartMaterialDirtyGuard: getScriptStartMaterialDirtyGuardMetrics(),
-      webGpuSnapshotRendering: this.webGpuSnapshotController.getMetrics(),
-      clusteredLighting: this.clusteredLightingController.getMetrics(),
+      scriptStartMaterialDirtyGuard: getScriptStartMaterialDirtyGuardMetrics(this.scene),
+      webGpuSnapshotRendering: this.getWebGpuSnapshotMetrics(),
+      clusteredLighting: this.getClusteredLightingMetrics(),
       hybridGpuPicking: this.selection.getHybridGpuPickingMetrics(),
-      frameGraph: this.frameGraphController.getMetrics(),
+      meshBvhPicking: this.selection.getMeshBvhPickingMetrics(),
+      frameGraph: this.getFrameGraphMetrics(),
+      staticDeviceDtx: this.getStaticDeviceDtxBatchMetrics(),
+      materialFragmentation: this.assets.sharedModelAssetCache.getMaterialFragmentationDiagnostics(),
+      shaderWarmup: this.assets.shaderWarmup.getMetrics(),
+      dynamicShadowRefreshInterval: this.environment.getDynamicShadowRefreshInterval(),
+      ssaoQualityBudget: this.environment.getSsaoQualityBudget(),
+      generatedCargoLightingFastPath: this.environment.getGeneratedCargoLightingFastPathMetrics(),
+      vramBudget: this.vramBudgetLedger.getSnapshot(),
+      environmentCache: this.environment.environmentAssetCache.getMetrics(),
     };
+  }
+
+  /** 按需懒加载静态设备 DTX 合批控制器（默认不打入首屏主包）。 */
+  ensureStaticDeviceDtxBatchController(): Promise<StaticDeviceDataTextureBatchController | null> {
+    if (this.document.disposed) return Promise.resolve(null);
+    if (this.staticDeviceDtxController) return Promise.resolve(this.staticDeviceDtxController);
+    if (!this.staticDeviceDtxLoadPromise) {
+      this.staticDeviceDtxLoadPromise = import('./StaticDeviceDataTextureBatchController')
+        .then(({ StaticDeviceDataTextureBatchController: Controller }) => {
+          if (this.document.disposed) return null;
+          if (!this.staticDeviceDtxController) {
+            const controller = new Controller(this.scene, { enabled: this.staticDeviceDtxEnabled });
+            this.staticDeviceDtxController = controller;
+            this.selection.setStaticBatchPickResolver((mesh, faceId) =>
+              controller.pickEntityByHit(mesh, faceId),
+            );
+          } else {
+            this.staticDeviceDtxController.setEnabled(this.staticDeviceDtxEnabled);
+          }
+          return this.staticDeviceDtxController;
+        })
+        .catch((error) => {
+          this.staticDeviceDtxLoadPromise = null;
+          throw error;
+        });
+    }
+    return this.staticDeviceDtxLoadPromise;
+  }
+
+  /** 控制独立事件驱动的静态设备 DTX 合批（默认关闭，不写 .scene.json；启用时按需懒加载）。 */
+  setStaticDeviceDtxBatchingEnabled(enabled: boolean): void {
+    const nextEnabled = Boolean(enabled);
+    this.staticDeviceDtxEnabled = nextEnabled;
+    if (this.staticDeviceDtxController) {
+      this.staticDeviceDtxController.setEnabled(nextEnabled);
+      return;
+    }
+    if (nextEnabled && !this.document.disposed) {
+      void this.ensureStaticDeviceDtxBatchController().catch(() => undefined);
+    }
+  }
+
+  isStaticDeviceDtxBatchingEnabled(): boolean {
+    return this.staticDeviceDtxController
+      ? this.staticDeviceDtxController.isEnabled()
+      : this.staticDeviceDtxEnabled;
+  }
+
+  getStaticDeviceDtxBatchMetrics(): StaticDeviceDtxMetrics {
+    if (this.staticDeviceDtxController) {
+      return this.staticDeviceDtxController.getMetrics();
+    }
+    return {
+      enabled: this.staticDeviceDtxEnabled,
+      dirty: false,
+      registeredDeviceCount: 0,
+      managedDeviceCount: 0,
+      batchCount: 0,
+      batchDrawCallCount: 0,
+      mergedMeshCount: 0,
+      totalMergedVertices: 0,
+      totalMergedTriangles: 0,
+      lutUpdateCount: 0,
+      lutSlotWriteCount: 0,
+      fallbackCount: 0,
+      fallbackReasons: {},
+      registeredFrameObserverCount: 0,
+    };
+  }
+
+  getStaticDeviceDtxBatchController(): StaticDeviceDataTextureBatchController | null {
+    return this.staticDeviceDtxController;
+  }
+
+  /** 只读材质碎片化与共享命中诊断。 */
+  getMaterialFragmentationDiagnostics() {
+    return this.assets.sharedModelAssetCache.getMaterialFragmentationDiagnostics();
+  }
+
+  /** 返回当前场景的 VRAM 预算估算账本快照（只读）。 */
+  getVramBudgetSnapshot(): VramBudgetSnapshot {
+    return this.vramBudgetLedger.getSnapshot();
+  }
+
+  /** 调整当前场景的 VRAM 预算软/硬上限；若当前已超限将触发空闲缓存回收。 */
+  setVramBudgetLimits(limits: { softLimitBytes?: number; hardLimitBytes?: number }): void {
+    this.vramBudgetLedger.setLimits(limits);
+  }
+
+  /**
+   * 扫描当前 Babylon Scene 活跃几何与纹理并同步到 VRAM 账本（扣除活跃环境源重叠部分防重复记账）。
+   * 完整估算器按需懒加载；首次调用尚未就绪时使用轻量几何/纹理维度回退并后台预热完整估算器。
+   */
+  syncVramBudgetFromScene(): VramBudgetSnapshot {
+    let geometryBytes = 0;
+    let textureBytes = 0;
+    if (this.sceneVramEstimator) {
+      const breakdown = this.sceneVramEstimator(this.scene);
+      geometryBytes = breakdown.geometryBytes;
+      textureBytes = breakdown.textureBytes;
+    } else {
+      for (const mesh of this.scene.meshes) {
+        const verts = mesh.getTotalVertices();
+        if (verts > 0) geometryBytes += verts * 32 + mesh.getTotalIndices() * (verts > 65535 ? 4 : 2);
+      }
+      for (const tex of this.scene.textures) {
+        const size = tex.getSize?.();
+        if (size && size.width > 0 && size.height > 0) textureBytes += Math.ceil(size.width * size.height * 4 * 1.333);
+      }
+      if (!this.sceneVramEstimatorLoading && !this.document.disposed) {
+        this.sceneVramEstimatorLoading = true;
+        void import('../assets/vramBudgetEstimator')
+          .then(({ estimateSceneActiveVramBreakdown }) => {
+            if (!this.document.disposed) this.sceneVramEstimator = estimateSceneActiveVramBreakdown;
+          })
+          .catch(() => {
+            this.sceneVramEstimatorLoading = false;
+          });
+      }
+    }
+    const envMetrics = this.environment.environmentAssetCache.getMetrics();
+    const nonEnvGeometryBytes = Math.max(0, geometryBytes - envMetrics.activeGeometryBytes);
+    const nonEnvTextureBytes = Math.max(0, textureBytes - envMetrics.activeTextureBytes);
+    if (nonEnvGeometryBytes > 0) {
+      this.vramBudgetLedger.record({
+        resourceKey: 'scene:active-geometry',
+        category: 'geometry',
+        label: 'scene-active-geometry',
+        bytes: nonEnvGeometryBytes,
+        referenceCount: 1,
+      });
+    } else {
+      this.vramBudgetLedger.remove('scene:active-geometry');
+    }
+    if (nonEnvTextureBytes > 0) {
+      this.vramBudgetLedger.record({
+        resourceKey: 'scene:active-textures',
+        category: 'texture',
+        label: 'scene-active-textures',
+        bytes: nonEnvTextureBytes,
+        referenceCount: 1,
+      });
+    } else {
+      this.vramBudgetLedger.remove('scene:active-textures');
+    }
+    return this.vramBudgetLedger.getSnapshot();
+  }
+
+  /** 主动按 LRU 淘汰空闲（referenceCount === 0）环境源容器。 */
+  evictIdleEnvironmentCache(options?: EnvironmentCacheEvictOptions): EnvironmentCacheEvictionResult {
+    return this.environment.environmentAssetCache.evictIdleToBudget(options);
+  }
+
+  /** 按需动态加载 P2 大场景优化桥接器（不打入 Viewer 首屏包，默认关闭）。 */
+  ensureP2Optimizations(): Promise<SceneP2OptimizationsBridge | null> {
+    return this.document.disposed
+      ? Promise.resolve(null)
+      : (this.p2p ??= import('./sceneP2OptimizationsBridge')
+          .then((m) => (
+            this.document.disposed
+              ? null
+              : (this.p2 = new m.default(this.scene, this.vramBudgetLedger))
+          ))
+          .catch((e) => {
+            this.p2p = null;
+            throw e;
+          }));
+  }
+
+  /** 只读 P2 优化指标；桥接未加载时返回零分配冻结空态。 */
+  getP2OptimizationMetrics(): Readonly<SceneP2OptimizationMetrics> {
+    return this.p2 ? this.p2.getMetrics() : EMPTY_P2_METRICS;
+  }
+
+  /** 通过 Electron 受控 IPC 查询 GPU 进程内存指标；非 Electron（如 Web Viewer）环境下优雅返回 null。 */
+  async getGpuProcessMemoryMetrics(): Promise<GpuProcessMemoryMetrics | null> {
+    const reader = typeof window !== 'undefined' ? window.editorApi?.getGpuProcessMemoryMetrics : undefined;
+    if (typeof reader !== 'function') return null;
+    try {
+      return await reader();
+    } catch {
+      return null;
+    }
   }
 
   beginTelemetryPreview(): void { return this.telemetry.beginTelemetryPreview(); }
@@ -754,6 +1197,47 @@ export class SceneRuntime {
   /** 准备阶段shader预热内部A/B入口；不写入场景或修改任何画质默认值。 */
   setPreparationShaderWarmupEnabled(enabled: boolean): void { this.assets.shaderWarmup.setEnabled(enabled); }
 
+  /** 显式开关场景级全变体异步着色器预热（默认关闭，不写 .scene.json）。 */
+  setSceneVariantWarmupEnabled(enabled: boolean): void {
+    this.assets.setSceneVariantWarmupEnabled(enabled);
+  }
+
+  isSceneVariantWarmupEnabled(): boolean {
+    return this.assets.isSceneVariantWarmupEnabled();
+  }
+
+  scheduleSceneVariantWarmup(
+    options?: SceneMaterialsWarmupOptions,
+  ): Promise<SceneMaterialsWarmupResult> {
+    return this.assets.scheduleSceneVariantWarmup(options);
+  }
+
+  /** 配置当前场景原生动态阴影刷新分频（默认 1 为每帧，不写 .scene.json）。 */
+  setDynamicShadowRefreshInterval(frames: number): void {
+    this.environment.setDynamicShadowRefreshInterval(frames);
+  }
+
+  getDynamicShadowRefreshInterval(): number {
+    return this.environment.getDynamicShadowRefreshInterval();
+  }
+
+  forceDynamicShadowRefresh(): void {
+    this.environment.forceDynamicShadowRefresh();
+  }
+
+  /** 配置当前场景 SSAO2 核显/性能档自适应预算（默认关闭，不写 .scene.json）。 */
+  setSsaoQualityBudget(budget: SceneSsaoQualityBudget | null): boolean {
+    return this.environment.setSsaoQualityBudget(budget);
+  }
+
+  getSsaoQualityBudget(): Readonly<SceneSsaoQualityBudget> {
+    return this.environment.getSsaoQualityBudget();
+  }
+
+  getGeneratedCargoLightingFastPathMetrics() {
+    return this.environment.getGeneratedCargoLightingFastPathMetrics();
+  }
+
   /** 只影响本 Scene 的有界矩阵上传实验；不写场景文件，缺省关闭。 */
   setSparseMatrixUploadsEnabled(enabled: boolean): void { setSparseMatrixUploadsEnabled(this.scene, enabled); }
 
@@ -844,6 +1328,9 @@ export class SceneRuntime {
 
   dispose(): void {
     if (!this.document.beginDisposal()) return;
+    this.cancelDecoderWarmup?.();
+    this.cancelDecoderWarmup = null;
+    setSceneScriptStartMaterialDirtyGuardEnabled(this.scene, null);
     const cleanup = (resource: string, action: () => void) => runSceneRuntimeCleanup(this.lifecycleContext, resource, action);
     cleanup('场景打开记录', () => this.completeProjectOpenRuntime('cancelled', 'aborted'));
 
@@ -857,9 +1344,30 @@ export class SceneRuntime {
     cleanup('停止 CAD 加载', () => this.cad.stopUpdates());
     cleanup('停止环境任务', () => this.environment.stopUpdates());
     cleanup('遥测预览复位', () => this.telemetry.endTelemetryPreview());
-    cleanup('实验性 FrameGraph 管线', () => this.frameGraphController.dispose());
-    cleanup('WebGPU 快照渲染', () => this.webGpuSnapshotController.dispose());
-    cleanup('多光源聚类容器', () => this.clusteredLightingController.dispose());
+    cleanup('实验性 FrameGraph 管线', () => {
+      this.frameGraphLoadPromise = null;
+      this.frameGraphController?.dispose();
+      this.frameGraphController = null;
+    });
+    cleanup('解绑静态设备 DTX 拾取解析器', () => this.selection.setStaticBatchPickResolver(null));
+    cleanup('静态设备 DTX 合批', () => {
+      this.staticDeviceDtxEnabled = false;
+      this.staticDeviceDtxLoadPromise = null;
+      this.staticDeviceDtxController?.dispose();
+      this.staticDeviceDtxController = null;
+    });
+    cleanup('WebGPU 快照渲染', () => {
+      this.webGpuSnapshotMode = 'off';
+      this.webGpuSnapshotLoadPromise = null;
+      this.webGpuSnapshotController?.dispose();
+      this.webGpuSnapshotController = null;
+    });
+    cleanup('多光源聚类容器', () => {
+      this.clusteredLightingEnabled = false;
+      this.clusteredLightingLoadPromise = null;
+      this.clusteredLightingController?.dispose();
+      this.clusteredLightingController = null;
+    });
     cleanup('Fetch 运行时', () => this.fetch.dispose());
     cleanup('就绪统计', () => this.readiness.dispose());
     cleanup('货格高亮', () => this.selection.clearSlotHighlights());
@@ -884,6 +1392,14 @@ export class SceneRuntime {
     // 所有共享资源消费者退出后才释放缓存与选择层，文档引用最后清空。
     cleanup('阴影与天空', () => this.environment.dispose());
     cleanup('共享模型资产', () => this.assets.dispose());
+    cleanup('P2', () => {
+      this.p2?.dispose();
+      this.p2 = this.p2p = null;
+    });
+    cleanup('VRAM 预算账本', () => {
+      this.environment.environmentAssetCache.attachVramBudgetLedger(null);
+      this.vramBudgetLedger.dispose();
+    });
     cleanup('选择状态', () => this.selection.dispose());
     cleanup('场景文档', () => this.document.dispose());
     this.preparationClassificationGate = null;

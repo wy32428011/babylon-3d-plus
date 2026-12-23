@@ -767,6 +767,11 @@ export async function publishDigitalTwin(
     }
 
     emit(onProgress, validated.requestId, 'dist-package', '正在生成自包含 Viewer dist 包…', 30);
+    const distAssetOptimizationCacheDir = path.join(
+      workspaceRoot,
+      '.babylon-editor',
+      'dist-asset-optimization-cache',
+    );
     const distPackage = await buildDigitalTwinDistPackage({
       projectId: current.metadata.projectId,
       publishName: current.metadata.projectName,
@@ -777,6 +782,9 @@ export async function publishDigitalTwin(
       signal,
       skyboxCacheContext,
       skyboxValidationCache,
+      assetOptimization: {
+        cacheRootDir: distAssetOptimizationCacheDir,
+      },
       onProgress: (detail, percent) => emit(
         onProgress,
         validated.requestId,

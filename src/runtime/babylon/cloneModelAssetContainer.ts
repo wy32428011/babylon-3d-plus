@@ -21,18 +21,34 @@ export function prepareModelAssetTemplate(source: AssetContainer): void {
   for (const group of source.animationGroups) group.stop(true);
 }
 
+export type ModelContainerCloneStats = {
+  sourceUniqueMaterialCount: number;
+  meshMaterialSlotCount: number;
+  sharedReadonlyMaterialCount: number;
+  ownedClonedMaterialCount: number;
+  intraCloneMaterialReuseCount: number;
+  sharedReadonlyGeometryMeshCount: number;
+  ownedGeometryMeshCount: number;
+};
+
 /**
  * 从只读解析模板创建完整工作容器。默认隔离材质和几何，只有验证后的明确集合才借用源材质。
- * 可写目标及包含可写子材质的 MultiMaterial 继续克隆；可变纹理包装保持独立。
+ * 同一次容器克隆内，多个 Mesh 共享源容器同一 Material 实例时保持单份克隆材质映射；
+ * 可写目标及包含可写子材质的 MultiMaterial 继续克隆；源拥有纹理不进入工作容器释放清单。
  */
-export function cloneModelAssetContainer(source: AssetContainer, shareReadonlyGeometry = false,
-  readonlyMaterials?: ReadonlySet<Material>): AssetContainer {
+export function cloneModelAssetContainer(
+  source: AssetContainer,
+  shareReadonlyGeometry = false,
+  readonlyMaterials?: ReadonlySet<Material>,
+  onStats?: (stats: ModelContainerCloneStats) => void,
+): AssetContainer {
   const scene = source.scene;
   const working = new AssetContainer(scene);
   const materials = new Map<Material, Material>();
   const animations = new Map<Animation, Animation>();
   const materialTargets = new Map<unknown, unknown>();
   const ownedTextures = new Set<AssetContainer['textures'][number]>();
+  const sourceOwnedTextures = new Set<AssetContainer['textures'][number]>(source.textures);
   const readonlyTextures = new Set<AssetContainer['textures'][number]>();
   for (const material of readonlyMaterials ?? []) {
     for (const texture of material.getActiveTextures()) readonlyTextures.add(texture);
@@ -41,6 +57,15 @@ export function cloneModelAssetContainer(source: AssetContainer, shareReadonlyGe
     .filter(node => !node.parent);
   const existingMaterials = new Set([...source.materials, ...source.multiMaterials]
     .filter(material => scene.materials.includes(material) || scene.multiMaterials.includes(material as MultiMaterial)));
+  const stats: ModelContainerCloneStats = {
+    sourceUniqueMaterialCount: 0,
+    meshMaterialSlotCount: 0,
+    sharedReadonlyMaterialCount: 0,
+    ownedClonedMaterialCount: 0,
+    intraCloneMaterialReuseCount: 0,
+    sharedReadonlyGeometryMeshCount: 0,
+    ownedGeometryMeshCount: 0,
+  };
   const cloneAnimation = (animation: Animation): Animation => {
     let copy = animations.get(animation);
     if (!copy) { copy = animation.clone(true); animations.set(animation, copy); }
@@ -48,10 +73,15 @@ export function cloneModelAssetContainer(source: AssetContainer, shareReadonlyGe
   };
   const cloneMaterial = (material: Material): Material => {
     const existing = materials.get(material);
-    if (existing) return existing;
+    if (existing) {
+      stats.intraCloneMaterialReuseCount += 1;
+      return existing;
+    }
+    stats.sourceUniqueMaterialCount += 1;
     if (readonlyMaterials?.has(material)) {
       materials.set(material, material);
       materialTargets.set(material, material);
+      stats.sharedReadonlyMaterialCount += 1;
       return material;
     }
     // Babylon 9 的 instantiateModelsToScene(cloneMaterials=true) 会改写 MultiMaterial
@@ -61,6 +91,7 @@ export function cloneModelAssetContainer(source: AssetContainer, shareReadonlyGe
     if (!copy) throw new Error(`模型材质无法克隆：${material.name}`);
     materials.set(material, copy);
     materialTargets.set(material, copy);
+    stats.ownedClonedMaterialCount += 1;
     if (material instanceof MultiMaterial && copy instanceof MultiMaterial) {
       copy.subMaterials = material.subMaterials.map(child => child ? cloneMaterial(child) : null);
       working.multiMaterials.push(copy);
@@ -70,8 +101,9 @@ export function cloneModelAssetContainer(source: AssetContainer, shareReadonlyGe
     const sourceTextures = material.getActiveTextures();
     const clonedTextures = copy.getActiveTextures();
     for (const texture of clonedTextures) {
-      // 独占 MultiMaterial 可混合独占/只读子材质，不能把借用子材质的纹理加入工作容器释放清单。
-      if (ownedTextures.has(texture) || readonlyTextures.has(texture)) continue;
+      // 独占 MultiMaterial 可混合独占/只读子材质，自定义 clone 也可返回源纹理本身；
+      // 严禁把仍归模板所有的源纹理或借用子材质纹理加入工作容器释放清单。
+      if (ownedTextures.has(texture) || readonlyTextures.has(texture) || sourceOwnedTextures.has(texture)) continue;
       ownedTextures.add(texture);
       working.textures.push(texture);
     }
@@ -109,6 +141,9 @@ export function cloneModelAssetContainer(source: AssetContainer, shareReadonlyGe
             if (!shareReadonlyGeometry) {
               node.makeGeometryUnique();
               if (node.geometry) working.geometries.push(node.geometry);
+              stats.ownedGeometryMeshCount += 1;
+            } else {
+              stats.sharedReadonlyGeometryMeshCount += 1;
             }
             if (node.morphTargetManager) {
               const manager = node.morphTargetManager;
@@ -125,7 +160,10 @@ export function cloneModelAssetContainer(source: AssetContainer, shareReadonlyGe
                 target.animations = target.animations.map(cloneAnimation);
               }
             }
-            if (node.material) node.material = cloneMaterial(node.material);
+            if (node.material) {
+              stats.meshMaterialSlotCount += 1;
+              node.material = cloneMaterial(node.material);
+            }
           }
         } else if (node instanceof TransformNode) working.transformNodes.push(node);
         else if (node instanceof Camera) working.cameras.push(node);
@@ -152,6 +190,7 @@ export function cloneModelAssetContainer(source: AssetContainer, shareReadonlyGe
       }
       working.removeAllFromScene();
     });
+    onStats?.(stats);
     return working;
   } catch (error) {
     working.dispose();

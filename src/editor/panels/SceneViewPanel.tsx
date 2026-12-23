@@ -88,6 +88,7 @@ import {
   createEditorPerformanceRunSession,
   type EditorPerformanceRunSession,
 } from '../runtime/editorPerformanceRunSession';
+import { acquireEditorBabylonDecodeCache } from '../runtime/editorBabylonDecodeCache';
 import { TransformGizmoController, type EntityArrayDragUpdate } from '../../runtime/babylon/TransformGizmoController';
 
 import { useEditorStore, type EntityArrayDirection } from '../store/editorStore';
@@ -269,6 +270,10 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
   useEffect(() => subscribeCadReferenceLoadStatus(status => {
     useEditorStore.getState().reportCadReferenceRuntimeLoad(status);
   }), []);
+  useEffect(() => {
+    const decodeCacheLease = acquireEditorBabylonDecodeCache();
+    return () => decodeCacheLease.release();
+  }, []);
   const gizmoRef = useRef<TransformGizmoController | null>(null);
   const transformPreviewSessionRef = useRef<TransformPreviewSession | null>(null);
   useEffect(() => {
@@ -1055,7 +1060,10 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
         },
         setEnvironmentRuntimeSnapshot,
       );
+      runtime.setAssetLoadConcurrency(6);
+      runtime.setDeferCargoPreloadInInitialLoad(true);
       runtime.setPreparationClassificationGate(() => isScenePreparationActive() && useEditorStore.getState().runtimeMode === 'edit');
+      runtime.setPreparationClassificationEnabled(true);
       const initialPreset = resolveLargeScenePerformancePreset(performanceProfileRef.current);
       runtime.setEnvironmentSelectionOctreeEnabled(initialPreset.enableEnvironmentOctree);
       runtime.setOcclusionCullingEnabled(initialPreset.enableOcclusionCulling);
@@ -1908,8 +1916,7 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
       const batchedEntities = Math.min(expectedBatchedEntities, runtimeMetrics.modelArrayBatchEntityCount);
       const readyNow = settledModels >= totalSceneModels
         && batchedEntities >= expectedBatchedEntities
-        && skyboxReadiness.phase !== 'loading'
-        && runtimeMetrics.loading.cargoPreload.pendingCount === 0;
+        && skyboxReadiness.phase !== 'loading';
       const signature = [
         settledModels,
         batchedEntities,
@@ -1918,7 +1925,6 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
         environmentSnapshot.sourceUrl ?? '',
         skyboxReadiness.phase,
         skyboxReadiness.sourceUrl ?? '',
-        runtimeMetrics.loading.cargoPreload.pendingCount,
       ].join(':');
       sceneRuntimeReadinessStableSamplesRef.current = readyNow && signature === lastSignature
         ? sceneRuntimeReadinessStableSamplesRef.current + 1
@@ -1963,11 +1969,9 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
         stable,
         waitingResource: skyboxReadiness.phase === 'loading'
           ? '正在准备并加载天空 ENV，完成后验证场景首帧…'
-          : runtimeMetrics.loading.cargoPreload.pendingCount > 0
-            ? '正在预取并解码货物模板，完成后验证场景首帧…'
-            : !environmentReady
-              ? `正在准备环境模型：${sceneDocument.sceneSettings.environment?.displayName || '场景环境'}`
-              : null,
+          : !environmentReady
+            ? `正在准备环境模型：${sceneDocument.sceneSettings.environment?.displayName || '场景环境'}`
+            : null,
       });
       if (stable && preparationState.runtime.forcedSettled) stopReadinessPolling();
 

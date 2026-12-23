@@ -9,7 +9,7 @@ import { recoverLocalSceneResourceTransaction } from './localSceneRecoveryServic
 import { planSceneModelUpdates, matchSceneModelUpdates, getSceneEnvironmentUpdateReference, findCurrentSceneModelReplacement, type SceneModelCatalogEntry } from '../shared/sceneModelUpdatePlan.js';
 import { app, BrowserWindow } from 'electron';
 import { createHash, randomUUID } from 'node:crypto';
-import { constants as fsConstants, createReadStream, promises as fs } from 'node:fs';
+import { constants as fsConstants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as waitForRenameRetry } from 'node:timers/promises';
 import { getHeapStatistics } from 'node:v8';
@@ -117,8 +117,18 @@ import {
   extractZipSecurely,
   isPathInside,
 } from './dataPlatformTransfer.js';
+import {
+  clearDataPlatformWarmOpenManifest,
+  computeDeterministicAssetPackageRevision,
+  hasDifferentProjectDirectoryContent,
+  mapWithBoundedConcurrency,
+  tryWarmOpenDataPlatformProject,
+  writeDataPlatformWarmOpenManifest,
+  type WarmOpenRemotePackageRecord,
+} from './dataPlatformWarmOpenFastPath.ts';
 
 const PROJECT_DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
+const MODEL_LIBRARY_SCAN_CONCURRENCY = 6;
 const DATA_PLATFORM_WORKSPACE_DIRECTORY = 'data-platform-workspace';
 const TEST_STORAGE_ROOT_ENV = 'ZENDING_EDITOR_STORAGE_ROOT';
 const TEST_STORAGE_OVERRIDE_GUARD_ENV = 'ZENDING_ALLOW_STORAGE_ROOT_OVERRIDE';
@@ -1035,54 +1045,96 @@ async function openDataPlatformProjectInternal(
   };
   let materializePhase: ProjectOpenSpanToken | undefined;
   try {
-  // 工作目录是可编辑副本。发布失败也会先写入本地文件，绑定版本号不能作为内容一致的依据。
+  // 工作目录是可编辑副本。发布失败也会先写入本地文件，绑定版本号不能作为内容一致的依据；
+  // 仅当服务端返回可信内容摘要/强 ETag 与上次落盘完全一致，且本地工作区快照校验无未保存修改时才命中暖打开快路。
   if (project.latestEditorProjectPackageUrl) {
     const packageUrl = project.latestEditorProjectPackageUrl;
-    const openRoot = path.join(projectRoot, '.babylon-editor', `data-platform-open-${randomUUID()}`);
-    const archivePath = path.join(openRoot, 'project-package.zip');
-    const extractRoot = path.join(openRoot, 'extracted');
-    assertPathInside(projectRoot, openRoot, '工程包暂存目录');
-    await fs.rm(openRoot, { recursive: true, force: true });
-
-    let preserveOpenRoot = false;
-    try {
-      await fs.mkdir(openRoot, { recursive: true });
-      await measureProjectTracePhase(trace, 'sourceDownload', signal, () => downloadRemoteFile({
+    let warmOpened: { sceneFilePath: string; warning: string | null } | null = null;
+    if (existingBinding && typeof tryWarmOpenDataPlatformProject === 'function') {
+      const warmDecision = await tryWarmOpenDataPlatformProject({
+        projectRoot,
         baseUrl,
-        remoteUrl: packageUrl,
-        destinationPath: archivePath,
+        project,
+        packageUrl,
         signal,
-        timeoutMs: PROJECT_DOWNLOAD_TIMEOUT_MS,
-        context: `下载项目“${project.projectName}”工程包`,
-      }));
-      const detection = await measureProjectTracePhase(trace, 'sourceExtractValidate', signal, async () => {
-        await extractZipSecurely(archivePath, extractRoot, signal);
-        const detected = await detectCurrentProjectPackage(extractRoot);
-        if (detected.kind !== 'current') throw new Error(`数据中台工程包无法打开：${detected.reason}。未回退到本地工程。`);
-        return detected;
       });
-
-      if (detection.kind === 'current') {
-        materializePhase = observeProjectTrace(trace, recorder => recorder.beginPhase('projectMaterialize'));
-        const materialized = await materializeCurrentProjectPackage({
-          editorRoot: projectRoot,
-          packageRoot: detection.packageRoot,
-          sceneSourcePaths: detection.sceneFilePaths,
-          entrySceneSourcePath: detection.sceneFilePath,
-          project,
-          openRoot,
-          beforePromote: preserveLocalChanges,
-          signal,
-        });
-        source = 'package';
-        sceneFilePath = materialized.sceneFilePath;
-        warning = [warning, materialized.warning].filter(Boolean).join('；') || null;
+      if (warmDecision.hit) {
+        warmOpened = {
+          sceneFilePath: warmDecision.sceneFilePath,
+          warning: warmDecision.warning,
+        };
       }
-    } catch (error) {
-      preserveOpenRoot = error instanceof DataPlatformRollbackError;
-      throw error;
-    } finally {
-      if (!preserveOpenRoot) await fs.rm(openRoot, { recursive: true, force: true }).catch(() => undefined);
+    }
+
+    if (warmOpened) {
+      for (const phase of ['sourceDownload', 'sourceExtractValidate'] as const) observeProjectTrace(trace, recorder => {
+        recorder.beginPhase(phase).end('skipped', 'cache-hit');
+      });
+      materializePhase = observeProjectTrace(trace, recorder => recorder.beginPhase('projectMaterialize'));
+      source = 'package';
+      sceneFilePath = warmOpened.sceneFilePath;
+      warning = [warning, warmOpened.warning].filter(Boolean).join('；') || null;
+    } else {
+      const openRoot = path.join(projectRoot, '.babylon-editor', `data-platform-open-${randomUUID()}`);
+      const archivePath = path.join(openRoot, 'project-package.zip');
+      const extractRoot = path.join(openRoot, 'extracted');
+      assertPathInside(projectRoot, openRoot, '工程包暂存目录');
+      await fs.rm(openRoot, { recursive: true, force: true });
+
+      let preserveOpenRoot = false;
+      try {
+        await fs.mkdir(openRoot, { recursive: true });
+        const downloadResult = await measureProjectTracePhase(trace, 'sourceDownload', signal, () => downloadRemoteFile({
+          baseUrl,
+          remoteUrl: packageUrl,
+          destinationPath: archivePath,
+          signal,
+          timeoutMs: PROJECT_DOWNLOAD_TIMEOUT_MS,
+          context: `下载项目“${project.projectName}”工程包`,
+          computeSha256: true,
+        }));
+        const detection = await measureProjectTracePhase(trace, 'sourceExtractValidate', signal, async () => {
+          await extractZipSecurely(archivePath, extractRoot, signal);
+          const detected = await detectCurrentProjectPackage(extractRoot);
+          if (detected.kind !== 'current') throw new Error(`数据中台工程包无法打开：${detected.reason}。未回退到本地工程。`);
+          return detected;
+        });
+
+        if (detection.kind === 'current') {
+          materializePhase = observeProjectTrace(trace, recorder => recorder.beginPhase('projectMaterialize'));
+          const warmOpenRemote = downloadResult?.sha256
+            ? {
+                baseUrl,
+                packageUrl,
+                remote: {
+                  packageSha256: downloadResult.sha256,
+                  packageBytes: downloadResult.bytes,
+                  etag: downloadResult.etag,
+                  contentSha256Header: downloadResult.contentSha256,
+                },
+              }
+            : undefined;
+          const materialized = await materializeCurrentProjectPackage({
+            editorRoot: projectRoot,
+            packageRoot: detection.packageRoot,
+            sceneSourcePaths: detection.sceneFilePaths,
+            entrySceneSourcePath: detection.sceneFilePath,
+            project,
+            openRoot,
+            beforePromote: preserveLocalChanges,
+            signal,
+            warmOpenRemote,
+          });
+          source = 'package';
+          sceneFilePath = materialized.sceneFilePath;
+          warning = [warning, materialized.warning].filter(Boolean).join('；') || null;
+        }
+      } catch (error) {
+        preserveOpenRoot = error instanceof DataPlatformRollbackError;
+        throw error;
+      } finally {
+        if (!preserveOpenRoot) await fs.rm(openRoot, { recursive: true, force: true }).catch(() => undefined);
+      }
     }
   } else {
     for (const phase of ['sourceDownload', 'sourceExtractValidate'] as const) observeProjectTrace(trace, recorder => {
@@ -1209,47 +1261,9 @@ async function createLocalConflictCopy(
   }
 }
 
-/** 比较刚下载并重定位的远端内容，避免以版本号或 mtime 推测本地是否有修改。空目录不构成修改。 */
+/** 比较刚下载并重定位的远端内容：路径集合 -> 并发 size 短路 -> 小文件优先并发流式字节比对（首差异立即中止）。 */
 async function hasDifferentLocalProjectContent(projectRoot: string, stagedRoot: string, signal: AbortSignal): Promise<boolean> {
-  const collectFiles = async (root: string): Promise<Map<string, string>> => {
-    const files = new Map<string, string>();
-    for (const directory of ['Scenes', 'Assets']) {
-      const pending = [path.join(root, directory)];
-      while (pending.length) {
-        signal.throwIfAborted();
-        const current = pending.pop()!;
-        const entries = await fs.readdir(current, { withFileTypes: true }).catch(error => {
-          if (isNodeError(error) && error.code === 'ENOENT' && current === path.join(root, directory)) return [];
-          throw error;
-        });
-        for (const entry of entries) {
-          const filePath = path.join(current, entry.name);
-          if (entry.isDirectory() && !entry.isSymbolicLink()) pending.push(filePath);
-          else files.set(path.relative(root, filePath).replace(/\\/g, '/'), filePath);
-          if (files.size + pending.length > 200_000) throw new Error('本地工程文件数量过大，无法安全比较并保留副本。');
-        }
-      }
-    }
-    return files;
-  };
-  const local = await collectFiles(projectRoot);
-  if (local.size === 0) return false;
-  const remote = await collectFiles(stagedRoot);
-  if (local.size !== remote.size) return true;
-  const hashFile = async (filePath: string): Promise<string> => {
-    const digest = createHash('sha256');
-    for await (const chunk of createReadStream(filePath, { signal })) digest.update(chunk);
-    return digest.digest('hex');
-  };
-  for (const [relative, localPath] of local) {
-    signal.throwIfAborted();
-    const remotePath = remote.get(relative);
-    if (!remotePath) return true;
-    const [localStat, remoteStat] = await Promise.all([fs.lstat(localPath), fs.lstat(remotePath)]);
-    if (!localStat.isFile() || localStat.isSymbolicLink() || localStat.size !== remoteStat.size) return true;
-    if (await hashFile(localPath) !== await hashFile(remotePath)) return true;
-  }
-  return false;
+  return hasDifferentProjectDirectoryContent(projectRoot, stagedRoot, signal);
 }
 
 function toProjectRelativePath(projectRoot: string, filePath: string): string {
@@ -1391,6 +1405,11 @@ async function materializeCurrentProjectPackage(options: {
   openRoot: string;
   beforePromote: (stagedRoot: string) => Promise<void>;
   signal: AbortSignal;
+  warmOpenRemote?: {
+    baseUrl: string;
+    packageUrl: string;
+    remote: WarmOpenRemotePackageRecord;
+  };
 }): Promise<{ sceneFilePath: string | null; warning: string | null }> {
   const transactionRoot = path.join(options.openRoot, 'materialize');
   const stagedRoot = path.join(transactionRoot, 'staged');
@@ -1463,11 +1482,31 @@ async function materializeCurrentProjectPackage(options: {
     promotionItems.push(indexItem);
     await promoteItem(indexItem, options.signal);
 
+    const scanWarning = rebuilt.skipped.length > 0
+      ? `工程已打开，但有 ${rebuilt.skipped.length} 个本地模型包未通过扫描：${rebuilt.skipped.slice(0, 3).join('；')}`
+      : null;
+
+    if (entrySceneTargetPath && options.warmOpenRemote) {
+      await writeDataPlatformWarmOpenManifest({
+        projectRoot: options.editorRoot,
+        baseUrl: options.warmOpenRemote.baseUrl,
+        project: options.project,
+        packageUrl: options.warmOpenRemote.packageUrl,
+        remote: options.warmOpenRemote.remote,
+        entrySceneFilePath: entrySceneTargetPath,
+        materializeWarning: scanWarning,
+        signal: options.signal,
+      }).catch(async (error) => {
+        if (options.signal.aborted) throw error;
+        await clearDataPlatformWarmOpenManifest(options.editorRoot);
+      });
+    } else {
+      await clearDataPlatformWarmOpenManifest(options.editorRoot);
+    }
+
     return {
       sceneFilePath: entrySceneTargetPath ?? null,
-      warning: rebuilt.skipped.length > 0
-        ? `工程已打开，但有 ${rebuilt.skipped.length} 个本地模型包未通过扫描：${rebuilt.skipped.slice(0, 3).join('；')}`
-        : null,
+      warning: scanWarning,
     };
   } catch (error) {
     const rollbackErrors = await rollbackPromotionItems(promotionItems);
@@ -1517,38 +1556,57 @@ async function scanCurrentModelLibrary(editorRoot: string): Promise<{ assets: Pr
   const environmentsRoot = getProjectEnvironmentsRoot(editorRoot);
   const candidates: Array<{ packagePath: string; libraryKind: 'model' | 'environment' }> = [];
 
-  for (const entry of await safeReadDirectories(modelsRoot)) {
+  for (const entry of (await safeReadDirectories(modelsRoot)).sort()) {
     const entryPath = path.join(modelsRoot, entry);
     if (entry.toLowerCase() !== 'combomodels') {
       candidates.push({ packagePath: entryPath, libraryKind: 'model' });
       continue;
     }
-    for (const comboEntry of await safeReadDirectories(entryPath)) {
+    for (const comboEntry of (await safeReadDirectories(entryPath)).sort()) {
       candidates.push({ packagePath: path.join(entryPath, comboEntry), libraryKind: 'model' });
     }
   }
-  for (const entry of await safeReadDirectories(environmentsRoot)) {
+  for (const entry of (await safeReadDirectories(environmentsRoot)).sort()) {
     candidates.push({ packagePath: path.join(environmentsRoot, entry), libraryKind: 'environment' });
   }
 
-  for (const candidate of candidates) {
-    try {
-      await assertModelPackageScanCapacity(candidate.packagePath);
-      const result = await scanModelPackage(candidate.packagePath);
-      if (result.asset) {
-        assets.push({
-          ...result.asset,
-          assetRevision: `${Date.now().toString(36)}-${randomUUID()}`,
-          kind: 'model',
-          libraryKind: candidate.libraryKind,
-        });
-      } else if (result.skipped) {
-        skipped.push(`${path.basename(candidate.packagePath)}：${result.skipped.reason}`);
+  const outcomes = await mapWithBoundedConcurrency(
+    candidates,
+    MODEL_LIBRARY_SCAN_CONCURRENCY,
+    async (candidate): Promise<{ asset?: ProjectModelAssetEntry; skipped: string[] }> => {
+      const skipped: string[] = [];
+      try {
+        await assertModelPackageScanCapacity(candidate.packagePath);
+        const result = await scanModelPackage(candidate.packagePath);
+        if (result.asset) {
+          const assetRevision = await computeDeterministicAssetPackageRevision(
+            candidate.packagePath,
+            candidate.libraryKind,
+          );
+          return {
+            asset: {
+              ...result.asset,
+              assetRevision,
+              kind: 'model',
+              libraryKind: candidate.libraryKind,
+            },
+            skipped,
+          };
+        }
+        if (result.skipped) {
+          skipped.push(`${path.basename(candidate.packagePath)}：${result.skipped.reason}`);
+        }
+      } catch (error) {
+        if (error instanceof ProjectPackageCapacityError) throw error;
+        skipped.push(`${path.basename(candidate.packagePath)}：${error instanceof Error ? error.message : String(error)}`);
       }
-    } catch (error) {
-      if (error instanceof ProjectPackageCapacityError) throw error;
-      skipped.push(`${path.basename(candidate.packagePath)}：${error instanceof Error ? error.message : String(error)}`);
-    }
+      return { skipped };
+    },
+  );
+
+  for (const outcome of outcomes) {
+    if (outcome.asset) assets.push(outcome.asset);
+    if (outcome.skipped.length > 0) skipped.push(...outcome.skipped);
   }
 
   return { assets, skipped };

@@ -39,6 +39,7 @@ import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
 import { visibleAsBoolean, visibleAsColor3, visibleAsNumber, visibleAsString } from "babylonjs-editor-tools";
 import { Color3 } from "@babylonjs/core/Maths/math.color";
 import { Vector3 } from "@babylonjs/core/Maths/math.vector";
+import { cloneDetachedModelMaterial } from "zending-3d-runtime";
 // 参数长度统一使用米；contentRoot 的基础 scaling 已由编辑器包含源单位换算。
 
 /**
@@ -910,7 +911,13 @@ export class ParametricModelRuntimeComponent {
 		const cacheKey = String(baseMaterial.uniqueId ?? baseMaterial.id ?? baseMaterial.name ?? "material");
 		const cached = this.appearanceMaterials.get(cacheKey);
 		if (cached) { return cached; }
-		const cloned = baseMaterial.clone(`${String(baseMaterial.name ?? "material")}_shuttle_${this.appearanceMaterials.size}`);
+		const cloned = typeof cloneDetachedModelMaterial === "function"
+			? cloneDetachedModelMaterial(
+				baseMaterial,
+				baseMaterial.clone,
+				`${String(baseMaterial.name ?? "material")}_shuttle_${this.appearanceMaterials.size}`,
+			)
+			: baseMaterial.clone(`${String(baseMaterial.name ?? "material")}_shuttle_${this.appearanceMaterials.size}`);
 		if (!cloned) { return null; }
 		this.appearanceMaterials.set(cacheKey, cloned);
 		return cloned;

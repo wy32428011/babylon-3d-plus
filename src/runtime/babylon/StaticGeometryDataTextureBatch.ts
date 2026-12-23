@@ -3,6 +3,7 @@ import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial.js'
 import { Mesh } from '@babylonjs/core/Meshes/mesh.js';
 import { VertexData } from '@babylonjs/core/Meshes/mesh.vertexData.js';
 import type { AbstractMesh, Material, Observer, Scene } from '@babylonjs/core';
+import { cloneMaterialWithSharedTexturePixels } from './cloneMaterialWithSharedTexturePixels.ts';
 import {
   STATIC_BATCH_MAX_SLOT_LIMIT,
   STATIC_BATCH_MAX_SLOTS,
@@ -36,12 +37,27 @@ export type StaticDtxPickResult = {
   sourceMesh: Mesh;
 };
 
+export type StaticDtxPickOptions = {
+  respectVisibility?: boolean;
+  respectPickable?: boolean;
+};
+
 export type StaticGeometryDataTextureBatchOptions = {
   namePrefix?: string;
   maxVertices?: number;
   maxIndices?: number;
   maxSlots?: number;
   metadata?: Record<string, unknown>;
+};
+
+export type StaticDtxBatchMetrics = {
+  readonly chunkCount: number;
+  readonly entityCount: number;
+  readonly batchedMeshCount: number;
+  readonly totalVertices: number;
+  readonly totalTriangles: number;
+  readonly lutUploadCount: number;
+  readonly lutSlotWriteCount: number;
 };
 
 type BatchChunk = {
@@ -52,6 +68,10 @@ type BatchChunk = {
   entitySlots: Map<string, number>;
   entitySources: Map<string, Mesh>;
   entityPickable: Map<string, boolean>;
+  entityVisible: Map<string, boolean>;
+  sourceMeshes: Mesh[];
+  totalVertices: number;
+  totalTriangles: number;
 };
 
 const EXCLUDED_STATIC_ATTRIBUTES = new Set([
@@ -75,21 +95,34 @@ export function readStaticDtxBatchFromMesh(
  * 将同材质但几何形状不同的静态单例 Mesh 烘焙至世界空间并合并为 VBO 大网格，
  * 配合片元着色器 Data Texture 实现零重建的逐实体显隐、色调与高亮切换，
  * 并通过连续三角区间二分查找支持 faceId -> entityId 精确反查。
+ * 严格守恒全部三角面（零删面、不减模），且只拥有自身创建的载体网格与克隆材质。
  */
 export class StaticGeometryDataTextureBatch {
   public readonly meshes: Mesh[];
   private readonly chunks: BatchChunk[];
   private readonly allEntityIds: string[];
+  private readonly batchedSourceMeshes: Set<Mesh>;
+  private readonly totalVertices: number;
+  private readonly totalTriangles: number;
   private disposed = false;
 
   private constructor(chunks: BatchChunk[]) {
     this.chunks = chunks;
     this.meshes = chunks.map((chunk) => chunk.mesh);
     const idSet = new Set<string>();
+    const sourceMeshSet = new Set<Mesh>();
+    let totalVertices = 0;
+    let totalTriangles = 0;
     for (const chunk of chunks) {
+      totalVertices += chunk.totalVertices;
+      totalTriangles += chunk.totalTriangles;
       for (const entityId of chunk.entitySlots.keys()) idSet.add(entityId);
+      for (const sourceMesh of chunk.sourceMeshes) sourceMeshSet.add(sourceMesh);
     }
     this.allEntityIds = [...idSet];
+    this.batchedSourceMeshes = sourceMeshSet;
+    this.totalVertices = totalVertices;
+    this.totalTriangles = totalTriangles;
   }
 
   /** 根据输入静态部件构建一个或多个合批载体；合法部件少于 2 个时返回 null。 */
@@ -99,9 +132,18 @@ export class StaticGeometryDataTextureBatch {
     options: StaticGeometryDataTextureBatchOptions = {},
   ): StaticGeometryDataTextureBatch | null {
     if (scene.isDisposed || parts.length < 2) return null;
-    const maxVertices = Math.max(3, Math.min(STATIC_MERGE_MAX_VERTICES, options.maxVertices ?? STATIC_MERGE_MAX_VERTICES));
-    const maxIndices = Math.max(3, Math.min(STATIC_MERGE_MAX_INDICES, options.maxIndices ?? STATIC_MERGE_MAX_INDICES));
-    const maxSlots = Math.max(1, Math.min(STATIC_BATCH_MAX_SLOT_LIMIT, options.maxSlots ?? STATIC_BATCH_MAX_SLOTS));
+    const maxVertices = Math.max(
+      3,
+      Math.min(STATIC_MERGE_MAX_VERTICES, options.maxVertices ?? STATIC_MERGE_MAX_VERTICES),
+    );
+    const maxIndices = Math.max(
+      3,
+      Math.min(STATIC_MERGE_MAX_INDICES, options.maxIndices ?? STATIC_MERGE_MAX_INDICES),
+    );
+    const maxSlots = Math.max(
+      1,
+      Math.min(STATIC_BATCH_MAX_SLOT_LIMIT, options.maxSlots ?? STATIC_BATCH_MAX_SLOTS),
+    );
     const namePrefix = options.namePrefix ?? '__staticDtxBatch';
 
     const validParts = parts.filter((part) => isValidStaticDtxPart(part.mesh));
@@ -116,7 +158,9 @@ export class StaticGeometryDataTextureBatch {
     if (!baseKinds.includes('position')) return null;
     const baseKey = baseKinds.join(',');
     const homogeneousParts = validParts.filter(
-      (part) => getStaticAttributeKinds(part.mesh).join(',') === baseKey,
+      (part) =>
+        part.mesh.material?.constructor === firstMaterial.constructor
+        && getStaticAttributeKinds(part.mesh).join(',') === baseKey,
     );
     if (homogeneousParts.length < 2) return null;
 
@@ -140,10 +184,10 @@ export class StaticGeometryDataTextureBatch {
       if (vertCount > maxVertices || idxCount > maxIndices) continue;
       const wouldAddNewEntity = !currentEntitySet.has(part.entityId);
       if (
-        currentBucket.length > 0 &&
-        (currentVertices + vertCount > maxVertices ||
-          currentIndices + idxCount > maxIndices ||
-          (wouldAddNewEntity && currentEntitySet.size >= maxSlots))
+        currentBucket.length > 0
+        && (currentVertices + vertCount > maxVertices
+          || currentIndices + idxCount > maxIndices
+          || (wouldAddNewEntity && currentEntitySet.size >= maxSlots))
       ) {
         flushBucket();
       }
@@ -170,6 +214,8 @@ export class StaticGeometryDataTextureBatch {
         const entitySlots = new Map<string, number>();
         const entitySources = new Map<string, Mesh>();
         const entityPickable = new Map<string, boolean>();
+        const entityVisible = new Map<string, boolean>();
+        const sourceMeshes: Mesh[] = [];
         let faceCursor = 0;
         let nextSlot = 0;
 
@@ -191,6 +237,11 @@ export class StaticGeometryDataTextureBatch {
           // Babylon 9.12 的 VertexData.transform 已对负行列式有索引三角面翻转绕序，
           // transformVertexDataPreservingNormals 补齐了无索引情况，此处不得重复翻转。
 
+          const vertCount = vertexData.positions.length / 3;
+          const indexCount = vertexData.indices?.length ?? 0;
+          const faceCount = indexCount > 0 ? Math.floor(indexCount / 3) : Math.floor(vertCount / 3);
+          if (faceCount <= 0) continue;
+
           let slot = entitySlots.get(part.entityId);
           if (slot === undefined) {
             slot = nextSlot;
@@ -198,12 +249,8 @@ export class StaticGeometryDataTextureBatch {
             entitySlots.set(part.entityId, slot);
             entitySources.set(part.entityId, part.mesh);
             entityPickable.set(part.entityId, part.mesh.isPickable);
+            entityVisible.set(part.entityId, true);
           }
-
-          const vertCount = vertexData.positions.length / 3;
-          const indexCount = vertexData.indices?.length ?? 0;
-          const faceCount = indexCount > 0 ? Math.floor(indexCount / 3) : Math.floor(vertCount / 3);
-          if (faceCount <= 0) continue;
 
           for (let i = 0; i < vertCount; i += 1) {
             slotValues.push(slot);
@@ -215,6 +262,7 @@ export class StaticGeometryDataTextureBatch {
             slot,
             sourceMesh: part.mesh,
           });
+          sourceMeshes.push(part.mesh);
           faceCursor += faceCount;
           vertexDatas.push(vertexData);
         }
@@ -227,6 +275,19 @@ export class StaticGeometryDataTextureBatch {
         const carrierMesh = new Mesh(`${namePrefix}_${bucketIndex}`, scene);
         createdMeshes.push(carrierMesh);
         mergedVertexData.applyToMesh(carrierMesh, false);
+
+        // 红线 R3 守门：合并后三角面总数必须与全部源网格三角面之和完全相等（零删面）。
+        const mergedIndexCount = carrierMesh.getTotalIndices();
+        const mergedTriangleCount =
+          mergedIndexCount > 0
+            ? Math.floor(mergedIndexCount / 3)
+            : Math.floor(carrierMesh.getTotalVertices() / 3);
+        if (mergedTriangleCount !== faceCursor) {
+          throw new Error(
+            `静态 DTX 合批三角面守恒校验失败：expected=${faceCursor}, actual=${mergedTriangleCount}`,
+          );
+        }
+
         carrierMesh.setVerticesData(
           STATIC_BATCH_SLOT_ATTRIBUTE,
           new Float32Array(slotValues),
@@ -248,7 +309,10 @@ export class StaticGeometryDataTextureBatch {
 
         const slotCount = Math.max(1, nextSlot);
         const { material: clonedMaterial, plugin } = withNewMaterialDirtyGuard(scene, () => {
-          const cloned: Material | null = firstMaterial.clone(`${namePrefix}_mat_${bucketIndex}`);
+          const cloned: Material | null = cloneMaterialWithSharedTexturePixels(
+            firstMaterial,
+            `${namePrefix}_mat_${bucketIndex}`,
+          );
           if (!(cloned instanceof PBRMaterial) && !(cloned instanceof StandardMaterial)) {
             cloned?.dispose();
             throw new Error('克隆静态合批材质失败。');
@@ -271,6 +335,10 @@ export class StaticGeometryDataTextureBatch {
           entitySlots,
           entitySources,
           entityPickable,
+          entityVisible,
+          sourceMeshes,
+          totalVertices: carrierMesh.getTotalVertices(),
+          totalTriangles: mergedTriangleCount,
         });
       }
 
@@ -282,10 +350,12 @@ export class StaticGeometryDataTextureBatch {
       }
 
       const batch = new StaticGeometryDataTextureBatch(chunks);
+      const customMetadata = options.metadata ?? {};
+      const isIndependentStaticDeviceBatch = customMetadata.staticDeviceDtxBatch === true;
       for (const chunk of chunks) {
         chunk.mesh.metadata = {
-          ...(options.metadata ?? {}),
-          motionStaticDtxBatch: true,
+          ...customMetadata,
+          ...(isIndependentStaticDeviceBatch ? {} : { motionStaticDtxBatch: true }),
           staticDtxBatch: batch,
         };
       }
@@ -306,14 +376,60 @@ export class StaticGeometryDataTextureBatch {
     return this.allEntityIds;
   }
 
+  getEntityCount(): number {
+    return this.allEntityIds.length;
+  }
+
+  getBatchedSourceMeshes(): ReadonlySet<Mesh> {
+    return this.batchedSourceMeshes;
+  }
+
+  getBatchedMeshCount(): number {
+    return this.batchedSourceMeshes.size;
+  }
+
+  getMetrics(): StaticDtxBatchMetrics {
+    let lutUploadCount = 0;
+    let lutSlotWriteCount = 0;
+    for (const chunk of this.chunks) {
+      lutUploadCount += chunk.plugin.getUploadCount();
+      lutSlotWriteCount += chunk.plugin.getSlotWriteCount();
+    }
+    return {
+      chunkCount: this.chunks.length,
+      entityCount: this.allEntityIds.length,
+      batchedMeshCount: this.batchedSourceMeshes.size,
+      totalVertices: this.totalVertices,
+      totalTriangles: this.totalTriangles,
+      lutUploadCount,
+      lutSlotWriteCount,
+    };
+  }
+
   hasEntity(entityId: string): boolean {
     return this.chunks.some((chunk) => chunk.entitySlots.has(entityId));
   }
 
+  isEntityVisible(entityId: string): boolean {
+    for (const chunk of this.chunks) {
+      const visible = chunk.entityVisible.get(entityId);
+      if (visible !== undefined) return visible;
+    }
+    return false;
+  }
+
+  isEntityPickable(entityId: string): boolean {
+    for (const chunk of this.chunks) {
+      const pickable = chunk.entityPickable.get(entityId);
+      if (pickable !== undefined) return pickable;
+    }
+    return false;
+  }
+
   hasPickableEntities(): boolean {
     return this.chunks.some((chunk) => {
-      for (const pickable of chunk.entityPickable.values()) {
-        if (pickable) return true;
+      for (const [entityId, pickable] of chunk.entityPickable.entries()) {
+        if (pickable && chunk.entityVisible.get(entityId) !== false) return true;
       }
       return false;
     });
@@ -356,28 +472,39 @@ export class StaticGeometryDataTextureBatch {
     return [];
   }
 
-  setEntityVisible(entityId: string, visible: boolean): void {
-    if (this.disposed) return;
+  setEntityVisible(entityId: string, visible: boolean): boolean {
+    if (this.disposed) return false;
+    let changed = false;
     for (const chunk of this.chunks) {
       const slot = chunk.entitySlots.get(entityId);
-      if (slot !== undefined) chunk.plugin.setSlotVisible(slot, visible);
+      if (slot !== undefined) {
+        chunk.entityVisible.set(entityId, visible);
+        if (chunk.plugin.setSlotVisible(slot, visible)) changed = true;
+      }
     }
+    return changed;
   }
 
-  setEntityTint(entityId: string, r: number, g: number, b: number): void {
-    if (this.disposed) return;
+  setEntityTint(entityId: string, r: number, g: number, b: number): boolean {
+    if (this.disposed) return false;
+    let changed = false;
     for (const chunk of this.chunks) {
       const slot = chunk.entitySlots.get(entityId);
-      if (slot !== undefined) chunk.plugin.setSlotTint(slot, r, g, b);
+      if (slot !== undefined && chunk.plugin.setSlotTint(slot, r, g, b)) changed = true;
     }
+    return changed;
   }
 
-  setEntityHighlight(entityId: string, r: number, g: number, b: number, strength: number): void {
-    if (this.disposed) return;
+  setEntityHighlight(entityId: string, r: number, g: number, b: number, strength: number): boolean {
+    if (this.disposed) return false;
+    let changed = false;
     for (const chunk of this.chunks) {
       const slot = chunk.entitySlots.get(entityId);
-      if (slot !== undefined) chunk.plugin.setSlotHighlight(slot, r, g, b, strength);
+      if (slot !== undefined && chunk.plugin.setSlotHighlight(slot, r, g, b, strength)) {
+        changed = true;
+      }
     }
+    return changed;
   }
 
   flushStateTexture(): boolean {
@@ -390,7 +517,11 @@ export class StaticGeometryDataTextureBatch {
   }
 
   /** 通过三角形 faceId 二分查找对应的逻辑实体与槽位；默认查询首个分片或指定载体网格。 */
-  resolvePickByFaceId(faceId: number, mesh?: AbstractMesh | null): StaticDtxPickResult | null {
+  resolvePickByFaceId(
+    faceId: number,
+    mesh?: AbstractMesh | null,
+    options?: StaticDtxPickOptions,
+  ): StaticDtxPickResult | null {
     if (this.disposed || !Number.isInteger(faceId) || faceId < 0) return null;
     const chunk = mesh ? this.chunks.find((entry) => entry.mesh === mesh) : this.chunks[0];
     if (!chunk) return null;
@@ -405,6 +536,12 @@ export class StaticGeometryDataTextureBatch {
       } else if (faceId >= entry.faceEnd) {
         low = mid + 1;
       } else {
+        if (options?.respectVisibility && chunk.entityVisible.get(entry.entityId) === false) {
+          return null;
+        }
+        if (options?.respectPickable && chunk.entityPickable.get(entry.entityId) === false) {
+          return null;
+        }
         return {
           entityId: entry.entityId,
           slot: entry.slot,

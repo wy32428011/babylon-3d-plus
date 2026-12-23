@@ -24,6 +24,35 @@ import { RawCubeTexture } from '@babylonjs/core/Materials/Textures/rawCubeTextur
 import type { AssetContainer } from '@babylonjs/core/assetContainer.js';
 import { Material } from '@babylonjs/core/Materials/material.js';
 import { Scene } from '@babylonjs/core/scene.js';
+import type {
+  CollectSceneWarmupOptions,
+  ParallelShaderCompileCapability,
+  SceneMaterialsWarmupOptions,
+  SceneMaterialsWarmupResult,
+  SceneWarmupCandidate,
+} from './sceneVariantShaderWarmup.ts';
+
+export type {
+  CollectSceneWarmupOptions,
+  ParallelShaderCompileCapability,
+  SceneMaterialsWarmupOptions,
+  SceneMaterialsWarmupResult,
+  SceneWarmupCandidate,
+};
+
+const PARALLEL_WARMUP_DEFAULT_CONCURRENCY = 5;
+const SEQUENTIAL_WARMUP_DEFAULT_CONCURRENCY = 2;
+const MAX_WARMUP_CONCURRENCY = 8;
+
+function readParallelShaderCompileSupported(scene: Scene): boolean {
+  try {
+    if (!sceneApi(scene)) return false;
+    const caps = scene.getEngine?.()?.getCaps?.();
+    return Boolean(caps && caps.parallelShaderCompile);
+  } catch {
+    return false;
+  }
+}
 
 type Options = { maxConcurrent?: number; maxPrograms?: number; maxWarmupMs?: number };
 type Job = {
@@ -366,14 +395,17 @@ function waitForCaller(task: Promise<void>, signal?: AbortSignal): Promise<void>
   });
 }
 
-/** 只补预取货物模板的原生实例变体；活动GI/效果继续由原首帧就绪检查准备。 */
+/** 只补预取货物模板的原生实例变体；并可选支持场景级全变体异步预热（默认关闭）。 */
 export class SceneShaderWarmup {
   private enabled = true;
+  private sceneVariantWarmupEnabled = false;
   private readonly containers = new Set<AssetContainer>();
   private readonly retained = new Map<Mesh, SubMesh[]>();
   private readonly retainedObservers = new Map<Mesh, Subscription>();
   private readonly disposeObserver: Subscription | null;
   private controller = new AbortController();
+  private sceneWarmupController: AbortController | null = null;
+  private sceneWarmupRunning: Promise<SceneMaterialsWarmupResult> | null = null;
   private readonly concurrency: number;
   private readonly maxPrograms: number;
   private readonly maxWarmupMs: number;
@@ -393,12 +425,19 @@ export class SceneShaderWarmup {
     peakActive: 0,
     totalMs: 0,
     lastError: null as string | null,
+    sceneWarmupRuns: 0,
+    sceneVariantsCollected: 0,
+    sceneVariantsDeduplicated: 0,
+    sceneVariantsCompiled: 0,
+    sceneVariantsCacheHit: 0,
+    sceneVariantsSkipped: 0,
+    sceneWarmupTotalMs: 0,
   };
   constructor(
     private readonly scene: Scene,
     options: Options = {},
   ) {
-    this.concurrency = Math.floor(bounded(options.maxConcurrent, 2, 4));
+    this.concurrency = Math.floor(bounded(options.maxConcurrent, 2, MAX_WARMUP_CONCURRENCY));
     this.maxPrograms = Math.floor(bounded(options.maxPrograms, 64, 256));
     this.maxWarmupMs = bounded(options.maxWarmupMs, 2000, 10000);
     this.disposeObserver = subscribe(ownData(scene, 'onDisposeObservable'), () => this.dispose());
@@ -410,6 +449,103 @@ export class SceneShaderWarmup {
       this.controller.abort();
     }
   }
+  /** 显式开关场景级全变体异步预热（默认关闭，不改变旧场景默认行为）。 */
+  setSceneVariantWarmupEnabled(enabled: boolean): void {
+    this.sceneVariantWarmupEnabled = Boolean(enabled);
+    if (!this.sceneVariantWarmupEnabled) {
+      this.cancelSceneMaterialsWarmup();
+    }
+  }
+  isSceneVariantWarmupEnabled(): boolean {
+    return this.sceneVariantWarmupEnabled;
+  }
+  cancelSceneMaterialsWarmup(): void {
+    this.sceneWarmupController?.abort(new DOMException('场景着色器变体预热已取消。', 'AbortError'));
+    this.sceneWarmupController = null;
+  }
+  /** 按当前主场景全变体（材质/插件/GI/阴影/报警/溶解/CLIPPLANE/LED）去重并异步分帧预热。 */
+  scheduleSceneMaterialsWarmup(
+    options: SceneMaterialsWarmupOptions = {},
+  ): Promise<SceneMaterialsWarmupResult> {
+    const parallelSupported = readParallelShaderCompileSupported(this.scene);
+    const recommendedConcurrency = parallelSupported
+      ? PARALLEL_WARMUP_DEFAULT_CONCURRENCY
+      : SEQUENTIAL_WARMUP_DEFAULT_CONCURRENCY;
+    const defaultConcurrency = Math.max(
+      1,
+      Math.min(
+        MAX_WARMUP_CONCURRENCY,
+        Math.floor(options.maxConcurrent ?? recommendedConcurrency),
+      ),
+    );
+    if (this.disposed || !this.sceneVariantWarmupEnabled) {
+      return Promise.resolve({
+        parallelShaderCompileSupported: parallelSupported,
+        concurrency: defaultConcurrency,
+        totalCollected: 0,
+        deduplicatedCandidates: 0,
+        compiled: 0,
+        cacheHit: 0,
+        skipped: 0,
+        timedOut: 0,
+        failed: 0,
+        cancelled: false,
+        elapsedMs: 0,
+      });
+    }
+    this.cancelSceneMaterialsWarmup();
+    const controller = new AbortController();
+    this.sceneWarmupController = controller;
+    const externalSignal = options.signal;
+    const onExternalAbort = () => controller.abort(externalSignal?.reason);
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    const task = import('./sceneVariantShaderWarmup.ts').then(({ scheduleSceneMaterialsWarmup }) => {
+      if (this.disposed || controller.signal.aborted) {
+        return {
+          parallelShaderCompileSupported: parallelSupported,
+          concurrency: defaultConcurrency,
+          totalCollected: 0,
+          deduplicatedCandidates: 0,
+          compiled: 0,
+          cacheHit: 0,
+          skipped: 0,
+          timedOut: 0,
+          failed: 0,
+          cancelled: true,
+          elapsedMs: 0,
+        } satisfies SceneMaterialsWarmupResult;
+      }
+      return scheduleSceneMaterialsWarmup(this.scene, {
+        ...options,
+        signal: controller.signal,
+      });
+    }).then((result) => {
+      this.counters.sceneWarmupRuns += 1;
+      this.counters.sceneVariantsCollected += result.totalCollected;
+      this.counters.sceneVariantsDeduplicated += result.deduplicatedCandidates;
+      this.counters.sceneVariantsCompiled += result.compiled;
+      this.counters.sceneVariantsCacheHit += result.cacheHit;
+      this.counters.sceneVariantsSkipped += result.skipped;
+      this.counters.sceneWarmupTotalMs += result.elapsedMs;
+      return result;
+    }).finally(() => {
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+      if (this.sceneWarmupController === controller) {
+        this.sceneWarmupController = null;
+      }
+      if (this.sceneWarmupRunning === task) {
+        this.sceneWarmupRunning = null;
+      }
+    });
+    this.sceneWarmupRunning = task;
+    return task;
+  }
   registerContainer(container: AssetContainer): void {
     if (this.disposed || !this.enabled) return;
     if (this.containers.size >= 64) {
@@ -419,8 +555,15 @@ export class SceneShaderWarmup {
     this.containers.add(container);
   }
   getMetrics() {
+    const parallelSupported = readParallelShaderCompileSupported(this.scene);
     return {
       enabled: this.enabled,
+      sceneVariantWarmupEnabled: this.sceneVariantWarmupEnabled,
+      parallelShaderCompileSupported: parallelSupported,
+      recommendedConcurrency: parallelSupported
+        ? PARALLEL_WARMUP_DEFAULT_CONCURRENCY
+        : SEQUENTIAL_WARMUP_DEFAULT_CONCURRENCY,
+      sceneWarmupActive: this.sceneWarmupRunning !== null,
       ...this.counters,
       pendingContainers: this.containers.size,
       retainedPrograms: [...this.retained.values()].reduce((n, items) => n + items.length, 0),
@@ -460,6 +603,7 @@ export class SceneShaderWarmup {
     if (this.disposed) return;
     this.disposed = true;
     this.controller.abort();
+    this.cancelSceneMaterialsWarmup();
     unsubscribe(this.disposeObserver);
     this.containers.clear();
     for (const mesh of [...this.retained.keys()]) this.release(mesh);

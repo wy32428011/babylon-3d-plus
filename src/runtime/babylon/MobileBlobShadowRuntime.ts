@@ -1,12 +1,13 @@
 import '@babylonjs/core/Engines/Extensions/engine.rawTexture.js';
+import '@babylonjs/core/Meshes/thinInstanceMesh.js';
 import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial.js';
 import { RawTexture } from '@babylonjs/core/Materials/Textures/rawTexture.js';
 import { Texture } from '@babylonjs/core/Materials/Textures/texture.js';
 import { Color3 } from '@babylonjs/core/Maths/math.color.js';
-import { Matrix, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
+import { Matrix, Quaternion, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
 import { Mesh } from '@babylonjs/core/Meshes/mesh.js';
 import { MeshBuilder } from '@babylonjs/core/Meshes/meshBuilder.js';
-import type { AbstractMesh, Observer, Scene } from '@babylonjs/core';
+import type { AbstractMesh, Observer, Scene, TransformNode } from '@babylonjs/core';
 import type { ModelRuntimeEntry } from './scene-runtime/sceneRuntimeTypes.ts';
 import { isMobileEquipmentDeviceType } from './warehouseShadowFilters.ts';
 
@@ -18,18 +19,57 @@ type BlobFootprint = {
 };
 
 type BlobEntry = {
-  mesh: Mesh;
   footprint: BlobFootprint;
+  lastRootMatrix: Float32Array;
+  blobMatrix: Float32Array;
+  hasCachedTransform: boolean;
 };
 
 const BLOB_TEXTURE_SIZE = 128;
 const BLOB_Y_OFFSET_METERS = 0.012;
 const BLOB_FOOTPRINT_PADDING = 1.18;
+const INITIAL_BLOB_CAPACITY = 16;
 const _blobInvRoot = new Matrix();
 const _blobLocalCorner = new Vector3();
 const _blobWorldCenter = new Vector3();
 const _blobForward = new Vector3();
 const _blobForwardAxis = Vector3.Forward();
+const _blobPosition = new Vector3();
+const _blobScale = new Vector3();
+const _blobQuaternion = new Quaternion();
+const _blobInstanceMatrix = new Matrix();
+
+function readSynchronizedWorldMatrix(node: TransformNode): Matrix {
+  if (node.isSynchronized() && !(node as unknown as { _isDirty?: boolean })._isDirty) {
+    return node.getWorldMatrix();
+  }
+  return node.computeWorldMatrix(true);
+}
+
+function matrixArrayChanged(cached: Float32Array, next: ArrayLike<number>): boolean {
+  for (let i = 0; i < 16; i += 1) {
+    if (cached[i] !== Math.fround(next[i])) return true;
+  }
+  return false;
+}
+
+function copyMatrixToFloat32(target: Float32Array, source: ArrayLike<number>): void {
+  for (let i = 0; i < 16; i += 1) {
+    target[i] = Math.fround(source[i]);
+  }
+}
+
+function writeBlobMatrixIfChanged(target: Float32Array, offset: number, source: Float32Array): boolean {
+  let changed = false;
+  for (let i = 0; i < 16; i += 1) {
+    const next = source[i];
+    if (target[offset + i] !== next) {
+      target[offset + i] = next;
+      changed = true;
+    }
+  }
+  return changed;
+}
 
 function sampleRadialShadowAlpha(normalizedRadius: number): number {
   if (normalizedRadius <= 0.15) return 0.72;
@@ -133,6 +173,12 @@ export class MobileBlobShadowRuntime {
   private getModels: () => Iterable<ModelRuntimeEntry> = () => [];
   private texture: RawTexture | null = null;
   private material: StandardMaterial | null = null;
+  private batchMesh: Mesh | null = null;
+  private matrixCapacity = INITIAL_BLOB_CAPACITY;
+  private matrixBuffer = new Float32Array(INITIAL_BLOB_CAPACITY * 16);
+  private matrixBufferBound = false;
+  private committedBlobCount = 0;
+  private activeBlobCount = 0;
   private appliedColor = '#000000';
   private appliedOpacityScale = 1;
   private readonly entries = new Map<ModelRuntimeEntry, BlobEntry>();
@@ -164,11 +210,7 @@ export class MobileBlobShadowRuntime {
   }
 
   getActiveBlobCount(): number {
-    let count = 0;
-    for (const entry of this.entries.values()) {
-      if (entry.mesh.isEnabled() && entry.mesh.isVisible) count++;
-    }
-    return count;
+    return this.activeBlobCount;
   }
 
   dispose(): void {
@@ -235,9 +277,38 @@ export class MobileBlobShadowRuntime {
     }
   }
 
+  private ensureBatchMesh(): Mesh {
+    if (this.batchMesh && !this.batchMesh.isDisposed()) return this.batchMesh;
+    const mesh = MeshBuilder.CreateGround('__MobileBlobShadow', { width: 1, height: 1, subdivisions: 1 }, this.scene);
+    mesh.isPickable = false;
+    mesh.checkCollisions = false;
+    mesh.receiveShadows = false;
+    mesh.material = this.material;
+    mesh.metadata = { editorShadowCatcher: true, lightingDerived: true };
+    mesh.freezeWorldMatrix(Matrix.Identity());
+    mesh.setEnabled(false);
+    this.batchMesh = mesh;
+    this.matrixBufferBound = false;
+    this.committedBlobCount = 0;
+    return mesh;
+  }
+
+  private ensureMatrixCapacity(required: number): void {
+    if (required <= this.matrixCapacity) return;
+    let nextCapacity = this.matrixCapacity;
+    while (nextCapacity < required) nextCapacity *= 2;
+    const nextBuffer = new Float32Array(nextCapacity * 16);
+    nextBuffer.set(this.matrixBuffer);
+    this.matrixBuffer = nextBuffer;
+    this.matrixCapacity = nextCapacity;
+    this.matrixBufferBound = false;
+  }
+
   private updateFrame(): void {
     if (this.disposed || !this.enabled || !this.material) return;
     this.seenModels.clear();
+    let activeCount = 0;
+    let bufferDirty = false;
 
     for (const model of this.getModels()) {
       if (model.root.isDisposed() || !isModelMobileEquipment(model)) continue;
@@ -246,39 +317,77 @@ export class MobileBlobShadowRuntime {
       const visibleCount = model.root.isEnabled() ? countVisibleMeshes(model) : 0;
       let entry = this.entries.get(model);
       if (visibleCount === 0) {
-        if (entry) entry.mesh.isVisible = false;
         continue;
       }
 
       if (!entry) {
-        const mesh = MeshBuilder.CreateGround('__MobileBlobShadow', { width: 1, height: 1, subdivisions: 1 }, this.scene);
-        mesh.isPickable = false;
-        mesh.checkCollisions = false;
-        mesh.receiveShadows = false;
-        mesh.material = this.material;
-        mesh.metadata = { editorShadowCatcher: true, lightingDerived: true };
-        entry = { mesh, footprint: computeLocalFootprint(model, visibleCount) };
+        entry = {
+          footprint: computeLocalFootprint(model, visibleCount),
+          lastRootMatrix: new Float32Array(16),
+          blobMatrix: new Float32Array(16),
+          hasCachedTransform: false,
+        };
         this.entries.set(model, entry);
       } else if (entry.footprint.meshCount !== visibleCount) {
         entry.footprint = computeLocalFootprint(model, visibleCount);
+        entry.hasCachedTransform = false;
       }
 
-      const worldMatrix = model.root.computeWorldMatrix(true);
-      Vector3.TransformCoordinatesToRef(entry.footprint.localCenter, worldMatrix, _blobWorldCenter);
-      Vector3.TransformNormalToRef(_blobForwardAxis, worldMatrix, _blobForward);
-      const yaw = Math.hypot(_blobForward.x, _blobForward.z) > 1e-5 ? Math.atan2(_blobForward.x, _blobForward.z) : 0;
+      const worldMatrix = readSynchronizedWorldMatrix(model.root);
+      if (!entry.hasCachedTransform || matrixArrayChanged(entry.lastRootMatrix, worldMatrix.m)) {
+        copyMatrixToFloat32(entry.lastRootMatrix, worldMatrix.m);
+        Vector3.TransformCoordinatesToRef(entry.footprint.localCenter, worldMatrix, _blobWorldCenter);
+        Vector3.TransformNormalToRef(_blobForwardAxis, worldMatrix, _blobForward);
+        const yaw = Math.hypot(_blobForward.x, _blobForward.z) > 1e-5 ? Math.atan2(_blobForward.x, _blobForward.z) : 0;
+        _blobPosition.set(_blobWorldCenter.x, _blobWorldCenter.y + BLOB_Y_OFFSET_METERS, _blobWorldCenter.z);
+        Quaternion.RotationYawPitchRollToRef(yaw, 0, 0, _blobQuaternion);
+        _blobScale.set(entry.footprint.width, 1, entry.footprint.depth);
+        Matrix.ComposeToRef(_blobScale, _blobQuaternion, _blobPosition, _blobInstanceMatrix);
+        copyMatrixToFloat32(entry.blobMatrix, _blobInstanceMatrix.m);
+        entry.hasCachedTransform = true;
+      }
 
-      entry.mesh.isVisible = true;
-      entry.mesh.position.set(_blobWorldCenter.x, _blobWorldCenter.y + BLOB_Y_OFFSET_METERS, _blobWorldCenter.z);
-      entry.mesh.rotation.set(0, yaw, 0);
-      entry.mesh.scaling.set(entry.footprint.width, 1, entry.footprint.depth);
+      this.ensureMatrixCapacity(activeCount + 1);
+      if (writeBlobMatrixIfChanged(this.matrixBuffer, activeCount * 16, entry.blobMatrix)) {
+        bufferDirty = true;
+      }
+      activeCount += 1;
     }
 
-    for (const [model, entry] of this.entries) {
-      if (this.seenModels.has(model)) continue;
-      entry.mesh.dispose(false, false);
-      this.entries.delete(model);
+    for (const model of this.entries.keys()) {
+      if (!this.seenModels.has(model)) {
+        this.entries.delete(model);
+      }
     }
+
+    this.activeBlobCount = activeCount;
+    if (activeCount === 0) {
+      if (this.batchMesh && !this.batchMesh.isDisposed()) {
+        if (this.batchMesh.thinInstanceCount !== 0) this.batchMesh.thinInstanceCount = 0;
+        if (this.batchMesh.isEnabled()) this.batchMesh.setEnabled(false);
+      }
+      this.committedBlobCount = 0;
+      return;
+    }
+
+    const batchMesh = this.ensureBatchMesh();
+    const countChanged = activeCount !== this.committedBlobCount;
+    const countExpanded = activeCount > this.committedBlobCount;
+    if (!this.matrixBufferBound) {
+      batchMesh.thinInstanceSetBuffer('matrix', this.matrixBuffer, 16, false);
+      batchMesh.thinInstanceCount = activeCount;
+      batchMesh.thinInstanceRefreshBoundingInfo(false);
+      this.matrixBufferBound = true;
+    } else if (bufferDirty || countChanged) {
+      if (countChanged) batchMesh.thinInstanceCount = activeCount;
+      if (bufferDirty || countExpanded) batchMesh.thinInstanceBufferUpdated('matrix');
+      if (batchMesh._thinInstanceDataStorage) {
+        batchMesh._thinInstanceDataStorage.worldMatrices = null;
+      }
+      batchMesh.thinInstanceRefreshBoundingInfo(false);
+    }
+    this.committedBlobCount = activeCount;
+    if (!batchMesh.isEnabled()) batchMesh.setEnabled(true);
   }
 
   private clearAll(): void {
@@ -286,11 +395,18 @@ export class MobileBlobShadowRuntime {
       this.observer.remove();
       this.observer = null;
     }
-    for (const entry of this.entries.values()) {
-      entry.mesh.dispose(false, false);
-    }
     this.entries.clear();
     this.seenModels.clear();
+    this.activeBlobCount = 0;
+    this.committedBlobCount = 0;
+    this.matrixBufferBound = false;
+    if (this.batchMesh) {
+      if (!this.batchMesh.isDisposed()) {
+        this.batchMesh.thinInstanceSetBuffer('matrix', null);
+        this.batchMesh.dispose(false, false);
+      }
+      this.batchMesh = null;
+    }
     if (this.material) {
       this.material.dispose(true, false);
       this.material = null;

@@ -217,7 +217,7 @@ test('多个逻辑mip资产合计按实际全链RGBA预算拒绝，不能只过�
 });
 
 for (const packager of packagerSources) {
-  test(`${packager.name}真实私有ZIP writer仅新mip STORE，空集合保持原directory调用和DEFLATE`, async t => {
+  test(`${packager.name}真实私有ZIP writer仅新mip与高熵图片STORE，普通bin和空集合mip保持DEFLATE`, async t => {
     const f = await fixture(t), paths = await f.collect(), calls = [], writer = archiveWriter(packager, calls);
     const storedZip = path.join(f.root, packager.name + '-store.zip');
     await writer(f.staging, storedZip, new AbortController().signal, paths);
@@ -225,12 +225,15 @@ for (const packager of packagerSources) {
     const mip = zip.files.find(file => file.path === f.relative);
     assert.equal(mip.compressionMethod, 0); assert.equal(mip.compressedSize, mip.uncompressedSize);
     assert.deepEqual(await mip.buffer(), Buffer.from(f.bytes));
-    for (const name of ['ordinary.bin', 'ordinary.png']) assert.equal(zip.files.find(file => file.path === name).compressionMethod, 8);
+    assert.equal(zip.files.find(file => file.path === 'ordinary.bin').compressionMethod, 8);
+    assert.equal(zip.files.find(file => file.path === 'ordinary.png').compressionMethod, 0);
     const defaultZip = path.join(f.root, packager.name + '-default.zip');
     await writer(f.staging, defaultZip, new AbortController().signal, new Set());
     zip = await unzipper.Open.file(defaultZip);
     assert.equal(zip.files.find(file => file.path === f.relative).compressionMethod, 8, '不能按bin/magic推断STORE');
-    assert.deepEqual(calls, [{ argumentCount: 3, callback: true }, { argumentCount: 2, callback: false }]);
+    assert.equal(zip.files.find(file => file.path === 'ordinary.bin').compressionMethod, 8);
+    assert.equal(zip.files.find(file => file.path === 'ordinary.png').compressionMethod, 0);
+    assert.deepEqual(calls, [{ argumentCount: 3, callback: true }, { argumentCount: 3, callback: true }]);
     const abort = new AbortController(); abort.abort();
     const canceled = path.join(f.root, packager.name + '-cancel.zip');
     await assert.rejects(writer(f.staging, canceled, abort.signal, paths), { name: 'AbortError' });

@@ -2,12 +2,11 @@ import { Matrix, Quaternion, Vector3 } from '@babylonjs/core/Maths/math.vector.j
 import { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh.js';
 import { Mesh } from '@babylonjs/core/Meshes/mesh.js';
 import { SubMesh } from '@babylonjs/core/Meshes/subMesh.js';
-import { RenderingGroup } from '@babylonjs/core/Rendering/renderingGroup.js';
 import type { InstancedMesh } from '@babylonjs/core';
 import type { TransformComponent } from '../../editor/model/components';
 import type { Vector3Data } from '../../editor/model/math';
 import { uploadMatrixRanges, recordMatrixAllocation, type MatrixUploadRange } from './thinInstanceSparseUpdates';
-import { ENTITY_ARRAY_MATRIX_DETERMINANT_EPSILON, ENTITY_ARRAY_ROTATION_SCALE_EPSILON, INSTANCE_SELECTION_ID_BUFFER, FRONT_TO_BACK_RENDERING_GROUPS_BY_SCENE, FORMAL_BATCH_MIN_INSTANCES_PER_PARTITION, FORMAL_BATCH_MAX_INSTANCES_PER_PARTITION, FORMAL_BATCH_TARGET_VERTEX_INVOCATIONS_PER_PARTITION, FORMAL_BATCH_MIN_PARTITION_SPAN_METERS, type EntityArrayMatrixOrientation, type EntityArrayMatrixBatch, type EntityArrayMatrixSource, type CapturedEntityArrayMatrix } from './thinInstanceBatchTypes';
+import { ENTITY_ARRAY_MATRIX_DETERMINANT_EPSILON, ENTITY_ARRAY_ROTATION_SCALE_EPSILON, INSTANCE_SELECTION_ID_BUFFER, FORMAL_BATCH_MIN_INSTANCES_PER_PARTITION, FORMAL_BATCH_MAX_INSTANCES_PER_PARTITION, FORMAL_BATCH_TARGET_VERTEX_INVOCATIONS_PER_PARTITION, FORMAL_BATCH_MIN_PARTITION_SPAN_METERS, type EntityArrayMatrixOrientation, type EntityArrayMatrixBatch, type EntityArrayMatrixSource, type CapturedEntityArrayMatrix } from './thinInstanceBatchTypes';
 
 
 export function resolveBatchSourceMesh(mesh: AbstractMesh): Mesh | null {
@@ -180,31 +179,17 @@ export function prepareBatchMesh(
   batchMesh.doNotSerialize = true;
   batchMesh.doNotSyncBoundingInfo = true;
   batchMesh.alwaysSelectAsActiveMesh = !interactive;
-  configureBatchFrontToBackRendering(batch, interactive);
   batchMesh.setEnabled(false);
 }
 
 /**
- * Babylon 默认按材质排列不透明队列；正式大场景批次改为前到后，利用 Early-Z 减少 PBR 片元过绘制。
- * 透明队列保持 Babylon 默认 back-to-front，不改变混合结果。
+ * 保留导出签名用于兼容：Babylon 9.12 的 RenderingGroup._RenderSorted 仅对透明队列计算
+ * _distanceToCamera，不透明与 alpha-test 队列距离恒为 0。覆写为 frontToBackSortCompare
+ * 无法获得 Early-Z 收益，反而会破坏 Babylon 默认的 PainterSortCompare 按材质 ID 分组排序。
+ * 因此保持渲染组默认排序，不再调用 scene.setRenderingOrder 覆写。
  */
-export function configureBatchFrontToBackRendering(batch: EntityArrayMatrixBatch, interactive: boolean): void {
-  if (!interactive) return;
-  const scene = batch.mesh.getScene();
-  const renderingGroupId = batch.mesh.renderingGroupId;
-  let configuredGroups = FRONT_TO_BACK_RENDERING_GROUPS_BY_SCENE.get(scene);
-  if (!configuredGroups) {
-    configuredGroups = new Set();
-    FRONT_TO_BACK_RENDERING_GROUPS_BY_SCENE.set(scene, configuredGroups);
-  }
-  if (configuredGroups.has(renderingGroupId)) return;
-  scene.setRenderingOrder(
-    renderingGroupId,
-    RenderingGroup.frontToBackSortCompare,
-    RenderingGroup.frontToBackSortCompare,
-    null,
-  );
-  configuredGroups.add(renderingGroupId);
+export function configureBatchFrontToBackRendering(_batch: EntityArrayMatrixBatch, _interactive: boolean): void {
+  // 故意空操作：维持 Babylon 原生不透明/alphaTest 材质分组排序。
 }
 
 /**

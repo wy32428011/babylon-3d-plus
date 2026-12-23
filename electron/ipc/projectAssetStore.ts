@@ -31,6 +31,11 @@ import {
   normalizeFilePath,
 } from './assetRegistry.js';
 import { scanModelPackage, validateEnvironmentGlbFile, inspectSourceModelDensity } from './modelPackageScanner.js';
+import {
+  inspectModelFileImportDensityGovernance,
+  type ModelImportDensityGovernanceOptions,
+  type ModelImportDensityGovernanceReport,
+} from './modelImportDensityGovernance.js';
 import { isSourceModelDensity } from '../shared/modelDensityTypes.js';
 import {
   listIndexedDataPlatformSkyboxes,
@@ -89,6 +94,7 @@ type ImportModelPackagesIntoProjectResult = {
   importedAssets: ProjectModelAssetEntry[];
   projectAssets: ProjectModelAssetEntry[];
   skipped: ImportModelFolderSkippedEntry[];
+  densityGovernance?: Record<string, ModelImportDensityGovernanceReport>;
 };
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -1080,12 +1086,43 @@ export async function importSkyboxFileIntoProject(
 }
 
 /**
+ * 同时执行源模型密度只读扫描与导入治理门禁评估（返回分级告警与中文整改建议，绝不修改源文件）。
+ */
+export async function inspectSourceModelDensityWithGovernance(
+  modelFilePath: string,
+  unitScaleToMeters: number,
+  sourceScripted = false,
+  governanceOptions?: ModelImportDensityGovernanceOptions,
+): Promise<{
+  sourceModelDensity: Awaited<ReturnType<typeof inspectSourceModelDensity>>;
+  governance: ModelImportDensityGovernanceReport;
+}> {
+  const sourceModelDensity = await inspectSourceModelDensity(
+    modelFilePath,
+    unitScaleToMeters,
+    sourceScripted,
+  );
+  const governance = await inspectModelFileImportDensityGovernance(modelFilePath, {
+    ...governanceOptions,
+    unitScaleToMeters,
+    sourceScripted,
+    sourceModelDensity,
+  });
+  return { sourceModelDensity, governance };
+}
+
+/**
  * 将用户选择的单个环境 GLB 保存为项目内独立单文件包，并写入环境分库索引。
  * 旧环境模型包仍保留原有索引结构；只有同目标包或同资产路径的环境记录会被替换。
  */
 export async function importEnvironmentModelFileIntoProject(
   sourceFilePath: string,
-): Promise<{ importedAsset: ProjectModelAssetEntry; projectAssets: ProjectModelAssetEntry[] }> {
+  governanceOptions?: ModelImportDensityGovernanceOptions,
+): Promise<{
+  importedAsset: ProjectModelAssetEntry;
+  projectAssets: ProjectModelAssetEntry[];
+  densityGovernance: ModelImportDensityGovernanceReport;
+}> {
   const projectRoot = await loadRecentProjectRoot();
 
   if (!projectRoot) {
@@ -1140,8 +1177,25 @@ export async function importEnvironmentModelFileIntoProject(
       lengthUnit: DEFAULT_ENVIRONMENT_MODEL_LENGTH_UNIT_INFO.lengthUnit,
       unitScaleToMeters: DEFAULT_ENVIRONMENT_MODEL_LENGTH_UNIT_INFO.unitScaleToMeters,
     };
-    importedAsset.sourceModelDensity = await inspectSourceModelDensity(importedAsset.path, importedAsset.unitScaleToMeters!,
-      Boolean(importedAsset.scriptPaths?.length || importedAsset.scriptAssets?.length));
+    const { sourceModelDensity, governance: densityGovernance } =
+      await inspectSourceModelDensityWithGovernance(
+        importedAsset.path,
+        importedAsset.unitScaleToMeters!,
+        Boolean(importedAsset.scriptPaths?.length || importedAsset.scriptAssets?.length),
+        { ...governanceOptions, libraryKind: 'environment' },
+      );
+    importedAsset.sourceModelDensity = sourceModelDensity;
+
+    if (densityGovernance.blocked) {
+      const recommendationsText = densityGovernance.recommendations.length > 0
+        ? `建议：${densityGovernance.recommendations.join('；')}`
+        : '';
+      throw new Error(
+        [densityGovernance.blockReason ?? '环境模型超过严格高模密度治理阈值，已阻止导入。', recommendationsText]
+          .filter(Boolean)
+          .join(' '),
+      );
+    }
 
     authorizeAssetFile(importedAsset.path);
     const projectAssets = [
@@ -1167,7 +1221,7 @@ export async function importEnvironmentModelFileIntoProject(
       }
     }
 
-    return { importedAsset, projectAssets };
+    return { importedAsset, projectAssets, densityGovernance };
   } catch (error) {
     const rollbackErrors: string[] = [];
 
@@ -1220,6 +1274,7 @@ export async function importEnvironmentModelFileIntoProject(
 export async function importModelPackagesIntoProject(
   scannedAssets: AssetEntry[],
   libraryKind: ModelAssetLibraryKind,
+  governanceOptions?: ModelImportDensityGovernanceOptions,
 ): Promise<ImportModelPackagesIntoProjectResult> {
   const projectRoot = await loadRecentProjectRoot();
 
@@ -1232,6 +1287,7 @@ export async function importModelPackagesIntoProject(
 
   const importedAssets: ProjectModelAssetEntry[] = [];
   const skipped: ImportModelFolderSkippedEntry[] = [];
+  const densityGovernance: Record<string, ModelImportDensityGovernanceReport> = {};
   const targetLibraryRoot = getProjectAssetLibraryRoot(projectRoot, libraryKind);
 
   for (const scannedAsset of scannedAssets) {
@@ -1245,6 +1301,32 @@ export async function importModelPackagesIntoProject(
     const targetPackagePath = path.join(targetLibraryRoot, packageDirectoryName);
 
     try {
+      const preGovernance = await inspectModelFileImportDensityGovernance(scannedAsset.path, {
+        ...governanceOptions,
+        libraryKind,
+        unitScaleToMeters: scannedAsset.unitScaleToMeters ?? 1,
+        sourceScripted: Boolean(scannedAsset.scriptPaths?.length || scannedAsset.scriptAssets?.length),
+        sourceModelDensity: scannedAsset.sourceModelDensity,
+        fileSizeBytes: scannedAsset.fileSizeBytes ?? null,
+      });
+
+      if (preGovernance.blocked) {
+        densityGovernance[scannedAsset.path] = preGovernance;
+        const recommendationsText = preGovernance.recommendations.length > 0
+          ? `建议：${preGovernance.recommendations.join('；')}`
+          : '';
+        skipped.push({
+          packagePath: sourcePackagePath,
+          reason: [
+            preGovernance.blockReason ?? '模型包超过严格高模密度治理阈值，已阻止导入。',
+            recommendationsText,
+          ]
+            .filter(Boolean)
+            .join(' '),
+        });
+        continue;
+      }
+
       await copyDirectory(sourcePackagePath, targetPackagePath);
       const copiedPackage = await scanModelPackage(targetPackagePath, scannedAsset);
 
@@ -1256,6 +1338,7 @@ export async function importModelPackagesIntoProject(
           libraryKind,
         };
         importedAssets.push(importedAsset);
+        densityGovernance[importedAsset.id] = preGovernance;
         authorizeAssetFile(importedAsset.path);
         if (importedAsset.thumbnailPath) {
           authorizeAssetFile(importedAsset.thumbnailPath);
@@ -1289,7 +1372,7 @@ export async function importModelPackagesIntoProject(
     assets: projectAssets,
   });
 
-  return { importedAssets, projectAssets, skipped };
+  return { importedAssets, projectAssets, skipped, densityGovernance };
 }
 
 /** 将跨项目复制进目标项目的模型包扫描并原子写入项目资产索引，已存在的包或主模型跳过。 */

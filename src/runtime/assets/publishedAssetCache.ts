@@ -1,6 +1,6 @@
-import { hashPublishedBlob } from './publishedBlobHash.ts';
-import { hashSkyboxContent } from '../babylon/skyboxContentHash.ts';
+import { hashPublishedBlob, hashPublishedBytes } from './publishedBlobHash.ts';
 import { IndexedDbPublishedCacheStore, PUBLISHED_CACHE_MAX_ENTRY_BYTES } from './publishedCacheStore.ts';
+import type { PublishedOpfsStore } from './publishedOpfsStore.ts';
 import { SceneLoadDiagnostics } from '../babylon/SceneLoadDiagnostics.ts';
 
 export interface PublishedCacheStore {
@@ -9,11 +9,24 @@ export interface PublishedCacheStore {
   close?(): void;
 }
 export type PublishedResourceIdentity = { sha256: string; size: number };
-type CacheOptions = { baseUrl: string; revision: string; assetBase: string; documentUrls: string[]; store?: PublishedCacheStore; rawStore?: PublishedCacheStore;
-  verifyRevision?: () => Promise<void>; resources?: ReadonlyMap<string, PublishedResourceIdentity> };
+type CacheOptions = {
+  baseUrl: string;
+  revision: string;
+  assetBase: string;
+  documentUrls: string[];
+  store?: PublishedCacheStore;
+  rawStore?: PublishedCacheStore;
+  opfsStore?: PublishedOpfsStore | null;
+  verifyRevision?: () => Promise<void>;
+  resources?: ReadonlyMap<string, PublishedResourceIdentity>;
+};
 export type AssetReadProgress = (loaded: number, total: number | null) => void;
 type CachedResponse = { blob: Blob; type: string; sha256?: string };
 type SharedResponse = { blob: Blob; status: number; statusText: string; headers: [string, string][] };
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError';
+}
 
 /** 只在 Viewer 读取到本次发布标识后启用；不缓存入口、实时配置、接口或其他来源。 */
 export class PublishedAssetCache {
@@ -24,7 +37,10 @@ export class PublishedAssetCache {
   private readonly documents: Set<string>;
   private readonly store: PublishedCacheStore;
   private readonly rawStore?: PublishedCacheStore;
+  private readonly opfsStore: PublishedOpfsStore | null;
   private rawAvailable = true;
+  private opfsAvailable: boolean;
+  private readonly opfsStats = { hits: 0, writes: 0, fallbacks: 0 };
   private readonly inFlight = new Map<string, Promise<SharedResponse>>();
   private readonly pendingWrites = new Map<string, { record: CachedResponse; promise: Promise<void> }>();
   private readonly verifiedResources = new Map<string, PublishedResourceIdentity>();
@@ -38,15 +54,33 @@ export class PublishedAssetCache {
     return { ...this.loadDiagnostics.snapshot(), scope: 'published-cache-session' as const };
   }
 
+  getStorageDiagnostics() {
+    return Object.freeze({
+      opfsConfigured: this.opfsStore !== null,
+      opfsAvailable: this.opfsAvailable,
+      opfsHits: this.opfsStats.hits,
+      opfsWrites: this.opfsStats.writes,
+      opfsFallbacks: this.opfsStats.fallbacks,
+      rawAvailable: this.rawAvailable,
+      storageAvailable: this.storageAvailable,
+    });
+  }
+
   constructor(options: CacheOptions) {
     this.base = new URL(options.baseUrl);
     this.assetBase = new URL(options.assetBase, this.base);
     this.namespace = JSON.stringify([this.base.href, options.revision]);
-    this.documents = new Set(options.documentUrls.map(url => new URL(url, this.base).href));
+    this.documents = new Set(options.documentUrls.map((url) => new URL(url, this.base).href));
     this.store = options.store ?? new IndexedDbPublishedCacheStore();
     this.rawStore = options.rawStore;
+    this.opfsStore = options.opfsStore ?? null;
+    this.opfsAvailable = this.opfsStore !== null;
     this.verifyRevision = options.verifyRevision;
     this.resources = options.resources;
+  }
+
+  private hasDedicatedRawBackend(): boolean {
+    return Boolean(this.rawStore || this.opfsStore);
   }
 
   accepts(source: string): boolean {
@@ -63,7 +97,7 @@ export class PublishedAssetCache {
 
   async fetch(source: string, init: RequestInit = {}, onProgress?: AssetReadProgress, maxBytes?: number): Promise<Response> {
     init.signal?.throwIfAborted();
-    if (!this.rawStore || !this.accepts(source) || init.headers || init.body || (init.method && init.method !== 'GET')) {
+    if (!this.hasDedicatedRawBackend() || !this.accepts(source) || init.headers || init.body || (init.method && init.method !== 'GET')) {
       return this.fetchResource(source, init, onProgress, maxBytes);
     }
     const url = this.resourceUrl(new URL(source, this.base));
@@ -75,8 +109,11 @@ export class PublishedAssetCache {
     }
     let pending = this.inFlight.get(url);
     if (!pending) {
-      pending = this.fetchResource(url, { ...init, signal: undefined }, onProgress).then(async response => ({
-        blob: await response.blob(), status: response.status, statusText: response.statusText, headers: [...response.headers.entries()],
+      pending = this.fetchResource(url, { ...init, signal: undefined }, onProgress).then(async (response) => ({
+        blob: await response.blob(),
+        status: response.status,
+        statusText: response.statusText,
+        headers: [...response.headers.entries()],
       })).finally(() => this.inFlight.delete(url));
       this.inFlight.set(url, pending);
     }
@@ -85,7 +122,7 @@ export class PublishedAssetCache {
       const cleanup = () => init.signal?.removeEventListener('abort', abort);
       const abort = () => { cleanup(); reject(init.signal?.reason); };
       init.signal?.addEventListener('abort', abort, { once: true });
-      pending!.then(value => { cleanup(); resolve(value); }, error => { cleanup(); reject(error); });
+      pending!.then((value) => { cleanup(); resolve(value); }, (error) => { cleanup(); reject(error); });
     });
     onProgress?.(response.blob.size, response.blob.size);
     // 共用不可变 Blob，每个读取者独立创建流，避免 Response.clone 未消费分支缓冲整个大模型。
@@ -112,7 +149,7 @@ export class PublishedAssetCache {
     const cached = await this.readRaw(key, source) as CachedResponse | undefined;
     signal.throwIfAborted();
     if (cached?.blob instanceof Blob && typeof cached.type === 'string'
-      && (!this.rawStore || !identity || await this.validateCachedRecord(cached, identity, source))) {
+      && (!this.hasDedicatedRawBackend() || !identity || await this.validateCachedRecord(cached, identity, source))) {
       if (maxBytes !== undefined && cached.blob.size > maxBytes) throw new Error(`资源超过读取上限（${maxBytes} 字节）。`);
       if (identity) this.verifiedResources.set(canonicalUrl, identity);
       this.metrics.resourceHits++;
@@ -130,7 +167,7 @@ export class PublishedAssetCache {
       await response.body?.cancel();
       throw new Error(`资源超过读取上限（${maxBytes} 字节）。`);
     }
-    if (!this.rawStore && length !== null && length > PUBLISHED_CACHE_MAX_ENTRY_BYTES) return response;
+    if (!this.hasDedicatedRawBackend() && length !== null && length > PUBLISHED_CACHE_MAX_ENTRY_BYTES) return response;
     let loaded = 0;
     onProgress?.(0, length);
     const stream = response.body?.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({ transform(chunk, controller) {
@@ -155,7 +192,7 @@ export class PublishedAssetCache {
     await this.verifyRevision?.();
     signal.throwIfAborted();
     const record: CachedResponse = { blob, type: response.headers.get('content-type') ?? 'application/octet-stream', sha256: identity?.sha256 };
-    // 校验完成后立即交付 Babylon 解码渲染，IndexedDB 分块写盘在后台异步执行，不阻塞首帧。
+    // 校验完成后立即交付 Babylon 解码渲染，OPFS/IndexedDB 写盘在后台异步执行，不阻塞首帧。
     this.scheduleWriteRaw(key, record, blob.size, source);
     return this.response(record);
   }
@@ -164,8 +201,7 @@ export class PublishedAssetCache {
     validate: (value: unknown) => value is T, byteLength: (value: T) => number): Promise<T> {
     const signal = this.controller.signal;
     signal.throwIfAborted();
-    const bytes = source instanceof ArrayBuffer ? new Uint8Array(source) : new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
-    const key = `${this.namespace}:decoded:${signature}:${await hashSkyboxContent(bytes)}`;
+    const key = `${this.namespace}:decoded:${signature}:${await hashPublishedBytes(source, signal)}`;
     const cached = await this.read(key);
     signal.throwIfAborted();
     if (validate(cached)) { this.metrics.decodeHits++; return cached; }
@@ -181,7 +217,7 @@ export class PublishedAssetCache {
   }
 
   private resourceKey(url: URL): string {
-    return `${this.namespace}:resource:${this.rawStore ? this.resourceUrl(url) : url.href}`;
+    return `${this.namespace}:resource:${this.hasDedicatedRawBackend() ? this.resourceUrl(url) : url.href}`;
   }
 
   isVerifiedResource(source: string, sha256: string, size: number): boolean {
@@ -194,7 +230,7 @@ export class PublishedAssetCache {
 
   async flushPendingWrites(): Promise<void> {
     if (!this.pendingWrites.size) return;
-    await Promise.allSettled([...this.pendingWrites.values()].map(entry => entry.promise));
+    await Promise.allSettled([...this.pendingWrites.values()].map((entry) => entry.promise));
   }
 
   async hasResource(source: string): Promise<boolean> {
@@ -235,18 +271,87 @@ export class PublishedAssetCache {
     this.pendingWrites.set(key, entry);
   }
 
+  private async tryReadOpfs(key: string): Promise<unknown> {
+    if (!this.opfsStore || !this.opfsAvailable || this.controller.signal.aborted) return undefined;
+    try {
+      if (!(await this.opfsStore.isAvailable())) {
+        this.opfsAvailable = false;
+        return undefined;
+      }
+      const value = await this.opfsStore.get(key);
+      if (value !== undefined) {
+        this.opfsStats.hits += 1;
+      }
+      return value;
+    } catch (error) {
+      if (this.controller.signal.aborted || isAbortError(error)) return undefined;
+      // OPFS 失败自动静默降级并交由并行 IDB 回退，绝不阻断加载。
+      this.opfsAvailable = false;
+      this.opfsStats.fallbacks += 1;
+      return undefined;
+    }
+  }
+
+  private async tryWriteOpfs(key: string, record: CachedResponse, bytes: number): Promise<boolean> {
+    if (!this.opfsStore || !this.opfsAvailable || this.controller.signal.aborted) return false;
+    try {
+      if (!(await this.opfsStore.isAvailable())) {
+        this.opfsAvailable = false;
+        return false;
+      }
+      await this.opfsStore.put(key, record, bytes);
+      this.opfsStats.writes += 1;
+      return true;
+    } catch (error) {
+      if (this.controller.signal.aborted || isAbortError(error)) return false;
+      // OPFS 配额或权限异常时静默降级并透明回退至分块 IDB 写入。
+      this.opfsAvailable = false;
+      this.opfsStats.fallbacks += 1;
+      return false;
+    }
+  }
+
   private async readRaw(key: string, resource: string): Promise<unknown> {
-    if (!this.rawStore) return this.read(key, resource);
-    if (!this.rawAvailable) return undefined;
-    try { return await this.loadDiagnostics.measureAsync('rawCacheRead', () => this.rawStore!.get(key), resource); }
-    catch (error) { this.rawFailure(error); return undefined; }
+    if (!this.opfsStore) {
+      if (!this.rawStore) return this.read(key, resource);
+      if (!this.rawAvailable) return undefined;
+      try { return await this.loadDiagnostics.measureAsync('rawCacheRead', () => this.rawStore!.get(key), resource); }
+      catch (error) { this.rawFailure(error); return undefined; }
+    }
+    return this.loadDiagnostics.measureAsync('rawCacheRead', async () => {
+      const fast = await this.tryReadOpfs(key);
+      if (fast !== undefined) return fast;
+      if (this.rawStore) {
+        if (!this.rawAvailable) return undefined;
+        try { return await this.rawStore.get(key); }
+        catch (error) { this.rawFailure(error); return undefined; }
+      }
+      if (!this.storageAvailable) return undefined;
+      try { return await this.store.get(key); }
+      catch (error) { this.storageFailure(error); return undefined; }
+    }, resource);
   }
 
   private async writeRaw(key: string, record: CachedResponse, bytes: number, resource: string): Promise<void> {
-    if (!this.rawStore) return this.write(key, record, bytes, resource);
-    if (!this.rawAvailable) return;
-    try { await this.loadDiagnostics.measureAsync('cacheWrite', () => this.rawStore!.put(key, record, bytes), resource); }
-    catch (error) { this.rawFailure(error); }
+    if (!this.opfsStore) {
+      if (!this.rawStore) return this.write(key, record, bytes, resource);
+      if (!this.rawAvailable) return;
+      try { await this.loadDiagnostics.measureAsync('cacheWrite', () => this.rawStore!.put(key, record, bytes), resource); }
+      catch (error) { this.rawFailure(error); }
+      return;
+    }
+    await this.loadDiagnostics.measureAsync('cacheWrite', async () => {
+      if (await this.tryWriteOpfs(key, record, bytes)) return;
+      if (this.rawStore) {
+        if (!this.rawAvailable) return;
+        try { await this.rawStore.put(key, record, bytes); }
+        catch (error) { this.rawFailure(error); }
+        return;
+      }
+      if (!this.storageAvailable || bytes > PUBLISHED_CACHE_MAX_ENTRY_BYTES) return;
+      try { await this.store.put(key, record, bytes); }
+      catch (error) { this.storageFailure(error); }
+    }, resource);
   }
 
   private rawFailure(error: unknown): void {
@@ -281,5 +386,13 @@ export class PublishedAssetCache {
     console.warn('[Viewer cache] 持久缓存不可用，本次继续正常加载。', error);
   }
 
-  dispose(): void { this.controller.abort(); this.store.close?.(); this.rawStore?.close?.(); this.inFlight.clear(); this.pendingWrites.clear(); this.verifiedResources.clear(); }
+  dispose(): void {
+    this.controller.abort();
+    this.opfsStore?.close();
+    this.store.close?.();
+    this.rawStore?.close?.();
+    this.inFlight.clear();
+    this.pendingWrites.clear();
+    this.verifiedResources.clear();
+  }
 }

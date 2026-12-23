@@ -63,6 +63,8 @@ const { builtinSkyboxPackageForPath, validateBuiltinSkyboxPackage, BUILTIN_SKYBO
 const MAX_SCENE_FILES = 1_000;
 const MAX_SOURCE_FILES = 200_000;
 const MAX_SOURCE_BYTES = 8 * 1024 * 1024 * 1024;
+const DEFAULT_SOURCE_COPY_CONCURRENCY = 8;
+const MAX_SOURCE_COPY_CONCURRENCY = 16;
 const LOCAL_ASSET_URL_PREFIX = 'editor-asset://local/';
 const STABLE_SKYBOX_PATH_FIELDS = new Set(['packagePath', 'sourcePath', 'sourceUrl']);
 
@@ -98,6 +100,8 @@ export type BuildDigitalTwinSourcePackageOptions = {
   skyboxValidationCache?: DeploymentSkyboxValidationCache;
   /** 仅供测试注入共享缓存边界与完整校验依赖。 */
   skyboxCacheDependencies?: Partial<DeploymentSkyboxCacheDependencies>;
+  /** SOURCE 资源包复制受控并发度（默认 8，范围 1-16）。 */
+  copyConcurrency?: number;
   onProgress?: (detail: string, completedFiles: number, totalFiles: number) => void;
 };
 
@@ -364,30 +368,46 @@ export async function buildDigitalTwinSourcePackage(
       fs.mkdir(path.join(stagingRoot, '.babylon-editor'), { recursive: true }),
     ]);
 
-    for (const bundle of bundles) {
-      throwIfAborted(options.signal);
+    const requestedConcurrency = options.copyConcurrency ?? DEFAULT_SOURCE_COPY_CONCURRENCY;
+    const bundleConcurrency = Math.max(
+      1,
+      Math.min(
+        MAX_SOURCE_COPY_CONCURRENCY,
+        Number.isFinite(requestedConcurrency) ? Math.floor(requestedConcurrency) : DEFAULT_SOURCE_COPY_CONCURRENCY,
+      ),
+    );
+    const reserveSourceFileBudget = (bytes: number): void => {
+      if (resourceFileCount + 1 > MAX_SOURCE_FILES) {
+        throw new Error(`源工程资源文件数量超过 ${MAX_SOURCE_FILES} 项限制。`);
+      }
+      if (copiedBytes + bytes > MAX_SOURCE_BYTES) {
+        throw new Error('源工程资源总量超过 8 GB 安全上限。');
+      }
+      resourceFileCount += 1;
+      copiedBytes += bytes;
+    };
+    const perBundleFileConcurrency = bundles.length > 0 && bundles.length < bundleConcurrency
+      ? Math.max(1, Math.floor(bundleConcurrency / bundles.length))
+      : 1;
+    await runAbortableQueue(bundles, bundleConcurrency, options.signal, async (bundle, workerSignal) => {
+      throwIfAborted(workerSignal);
       if (bundle.copyFile) {
-        if (resourceFileCount + 1 > MAX_SOURCE_FILES) {
-          throw new Error(`源工程资源文件数量超过 ${MAX_SOURCE_FILES} 项限制。`);
-        }
-        if (copiedBytes + bundle.copyFile.size > MAX_SOURCE_BYTES) throw new Error('源工程资源总量超过 8 GB 安全上限。');
-        await copyDeploymentFiles([bundle.copyFile], stagingRoot, 1, options.signal, () => undefined);
-        resourceFileCount += 1;
-        copiedBytes += bundle.copyFile.size;
+        reserveSourceFileBudget(bundle.copyFile.size);
+        await copyDeploymentFiles([bundle.copyFile], stagingRoot, 1, workerSignal, () => undefined);
       } else {
         const destination = resolveInside(stagingRoot, bundle.destinationRelativePath, '源工程资源目标');
-        await copySafeResource(bundle.sourcePath, destination, options.signal, (bytes) => {
-          if (resourceFileCount + 1 > MAX_SOURCE_FILES) {
-            throw new Error(`源工程资源文件数量超过 ${MAX_SOURCE_FILES} 项限制。`);
-          }
-          if (copiedBytes + bytes > MAX_SOURCE_BYTES) throw new Error('源工程资源总量超过 8 GB 安全上限。');
-          resourceFileCount += 1;
-          copiedBytes += bytes;
-        }, bundle.integrityFiles);
+        await copySafeResource(
+          bundle.sourcePath,
+          destination,
+          workerSignal,
+          reserveSourceFileBudget,
+          bundle.integrityFiles,
+          perBundleFileConcurrency,
+        );
       }
       completed += 1;
       options.onProgress?.(`已复制资源：${bundle.destinationRelativePath}`, completed, estimatedFiles);
-    }
+    });
 
     const manifestObject = {
       schema: 'zending.digital-twin-source',
@@ -1189,12 +1209,59 @@ function normalizeResourceDestinationKey(value: string): string {
   return path.posix.normalize(value.replace(/\\/g, '/')).replace(/^\.\//, '').replace(/\/$/, '').toLowerCase();
 }
 
+async function runAbortableQueue<T>(
+  items: readonly T[],
+  concurrency: number,
+  signal: AbortSignal,
+  worker: (item: T, workerSignal: AbortSignal) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  throwIfAborted(signal);
+  const workerController = new AbortController();
+  const onParentAbort = (): void => workerController.abort();
+  if (signal.aborted) workerController.abort();
+  else signal.addEventListener('abort', onParentAbort, { once: true });
+
+  let nextIndex = 0;
+  let hasError = false;
+  let firstError: unknown;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  try {
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (!hasError && !workerController.signal.aborted) {
+        const currentIndex = nextIndex;
+        nextIndex += 1;
+        if (currentIndex >= items.length) return;
+        try {
+          await worker(items[currentIndex], workerController.signal);
+        } catch (error) {
+          if (!hasError) {
+            hasError = true;
+            firstError = error;
+            workerController.abort();
+          }
+          return;
+        }
+      }
+    }));
+  } finally {
+    signal.removeEventListener('abort', onParentAbort);
+    workerController.abort();
+  }
+  if (hasError) {
+    if (signal.aborted) throwIfAborted(signal);
+    throw firstError;
+  }
+  throwIfAborted(signal);
+}
+
 async function copySafeResource(
   sourcePath: string,
   destinationPath: string,
   signal: AbortSignal,
   onBytes: (bytes: number) => void,
   integrityFiles: readonly ResourceFileIntegrity[] = [],
+  fileConcurrency = 1,
 ): Promise<void> {
   const pendingIntegrityFiles = new Map<string, ResourceFileIntegrity>();
   for (const integrity of integrityFiles) {
@@ -1204,42 +1271,57 @@ async function copySafeResource(
     }
     pendingIntegrityFiles.set(createPortablePathKey(normalized), integrity);
   }
-  const copyFile = async (
-    source: string,
-    destination: string,
+  const consumeIntegrity = (
     sourceStat: { size: number },
     relativePath: string,
-  ): Promise<void> => {
+  ): ResourceFileIntegrity => {
     const integrityKey = createPortablePathKey(relativePath);
     const integrity = pendingIntegrityFiles.get(integrityKey);
     if (!integrity) throw new Error(`源工程资源清单形成后出现新增或重复文件：${relativePath}`);
-    if (integrity && sourceStat.size !== integrity.expectedSize) {
+    if (sourceStat.size !== integrity.expectedSize) {
       throw new Error(`${integrity.label}缓存文件大小与 Sidecar 索引不一致。`);
     }
+    pendingIntegrityFiles.delete(integrityKey);
+    return integrity;
+  };
+  const copyVerifiedFile = async (
+    source: string,
+    destination: string,
+    sourceStat: { size: number },
+    integrity: ResourceFileIntegrity,
+    activeSignal: AbortSignal,
+  ): Promise<void> => {
+    throwIfAborted(activeSignal);
     onBytes(sourceStat.size);
     await fs.mkdir(path.dirname(destination), { recursive: true });
     await fs.copyFile(source, destination);
-    if (!integrity) return;
+    throwIfAborted(activeSignal);
     const copiedStat = await fs.lstat(destination);
     if (copiedStat.isSymbolicLink() || !copiedStat.isFile() || copiedStat.size !== integrity.expectedSize) {
       throw new Error(`${integrity.label}复制文件大小与 Sidecar 索引不一致。`);
     }
-    const copiedSha256 = await computeSha256File(destination, signal, throwIfAborted);
+    const copiedSha256 = await computeSha256File(destination, activeSignal, throwIfAborted);
     if (copiedSha256 !== integrity.expectedSha256) {
       throw new Error(`${integrity.label}复制文件 SHA-256 与 Sidecar 索引不一致。`);
     }
-    pendingIntegrityFiles.delete(integrityKey);
   };
 
   const sourceStat = await fs.lstat(sourcePath);
   if (sourceStat.isSymbolicLink()) throw new Error(`资源路径不能是符号链接或 Junction：${sourcePath}`);
   if (sourceStat.isFile()) {
-    await copyFile(sourcePath, destinationPath, sourceStat, path.basename(sourcePath));
+    const integrity = consumeIntegrity(sourceStat, path.basename(sourcePath));
     if (pendingIntegrityFiles.size > 0) throw new Error('资源包缺少 Sidecar 要求的完整性校验文件。');
+    await copyVerifiedFile(sourcePath, destinationPath, sourceStat, integrity, signal);
     return;
   }
   if (!sourceStat.isDirectory()) throw new Error(`资源路径不是普通文件或目录：${sourcePath}`);
 
+  const fileTasks: Array<{
+    source: string;
+    destination: string;
+    stat: { size: number };
+    integrity: ResourceFileIntegrity;
+  }> = [];
   const pending: Array<{ source: string; destination: string }> = [{ source: sourcePath, destination: destinationPath }];
   while (pending.length > 0) {
     throwIfAborted(signal);
@@ -1254,13 +1336,18 @@ async function copySafeResource(
       if (stat.isSymbolicLink()) throw new Error(`资源包包含符号链接或 Junction：${source}`);
       if (stat.isDirectory()) pending.push({ source, destination });
       else if (stat.isFile()) {
-        await copyFile(source, destination, stat, toPortablePath(path.relative(sourcePath, source)));
+        const relativePath = toPortablePath(path.relative(sourcePath, source));
+        const integrity = consumeIntegrity(stat, relativePath);
+        fileTasks.push({ source, destination, stat, integrity });
       } else {
         throw new Error(`资源包包含不支持的特殊文件：${source}`);
       }
     }
   }
   if (pendingIntegrityFiles.size > 0) throw new Error('资源包缺少 Sidecar 要求的完整性校验文件。');
+  await runAbortableQueue(fileTasks, Math.max(1, fileConcurrency), signal, async (task, activeSignal) => {
+    await copyVerifiedFile(task.source, task.destination, task.stat, task.integrity, activeSignal);
+  });
   return;
 }
 

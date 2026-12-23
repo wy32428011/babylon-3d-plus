@@ -34,6 +34,7 @@ import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
 import { visibleAsBoolean, visibleAsColor3, visibleAsNumber, visibleAsString } from "babylonjs-editor-tools";
 import { Color3 } from "@babylonjs/core/Maths/math.color";
 import { Matrix, Vector3 } from "@babylonjs/core/Maths/math.vector";
+import { cloneDetachedModelMaterial } from "zending-3d-runtime";
 // 参数长度统一使用米；contentRoot 的基础 scaling 已由编辑器包含源单位换算。
 
 type AxisName = "x" | "y" | "z";
@@ -838,9 +839,15 @@ export class ParametricModelRuntimeComponent {
 		const cacheKey = `${entityId}:${String(baseMaterial.uniqueId ?? baseMaterial.id ?? baseMaterial.name ?? "material")}:${suffix}`;
 		const cached = this.appearanceMaterials.get(cacheKey);
 		if (cached && cached.isDisposed?.() !== true) { return cached; }
-		const cloned = baseMaterial.clone(
-			`${String(baseMaterial.name ?? "material")}_gd_${suffix}_${entityId}_${this.appearanceMaterials.size}`,
-		);
+		const cloned = typeof cloneDetachedModelMaterial === "function"
+			? cloneDetachedModelMaterial(
+				baseMaterial,
+				baseMaterial.clone,
+				`${String(baseMaterial.name ?? "material")}_gd_${suffix}_${entityId}_${this.appearanceMaterials.size}`,
+			)
+			: baseMaterial.clone(
+				`${String(baseMaterial.name ?? "material")}_gd_${suffix}_${entityId}_${this.appearanceMaterials.size}`,
+			);
 		if (!cloned || cloned === baseMaterial) { throw new Error("无法创建独占主体材质"); }
 		this.appearanceMaterials.set(cacheKey, cloned);
 		return cloned;
@@ -1172,7 +1179,13 @@ export class ParametricModelRuntimeComponent {
 			const originalMaterial = host.material;
 			const sourceMaterial = mesh.material;
 			const clonedMaterial = sourceMaterial && typeof sourceMaterial.clone === "function"
-				? sourceMaterial.clone(`${String(sourceMaterial.name ?? "mat")}_tiHost_${String(mesh.uniqueId ?? "")}`)
+				? (typeof cloneDetachedModelMaterial === "function"
+					? cloneDetachedModelMaterial(
+						sourceMaterial,
+						sourceMaterial.clone,
+						`${String(sourceMaterial.name ?? "mat")}_tiHost_${String(mesh.uniqueId ?? "")}`,
+					)
+					: sourceMaterial.clone(`${String(sourceMaterial.name ?? "mat")}_tiHost_${String(mesh.uniqueId ?? "")}`))
 				: null;
 			if (clonedMaterial && clonedMaterial !== sourceMaterial && clonedMaterial !== originalMaterial) {
 				this.hostMaterials.set(host, { original: originalMaterial, owned: clonedMaterial });
@@ -2166,9 +2179,15 @@ export class ParametricModelRuntimeComponent {
 			return material;
 		}
 		const entityId = String(this.node?.uniqueId ?? this.node?.id ?? "entity");
-		const owned = material.clone(
-			`${String(material.name ?? "material")}_owned_${entityId}_${String(target.uniqueId ?? target.name ?? "")}`,
-		);
+		const owned = typeof cloneDetachedModelMaterial === "function"
+			? cloneDetachedModelMaterial(
+				material,
+				material.clone,
+				`${String(material.name ?? "material")}_owned_${entityId}_${String(target.uniqueId ?? target.name ?? "")}`,
+			)
+			: material.clone(
+				`${String(material.name ?? "material")}_owned_${entityId}_${String(target.uniqueId ?? target.name ?? "")}`,
+			);
 		if (!owned || owned === material) { return material; }
 		this.ownedMaterials.add(owned);
 		target.material = owned;

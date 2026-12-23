@@ -14,7 +14,11 @@ import { isMeasurableModelMesh } from '../modelMeasurement';
 import { getMeshesWorldBottomCenter, getNodeMeshes } from '../runtimeNodeGeometry';
 import { resolveRuntimeAssetUrl } from '../../assets/editorAssetUrl';
 import { AssetLoadScheduler } from '../AssetLoadScheduler';
-import { SceneShaderWarmup } from '../SceneShaderWarmup';
+import {
+  SceneShaderWarmup,
+  type SceneMaterialsWarmupOptions,
+  type SceneMaterialsWarmupResult,
+} from '../SceneShaderWarmup';
 import { resolveModelAssetSharedInstancingPolicy, SharedModelAssetCache, createModelAssetTemplateKey, type SharedModelTemplateLease } from '../SharedModelAssetCache';
 import { repairInstancedMeshBufferContainers } from '../instancedSelectionBuffers';
 import { createConveyorTelemetryState, createHcliftTelemetryState, createLiftTelemetryState, createRgvTelemetryState, createRgvNlTelemetryState, createShuttleTelemetryState, createStackerTelemetryState, isConveyorModelAsset, isLiftModelAsset, isRgvModelAsset, isStackerModelAsset, resetConveyorTelemetryState, resetHcliftTelemetryState, resetLiftTelemetryState, resetRgvTelemetryState, resetRgvNlTelemetryState, resetShuttleTelemetryState, resetStackerTelemetryState } from '../telemetry/specialized/specializedModelAssets';
@@ -81,6 +85,7 @@ export class ModelAssetRuntimeController {
   public readonly sharedModelAssetCache = new SharedModelAssetCache();
   public modelLoadSequence = 0;
   private viewportPriorityLoadingEnabled = false;
+  private deferredSceneWarmupTimer: ReturnType<typeof setTimeout> | null = null;
   private updatesStopped = false;
   private disposed = false;
 
@@ -98,11 +103,68 @@ export class ModelAssetRuntimeController {
     return this.viewportPriorityLoadingEnabled;
   }
 
+  /** 显式开关场景级全变体异步着色器预热（默认关闭，不改变旧场景默认启动行为）。 */
+  public setSceneVariantWarmupEnabled(enabled: boolean): void {
+    this.shaderWarmup.setSceneVariantWarmupEnabled(enabled);
+    if (!enabled) {
+      this.clearDeferredSceneVariantWarmupTimer();
+    }
+  }
+
+  public isSceneVariantWarmupEnabled(): boolean {
+    return this.shaderWarmup.isSceneVariantWarmupEnabled();
+  }
+
+  /** 主动触发一次主场景全变体异步分帧着色器预热（受显式开关门控）。 */
+  public scheduleSceneVariantWarmup(
+    options?: SceneMaterialsWarmupOptions,
+  ): Promise<SceneMaterialsWarmupResult> {
+    this.clearDeferredSceneVariantWarmupTimer();
+    return this.shaderWarmup.scheduleSceneMaterialsWarmup(options);
+  }
+
+  private clearDeferredSceneVariantWarmupTimer(): void {
+    if (this.deferredSceneWarmupTimer !== null) {
+      clearTimeout(this.deferredSceneWarmupTimer);
+      this.deferredSceneWarmupTimer = null;
+    }
+  }
+
+  /** 在准备期或首帧后以防抖空闲窗口触发异步变体预热，避免多模型同时落地时重复扫描。 */
+  private scheduleDeferredSceneVariantWarmup(): void {
+    if (this.updatesStopped || this.disposed || !this.shaderWarmup.isSceneVariantWarmupEnabled()) {
+      return;
+    }
+    this.clearDeferredSceneVariantWarmupTimer();
+    this.deferredSceneWarmupTimer = setTimeout(() => {
+      this.deferredSceneWarmupTimer = null;
+      if (this.updatesStopped || this.disposed || !this.shaderWarmup.isSceneVariantWarmupEnabled()) {
+        return;
+      }
+      const runWarmup = () => {
+        if (this.updatesStopped || this.disposed || !this.shaderWarmup.isSceneVariantWarmupEnabled()) {
+          return;
+        }
+        void this.shaderWarmup.scheduleSceneMaterialsWarmup().catch(() => undefined);
+      };
+      const requestIdle = (globalThis as typeof globalThis & {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      }).requestIdleCallback;
+      if (typeof requestIdle === 'function') {
+        requestIdle(runWarmup, { timeout: 500 });
+      } else {
+        runWarmup();
+      }
+    }, 120);
+  }
+
   /** 先关闭新增加载与呈现入口；已运行的解码允许结束，但结果不能再交给场景。 */
   public stopUpdates(): void {
     if (this.updatesStopped) return;
     this.updatesStopped = true;
     this.modelPresentationRefreshPending = false;
+    this.clearDeferredSceneVariantWarmupTimer();
+    this.shaderWarmup.cancelSceneMaterialsWarmup();
     runSceneRuntimeCleanup(this.context, '模型加载调度器', () => this.assetLoadScheduler.dispose());
   }
 
@@ -287,6 +349,7 @@ export class ModelAssetRuntimeController {
           this.applyModelInteractivity(activeEntry, latestEntity.id);
           this.dependencies.presentation.syncConveyorTrajectory(latestEntity, activeEntry);
           this.dependencies.readiness.scheduleModelPresentationRefresh();
+          this.scheduleDeferredSceneVariantWarmup();
         }, { entityId: entity.id }, traceScope));
       })
       .catch((error) => {
@@ -556,6 +619,7 @@ export class ModelAssetRuntimeController {
       this.dependencies.presentation.syncConveyorTrajectory(latestEntity, current);
       this.dependencies.locators.refreshBuiltInSlotBindings(latestEntity.id);
       this.dependencies.readiness.scheduleModelPresentationRefresh();
+      this.scheduleDeferredSceneVariantWarmup();
     }, { entityId: entity.id }, traceScope));
   }
 
@@ -580,10 +644,14 @@ export class ModelAssetRuntimeController {
 
   /** 收集模型脚本在稳定根节点下创建的额外 Mesh，并补齐生成器产物点击元数据。 */
   public refreshModelGeneratorModelMeshes(runtimeEntry: GeneratedOutputOwnerRuntimeEntry): void {
+    const isGeneratedCargo =
+      runtimeEntry.metadata?.generatedCargo === true
+      || runtimeEntry.metadata?.modelGeneratorCargo === true;
+    const lightingChangeOrigin = isGeneratedCargo ? 'generated-cargo' : 'unknown';
     if (runtimeEntry.output?.kind === 'composition') {
       for (const member of runtimeEntry.output.members) {
         if (member.model) {
-          this.refreshModelMeshes(member.model, runtimeEntry.metadata);
+          this.refreshModelMeshes(member.model, runtimeEntry.metadata, lightingChangeOrigin);
           for (const mesh of member.model.meshes) {
             mesh.isPickable = true;
           }
@@ -610,7 +678,7 @@ export class ModelAssetRuntimeController {
     this.refreshModelMeshes(model, {
       ...runtimeEntry.metadata,
       ...(runtimeEntry.editorEntityId ? { [EDITOR_ENTITY_ID_METADATA_KEY]: runtimeEntry.editorEntityId } : {}),
-    });
+    }, lightingChangeOrigin);
     // 生成器产物没有 editorEntityId，常规实体拾取会按元数据过滤掉；放开可拾取只为生成物点击链路服务。
     for (const mesh of model.meshes) {
       mesh.isPickable = true;
@@ -618,7 +686,11 @@ export class ModelAssetRuntimeController {
   }
 
   /** 从模型稳定根节点重新收集全部活动 Mesh，并合并运行时元数据。 */
-  public refreshModelMeshes(model: ModelRuntimeEntry, metadata: Record<string, unknown>): void {
+  public refreshModelMeshes(
+    model: ModelRuntimeEntry,
+    metadata: Record<string, unknown>,
+    lightingChangeOrigin: 'unknown' | 'generated-cargo' = 'unknown',
+  ): void {
     const suppressedSources = model.paintingLineStaticBatch?.suppressedSources;
     // 只收集 contentRoot 下的模型自身内容：绑定货格挂在 model.root 下，混入会被阵列批次克隆、挂起时移出场景。
     model.meshes = [...new Set(model.contentRoot.getChildMeshes(false))]
@@ -633,7 +705,15 @@ export class ModelAssetRuntimeController {
       mesh.metadata = { ...(mesh.metadata ?? {}), ...metadata };
     }
     this.dependencies.readiness.invalidateModelStatistics();
-    this.dependencies.environment.lightingRuntime?.markDirty('model-meshes-refresh-unknown');
+    const lighting = this.dependencies.environment.lightingRuntime;
+    if (
+      lightingChangeOrigin === 'generated-cargo'
+      && typeof lighting?.notifyGeneratedCargoChange === 'function'
+    ) {
+      lighting.notifyGeneratedCargoChange('generated-cargo-refresh');
+    } else {
+      lighting?.markDirty('model-meshes-refresh-unknown');
+    }
   }
 
   private disposePaintingLineStaticBatch(model: ModelRuntimeEntry): void {

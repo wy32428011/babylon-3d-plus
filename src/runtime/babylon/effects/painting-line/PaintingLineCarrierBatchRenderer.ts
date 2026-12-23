@@ -381,6 +381,103 @@ export class PaintingLineCarrierBatchRenderer {
     };
   }
 
+  /** 返回当前活跃批次键列表，供外部按 partKey 提交预计算矩阵缓冲。 */
+  getBatchKeys(): string[] {
+    return this.batches.map(batch => batch.key);
+  }
+
+  /**
+   * 可选外部预计算矩阵快路（例如 Web Worker 乒乓双缓冲输出）：
+   * 按 batch.key（或唯一 templateKey）同步写入 CPU 权威矩阵缓冲，
+   * 并按 dirtyRanges 走 thinInstancePartialBufferUpdate / thinInstanceSetBuffer 上传至 GPU，
+   * 维持 WebGL 上下文恢复权威源一致；完全不影响既有默认 sync() 路径。
+   */
+  applyPrecomputedPartMatrices(
+    partKey: string,
+    matrices: Float32Array,
+    activeCount: number,
+    dirtyRanges?: ReadonlyArray<{ readonly offset: number; readonly count: number }>,
+  ): boolean {
+    if (!Number.isInteger(activeCount) || activeCount < 0 || matrices.length < activeCount * 16) {
+      throw new RangeError('预计算实例矩阵范围无效。');
+    }
+    const batch = this.batches.find(item => item.key === partKey)
+      ?? this.batches.find(item => item.templateKey === partKey);
+    if (!batch) return false;
+
+    if (activeCount === 0) {
+      batch.mesh.thinInstanceCount = 0;
+      batch.hasBounds = false;
+      return true;
+    }
+
+    const previousCount = batch.mesh.thinInstanceCount;
+    if (batch.capacity < activeCount) {
+      batch.capacity = nextBatchCapacity(activeCount, batch.capacity);
+      batch.matrices = new Float32Array(batch.capacity * 16);
+      batch.matrices.set(matrices.subarray(0, activeCount * 16), 0);
+      batch.mesh.thinInstanceSetBuffer('matrix', batch.matrices, 16, false);
+      batch.mesh.thinInstanceCount = activeCount;
+      this.refreshBatchBounds(batch, activeCount);
+      return true;
+    }
+
+    const countChanged = previousCount !== activeCount;
+    if (dirtyRanges && !countChanged) {
+      if (dirtyRanges.length === 0) {
+        uploadMatrixRanges(batch.mesh, [], activeCount);
+        return true;
+      }
+      let end = 0;
+      let totalDirty = 0;
+      const uploadRanges: Array<{ start: number; count: number }> = [];
+      for (let i = 0; i < dirtyRanges.length; i += 1) {
+        const range = dirtyRanges[i];
+        if (
+          !Number.isInteger(range.offset)
+          || !Number.isInteger(range.count)
+          || range.offset < end
+          || range.count <= 0
+          || range.offset + range.count > activeCount
+        ) {
+          throw new RangeError('预计算实例矩阵脏区间无效。');
+        }
+        end = range.offset + range.count;
+        totalDirty += range.count;
+        uploadRanges.push({ start: range.offset, count: range.count });
+      }
+
+      let boundsExceeded = !batch.hasBounds;
+      for (let i = 0; i < uploadRanges.length; i += 1) {
+        const range = uploadRanges[i];
+        const floatStart = range.start * 16;
+        const floatEnd = (range.start + range.count) * 16;
+        batch.matrices.set(matrices.subarray(floatStart, floatEnd), floatStart);
+        if (!boundsExceeded) {
+          for (let row = range.start; row < range.start + range.count; row += 1) {
+            if (this.isInstanceOutsideBounds(batch, row)) {
+              boundsExceeded = true;
+              break;
+            }
+          }
+        }
+      }
+
+      const usePartial = uploadRanges.length <= 8 && totalDirty < activeCount;
+      uploadMatrixRanges(batch.mesh, usePartial ? uploadRanges : undefined, activeCount);
+      if (boundsExceeded) {
+        this.refreshBatchBounds(batch, activeCount);
+      }
+      return true;
+    }
+
+    batch.matrices.set(matrices.subarray(0, activeCount * 16), 0);
+    batch.mesh.thinInstanceCount = activeCount;
+    uploadMatrixRanges(batch.mesh, undefined, activeCount);
+    this.refreshBatchBounds(batch, activeCount);
+    return true;
+  }
+
   dispose(): void {
     for (const batch of this.batches) batch.mesh.dispose(false, false);
     this.batches.length = 0;
@@ -1009,8 +1106,8 @@ export class PaintingLineCarrierBatchRenderer {
       || z - rz < batch.boundsMinZ - eps || z + rz > batch.boundsMaxZ + eps;
   }
 
-  private refreshBatchBounds(batch: CarrierBatch): void {
-    const count = batch.entries.length;
+  private refreshBatchBounds(batch: CarrierBatch, activeCount = batch.entries.length): void {
+    const count = activeCount;
     // 小型未分块批次保留原生调用以兼容方法钩子观测；大批次与空间分块批次用零分配标量 Arvo 归约避免频繁角点计算。
     if (!batch.isSpatiallyBucketed && count < FAST_BOUNDS_MIN_INSTANCES) {
       batch.mesh.thinInstanceRefreshBoundingInfo(false);

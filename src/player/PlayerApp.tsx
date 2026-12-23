@@ -162,6 +162,7 @@ import {
   type PlayerPerformanceSession,
   type PlayerPerformanceSample,
 } from './playerPerformanceDiagnostics';
+import type { VramBudgetSnapshot } from '../runtime/assets/vramBudgetLedger';
 import { resolvePublishedFetchConfig, startPublishedFetchDrive } from './publishedFetchDrive';
 import { normalizeHistoryReplaySettings } from '../runtime/history/historyReplayContract';
 import {
@@ -275,6 +276,7 @@ export const PlayerPerformanceDiagnosticsOverlay = memo(function PlayerPerforman
 }) {
   const [performanceEnabled, setPerformanceEnabled] = useState(() => isPlayerPerformanceEnabled(window.location.search));
   const [performanceSnapshot, setPerformanceSnapshot] = useState<PlayerPerformanceSample | null>(null);
+  const [vramSnapshot, setVramSnapshot] = useState<VramBudgetSnapshot | null>(null);
   const [performanceMessage, setPerformanceMessage] = useState('');
   const [manualPerformanceReport, setManualPerformanceReport] = useState('');
 
@@ -295,7 +297,10 @@ export const PlayerPerformanceDiagnosticsOverlay = memo(function PlayerPerforman
         collectDetailedGpuWorkloads: false,
         captureFrameTimings: true,
         captureGpuFrameTime: true,
-      }), setPerformanceSnapshot, Date.now, () => runtime.getTelemetryPerformanceMetrics()));
+      }), (sample) => {
+        setPerformanceSnapshot(sample);
+        setVramSnapshot(runtime.syncVramBudgetFromScene());
+      }, Date.now, () => runtime.getTelemetryPerformanceMetrics()));
       performanceSessionRef.current = session;
     } catch (error) {
       runtime.setTelemetryPerformanceTimingEnabled(false);
@@ -347,6 +352,12 @@ export const PlayerPerformanceDiagnosticsOverlay = memo(function PlayerPerforman
           ) : null}
           <p>Draw Call {performanceSnapshot.drawCalls ?? '不可用'} · Mesh {performanceSnapshot.activeMeshes}/{performanceSnapshot.totalMeshes}</p>
           <p>长任务 {performanceSnapshot.longTaskCount} 次 / {performanceSnapshot.longTaskDurationMs.toFixed(1)} ms</p>
+          {vramSnapshot ? (
+            <p>
+              VRAM 估算 {(vramSnapshot.totalBytes / (1024 * 1024)).toFixed(1)} MiB
+              （{vramSnapshot.pressureLevel} · 软上限 {(vramSnapshot.softLimitBytes / (1024 * 1024)).toFixed(0)} MiB）
+            </p>
+          ) : null}
           {performanceSnapshot.telemetry ? (
             <p>遥测帧 {performanceSnapshot.telemetry.lastFrameTimeMs?.toFixed(2) ?? '--'} ms · 本次峰值 {performanceSnapshot.telemetry.maxFrameTimeMs?.toFixed(2) ?? '--'} ms</p>
           ) : null}
@@ -562,6 +573,8 @@ export function PlayerApp() {
     let sceneOpeningSettings = resolvePackageOpeningSettings(undefined);
     let sceneModelEntranceSettings = normalizeSceneModelEntranceSettings(undefined);
     let modelEntrancePlayback: SceneModelEntrancePlayback | null = null;
+    let preserveEnvironmentVertexDataReason: string | null = null;
+    let readonlyMemoryTrimStarted = false;
     const prepareModelEntrance = (signal?: AbortSignal): Promise<void> => {
       if (modelEntrancePlayback && !modelEntrancePlayback.isDisposed) return modelEntrancePlayback.ready;
       if (disposed || !runtime || !viewport || !sceneModelEntranceSettings.enabled) return Promise.resolve();
@@ -599,8 +612,26 @@ export function PlayerApp() {
     };
     const autoPatrolStartGate = new DeferredAutoPatrolStartGate();
     autoPatrolStartGateRef.current = autoPatrolStartGate;
+    const scheduleReadonlyMemoryTrim = (): void => {
+      if (!viewport || readonlyMemoryTrimStarted) return;
+      readonlyMemoryTrimStarted = true;
+      const targetScene = viewport.scene;
+      const preserveReason = preserveEnvironmentVertexDataReason;
+      // 仅在只读发布 Web Viewer 首帧就绪后按需加载并释放不可拾取静态环境壳体的 CPU 顶点备份；编辑器永不接入。
+      void import('./viewerReadonlyMemoryTrim').then(({ trimReadonlyViewerStaticCpuBuffers }) => {
+        if (disposed || targetScene.isDisposed) return;
+        const trimResult = trimReadonlyViewerStaticCpuBuffers(targetScene, {
+          readonlyViewer: true,
+          preserveEnvironmentVertexData: preserveReason !== null,
+          preserveVertexDataReason: preserveReason,
+          cleanCachedTextureBuffer: false,
+        });
+        console.info('[Viewer loading] 只读静态缓冲裁剪', trimResult);
+      }).catch(() => undefined);
+    };
     const startOpening = (replay = false): void => {
       if (disposed || !viewport || !runtime || openingPlaybackRunning) return;
+      if (!replay) scheduleReadonlyMemoryTrim();
       if (!sceneOpeningSettings.enabled || (!replay && openingSuppressed)) {
         openingFinished = true;
         if (!replay) modelEntrancePlayback?.start();
@@ -675,7 +706,13 @@ export function PlayerApp() {
       initialLoadCompletedForSession = true;
       setInitialLoadNotice('');
       setInitialLoadCompleted(true);
-      if (runtime) console.info('[Viewer loading] 场景首帧诊断', runtime.getPerformanceMetrics().loading);
+      if (runtime) {
+        const vramBudget = runtime.syncVramBudgetFromScene();
+        console.info('[Viewer loading] 场景首帧诊断', {
+          ...runtime.getPerformanceMetrics().loading,
+          vramBudget,
+        });
+      }
       if (initialLoadMonitorRef.current === checkInitialLoad) initialLoadMonitorRef.current = null;
       interactionController?.markInitialLoadComplete();
       autoPatrolStartGate.markReady();
@@ -1115,6 +1152,15 @@ export function PlayerApp() {
           autoPatrolPlayback?.notifyCameraChangedWhilePaused();
         };
         const sceneHasManualRoamSpawn = hasManualRoamSpawnEntity(sceneDocument);
+        if (sceneOpeningSettings.enabled) {
+          preserveEnvironmentVertexDataReason = 'opening-replay';
+        } else if (sceneHasManualRoamSpawn) {
+          preserveEnvironmentVertexDataReason = 'manual-roam-collision';
+        } else if (sceneDocument.sceneSettings.lighting?.result) {
+          preserveEnvironmentVertexDataReason = 'baked-lighting-probes';
+        } else {
+          preserveEnvironmentVertexDataReason = null;
+        }
         if (!disposed) setHasManualRoamSpawn(sceneHasManualRoamSpawn);
         // 没有手动漫游 POI 时不加载也不创建漫游运行时，避免拉入人物与碰撞模块并暴露 startManualRoam。
         const manualRoamModules = parsedConfig.viewer.allowCameraControl && sceneHasManualRoamSpawn

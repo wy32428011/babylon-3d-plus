@@ -1,12 +1,24 @@
-import { captureLightingInputWithMetrics } from '../lightingCaptureMetrics';
-import { createLightingCaptureStream } from '../lightingBakeStream';
-import { captureLightingEnvironment } from '../lightingRuntimeCapture';
 import type { LightingDraftPreview } from '../../../editor/store/lightingManagementState';
-import { assertLightingBakePreflight, type LightingBakePreflight } from '../../../../electron/shared/sceneLightingBakePreflight';
-import { awaitLightingTaskStep } from '../lightingBakeTask';
-import { SceneLightingRuntime } from '../SceneLightingRuntime';
+import type { LightingBakePreflight } from '../../../../electron/shared/sceneLightingBakePreflight';
+import { SceneLightingRuntime, type GeneratedCargoDeltaResult } from '../SceneLightingRuntime';
 import { readLightingOptimizationOptions, type LightingOptimizationOptions } from '../lightingOptimizationSettings.ts';
-import { appendGeneratedLightingSources, collectLightingRuntimeSources, type LightingBatchOwner, type LightingSourceOwner } from '../lightingClassificationRuntime';
+import {
+  appendGeneratedLightingSources,
+  collectLightingRuntimeSources,
+  type LightingBatchOwner,
+  type LightingRuntimeSource,
+  type LightingSourceOwner,
+} from '../lightingClassificationRuntime';
+import {
+  forceSceneShadowRefreshNextFrame,
+  getSceneDynamicShadowRefreshInterval,
+  setSceneDynamicShadowRefreshInterval,
+} from '../HybridShadowCache';
+import {
+  getSceneSsaoQualityBudget,
+  setSceneSsaoQualityBudget,
+  type SceneSsaoQualityBudget,
+} from '../SceneSsaoRuntime';
 import { getSceneLightingBakeSignature, lightingContentHash, type SceneLightingBakeSnapshot, type LightingClassificationEntry } from '../../../../electron/shared/sceneLightingBakeContract';
 import { SceneAppearanceRuntime } from '../SceneAppearanceRuntime';
 import { SceneLightRigRuntime } from '../SceneLightRigRuntime';
@@ -16,7 +28,7 @@ import { AssetContainer } from '@babylonjs/core/assetContainer.js';
 import { SceneLoader } from '@babylonjs/core/Loading/sceneLoader.js';
 import { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
-import type { ISceneLoaderProgressEvent } from '@babylonjs/core';
+import type { ISceneLoaderProgressEvent, Nullable, Observer, Scene } from '@babylonjs/core';
 import type { Entity } from '../../../editor/model/Entity';
 import { createSceneSkyboxSettingsFromEntity, getSceneSkyboxEntity, getSceneSkyboxSettings, type SceneDocument, type SceneEnvironmentSettings } from '../../../editor/model/SceneDocument';
 import { SceneSkyboxRuntime } from '../SceneSkyboxRuntime';
@@ -44,7 +56,11 @@ import type { SceneTelemetryController } from './SceneTelemetryController';
 import type { ParameterVariantHostPool } from './ParameterVariantHostPool';
 import type { ModelArrayRuntimeController } from './ModelArrayRuntimeController';
 import type { SceneLocatorFetchController } from './SceneLocatorFetchController';
-import { type ModelRuntimeEntry, readRuntimeTimestampMs } from './sceneRuntimeTypes';
+import {
+  type GeneratedOutputOwnerRuntimeEntry,
+  type ModelRuntimeEntry,
+  readRuntimeTimestampMs,
+} from './sceneRuntimeTypes';
 import type { SceneLoadTraceScope } from '../SceneLoadDiagnostics.ts';
 import type { ProjectOpenSpanToken, ProjectOpenSpanOutcome, ProjectOpenTraceCode } from '../../../../electron/shared/projectOpenTrace.ts';
 
@@ -63,6 +79,82 @@ type Dependencies = {
   readonly fetch: Pick<SceneLocatorFetchController, 'locatorFetchRuntimes'>;
 };
 
+
+type CargoOwnerBaselineEntry = {
+  owner: GeneratedOutputOwnerRuntimeEntry;
+  output: GeneratedOutputOwnerRuntimeEntry['output'];
+  activeTargetSignature: string | null;
+  sources: LightingRuntimeSource[];
+  meshes: Set<AbstractMesh>;
+};
+
+type LightingFastPathBaseline = {
+  lastEmittedSources: readonly LightingRuntimeSource[];
+  nonCargoTokens: unknown[];
+  baseNonCargoSources: LightingRuntimeSource[];
+  cargoOwners: Map<string, CargoOwnerBaselineEntry>;
+  cargoMeshes: Set<AbstractMesh>;
+  nonCargoTailMesh: AbstractMesh | null;
+  nonCargoTailIndex: number;
+};
+
+function resolveCargoOwnerKey(entityId: string, owners: ReadonlyMap<string, unknown>): string | null {
+  if (owners.has(entityId)) return entityId;
+  const compIndex = entityId.indexOf('/composition:');
+  if (compIndex > 0) {
+    const prefixKey = entityId.slice(0, compIndex);
+    if (owners.has(prefixKey)) return prefixKey;
+  }
+  return null;
+}
+
+function isControlledGeneratedCargoOwner(owner: GeneratedOutputOwnerRuntimeEntry): boolean {
+  return owner.metadata?.carrier !== true
+    && (owner.metadata?.generatedCargo === true || owner.metadata?.modelGeneratorCargo === true);
+}
+
+function isIgnorableMeshLifecycleEvent(mesh: AbstractMesh): boolean {
+  const m = mesh.metadata as Record<string, unknown> | null | undefined;
+  return Boolean(
+    m?.lightingDerived === true
+    || m?.digitalTwinEffectProxy === true
+    || m?.paintingLineCarrierBatch === true
+    || m?.editorLightMarker === true
+    || m?.editorOverlay === true
+    || m?.editorAutoPatrolMarker === true
+    || isPaintingLineCarrierSourceMeshSuppressed(mesh),
+  );
+}
+
+function isGeneratedCargoMeshMetadata(mesh: AbstractMesh): boolean {
+  const m = mesh.metadata as Record<string, unknown> | null | undefined;
+  return m?.generatedCargo === true || m?.modelGeneratorCargo === true;
+}
+
+function collectModelMeshes(model: ModelRuntimeEntry, target: Set<AbstractMesh>): void {
+  for (const mesh of model.meshes) if (!mesh.isDisposed()) target.add(mesh);
+  for (const mesh of model.contentRoot.getChildMeshes(false)) if (!mesh.isDisposed()) target.add(mesh);
+}
+
+function collectOwnerActiveMeshes(owner: GeneratedOutputOwnerRuntimeEntry, target: Set<AbstractMesh>): void {
+  const output = owner.output;
+  if (!output) return;
+  if (output.kind === 'mesh') {
+    if (!output.mesh.isDisposed()) target.add(output.mesh);
+    return;
+  }
+  if (output.kind === 'model') {
+    collectModelMeshes(output.model, target);
+    return;
+  }
+  for (const member of output.members) {
+    if (member.mesh && !member.mesh.isDisposed()) target.add(member.mesh);
+    if (member.model) collectModelMeshes(member.model, target);
+    if (member.arrayBatch) {
+      for (const mesh of member.arrayBatch.meshes) if (!mesh.isDisposed()) target.add(mesh);
+    }
+  }
+}
 
 /** EnvironmentAndSkyboxController 的资源、状态及取消/释放操作在同一领域内维护。 */
 export class EnvironmentAndSkyboxController {
@@ -94,14 +186,34 @@ export class EnvironmentAndSkyboxController {
   private environmentDisposed = false;
   private disposed = false;
   private readonly lightingOptimizationOptions = readLightingOptimizationOptions();
+  private lightingFastPathBaseline: LightingFastPathBaseline | null = null;
+  private readonly pendingLightingAddedMeshes = new Set<AbstractMesh>();
+  private readonly pendingLightingRemovedMeshes = new Set<AbstractMesh>();
+  private lightingMeshAddedObserver: Nullable<Observer<AbstractMesh>> = null;
+  private lightingMeshRemovedObserver: Nullable<Observer<AbstractMesh>> = null;
 
   stopUpdates(): void {
     if (this.updatesStopped) return;
     this.updatesStopped = true;
     this.draftPreviewGeneration += 1;
     this.lifetime.abort();
+    this.detachLightingFastPathObservers();
     runSceneRuntimeCleanup(this.context, '环境加载队列', () => this.environmentLoadScheduler.dispose());
     runSceneRuntimeCleanup(this.context, '天空加载记录', () => this.endProjectOpenSkyboxTrace('cancelled', 'aborted'));
+  }
+
+  private detachLightingFastPathObservers(): void {
+    if (this.lightingMeshAddedObserver) {
+      this.context.scene.onNewMeshAddedObservable?.remove(this.lightingMeshAddedObserver);
+      this.lightingMeshAddedObserver = null;
+    }
+    if (this.lightingMeshRemovedObserver) {
+      this.context.scene.onMeshRemovedObservable?.remove(this.lightingMeshRemovedObserver);
+      this.lightingMeshRemovedObserver = null;
+    }
+    this.pendingLightingAddedMeshes.clear();
+    this.pendingLightingRemovedMeshes.clear();
+    this.lightingFastPathBaseline = null;
   }
 
   /** GI 派生资源先于业务模型归还；阴影与天空仍供灯光及材质清理使用，留到最终阶段。 */
@@ -265,6 +377,26 @@ export class EnvironmentAndSkyboxController {
   }
   getLightingRuntimeDiagnostic() { return this.lightingRuntime.getDiagnostic(); }
   getHybridLightingMetrics() { return this.shadowRuntime.getHybridMetrics(); }
+  /** 配置当前场景原生动态阴影刷新分频（默认 1 为每帧，2/3 可按原生 refreshRate 降载）。 */
+  setDynamicShadowRefreshInterval(frames: number): void {
+    setSceneDynamicShadowRefreshInterval(this.context.scene, frames);
+  }
+  getDynamicShadowRefreshInterval(): number {
+    return getSceneDynamicShadowRefreshInterval(this.context.scene);
+  }
+  forceDynamicShadowRefresh(): void {
+    forceSceneShadowRefreshNextFrame(this.context.scene);
+  }
+  /** 配置当前场景 SSAO2 核显/性能档自适应预算（默认关闭，不改旧场景配置）。 */
+  setSsaoQualityBudget(budget: SceneSsaoQualityBudget | null): boolean {
+    return setSceneSsaoQualityBudget(this.context.scene, budget);
+  }
+  getSsaoQualityBudget(): Readonly<SceneSsaoQualityBudget> {
+    return getSceneSsaoQualityBudget(this.context.scene);
+  }
+  getGeneratedCargoLightingFastPathMetrics() {
+    return this.lightingRuntime.getGeneratedCargoFastPathMetrics();
+  }
   setLightingOptimizationOptions(options: Partial<LightingOptimizationOptions>): void {
     if (options.shadowCache !== undefined && options.shadowCache !== 'global' && options.shadowCache !== 'local') throw new Error('无效的阴影缓存策略。');
     if (options.environmentBatching !== undefined && typeof options.environmentBatching !== 'boolean') throw new Error('无效的环境 GI 合批开关。');
@@ -338,6 +470,7 @@ export class EnvironmentAndSkyboxController {
     this.lightingBakeRunning = true;
     this.releasePaintingLineStaticBatchesForLightingBake();
     try {
+      const { awaitLightingTaskStep } = await import('../lightingBakeTask.ts');
       await awaitLightingTaskStep(this.lightingRuntime.whenReady(), signal);
       this.lightingRuntime.markDirty('bake-preflight');
       const budget = await awaitLightingTaskStep(api.lightingBakeResourceBudget(), signal);
@@ -377,6 +510,20 @@ export class EnvironmentAndSkyboxController {
     this.releasePaintingLineStaticBatchesForLightingBake();
     let applied = false, uploadStarted = false, uploadFinished = false;
     try {
+      check();
+      const [
+        { awaitLightingTaskStep },
+        { assertLightingBakePreflight },
+        { captureLightingEnvironment },
+        { createLightingCaptureStream },
+        { captureLightingInputWithMetrics },
+      ] = await Promise.all([
+        import('../lightingBakeTask.ts'),
+        import('../../../../electron/shared/sceneLightingBakePreflight.ts'),
+        import('../lightingRuntimeCapture.ts'),
+        import('../lightingBakeStream.ts'),
+        import('../lightingCaptureMetrics.ts'),
+      ]);
       check();
       await awaitLightingTaskStep(this.environmentRuntime.syncLighting(getSceneLightingConfig(document).shadows), signal);
       this.lightingRuntime.sync(document);
@@ -646,16 +793,330 @@ export class EnvironmentAndSkyboxController {
     signal.throwIfAborted();
   }
 
+  /** 统一捕获或原地校验全部非生成货物来源快照（双模式共用单份字段序列，消除重复样板并保持零临时对象比对）。 */
+  private syncNonCargoTokens(
+    document: SceneDocument,
+    envSurfaces: readonly { key: string; mesh: AbstractMesh }[],
+    envSource: { sourceUrl: string; sourcePath?: string; assetRevision?: string | null } | null,
+    expected: readonly unknown[] | null,
+  ): unknown[] | boolean {
+    const out: unknown[] | null = expected ? null : [];
+    let cursor = 0;
+    const step = (v: unknown): boolean => {
+      if (out) { out.push(v); return true; }
+      return cursor < expected!.length && expected![cursor++] === v;
+    };
+    const deps = this.dependencies;
+    if (!(
+      step(document)
+      && step(envSurfaces)
+      && step(envSurfaces.length)
+      && step(envSource?.sourceUrl ?? null)
+      && step(envSource?.sourcePath ?? null)
+      && step(envSource?.assetRevision ?? null)
+      && step(deps.assets.models.size)
+    )) return false;
+    for (const [id, m] of deps.assets.models) {
+      if (!(step(id) && step(m) && step(m.loadToken) && step(m.meshes) && step(m.meshes.length) && step(m.modelArrayBatch))) return false;
+    }
+    if (!step(deps.variants.modelArrayParameterVariants.size)) return false;
+    for (const [key, v] of deps.variants.modelArrayParameterVariants) {
+      if (!(step(key) && step(v.representativeEntityId) && step(v.model) && step(v.model.meshes))) return false;
+    }
+    if (!step(deps.outputs.spawnedDeviceModels.size)) return false;
+    for (const [id, m] of deps.outputs.spawnedDeviceModels) {
+      if (!(step(id) && step(m) && step(m.loadToken) && step(m.meshes))) return false;
+    }
+    if (!step(deps.presentation.meshes.size)) return false;
+    for (const [id, mesh] of deps.presentation.meshes) {
+      if (!(step(id) && step(mesh))) return false;
+    }
+    const uniqueBatches = new Set(deps.arrays.modelArrayBatchByMeshUniqueId.values());
+    if (!step(uniqueBatches.size)) return false;
+    for (const batch of uniqueBatches) {
+      if (!(step(batch) && step(batch.getLightingInstances().length))) return false;
+    }
+    if (!step(deps.fetch.locatorFetchRuntimes.size)) return false;
+    for (const [id, runtime] of deps.fetch.locatorFetchRuntimes) {
+      const active = runtime.getActiveBatchMeshes();
+      if (!(step(id) && step(active.length))) return false;
+      for (let i = 0; i < active.length; i += 1) if (!step(active[i])) return false;
+    }
+    for (const [key, owner] of deps.outputs.generatedOutputOwners) {
+      if (isControlledGeneratedCargoOwner(owner)) continue;
+      if (!(step(key) && step(owner) && step(owner.output) && step(owner.activeTargetSignature))) return false;
+    }
+    return out ?? cursor === expected!.length;
+  }
+
+  private captureLightingFastPathBaseline(
+    document: SceneDocument,
+    sources: readonly LightingRuntimeSource[],
+    environmentSurfaces: readonly { key: string; mesh: AbstractMesh }[],
+    environmentSource: { sourceUrl: string; sourcePath?: string; assetRevision?: string | null } | null,
+  ): void {
+    this.pendingLightingAddedMeshes.clear();
+    this.pendingLightingRemovedMeshes.clear();
+    const nonCargoTokens = this.syncNonCargoTokens(document, environmentSurfaces, environmentSource, null) as unknown[];
+
+    const cargoOwners = new Map<string, CargoOwnerBaselineEntry>();
+    const cargoMeshes = new Set<AbstractMesh>();
+    for (const [key, owner] of this.dependencies.outputs.generatedOutputOwners) {
+      if (!isControlledGeneratedCargoOwner(owner)) continue;
+      const meshes = new Set<AbstractMesh>();
+      collectOwnerActiveMeshes(owner, meshes);
+      for (const mesh of meshes) cargoMeshes.add(mesh);
+      cargoOwners.set(key, {
+        owner,
+        output: owner.output,
+        activeTargetSignature: owner.activeTargetSignature,
+        sources: [],
+        meshes,
+      });
+    }
+
+    const baseNonCargoSources: LightingRuntimeSource[] = [];
+    for (let index = 0; index < sources.length; index += 1) {
+      const source = sources[index];
+      const ownerKey = resolveCargoOwnerKey(source.entry.entityId, cargoOwners);
+      if (ownerKey !== null) {
+        const entry = cargoOwners.get(ownerKey)!;
+        entry.sources.push(source);
+        entry.meshes.add(source.mesh);
+        cargoMeshes.add(source.mesh);
+      } else {
+        baseNonCargoSources.push(source);
+      }
+    }
+
+    const sceneMeshes = this.context.scene.meshes;
+    let nonCargoTailMesh: AbstractMesh | null = null;
+    let nonCargoTailIndex = -1;
+    for (let index = sceneMeshes.length - 1; index >= 0; index -= 1) {
+      const mesh = sceneMeshes[index];
+      if (!mesh || mesh.isDisposed() || cargoMeshes.has(mesh) || isGeneratedCargoMeshMetadata(mesh) || isIgnorableMeshLifecycleEvent(mesh)) {
+        continue;
+      }
+      nonCargoTailMesh = mesh;
+      nonCargoTailIndex = index;
+      break;
+    }
+
+    this.lightingFastPathBaseline = {
+      lastEmittedSources: sources,
+      nonCargoTokens,
+      baseNonCargoSources,
+      cargoOwners,
+      cargoMeshes,
+      nonCargoTailMesh,
+      nonCargoTailIndex,
+    };
+  }
+
+  /**
+   * 受控生成货物轻量增量收集：
+   * 仅当全部结构变更被证明局限于受控动态生成货物实例集合时复用静态/环境基线快照，
+   * 跳过 4 万+ 静态与环境网格全量重扫；任何未知变更一律返回 null 安全回退完整收集。
+   */
+  private tryCollectGeneratedCargoDelta(
+    previousSources: readonly LightingRuntimeSource[],
+  ): GeneratedCargoDeltaResult | null {
+    const baseline = this.lightingFastPathBaseline;
+    const document = this.dependencies.document.shadowDocument;
+    if (!baseline || !document || baseline.lastEmittedSources !== previousSources) return null;
+    const envSurfaces = this.environmentRuntime.getLightingSurfaces();
+    const envSource = this.environmentRuntime.getLightingSourceReference();
+    if (this.syncNonCargoTokens(document, envSurfaces, envSource, baseline.nonCargoTokens) !== true) return null;
+
+    const currentCargoOwners = new Map<string, GeneratedOutputOwnerRuntimeEntry>();
+    const currentCargoMeshToOwnerKey = new Map<AbstractMesh, string>();
+    const currentOwnerMeshes = new Map<string, Set<AbstractMesh>>();
+    for (const [key, owner] of this.dependencies.outputs.generatedOutputOwners) {
+      if (!isControlledGeneratedCargoOwner(owner)) continue;
+      currentCargoOwners.set(key, owner);
+      const meshes = new Set<AbstractMesh>();
+      collectOwnerActiveMeshes(owner, meshes);
+      currentOwnerMeshes.set(key, meshes);
+      for (const mesh of meshes) currentCargoMeshToOwnerKey.set(mesh, key);
+    }
+
+    const dirtyCargoOwnerKeys = new Set<string>();
+    const acceptAddedMesh = (mesh: AbstractMesh | null | undefined): boolean => {
+      if (!mesh || mesh.isDisposed() || isIgnorableMeshLifecycleEvent(mesh)) return true;
+      const ownerKey = currentCargoMeshToOwnerKey.get(mesh);
+      if (ownerKey !== undefined) {
+        if (!baseline.cargoMeshes.has(mesh)) dirtyCargoOwnerKeys.add(ownerKey);
+        return true;
+      }
+      return isGeneratedCargoMeshMetadata(mesh);
+    };
+    for (const mesh of this.pendingLightingAddedMeshes) if (!acceptAddedMesh(mesh)) return null;
+    for (const mesh of this.pendingLightingRemovedMeshes) {
+      if (!isIgnorableMeshLifecycleEvent(mesh) && !baseline.cargoMeshes.has(mesh) && !isGeneratedCargoMeshMetadata(mesh)) {
+        return null;
+      }
+    }
+
+    // Babylon 9.12 onNewMeshAddedObservable 为异步派发；经尾部非货物锚点 O(1) 定位核查同步 push 尾部网格。
+    const sceneMeshes = this.context.scene.meshes;
+    let nextAnchorIndex = -1;
+    if (baseline.nonCargoTailMesh) {
+      if (baseline.nonCargoTailMesh.isDisposed()) return null;
+      const maxShift = Math.min(baseline.nonCargoTailIndex, this.pendingLightingRemovedMeshes.size);
+      for (let offset = 0; offset <= maxShift; offset += 1) {
+        const idx = baseline.nonCargoTailIndex - offset;
+        if (idx >= 0 && idx < sceneMeshes.length && sceneMeshes[idx] === baseline.nonCargoTailMesh) {
+          nextAnchorIndex = idx;
+          break;
+        }
+      }
+      if (nextAnchorIndex < 0) return null;
+    }
+    const tailStart = nextAnchorIndex + 1;
+    if (sceneMeshes.length - tailStart > 512) return null;
+    for (let i = tailStart; i < sceneMeshes.length; i += 1) if (!acceptAddedMesh(sceneMeshes[i])) return null;
+
+    const removed: LightingRuntimeSource[] = [];
+    const changedOwners: Array<[string, GeneratedOutputOwnerRuntimeEntry]> = [];
+    const nextCargoOwners = new Map<string, CargoOwnerBaselineEntry>();
+    const nextCargoMeshes = new Set<AbstractMesh>();
+
+    for (const [key, prev] of baseline.cargoOwners) {
+      if (!currentCargoOwners.has(key)) removed.push(...prev.sources);
+    }
+    for (const [key, owner] of currentCargoOwners) {
+      const prev = baseline.cargoOwners.get(key);
+      const latestMeshes = currentOwnerMeshes.get(key)!;
+      let unchanged = Boolean(
+        prev
+        && prev.owner === owner
+        && prev.output === owner.output
+        && prev.activeTargetSignature === owner.activeTargetSignature
+        && !dirtyCargoOwnerKeys.has(key)
+        && prev.meshes.size === latestMeshes.size,
+      );
+      if (unchanged && prev) {
+        for (const mesh of latestMeshes) {
+          if (!prev.meshes.has(mesh)) { unchanged = false; break; }
+        }
+      }
+      if (unchanged && prev) {
+        nextCargoOwners.set(key, prev);
+        for (const mesh of prev.meshes) nextCargoMeshes.add(mesh);
+      } else {
+        if (prev) removed.push(...prev.sources);
+        changedOwners.push([key, owner]);
+      }
+    }
+
+    const added: LightingRuntimeSource[] = [];
+    if (changedOwners.length > 0) {
+      const models: Array<[string, ModelRuntimeEntry]> = [];
+      const primitiveMeshes = new Map<string, AbstractMesh>();
+      const batches = new Set<EntityArrayThinInstanceBatch>();
+      const sourceOwners = new Map<string, LightingSourceOwner>();
+      const batchOwners = new Map<EntityArrayThinInstanceBatch, LightingBatchOwner>();
+      appendGeneratedLightingSources(document, changedOwners, { models, primitiveMeshes, batches, sourceOwners, batchOwners });
+
+      // 局部 scopedScene 避免对真实 scene.meshes 做 4 万+ 全表扫描及清空真实 scene 的环境缓存。
+      const scopedMeshes: AbstractMesh[] = [];
+      for (const [key] of changedOwners) {
+        for (const mesh of currentOwnerMeshes.get(key) ?? []) {
+          if (!mesh.isDisposed() && sceneMeshes.lastIndexOf(mesh) >= 0) scopedMeshes.push(mesh);
+        }
+      }
+      const collected = collectLightingRuntimeSources({
+        scene: { meshes: scopedMeshes } as unknown as Scene,
+        document,
+        models,
+        primitiveMeshes,
+        environment: [],
+        environmentSource: null,
+        batches,
+        sourceOwners,
+        batchOwners,
+        resolveBatchSource: (batch, id, source) =>
+          this.dependencies.telemetry.motionStaticBatchRuntime.getSourceMeshForEntity(batch, id) ?? source,
+        isModelMeshRenderSuppressed: mesh =>
+          this.dependencies.telemetry.motionStaticBatchRuntime.isSuspended(mesh)
+          || isPaintingLineCarrierSourceMeshSuppressed(mesh),
+        getMotionTargets: model => this.dependencies.telemetry.specializedTelemetryRuntime.getLightingMotionNodes(model),
+        readEntityId: () => null,
+      }, { contextAssembly: this.lightingContextAssemblyMode });
+
+      const sourcesByOwner = new Map<string, LightingRuntimeSource[]>(changedOwners.map(([key]) => [key, []]));
+      for (const source of collected) {
+        added.push(source);
+        const ownerKey = resolveCargoOwnerKey(source.entry.entityId, sourcesByOwner);
+        if (ownerKey !== null) sourcesByOwner.get(ownerKey)!.push(source);
+      }
+      for (const [key, owner] of changedOwners) {
+        const ownerMeshes = currentOwnerMeshes.get(key) ?? new Set<AbstractMesh>();
+        const ownerSources = sourcesByOwner.get(key) ?? [];
+        for (const source of ownerSources) ownerMeshes.add(source.mesh);
+        for (const mesh of ownerMeshes) nextCargoMeshes.add(mesh);
+        nextCargoOwners.set(key, {
+          owner,
+          output: owner.output,
+          activeTargetSignature: owner.activeTargetSignature,
+          sources: ownerSources,
+          meshes: ownerMeshes,
+        });
+      }
+    }
+
+    this.pendingLightingAddedMeshes.clear();
+    this.pendingLightingRemovedMeshes.clear();
+
+    const nextSources = added.length === 0 && removed.length === 0
+      ? (baseline.lastEmittedSources as LightingRuntimeSource[])
+      : (() => {
+        const merged = baseline.baseNonCargoSources.slice();
+        for (const entry of nextCargoOwners.values()) merged.push(...entry.sources);
+        return merged;
+      })();
+
+    baseline.cargoOwners = nextCargoOwners;
+    baseline.cargoMeshes = nextCargoMeshes;
+    baseline.lastEmittedSources = nextSources;
+    baseline.nonCargoTailIndex = nextAnchorIndex;
+
+    return {
+      sources: nextSources,
+      added,
+      removed,
+      allDynamicGeneratedCargo:
+        removed.every(s => s.entry.mobility === 'dynamic')
+        && added.every(s => s.entry.mobility === 'dynamic'),
+    };
+  }
+
   /** 按原构造顺序连接此领域的资源与回调。 */
   initializeLightingRuntime(): void {
+    this.detachLightingFastPathObservers();
+    this.lightingMeshAddedObserver = this.context.scene.onNewMeshAddedObservable?.add(mesh => {
+      if (this.updatesStopped || this.disposed) return;
+      this.pendingLightingRemovedMeshes.delete(mesh);
+      this.pendingLightingAddedMeshes.add(mesh);
+    }) ?? null;
+    this.lightingMeshRemovedObserver = this.context.scene.onMeshRemovedObservable?.add(mesh => {
+      if (this.updatesStopped || this.disposed) return;
+      if (!this.pendingLightingAddedMeshes.delete(mesh)) {
+        this.pendingLightingRemovedMeshes.add(mesh);
+      }
+    }) ?? null;
     this.lightingRuntime = new SceneLightingRuntime(this.context.scene, {
       environmentBatching: this.lightingOptimizationOptions.environmentBatching,
       waitForEnvironmentReady: signal => this.waitForSkyboxEnvironmentReady(signal),
       canDeferPreparationClassification: () => this.context.canDeferPreparationClassification?.() === true
         && this.dependencies.readiness.loadDiagnostics.hasPendingAssetWork(),
+      tryCollectGeneratedCargoDelta: previousSources => this.tryCollectGeneratedCargoDelta(previousSources),
       getSources: () => {
         const document = this.dependencies.document.shadowDocument;
-        if (!document) return [];
+        if (!document) {
+          this.lightingFastPathBaseline = null;
+          return [];
+        }
         let token: ProjectOpenSpanToken | null = null;
         try {
           const diagnostics = this.dependencies.readiness.loadDiagnostics;
@@ -687,8 +1148,10 @@ export class EnvironmentAndSkyboxController {
               sourceOwners.set(key, ownership);
             }
           }
+          const environmentSurfaces = this.environmentRuntime.getLightingSurfaces();
+          const environmentSource = this.environmentRuntime.getLightingSourceReference();
           const sources = collectLightingRuntimeSources({ scene: this.context.scene, document, models, primitiveMeshes,
-            environment: this.environmentRuntime.getLightingSurfaces(), environmentSource: this.environmentRuntime.getLightingSourceReference(),
+            environment: environmentSurfaces, environmentSource,
             batches, sourceOwners, batchOwners,
             resolveBatchSource: (batch, id, source) => this.dependencies.telemetry.motionStaticBatchRuntime.getSourceMeshForEntity(batch, id) ?? source,
             isModelMeshRenderSuppressed: mesh => (
@@ -698,6 +1161,7 @@ export class EnvironmentAndSkyboxController {
             getMotionTargets: model => this.dependencies.telemetry.specializedTelemetryRuntime.getLightingMotionNodes(model),
             readEntityId: mesh => this.dependencies.selection.readEntityIdFromMesh(mesh),
           }, { contextAssembly: this.lightingContextAssemblyMode });
+          this.captureLightingFastPathBaseline(document, sources, environmentSurfaces, environmentSource);
           failed = false;
           return sources;
         } finally {

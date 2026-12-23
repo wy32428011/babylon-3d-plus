@@ -3,6 +3,7 @@ import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
 import { visibleAsBoolean, visibleAsColor3, visibleAsNumber, visibleAsString } from "babylonjs-editor-tools";
 import { Color3 } from "@babylonjs/core/Maths/math.color";
 import { Matrix, Vector3 } from "@babylonjs/core/Maths/math.vector";
+import { cloneDetachedModelMaterial } from "zending-3d-runtime";
 // 参数长度统一使用米；contentRoot 的基础 scaling 已由编辑器包含源单位换算。
 
 // 此文件按模型参数化说明生成，用于 多穿货架 的静态参数配置。
@@ -2434,7 +2435,9 @@ export class ParametricModelRuntimeComponent {
 		const name = `${String(baseMaterial.name ?? "material")}_shelf_${role}_${this.appearanceMaterials.size}`;
 		const cloned = Array.isArray(baseMaterial.subMaterials)
 			? baseMaterial.clone(name, true)
-			: baseMaterial.clone(name);
+			: (typeof cloneDetachedModelMaterial === "function"
+				? cloneDetachedModelMaterial(baseMaterial, baseMaterial.clone, name)
+				: baseMaterial.clone(name));
 		if (!cloned || cloned === baseMaterial) { throw new Error(`无法隔离着色材质：${name}`); }
 		// 先登记材质，保证子材质检查或着色抛错时可以回收。
 		this.appearanceMaterials.set(cacheKey, cloned);
