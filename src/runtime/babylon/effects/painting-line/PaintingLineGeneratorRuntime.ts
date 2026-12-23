@@ -33,6 +33,7 @@ import {
   PaintingLineTrafficRuntime,
   transformPaintingLineTrafficDeclaration,
   type PaintingLineCarrierModelFactory,
+  type PaintingLineTrafficLiftDependencies,
 } from './PaintingLineTrafficRuntime';
 
 export type PaintingLineResolvedMap = {
@@ -96,6 +97,7 @@ export class PaintingLineGeneratorRuntime {
     private readonly targetOwners: Map<TransformNode, string>,
     component: PaintingLineGeneratorConfig,
     private readonly carrierFactory: PaintingLineCarrierModelFactory | null = null,
+    private readonly liftDeps: PaintingLineTrafficLiftDependencies | null = null,
   ) {
     this.config = sanitizePaintingLineGeneratorConfig(component);
     this.track = createPaintingLineTrack(this.config.route);
@@ -366,6 +368,7 @@ export class PaintingLineGeneratorRuntime {
         this.config.drive,
         this.config.defaultTarget,
         { skidTypeRules: this.config.skidTypeRules, cargoPaint: this.config.cargoPaint },
+        this.liftDeps,
       );
       this.trafficMapVersion = this.mapTransformVersion;
     }

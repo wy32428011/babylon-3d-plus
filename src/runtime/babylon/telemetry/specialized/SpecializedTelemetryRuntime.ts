@@ -1,6 +1,6 @@
 import type { Scene, Vector3 } from '@babylonjs/core';
 import type { ExternalModelScriptTelemetrySnapshot } from '../../ExternalModelScriptRuntime';
-import { isAgvTelemetryDeviceType } from '../../../../editor/model/telemetryBinding';
+import { isAgvTelemetryDeviceType, isPaintingLineLiftModelSource, PAINTING_LINE_LIFT_DEVICE_TYPE } from '../../../../editor/model/telemetryBinding';
 import type { ModelRuntimeEntry } from '../../SceneRuntime';
 import {
   deviceTelemetryStore,
@@ -75,6 +75,14 @@ function matchesSpecializedDriverDeviceType(
 }
 
 /** 专用遥测运行时的门面类：组合各专用 Driver，并承担帧级调度与诊断状态管理。 */
+function isPaintingLineLiftTelemetryModel(model: ModelRuntimeEntry): boolean {
+  const modelAsset = model.entitySnapshot?.components.modelAsset ?? model.resolvedModelAsset;
+  if (!isPaintingLineLiftModelSource(modelAsset)) return false;
+  if (model.telemetryBinding?.enabled === false) return false;
+  return !model.telemetryBinding
+    || model.telemetryBinding.deviceType.trim().toLowerCase() === PAINTING_LINE_LIFT_DEVICE_TYPE;
+}
+
 export class SpecializedTelemetryRuntime implements SpecializedTelemetryDriverContext {
   /** 读取实际驱动目标，不注入遥测、不修改节点或动作状态。 */
   getLightingMotionNodes(model: ModelRuntimeEntry): { moving: import('@babylonjs/core').Node[]; fixed: import('@babylonjs/core').Node[]; known: boolean } {
@@ -83,6 +91,13 @@ export class SpecializedTelemetryRuntime implements SpecializedTelemetryDriverCo
     if (isHcliftRuntimeModel(model)) return { ...this.hcliftDriver.getLightingMotionNodes(model), known: true };
     if (isShuttleRuntimeModel(model)) return { ...this.shuttleDriver.getLightingMotionNodes(model), known: true };
     if (isRgvRuntimeModel(model)) return { ...this.rgvDriver.getLightingMotionNodes(model), known: true };
+    if (isPaintingLineLiftTelemetryModel(model)) {
+      const moving = model.contentRoot.getDescendants(false).filter(node => {
+        const name = String(node?.name ?? '');
+        return name.includes('Axis1_Lift_Carriage') || name.includes('Axis2_Counterweight');
+      });
+      return { moving, fixed: [], known: moving.some(node => String(node.name).includes('Axis1_Lift_Carriage')) };
+    }
     if (isLiftRuntimeModel(model)) return { ...this.liftDriver.getLightingMotionNodes(model), known: true };
     if (isAgvRuntimeModel(model)) return { moving: [model.root], fixed: [], known: true };
     if (isRobotRuntimeModel(model)) return { ...this.robotDriver.getLightingMotionNodes(model), known: true };
@@ -815,6 +830,7 @@ export class SpecializedTelemetryRuntime implements SpecializedTelemetryDriverCo
       if (!model.assetHandle || !model.stackerTelemetryReady) continue;
       const isSpecialized = this.drivers.some((driver) => driver.isCapable(model));
       if (!isSpecialized || this.resolveSpecializedTelemetryDeviceType(model)) continue;
+      if (isPaintingLineLiftTelemetryModel(model)) continue;
       this.clearSpecializedTelemetryDiagnostics(entityId, model);
     }
   }

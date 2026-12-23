@@ -4,8 +4,8 @@
 
 ## 统计与证据边界
 
-- 候选文件总数：1043；测试/runner/smoke 候选：917；fixture/helper/治理工具：126。
-- npm 测试/smoke 入口：169；有静态入口的候选：751；无静态 npm 入口：166（已登记定向命令与条件）；未分类：0。
+- 候选文件总数：1044；测试/runner/smoke 候选：918；fixture/helper/治理工具：126。
+- npm 测试/smoke 入口：169；有静态入口的候选：752；无静态 npm 入口：166（已登记定向命令与条件）；未分类：0。
 - P4 逐文件复核原始 301 项，分类注册表保留源码摘要、用途、执行命令、前置与证据行；完整性/摘要/证据漂移即失败。登记表示已识别如何运行，不等于运行成功。新增无静态入口的候选必须补分类。
 - CI 静态可达候选：178。这些数字不是测试执行数、断言数或通过数，不能宣称全仓单测已覆盖。
 - 范围为 tests/ 的全部文件及 scripts/ 中 含 test/smoke 分隔词或 run-*integration 命名的文件（排除清单生成器）；其他目录/自定义命名测试不在自动发现范围。
@@ -521,7 +521,7 @@
 | tests/editor/openingRouteCoordinates.test.ts | Node 测试候选；node-contract/opening | test:contracts、test:contracts:opening | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/editor/p3EditorStoreSlices.test.mjs | Node 测试候选 | test:optimization-p3 | 未证明跨平台 | Node 原生 transform-types；含全局状态/环境变量；保留独立进程；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/editor/p4EditorHookLifecycles.test.mjs | browser / WebGL 候选；包含文件/源码断言候选 | test:optimization-p4 | 未证明跨平台 | Node 原生 transform-types；含全局状态/环境变量；保留独立进程；含服务/端口；复核端口与关闭流程；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
-| tests/editor/paintingLineGenerator.integration.test.mjs | 包含文件/源码断言候选 | test:painting-line | 未证明跨平台 | 含全局状态/环境变量；保留独立进程；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
+| tests/editor/paintingLineGenerator.integration.test.mjs | NullEngine；包含文件/源码断言候选 | test:painting-line | 未证明跨平台 | 含全局状态/环境变量；保留独立进程；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/editor/panel-p3-behavior.test.ts | 包含文件/源码断言候选 | test:optimization-p3 | 未证明跨平台 | Node 原生 transform-types；含全局状态/环境变量；保留独立进程；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/editor/pendingOpeningAlarmFocus.test.ts | Node 测试候选；node-contract/opening | test:contracts、test:contracts:opening | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/editor/prismaticOpeningPackage.test.ts | Node 测试候选；node-contract/opening | test:contracts、test:contracts:opening | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
@@ -775,6 +775,7 @@
 | tests/runtime/openingReferenceRoutes.test.mjs | Node 测试候选；node-contract/opening | test:contracts、test:contracts:opening | 未证明跨平台 | 包含模块 hook、全局状态或环境变量；禁止合并为共享测试进程；含全局状态/环境变量；保留独立进程；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/runtime/p2R0Diagnostics.test.mjs | 包含文件/源码断言候选 | test:optimization-p2-r0 | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/paintingLineGenerator.test.mjs | NullEngine；包含文件/源码断言候选 | test:painting-line | 未证明跨平台 | 含全局状态/环境变量；保留独立进程；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
+| tests/runtime/paintingLineLiftTraffic.test.mjs | NullEngine；包含文件/源码断言候选 | test:painting-line | 未证明跨平台 | 模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/paintingLinePerformanceOptimization.test.mjs | NullEngine；包含文件/源码断言候选；node-contract/effects | test:contracts、test:contracts:effects | 未证明跨平台 | 含全局状态/环境变量；保留独立进程；安装锁定依赖，使用独立 Node 进程和 Babylon NullEngine（合成几何，不依赖本机 SharedResources 资产）。；模块加载 hook；保留进程隔离 | 否 / 未确认 |
 | tests/runtime/paintingLineStopperTraffic.test.mjs | NullEngine；包含文件/源码断言候选 | test:painting-line | 未证明跨平台 | 含全局状态/环境变量；保留独立进程；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/performanceMqttReplay.test.mjs | Node 测试候选；node-contract/motion | test:contracts、test:contracts:motion | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |

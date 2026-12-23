@@ -2,6 +2,7 @@ import { equalPreviewTransform } from '../../../editor/store/transformPreviewSto
 import { EntityGroupTranslationPreview } from '../EntityGroupTranslationPreview';
 import { collectAlarmIndependentEntityIds } from '../../../editor/model/alarmManager';
 import { collectDigitalTwinEffectTargetIds } from '../../../editor/model/digitalTwinEffect';
+import { collectPaintingLineLiftIndependentEntityIds } from '../../../editor/model/paintingLineLift';
 import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial.js';
 
 import type { Entity } from '../../../editor/model/Entity';
@@ -414,6 +415,17 @@ export class SceneDocumentController {
       || this.shadowDocument?.sceneSettings.environment?.activeVariantUrl !== document.sceneSettings.environment?.activeVariantUrl) {
       this.dependencies.readiness.modelStatisticsEnvironmentSourceUrl = undefined;
     }
+    const independentIds = new Set([
+      ...collectAlarmIndependentEntityIds(document),
+      ...collectDigitalTwinEffectTargetIds(document),
+      ...collectPaintingLineLiftIndependentEntityIds(document),
+    ]);
+    const overrides = [...independentIds].filter(id => document.entities[id]?.components.modelArrayInstance);
+    if (overrides.length) {
+      const entities = { ...document.entities };
+      for (const id of overrides) { const components = { ...entities[id].components }; delete components.modelArrayInstance; entities[id] = { ...entities[id], components }; }
+      document = { ...document, entities };
+    }
     this.shadowDocument = document;
     this.dependencies.environment.lightingRuntime?.sync(document);
     if (this.dependencies.transforms.compositionArrayPreview) {
@@ -424,13 +436,6 @@ export class SceneDocumentController {
     }
     for (const [key, failure] of this.dependencies.readiness.modelReadinessErrors) {
       if (!failure.entityIds.some(entityId => document.entities[entityId]?.components.modelAsset)) this.dependencies.readiness.modelReadinessErrors.delete(key);
-    }
-    const independentIds = new Set([...collectAlarmIndependentEntityIds(document), ...collectDigitalTwinEffectTargetIds(document)]);
-    const overrides = [...independentIds].filter(id => document.entities[id]?.components.modelArrayInstance);
-    if (overrides.length) {
-      const entities = { ...document.entities };
-      for (const id of overrides) { const components = { ...entities[id].components }; delete components.modelArrayInstance; entities[id] = { ...entities[id], components }; }
-      document = { ...document, entities };
     }
     this.dependencies.effects.alarmRuntime.sync(document);
     this.dependencies.effects.syncDeviceFloatingBoards(document);

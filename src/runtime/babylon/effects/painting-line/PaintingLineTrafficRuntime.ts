@@ -1,5 +1,5 @@
 import { Color3 } from '@babylonjs/core/Maths/math.color.js';
-import { Vector3 } from '@babylonjs/core/Maths/math.vector.js';
+import { Matrix, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
 import { MultiMaterial } from '@babylonjs/core/Materials/multiMaterial.js';
 import type { Material } from '@babylonjs/core/Materials/material.js';
 import type { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh.js';
@@ -24,9 +24,35 @@ import {
   encodePaintingLinePath,
   type PaintingLineMapDeclaration,
 } from '../../../../../electron/shared/paintingLineMapContract';
-import { deviceTelemetryStore, type DeviceTelemetryFields, type DeviceTelemetrySnapshot } from '../../../mqtt/deviceTelemetry';
+import {
+  deviceTelemetryStore,
+  readNumberField,
+  type DeviceTelemetryFields,
+  type DeviceTelemetrySnapshot,
+} from '../../../mqtt/deviceTelemetry';
+import { telemetryRuntimeDiagnosticsStore } from '../../../mqtt/telemetryRuntimeDiagnostics';
 import type { CarrierDistances } from './paintingLineKinematics';
-import { solvePaintingLineCarrier } from './paintingLineKinematics';
+import { createRestCarrierDistances, solvePaintingLineCarrier } from './paintingLineKinematics';
+import { createPaintingLinePolylineTrack, type PaintingLineTrack } from './paintingLineTrack';
+import {
+  validatePaintingLineLiftStopperFields,
+  PAINTING_LINE_LIFT_CARRIAGE_NODE_NAME,
+  PAINTING_LINE_LIFT_COUNTERWEIGHT_NODE_NAME,
+  type PaintingLineLiftResolvedConfig,
+} from '../../../../editor/model/paintingLineLift';
+import {
+  PaintingLineLiftNodeAnimator,
+  findPaintingLineLiftNodes,
+} from './PaintingLineLiftNodeAnimator';
+import {
+  PAINTING_LINE_LIFT_DEFAULT_AXLE_ABOVE_GROUND_METERS,
+  computeRestBaseCenterOffset,
+  type PaintingLineLiftAuxTelemetry,
+  type PaintingLineLiftLinkConfig,
+} from './paintingLineLiftTraffic';
+import {
+  PaintingLineTrafficGraph,
+} from './paintingLineStopperTraffic';
 import { PaintingLineRig } from './PaintingLineRig';
 import { PaintingLineCarrierBatchRenderer, type PaintingLineCarrierBatchEntry } from './PaintingLineCarrierBatchRenderer';
 import {
@@ -37,7 +63,6 @@ import {
 } from './paintingLineRuntimeTransforms';
 import {
   PaintingLineStopperTrafficController,
-  PaintingLineTrafficGraph,
   readPaintingLineStopperState,
   type PaintingLineStopperState,
   type PaintingLineTrafficVehicle,
@@ -70,6 +95,12 @@ type VehicleVisual = PaintingLineCarrierBatchEntry & {
   materialVersion: number;
   materialOverrides: Map<AbstractMesh, Material>;
   appliedCargoKey: string;
+  appliedLiftPose: { x: number; z: number; y: number; ownerVersion: number } | null;
+};
+
+export type PaintingLineTrafficLiftDependencies = {
+  getLiftConfigs: () => readonly PaintingLineLiftResolvedConfig[];
+  resolveLiftModelRoot: (entityId: string) => TransformNode | null;
 };
 
 export type PaintingLineTrafficAppearanceOptions = {
@@ -84,7 +115,10 @@ export type PaintingLineTrafficRuntimeStatus = {
 
 export class PaintingLineTrafficRuntime {
   private static readonly sceneRuntimes = new WeakMap<Scene, Set<PaintingLineTrafficRuntime>>();
+  private static nextRuntimeInstanceId = 1;
 
+  private readonly instanceId = PaintingLineTrafficRuntime.nextRuntimeInstanceId++;
+  private readonly graph: PaintingLineTrafficGraph;
   private readonly controller: PaintingLineStopperTrafficController;
   private readonly batchRenderer: PaintingLineCarrierBatchRenderer;
   private readonly visuals = new Map<PaintingLineTrafficVehicle, VehicleVisual>();
@@ -111,6 +145,18 @@ export class PaintingLineTrafficRuntime {
   private cargoKeywordsKey = '';
   private readonly tintedMaterials = new Map<string, Material>();
   private readonly staleVisuals: PaintingLineTrafficVehicle[] = [];
+  private readonly liftDeps: PaintingLineTrafficLiftDependencies | null;
+  private readonly liftNodeAnimator = new PaintingLineLiftNodeAnimator();
+  private readonly initialCarriageAxleOwnerY = new Map<string, number>();
+  private readonly liftStraightTracks = new Map<string, {
+    key: string;
+    track: PaintingLineTrack;
+    originX: number;
+    originZ: number;
+    dirX: number;
+    dirZ: number;
+  }>();
+  private lastDiagnosticLiftIds = new Set<string>();
 
   constructor(
     private readonly scene: Scene,
@@ -120,10 +166,13 @@ export class PaintingLineTrafficRuntime {
     drive: PaintingLineGeneratorConfig['drive'],
     private readonly target: ModelGeneratorModelTarget,
     appearance?: PaintingLineTrafficAppearanceOptions,
+    liftDeps?: PaintingLineTrafficLiftDependencies | null,
   ) {
+    this.liftDeps = liftDeps ?? null;
     this.batchRenderer = new PaintingLineCarrierBatchRenderer(scene);
+    this.graph = new PaintingLineTrafficGraph(declaration);
     this.controller = new PaintingLineStopperTrafficController(
-      new PaintingLineTrafficGraph(declaration),
+      this.graph,
       {
         createVehicle: vehicle => this.createVehicle(vehicle),
         disposeVehicle: vehicle => this.disposeVehicle(vehicle),
@@ -186,15 +235,20 @@ export class PaintingLineTrafficRuntime {
       this.createVehicle(vehicle);
     }
     for (const [vehicle, visual] of this.visuals) this.prepareVehicle(vehicle, visual, ownerVersion);
-    this.controller.tick(deltaSeconds);
+    const ownedLiftConfigs = this.syncLiftLinksForTick();
+    const liftAux = this.buildLiftAuxiliaryFrames(ownedLiftConfigs);
+    this.controller.tick(deltaSeconds, liftAux);
+    const { carriageStates, actualAxleOwnerYByLiftId } = this.applyLiftCarriages();
     this.appliedVehicleCount = 0;
     const visualList = this.visualList;
     visualList.length = 0;
     for (const [vehicle, visual] of this.visuals) {
       this.applyCargoAppearance(vehicle, visual);
-      this.applyVehicle(vehicle, visual, ownerVersion);
+      if (vehicle.state === 'lift') this.applyLiftVehicle(vehicle, visual, ownerVersion, actualAxleOwnerYByLiftId);
+      else this.applyVehicle(vehicle, visual, ownerVersion);
       if (vehicle.positionInitialized) visualList.push(visual);
     }
+    this.publishLiftDiagnostics(ownedLiftConfigs, carriageStates, liftAux);
     this.batchRenderer.sync(visualList);
     if (this.errors.size > 0) {
       return { state: 'error', message: [...this.errors.values()][0] };
@@ -207,9 +261,11 @@ export class PaintingLineTrafficRuntime {
     for (let index = 0; index < vehicles.length; index += 1) {
       if (vehicles[index].state === 'moving') moving += 1;
     }
+    const activeLifts = carriageStates.filter(state => state.phase !== 'idle').length;
+    const liftSuffix = ownedLiftConfigs.length > 0 ? `；提升机 ${ownedLiftConfigs.length} 台（作业 ${activeLifts}）` : '';
     return {
       state: 'ready',
-      message: `停止器 MQTT：${vehicles.length} 辆小车，${moving} 辆行驶中，最小中心间距 ${this.controller.getSpacingMeters().toFixed(2)} m。`,
+      message: `停止器 MQTT：${vehicles.length} 辆小车，${moving} 辆行驶中，最小中心间距 ${this.controller.getSpacingMeters().toFixed(2)} m${liftSuffix}。`,
     };
   }
 
@@ -236,6 +292,11 @@ export class PaintingLineTrafficRuntime {
     this.dirtyStopperSnapshots.clear();
     this.stopperStates.clear();
     this.stopperReceivedAt.clear();
+    for (const liftId of this.lastDiagnosticLiftIds) telemetryRuntimeDiagnosticsStore.delete(liftId);
+    this.lastDiagnosticLiftIds.clear();
+    this.liftNodeAnimator.dispose();
+    this.liftStraightTracks.clear();
+    this.initialCarriageAxleOwnerY.clear();
     this.batchRenderer.dispose();
     for (const material of this.tintedMaterials.values()) material.dispose(false, false);
     this.tintedMaterials.clear();
@@ -259,6 +320,255 @@ export class PaintingLineTrafficRuntime {
       if (runtime !== this && runtime.controller.hasVehicle(skidNo)) return true;
     }
     return false;
+  }
+
+  private isLiftStoppersInGraph(config: PaintingLineLiftResolvedConfig): boolean {
+    return Boolean(
+      config.upstreamStopperId
+      && config.downstreamStopperId
+      && config.upstreamStopperId !== config.downstreamStopperId
+      && this.graph.hasStopper(config.upstreamStopperId)
+      && this.graph.hasStopper(config.downstreamStopperId)
+      && this.graph.getNodePosition(config.upstreamStopperId)
+      && this.graph.getNodePosition(config.downstreamStopperId),
+    );
+  }
+
+  private syncLiftLinksForTick(): PaintingLineLiftResolvedConfig[] {
+    if (!this.liftDeps) return [];
+    const sorted = [...this.liftDeps.getLiftConfigs()]
+      .filter(config => Boolean(config.upstreamStopperId && config.downstreamStopperId))
+      .sort((left, right) => left.entityId.localeCompare(right.entityId));
+    const seenUpstream = new Set<string>();
+    const candidates: PaintingLineLiftResolvedConfig[] = [];
+    for (const config of sorted) {
+      if (seenUpstream.has(config.upstreamStopperId)) continue;
+      seenUpstream.add(config.upstreamStopperId);
+      candidates.push(config);
+    }
+    const runtimes = [...(PaintingLineTrafficRuntime.sceneRuntimes.get(this.scene) ?? [])]
+      .filter(runtime => Boolean(runtime.liftDeps));
+    const owned: PaintingLineLiftResolvedConfig[] = [];
+    for (const config of candidates) {
+      if (!this.isLiftStoppersInGraph(config)) continue;
+      const contender = runtimes
+        .filter(runtime => runtime.isLiftStoppersInGraph(config))
+        .sort((left, right) => left.instanceId - right.instanceId)[0];
+      if (!contender || contender === this) owned.push(config);
+    }
+
+    const ownerWorldInv = Matrix.Invert(ensureSyncedWorldMatrix(this.ownerRoot));
+    const linkConfigs: PaintingLineLiftLinkConfig[] = [];
+    for (const config of owned) {
+      const upPoint = this.graph.getNodePosition(config.upstreamStopperId)!;
+      const downPoint = this.graph.getNodePosition(config.downstreamStopperId)!;
+      const modelRoot = this.liftDeps.resolveLiftModelRoot(config.entityId);
+      if (modelRoot && !modelRoot.isDisposed() && !this.initialCarriageAxleOwnerY.has(config.entityId)) {
+        const currentAxle = this.liftNodeAnimator.readCurrentCarriageAxleOwnerY(modelRoot, this.ownerRoot);
+        if (currentAxle !== null && Number.isFinite(currentAxle)) {
+          this.initialCarriageAxleOwnerY.set(config.entityId, currentAxle);
+        }
+      }
+      let groundBaseY = Vector3.TransformCoordinates(Vector3.Zero(), ownerWorldInv).y;
+      if (modelRoot && !modelRoot.isDisposed()) {
+        const rootOriginWorld = Vector3.TransformCoordinates(Vector3.Zero(), ensureSyncedWorldMatrix(modelRoot));
+        groundBaseY = Vector3.TransformCoordinates(rootOriginWorld, ownerWorldInv).y;
+      }
+      linkConfigs.push({
+        liftId: config.entityId,
+        liftAssetCode: config.liftAssetCode,
+        sourceId: config.sourceId,
+        staleAfterMs: config.staleAfterMs,
+        upstreamStopperId: config.upstreamStopperId,
+        downstreamStopperId: config.downstreamStopperId,
+        mode: config.mode,
+        hoistSpeedMetersPerSecond: config.hoistSpeedMetersPerSecond,
+        groundDwellSeconds: config.groundDwellSeconds,
+        groundHeightOffsetMeters: config.groundHeightOffsetMeters,
+        upPoint,
+        downPoint,
+        groundBaseY,
+        axleAboveGroundMeters: PAINTING_LINE_LIFT_DEFAULT_AXLE_ABOVE_GROUND_METERS,
+        initialCarriageAxleY: this.initialCarriageAxleOwnerY.get(config.entityId) ?? null,
+      });
+    }
+    this.controller.setLiftLinks(linkConfigs);
+
+    const ownedIds = new Set(owned.map(config => config.entityId));
+    for (const key of [...this.liftStraightTracks.keys()]) {
+      if (!ownedIds.has(key)) this.liftStraightTracks.delete(key);
+    }
+    for (const key of [...this.initialCarriageAxleOwnerY.keys()]) {
+      if (!ownedIds.has(key)) this.initialCarriageAxleOwnerY.delete(key);
+    }
+    return owned;
+  }
+
+  private buildLiftAuxiliaryFrames(
+    ownedConfigs: readonly PaintingLineLiftResolvedConfig[],
+  ): Map<string, PaintingLineLiftAuxTelemetry> {
+    const result = new Map<string, PaintingLineLiftAuxTelemetry>();
+    const now = Date.now();
+    for (const config of ownedConfigs) {
+      const snapshot = deviceTelemetryStore.getSnapshot(config.liftAssetCode, 'lift_tz', config.sourceId);
+      const fresh = Boolean(snapshot && now - snapshot.receivedAt <= config.staleAfterMs);
+      result.set(config.entityId, {
+        lowerInPosition: snapshot ? readNumberField(snapshot.fields, 'lowerInPosition') : null,
+        upperInPosition: snapshot ? readNumberField(snapshot.fields, 'upperInPosition') : null,
+        carInStart: snapshot ? readNumberField(snapshot.fields, 'carInStart') : null,
+        carOutStart: snapshot ? readNumberField(snapshot.fields, 'carOutStart') : null,
+        fresh,
+      });
+    }
+    return result;
+  }
+
+  private applyLiftCarriages(): {
+    carriageStates: ReturnType<PaintingLineStopperTrafficController['getLiftCarriageStates']>;
+    actualAxleOwnerYByLiftId: Map<string, number>;
+  } {
+    const carriageStates = this.controller.getLiftCarriageStates();
+    const activeIds = new Set<string>();
+    const actualAxleOwnerYByLiftId = new Map<string, number>();
+    if (this.liftDeps) {
+      for (const state of carriageStates) {
+        const modelRoot = this.liftDeps.resolveLiftModelRoot(state.liftId);
+        if (!modelRoot || modelRoot.isDisposed()) continue;
+        if (this.liftNodeAnimator.applyTarget(state.liftId, modelRoot, this.ownerRoot, state.axleOwnerY)) {
+          activeIds.add(state.liftId);
+          const actualOwnerY = this.liftNodeAnimator.readCurrentCarriageAxleOwnerY(modelRoot, this.ownerRoot);
+          if (actualOwnerY !== null && Number.isFinite(actualOwnerY)) {
+            actualAxleOwnerYByLiftId.set(state.liftId, actualOwnerY);
+          }
+        }
+      }
+    }
+    this.liftNodeAnimator.removeMissing(activeIds);
+    return { carriageStates, actualAxleOwnerYByLiftId };
+  }
+
+  private publishLiftDiagnostics(
+    ownedConfigs: readonly PaintingLineLiftResolvedConfig[],
+    carriageStates: ReturnType<PaintingLineStopperTrafficController['getLiftCarriageStates']>,
+    liftAux: ReadonlyMap<string, PaintingLineLiftAuxTelemetry>,
+  ): void {
+    const nextIds = new Set<string>();
+    const now = Date.now();
+    for (const config of ownedConfigs) {
+      nextIds.add(config.entityId);
+      const snapshot = deviceTelemetryStore.getSnapshot(config.liftAssetCode, 'lift_tz', config.sourceId);
+      const stale = !snapshot || now - snapshot.receivedAt > config.staleAfterMs;
+      const errors = validatePaintingLineLiftStopperFields(config);
+      if (config.upstreamStopperId && !this.graph.hasStopper(config.upstreamStopperId)) {
+        errors.push(`上游停止器 ${config.upstreamStopperId} 不在当前线体业务图中。`);
+      }
+      if (config.downstreamStopperId && !this.graph.hasStopper(config.downstreamStopperId)) {
+        errors.push(`下游停止器 ${config.downstreamStopperId} 不在当前线体业务图中。`);
+      }
+      const carriage = carriageStates.find(state => state.liftId === config.entityId);
+      const modelRoot = this.liftDeps?.resolveLiftModelRoot(config.entityId) ?? null;
+      if (modelRoot && !findPaintingLineLiftNodes(modelRoot).carriage) {
+        errors.push('提升机模型缺少载货台节点（Axis1_Lift_Carriage）。');
+      }
+      const statusText = carriage ? `${carriage.statusText}${carriage.activeSkidNo ? `（小车 ${carriage.activeSkidNo}）` : ''}` : '待机';
+      const aux = liftAux.get(config.entityId);
+      const auxSummary = `辅助参考：下到位 ${aux?.lowerInPosition ?? '—'} / 上到位 ${aux?.upperInPosition ?? '—'} / 进车 ${aux?.carInStart ?? '—'} / 出车 ${aux?.carOutStart ?? '—'}`;
+      telemetryRuntimeDiagnosticsStore.upsert(config.entityId, {
+        online: Boolean(snapshot && !stale),
+        stale: Boolean(snapshot && stale),
+        faulted: snapshot?.faulted ?? false,
+        conflict: false,
+        lastReceivedAt: snapshot?.receivedAt ?? null,
+        sourceId: config.sourceId,
+        deviceType: 'lift_tz',
+        assetCode: config.liftAssetCode,
+        topic: snapshot?.topic ?? '',
+        sequence: snapshot?.sequence ?? null,
+        sourceTimestamp: snapshot?.sourceTimestamp ?? null,
+        errors,
+        fields: snapshot?.fields ?? {},
+        message: `${statusText} · ${auxSummary}`,
+        nodeTargets: [PAINTING_LINE_LIFT_CARRIAGE_NODE_NAME, PAINTING_LINE_LIFT_COUNTERWEIGHT_NODE_NAME],
+        boneTargets: [],
+        animationTargets: [],
+      });
+    }
+    for (const liftId of this.lastDiagnosticLiftIds) {
+      if (!nextIds.has(liftId)) telemetryRuntimeDiagnosticsStore.delete(liftId);
+    }
+    this.lastDiagnosticLiftIds = nextIds;
+  }
+
+  private applyLiftVehicle(
+    vehicle: PaintingLineTrafficVehicle,
+    visual: VehicleVisual,
+    ownerVersion: number,
+    actualAxleOwnerYByLiftId: ReadonlyMap<string, number>,
+  ): void {
+    const pose = vehicle.liftPose;
+    if (!pose || !visual.root || visual.rig.getStatus().state !== 'ready') return;
+    const axleY = actualAxleOwnerYByLiftId.get(pose.liftId) ?? pose.axleY;
+    const last = visual.appliedLiftPose;
+    if (last && last.ownerVersion === ownerVersion && visual.appliedRoute === null
+      && Math.abs(last.x - pose.centerX) < 1e-6
+      && Math.abs(last.z - pose.centerZ) < 1e-6
+      && Math.abs(last.y - axleY) < 1e-6) return;
+
+    if (visual.appliedOwnerVersion !== ownerVersion || !last) {
+      const transformError = applyPaintingLineOwnerTransform(this.ownerRoot, visual.root);
+      if (transformError) {
+        this.errors.set(vehicle.skidNo, transformError);
+        return;
+      }
+    }
+
+    const dirKey = `${pose.dirX.toFixed(5)},${pose.dirZ.toFixed(5)}`;
+    let cached = this.liftStraightTracks.get(pose.liftId);
+    if (!cached || cached.key !== dirKey) {
+      const originX = pose.centerX - pose.dirX * 50;
+      const originZ = pose.centerZ - pose.dirZ * 50;
+      cached = {
+        key: dirKey,
+        track: createPaintingLinePolylineTrack([
+          { x: originX, y: axleY, z: originZ },
+          { x: originX + pose.dirX * 100, y: axleY, z: originZ + pose.dirZ * 100 },
+        ], false),
+        originX,
+        originZ,
+        dirX: pose.dirX,
+        dirZ: pose.dirZ,
+      };
+      this.liftStraightTracks.set(pose.liftId, cached);
+    }
+
+    const measurements = visual.rig.getMeasurements()!;
+    const uCenter = (pose.centerX - cached.originX) * cached.dirX + (pose.centerZ - cached.originZ) * cached.dirZ;
+    const lead = uCenter - computeRestBaseCenterOffset(measurements);
+    const distances = createRestCarrierDistances(lead, measurements);
+    visual.rig.apply(cached.track, distances, axleY);
+
+    ensureSyncedWorldMatrix(visual.root);
+    const baseCenter = visual.rig.getBaseCenter();
+    const centerMatrix = baseCenter ? ensureSyncedWorldMatrix(baseCenter) : ensureSyncedWorldMatrix(visual.root);
+    for (const rNode of visual.rig.getRNodes()) ensureSyncedWorldMatrix(rNode);
+    for (const mNode of visual.rig.getMNodes()) ensureSyncedWorldMatrix(mNode);
+    const cx = centerMatrix.m[12];
+    const cy = centerMatrix.m[13];
+    const cz = centerMatrix.m[14];
+    const currentScale = Math.hypot(centerMatrix.m[0], centerMatrix.m[1], centerMatrix.m[2]);
+    const scaleRatio = Number.isFinite(currentScale) && currentScale > 1e-6 ? currentScale / visual.envelopeBaseScale : 1;
+    const r = visual.envelopeRadius * scaleRatio;
+    visual.minimumWorld.set(cx - r, cy - r, cz - r);
+    visual.maximumWorld.set(cx + r, cy + r, cz + r);
+    visual.previous = distances;
+    visual.appliedDistance = vehicle.distanceMeters;
+    visual.appliedRoute = null;
+    visual.appliedOwnerVersion = ownerVersion;
+    visual.appliedLiftPose = { x: pose.centerX, z: pose.centerZ, y: axleY, ownerVersion };
+    visual.dirty = true;
+    this.appliedVehicleCount += 1;
+    this.controller.markPositionInitialized(vehicle);
+    this.errors.delete(vehicle.skidNo);
   }
 
   private syncTelemetry(): void {
@@ -337,6 +647,7 @@ export class PaintingLineTrafficRuntime {
         pooled.previous = undefined;
         pooled.appliedDistance = vehicle.distanceMeters;
         pooled.appliedRoute = null;
+        pooled.appliedLiftPose = null;
         pooled.appliedOwnerVersion = -1;
         pooled.dirty = true;
         this.visuals.set(vehicle, pooled);
@@ -363,6 +674,7 @@ export class PaintingLineTrafficRuntime {
         materialVersion: 0,
         materialOverrides: new Map(),
         appliedCargoKey: '',
+        appliedLiftPose: null,
       });
       this.errors.delete(vehicle.skidNo);
     } catch (error) {
@@ -504,6 +816,7 @@ export class PaintingLineTrafficRuntime {
 
   private applyVehicle(vehicle: PaintingLineTrafficVehicle, visual: VehicleVisual, ownerVersion: number): void {
     if (!visual.root || visual.rig.getStatus().state !== 'ready') return;
+    visual.appliedLiftPose = null;
     if (vehicle.positionInitialized && visual.appliedRoute === vehicle.route
       && visual.appliedDistance === vehicle.distanceMeters && visual.appliedOwnerVersion === ownerVersion) return;
     if (visual.appliedOwnerVersion !== ownerVersion || !vehicle.positionInitialized) {

@@ -18,6 +18,7 @@ import { EditorClickEventBindingRuntime } from '../EditorClickEventBindingRuntim
 import { PoiEffectRuntime } from '../effects/PoiEffectRuntime';
 import type { getPaintingLineRigDeclaration } from '../../../editor/model/paintingLineRig';
 import type { getPaintingLineMapDeclaration } from '../../../editor/model/paintingLineMap';
+import { resolvePaintingLineLiftConfig, type PaintingLineLiftResolvedConfig } from '../../../editor/model/paintingLineLift';
 
 type PaintingLineDeclarationReaders = {
   rig: typeof getPaintingLineRigDeclaration;
@@ -60,7 +61,7 @@ type Dependencies = {
   readonly outputs: Pick<GeneratedModelOutputController, 'generatedOutputOwners' | 'setModelEntranceOutputsHidden' | 'spawnedDeviceModels' | 'spawnedDeviceRevealPending' | 'createCarrierOutput' | 'rebindCarrierOutput' | 'disposeCarrierOutput'>;
   readonly fetch: Pick<SceneLocatorFetchController, 'locatorFetchRuntimes' | 'setModelEntranceHidden'>;
   readonly environment: Pick<EnvironmentAndSkyboxController, 'environmentRuntime' | 'lightingRuntime'>;
-  readonly document: Pick<SceneDocumentController, 'syncedEntities' | 'isEntityVisible'>;
+  readonly document: Pick<SceneDocumentController, 'syncedEntities' | 'isEntityVisible' | 'shadowDocument'>;
   readonly assets: Pick<ModelAssetRuntimeController, 'models'>;
   readonly presentation: Pick<SceneMeshPresentationController, 'meshes' | 'setModelEntranceHidden'>;
   readonly locators: Pick<SceneLocatorController, 'setModelEntranceHidden'>;
@@ -414,7 +415,29 @@ export class ScenePoiAndEffectsController {
           dispose: () => this.dependencies.outputs.disposeCarrierOutput(owner),
         };
       },
+      paintingLineLifts: {
+        getLiftConfigs: () => this.getPaintingLineLiftConfigs(),
+        resolveLiftModelRoot: id => this.dependencies.assets.models.get(id)?.root ?? null,
+      },
     });
+  }
+
+  private readonly paintingLineLiftEntityConfigCache = new WeakMap<object, PaintingLineLiftResolvedConfig | null>();
+
+  private getPaintingLineLiftConfigs(): readonly PaintingLineLiftResolvedConfig[] {
+    const configs: PaintingLineLiftResolvedConfig[] = [];
+    const scene = this.dependencies.document.shadowDocument ?? undefined;
+    for (const entity of this.dependencies.document.syncedEntities.values()) {
+      let config = this.paintingLineLiftEntityConfigCache.get(entity);
+      if (config === undefined) {
+        config = resolvePaintingLineLiftConfig(entity, scene);
+        if (config && (config.upstreamStopperId && config.downstreamStopperId || !entity.components.telemetryBinding)) {
+          this.paintingLineLiftEntityConfigCache.set(entity, config);
+        }
+      }
+      if (config) configs.push(config);
+    }
+    return configs;
   }
 
   /** 按原构造顺序连接此领域的资源与回调。 */

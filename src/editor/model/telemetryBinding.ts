@@ -48,8 +48,34 @@ export function hasModelDataDrivenMotionKey(config: ModelDataDrivenConfig | null
   );
 }
 
-/** 专用驱动接管的设备类型；新增专用驱动时需同步登记。 */
-export const SPECIALIZED_TELEMETRY_DEVICE_TYPES: readonly string[] = ['stacker', 'conveyor', 'shuttle', 'rgv', 'rgv_nl', 'lift', 'hclift', 'led', 'agv', 'robot'];
+/** 专用驱动接管的设备类型；lift_tz 由涂装线提升机运行时驱动，登记后复用数据驱动 Inspector 入口。 */
+export const SPECIALIZED_TELEMETRY_DEVICE_TYPES: readonly string[] = ['stacker', 'conveyor', 'shuttle', 'rgv', 'rgv_nl', 'lift', 'hclift', 'led', 'agv', 'robot', 'lift_tz'];
+
+/** 涂装线提升机 MQTT 设备类型（lift_tz）。 */
+export const PAINTING_LINE_LIFT_DEVICE_TYPE = 'lift_tz';
+
+export type PaintingLineLiftMode = 'auto' | 'level' | 'ground';
+
+/** 判断模型资产是否为涂装线提升机：优先模型包 meta/deviceType 声明，兼容现有 ZYF_EQ_TZTSJ 包路径。 */
+export function isPaintingLineLiftModelSource(modelAsset: {
+  readonly sourcePath?: string;
+  readonly sourceUrl?: string;
+  readonly deviceType?: string;
+  readonly dataDrivenConfig?: ModelDataDrivenConfig | null;
+  readonly metaExtensions?: Record<string, unknown>;
+} | null | undefined): boolean {
+  if (!modelAsset) return false;
+  if (modelAsset.metaExtensions?.paintingLineLift) return true;
+  if (normalizeTelemetryDeviceType(modelAsset.deviceType) === PAINTING_LINE_LIFT_DEVICE_TYPE) return true;
+  if (modelAsset.dataDrivenConfig?.device.devType === PAINTING_LINE_LIFT_DEVICE_TYPE) return true;
+  let pathText = `${modelAsset.sourcePath ?? ''}|${modelAsset.sourceUrl ?? ''}`.toLowerCase();
+  try {
+    pathText += `|${decodeURIComponent(pathText)}`;
+  } catch {
+    // sourceUrl 已编码时解码失败不影响原始路径判断。
+  }
+  return pathText.includes('涂装线提升机') || pathText.includes('tztsj');
+}
 
 /** AGV 模型允许使用 agv 或 agv_xxx 子类型，运行时仍由同一 AGV 驱动处理。 */
 export function isAgvTelemetryDeviceType(devType: string | undefined): boolean {
@@ -119,6 +145,18 @@ export type TelemetryBindingComponent = {
   stackerCargoGapY?: number;
   /** 多穿小车专用：驶入/驶出换层提升机载货台的走行限速（米/秒）；缺省 0.5，不影响换层站台（x=-1）等待走行。 */
   shuttleDeckTravelSpeed?: number;
+  /** 涂装线提升机（deviceType === 'lift_tz'）专用：上游停止器 ST 编号，其释放小车进入提升机并决定进车时机。 */
+  upstreamStopperId?: string;
+  /** 涂装线提升机（deviceType === 'lift_tz'）专用：下游停止器 ST 编号，接收小车并提供出车标高与车型/颜色数据。 */
+  downstreamStopperId?: string;
+  /** 涂装线提升机转运模式：auto（缺省，按上下游停止器标高差自动判定）/ level（上下层切换）/ ground（地面装卸循环）。 */
+  paintingLineLiftMode?: PaintingLineLiftMode;
+  /** 涂装线提升机载货台升降速度（米/秒），缺省 0.5。 */
+  liftHoistSpeedMetersPerSecond?: number;
+  /** 涂装线提升机地面装卸停留时间（秒），缺省 8；仅地面装卸模式使用。 */
+  liftGroundDwellSeconds?: number;
+  /** 涂装线提升机地面支撑位相对提升机底部的高度偏移（米），缺省 0。 */
+  liftGroundHeightOffsetMeters?: number;
 };
 
 type PlainObject = Record<string, unknown>;
@@ -316,8 +354,14 @@ export function normalizeModelDataDrivenConfig(value: unknown): ModelDataDrivenC
 export function resolveModelTelemetryDataDrivenConfig(modelAsset: {
   readonly dataDrivenConfig?: ModelDataDrivenConfig;
   readonly deviceType?: string;
+  readonly sourcePath?: string;
+  readonly sourceUrl?: string;
+  readonly metaExtensions?: Record<string, unknown>;
 }): ModelDataDrivenConfig | null {
   if (modelAsset.dataDrivenConfig) return modelAsset.dataDrivenConfig;
+  if (isPaintingLineLiftModelSource(modelAsset)) {
+    return { device: { devType: PAINTING_LINE_LIFT_DEVICE_TYPE }, fixedNodes: [] };
+  }
   const deviceType = normalizeTelemetryDeviceType(modelAsset.deviceType);
   return deviceType === 'led' || deviceType === 'robot' || isAgvTelemetryDeviceType(deviceType)
     ? { device: { devType: deviceType! }, fixedNodes: [] }
@@ -365,6 +409,11 @@ export function normalizeTelemetryBindingComponent(value: unknown): TelemetryBin
   const rgvMotionArrows = normalizeRgvMotionArrowsConfig(value.rgvMotionArrows);
   const liftMotionArrows = normalizeLiftMotionArrowsConfig(value.liftMotionArrows);
   const robotJointCalibration = normalizeRobotJointCalibration(value.robotJointCalibration);
+  const upstreamStopperId = normalizeOptionalString(value.upstreamStopperId, 64);
+  const downstreamStopperId = normalizeOptionalString(value.downstreamStopperId, 64);
+  const paintingLineLiftMode = value.paintingLineLiftMode === 'auto' || value.paintingLineLiftMode === 'level' || value.paintingLineLiftMode === 'ground'
+    ? value.paintingLineLiftMode
+    : undefined;
   return {
     enabled: typeof value.enabled === 'boolean' ? value.enabled : true,
     sourceId: normalizeString(value.sourceId, 'default'),
@@ -394,6 +443,18 @@ export function normalizeTelemetryBindingComponent(value: unknown): TelemetryBin
     ...(typeof value.stackerCargoGapY === 'number' ? { stackerCargoGapY: normalizeFiniteNumber(value.stackerCargoGapY, 0, -1, 1) } : {}),
     ...(typeof value.shuttleDeckTravelSpeed === 'number' && Number.isFinite(value.shuttleDeckTravelSpeed) && value.shuttleDeckTravelSpeed > 0
       ? { shuttleDeckTravelSpeed: Math.min(value.shuttleDeckTravelSpeed, 100) }
+      : {}),
+    ...(upstreamStopperId ? { upstreamStopperId } : {}),
+    ...(downstreamStopperId ? { downstreamStopperId } : {}),
+    ...(paintingLineLiftMode && paintingLineLiftMode !== 'auto' ? { paintingLineLiftMode } : {}),
+    ...(typeof value.liftHoistSpeedMetersPerSecond === 'number' && Number.isFinite(value.liftHoistSpeedMetersPerSecond) && value.liftHoistSpeedMetersPerSecond > 0
+      ? { liftHoistSpeedMetersPerSecond: normalizeFiniteNumber(value.liftHoistSpeedMetersPerSecond, 0.5, 0.05, 20) }
+      : {}),
+    ...(typeof value.liftGroundDwellSeconds === 'number' && Number.isFinite(value.liftGroundDwellSeconds) && value.liftGroundDwellSeconds >= 0
+      ? { liftGroundDwellSeconds: normalizeFiniteNumber(value.liftGroundDwellSeconds, 8, 0, 600) }
+      : {}),
+    ...(typeof value.liftGroundHeightOffsetMeters === 'number' && Number.isFinite(value.liftGroundHeightOffsetMeters)
+      ? { liftGroundHeightOffsetMeters: normalizeFiniteNumber(value.liftGroundHeightOffsetMeters, 0, -50, 50) }
       : {}),
   };
 }

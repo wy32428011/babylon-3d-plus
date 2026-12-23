@@ -34,6 +34,7 @@ await writeFile(entry, [
   "export { PROJECT_LIBRARIES, createPoiEffectLibraryItems } from '../../src/editor/assets/projectLibrary.ts';",
   "export { refreshSceneModelAssetsFromImportedAssets } from '../../src/editor/store/slices/projectAssetRefresh.ts';",
   "export { createDeploymentSceneSummary } from '../../src/editor/deployment/deploymentExport.ts';",
+  "export const loadSceneRuntimeModule = () => import('../../src/runtime/babylon/SceneRuntime.ts');",
 ].join('\n'));
 await build({
   configFile: false, publicDir: false, logLevel: 'silent',
@@ -46,7 +47,7 @@ const {
   createDefaultPaintingLineGeneratorConfig, PROJECT_LIBRARIES, createPoiEffectLibraryItems,
   sanitizePaintingLineRigDeclaration, getPaintingLineMapDeclaration, paintingLineOverlayStore,
   ScenePickingAndSelectionController, resolvePaintingLineSourceSegmentId,
-  refreshSceneModelAssetsFromImportedAssets, createDeploymentSceneSummary,
+  refreshSceneModelAssetsFromImportedAssets, createDeploymentSceneSummary, loadSceneRuntimeModule,
 } = await import(pathToFileURL(path.join(temporaryRoot, 'ssr/modules.mjs')).href);
 store = useEditorStore;
 originalState = store.getState();
@@ -518,4 +519,191 @@ test('车型规则模板参与导入资产刷新与 Web 导出资源摘要统计
   assert.equal(rulesAfter[1].target.modelAsset.sourceUrl, 'editor-asset://local/rule-b.glb', '未匹配的规则模板不被改写');
   assert.equal(rulesAfter[2].target.modelAsset.sourceUrl, carrierAsset.sourceUrl, '共享模板规则不被无关资产改写');
   assert.ok(rulesAfter[0].target.modelAsset.metaExtensions.paintingLineRig, '刷新后的规则模板保留 paintingLineRig 声明');
+});
+
+test('涂装线提升机 lift_tz 绑定恢复默认、修改与撤销重做并支持保存重开', () => {
+  const id = 'lift_binding_entity';
+  const entity = {
+    id, name: 'ECB2', isFolder: false, visible: true, locked: false, parentId: null, childrenIds: [],
+    components: {
+      transform: { position: { x: -10, y: 0, z: 360 }, rotation: { x: 0, y: 0, z: 0 }, scale: { x: 1, y: 1, z: 1 } },
+      modelAsset: {
+        assetCode: 'ECB2', deviceType: 'other',
+        sourcePath: 'D:/models/Model-2127948109300957186-涂装线提升机/ZYF_EQ_TZTSJ(1).glb',
+        sourceUrl: 'editor-asset://local/Model-2127948109300957186/ZYF_EQ_TZTSJ(1).glb',
+        lengthUnit: 'meter', unitScaleToMeters: 1,
+      },
+    },
+  };
+  const baseScene = store.getState().scene;
+  store.setState({
+    scene: { ...baseScene, entityIds: [...baseScene.entityIds, id], entities: { ...baseScene.entities, [id]: entity } },
+  });
+  store.getState().selectEntity(id);
+  assert.equal(store.getState().scene.selectedEntityId, id);
+
+  store.getState().restoreSelectedTelemetryBindingDefault();
+  let binding = store.getState().scene.entities[id].components.telemetryBinding;
+  assert.equal(binding?.deviceType, 'lift_tz');
+  assert.equal(binding?.enabled, true);
+
+  store.getState().updateSelectedTelemetryBinding({
+    ...binding,
+    upstreamStopperId: 'ST116',
+    downstreamStopperId: 'ST117',
+    paintingLineLiftMode: 'level',
+    liftHoistSpeedMetersPerSecond: 0.9,
+  }, '配置提升机上下游停止器');
+  binding = store.getState().scene.entities[id].components.telemetryBinding;
+  assert.equal(binding.upstreamStopperId, 'ST116');
+  assert.equal(binding.paintingLineLiftMode, 'level');
+  assert.equal(binding.liftHoistSpeedMetersPerSecond, 0.9);
+
+  store.getState().undo();
+  binding = store.getState().scene.entities[id].components.telemetryBinding;
+  assert.equal(binding.upstreamStopperId, undefined);
+  assert.equal(binding.downstreamStopperId, undefined);
+
+  store.getState().redo();
+  binding = store.getState().scene.entities[id].components.telemetryBinding;
+  assert.equal(binding.upstreamStopperId, 'ST116');
+  assert.equal(binding.downstreamStopperId, 'ST117');
+
+  const reopened = deserializeScene(serializeScene(store.getState().scene));
+  assert.equal(reopened.entities[id].components.telemetryBinding.upstreamStopperId, 'ST116');
+  assert.equal(reopened.entities[id].components.telemetryBinding.downstreamStopperId, 'ST117');
+  assert.equal(reopened.entities[id].components.telemetryBinding.liftHoistSpeedMetersPerSecond, 0.9);
+});
+
+test('SceneRuntime 同步将 lift_tz 提升机从模型阵列剥离为独立模型，禁用后恢复可逆', async t => {
+  const prevWindow = globalThis.window;
+  globalThis.window = { ...prevWindow, location: { protocol: 'http:', href: 'http://localhost/' } };
+  const { SceneRuntime } = await loadSceneRuntimeModule();
+  const { readFileSync } = await import('node:fs');
+  const { NullEngine } = await import('@babylonjs/core/Engines/nullEngine.js');
+  const { Scene } = await import('@babylonjs/core/scene.js');
+  const { FreeCamera } = await import('@babylonjs/core/Cameras/freeCamera.js');
+  const { Vector3 } = await import('@babylonjs/core/Maths/math.vector.js');
+
+  const glbPath = 'SharedResources/Assets/Models/Model-2127948109300957186-涂装线提升机/ZYF_EQ_TZTSJ(1).glb';
+  const glbBuffer = readFileSync(glbPath);
+  const sourceUrl = 'editor-asset://local/lift-test/ZYF_EQ_TZTSJ(1).glb';
+  const sourceBuffer = glbBuffer;
+
+  const previousXHR = globalThis.XMLHttpRequest;
+  globalThis.XMLHttpRequest = class {
+    constructor() {
+      this.readyState = 0; this.status = 0; this.response = null; this.responseText = '';
+      this.responseType = ''; this.listeners = new Map(); this._aborted = false;
+    }
+    open(method, url) { this.method = method; this.url = String(url); this.readyState = 1; }
+    setRequestHeader() {}
+    overrideMimeType() {}
+    getResponseHeader() { return null; }
+    getAllResponseHeaders() { return ''; }
+    addEventListener(type, cb) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(cb);
+    }
+    removeEventListener(type, cb) {
+      const list = this.listeners.get(type) || [];
+      this.listeners.set(type, list.filter(fn => fn !== cb));
+    }
+    _emit(type, event = {}) {
+      const evt = { type, target: this, ...event };
+      this[`on${type}`]?.(evt);
+      for (const fn of this.listeners.get(type) || []) fn.call(this, evt);
+    }
+    abort() { this._aborted = true; }
+    send() {
+      const isMatch = this.url.split('?')[0] === sourceUrl;
+      const buf = isMatch ? sourceBuffer : Buffer.from('not found');
+      queueMicrotask(() => {
+        if (this._aborted) return;
+        this.status = isMatch ? 200 : 404;
+        this.responseHeaders = {};
+        this.readyState = 2;
+        this._emit('readystatechange');
+        if (this.responseType === 'arraybuffer') {
+          this.response = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+        } else {
+          this.responseText = buf.toString('utf8');
+          this.response = this.responseText;
+        }
+        this.readyState = 4;
+        this._emit('readystatechange');
+        this._emit('load', { loaded: buf.length, total: buf.length });
+        this._emit('loadend', { loaded: buf.length, total: buf.length });
+      });
+    }
+  };
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  new FreeCamera('cam', new Vector3(0, 5, -20), scene);
+  const runtime = new SceneRuntime(scene);
+  t.after(() => {
+    runtime.dispose();
+    scene.dispose();
+    engine.dispose();
+    globalThis.XMLHttpRequest = previousXHR;
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  });
+
+  const liftModel = {
+    assetCode: 'ECB2',
+    deviceType: 'other',
+    sourcePath: 'D:/models/Model-2127948109300957186-涂装线提升机/ZYF_EQ_TZTSJ(1).glb',
+    sourceUrl,
+    lengthUnit: 'meter',
+    unitScaleToMeters: 1,
+  };
+  const liftBinding = {
+    enabled: true, sourceId: 'default', deviceType: 'lift_tz', expectedIntervalMs: 500, staleAfterMs: 2000,
+    upstreamStopperId: 'ST116', downstreamStopperId: 'ST117',
+  };
+  const makeLiftEntity = (id, code, isInstance, enabled = true) => ({
+    id, name: code, isFolder: false, visible: true, locked: false, parentId: null, childrenIds: [],
+    components: {
+      transform: { position: { x: isInstance ? 0 : 5, y: 0, z: 0 }, rotation: { x: 0, y: 0, z: 0 }, scale: { x: 1, y: 1, z: 1 } },
+      modelAsset: { ...liftModel, assetCode: code },
+      telemetryBinding: { ...liftBinding, enabled },
+      ...(isInstance ? { modelArrayInstance: { sourceEntityId: 'lift_source' } } : {}),
+    },
+  });
+
+  const base = createEmptySceneDocument('lift independent scene');
+  const makeDoc = enabled => {
+    const items = [makeLiftEntity('lift_source', 'ECB2', false, enabled), makeLiftEntity('lift_copy', 'ECB1', true, enabled)];
+    return {
+      ...base,
+      entityIds: items.map(e => e.id),
+      entities: Object.fromEntries(items.map(e => [e.id, e])),
+      selectedEntityId: null,
+    };
+  };
+
+  runtime.sync(makeDoc(true), [], { modelArrayIdentityMode: 'visual' });
+  let ready = false;
+  for (let attempt = 0; attempt < 150; attempt += 1) {
+    await new Promise(r => setTimeout(r, 20));
+    scene.render();
+    const a = runtime.assets.models.get('lift_source');
+    const b = runtime.assets.models.get('lift_copy');
+    if (a?.assetHandle && a.measurementReady && b?.assetHandle && b.measurementReady) { ready = true; break; }
+  }
+  assert.ok(ready, '两台提升机均作为独立模型加载就绪');
+  assert.equal(runtime.arrays.modelArrayInstanceEntities.size, 0, '独立提升机不进入阵列实例表');
+  assert.ok(!runtime.document.syncedEntities.get('lift_copy').components.modelArrayInstance, '运行时同步文档剥离 modelArrayInstance');
+  assert.equal(runtime.assets.models.get('lift_source').modelArrayBatch, null);
+
+  const findCarriage = id => runtime.assets.models.get(id).root.getDescendants(false)
+    .find(n => String(n.name).includes('Axis1_Lift_Carriage'));
+  assert.ok(findCarriage('lift_source') && findCarriage('lift_copy'));
+  assert.notEqual(findCarriage('lift_source'), findCarriage('lift_copy'), '两台提升机载货台节点实例不同');
+
+  // 同组全部禁用提升机绑定后恢复回普通模型阵列。
+  runtime.sync(makeDoc(false), [], { modelArrayIdentityMode: 'visual' });
+  assert.equal(runtime.document.syncedEntities.get('lift_copy').components.modelArrayInstance?.sourceEntityId, 'lift_source');
+  assert.ok(runtime.arrays.modelArrayInstanceEntities.has('lift_copy'));
 });

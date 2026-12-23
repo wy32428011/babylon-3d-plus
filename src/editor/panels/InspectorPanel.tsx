@@ -872,7 +872,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
                 onChange={updateSelectedTelemetryBinding}
                 onRestoreDefault={restoreSelectedTelemetryBindingDefault}
               />
-              {modelDataDrivenConfig?.device.devType !== 'led' ? (
+              {modelDataDrivenConfig?.device.devType !== 'led' && modelDataDrivenConfig?.device.devType !== 'lift_tz' ? (
                 <CargoGeneratorInspector
                   binding={selectedEntity.components.telemetryBinding}
                   modelDevType={modelDataDrivenConfig?.device.devType}

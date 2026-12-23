@@ -28,7 +28,8 @@ import { inspectionConfigurationMatches, normalizeInspectionBinding } from '../.
 import { sanitizeDeviceSpawnerComponent } from '../../model/deviceSpawner';
 import { sanitizeAgvMapComponent } from '../../model/agvMap';
 import { cloneClickEventBindingComponent, sanitizeClickEventBindingComponent, createGeneratorClickEventBindingComponent } from '../../model/clickEventBinding';
-import { createDefaultTelemetryBinding, normalizeTelemetryBindingComponent, resolveModelTelemetryDataDrivenConfig } from '../../model/telemetryBinding';
+import { createDefaultTelemetryBinding, normalizeTelemetryBindingComponent, resolveModelTelemetryDataDrivenConfig, PAINTING_LINE_LIFT_DEVICE_TYPE } from '../../model/telemetryBinding';
+import { createPaintingLineLiftDefaultTelemetryBinding } from '../../model/paintingLineLift';
 import { getDevicePartDeclaration } from '../../model/devicePartBinding';
 import { sanitizePoiEffectComponent } from '../../model/poiEffect';
 import { validatePaintingLineTargetBinding, validatePaintingLineMapBinding, sanitizePaintingLineGeneratorConfig } from '../../model/paintingLineGenerator';
@@ -1721,7 +1722,9 @@ export const createSceneDocumentSlice: EditorSlice<
         ?? (entity ? getDevicePartDeclaration(state.scene, entity)?.device.devType : undefined);
       if (!entity || !devType) return state;
       const before = entity.components.telemetryBinding ?? null;
-      const after = createDefaultTelemetryBinding(devType, modelDataDriven?.device.modelForwardAxis);
+      const after = devType === PAINTING_LINE_LIFT_DEVICE_TYPE
+        ? createPaintingLineLiftDefaultTelemetryBinding(state.scene, entity)
+        : createDefaultTelemetryBinding(devType, modelDataDriven?.device.modelForwardAxis);
       if (JSON.stringify(before) === JSON.stringify(after)) return state;
       const command = updateTelemetryBindingCommand(entity.id, before, after);
       const result = executeCommand(state.scene, state.history, command);
