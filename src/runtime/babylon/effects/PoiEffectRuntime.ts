@@ -31,7 +31,7 @@ import type { PaintingLineGeneratorRuntime, PaintingLineResolvedMap, PaintingLin
 import type { RuntimeWorldBounds } from '../runtimeNodeGeometry';
 import { sanitizePaintingLineGeneratorConfig } from '../../../editor/model/paintingLineGenerator';
 import type { PaintingLineRigDeclaration } from '../../../editor/model/paintingLineRig';
-import type { PaintingLineCarrierModelHandle } from './painting-line/PaintingLineTrafficRuntime';
+import type { PaintingLineCarrierModelHandle, PaintingLineTrafficLiftDependencies } from './painting-line/PaintingLineTrafficRuntime';
 
 /** 与 SceneRuntime 拾取逻辑保持一致的实体 metadata 字段。 */
 const EDITOR_ENTITY_ID_METADATA_KEY = 'editorEntityId';
@@ -115,16 +115,18 @@ export class PoiEffectRuntime {
     skidNo: string,
     target: ModelGeneratorModelTarget,
   ) => PaintingLineCarrierModelHandle;
+  private readonly paintingLineLifts?: PaintingLineTrafficLiftDependencies;
   private previousFrameTime: number | null = null;
   private modelEntranceHidden = false;
   private disposed = false;
 
   /** 创建运行时并注册唯一 before-render 观察者。 */
-  constructor(private readonly scene: Scene, resolveNode: (id: string) => TransformNode | AbstractMesh | null = () => null, private readonly canFollow: () => boolean = () => false, private readonly alarmAppearance = false, options: { getRuntimeTargets?: () => readonly EffectRuntimeTarget[]; getRenderMeshOverrides?: ResolveRenderMeshOverrides; resolvePaintingLineRig?: (id: string) => PaintingLineRigDeclaration | null; resolvePaintingLineMap?: (id: string) => PaintingLineResolvedMap | null; createCarrier?: (generatorId: string, skidNo: string, target: ModelGeneratorModelTarget) => PaintingLineCarrierModelHandle } = {}) {
+  constructor(private readonly scene: Scene, resolveNode: (id: string) => TransformNode | AbstractMesh | null = () => null, private readonly canFollow: () => boolean = () => false, private readonly alarmAppearance = false, options: { getRuntimeTargets?: () => readonly EffectRuntimeTarget[]; getRenderMeshOverrides?: ResolveRenderMeshOverrides; resolvePaintingLineRig?: (id: string) => PaintingLineRigDeclaration | null; resolvePaintingLineMap?: (id: string) => PaintingLineResolvedMap | null; createCarrier?: (generatorId: string, skidNo: string, target: ModelGeneratorModelTarget) => PaintingLineCarrierModelHandle; paintingLineLifts?: PaintingLineTrafficLiftDependencies } = {}) {
     this.resolveTarget = id => this.bindings?.resolveAnchor(id) ?? resolveNode(id);
     this.resolvePaintingLineRig = options.resolvePaintingLineRig;
     this.resolvePaintingLineMap = options.resolvePaintingLineMap;
     this.createCarrier = options.createCarrier;
+    this.paintingLineLifts = options.paintingLineLifts;
     this.targetEffects = new TargetModelEffects(scene, this.resolveTarget, alarmAppearance, options.getRenderMeshOverrides);
     this.environmentEffects = new SceneEnvironmentEffects(scene, this.resolveTarget, canFollow);
     this.bindings = new EffectBindingRuntime(scene, { resolveNode, isRunning: canFollow,
@@ -262,6 +264,7 @@ export class PoiEffectRuntime {
         this.createCarrier
           ? (skidNo, target) => this.createCarrier!(entity.id, skidNo, target)
           : null,
+        this.paintingLineLifts ?? null,
       );
       entry.signature = signature;
       entry.particlesActive = false;

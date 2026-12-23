@@ -1,5 +1,10 @@
-import { useCallback, useSyncExternalStore } from 'react';
+import { useCallback, useMemo, useSyncExternalStore } from 'react';
 import type { ModelDataDrivenConfig, TelemetryBindingComponent } from '../model/telemetryBinding';
+import {
+  collectPaintingLineStopperCatalog,
+  findAutoPaintingLineLiftStoppers,
+  validatePaintingLineLiftStopperFields,
+} from '../model/paintingLineLift';
 import {
   createDefaultTelemetryBinding,
   normalizeTelemetryBindingComponent,
@@ -465,15 +470,179 @@ function LiftLayerBindingsEditor(props: {
   );
 }
 
+/** 涂装线提升机（lift_tz）绑定编辑：上下游停止器关联为主，lift_tz 点位作辅助动画参考。 */
+function PaintingLineLiftTelemetryEditor(props: {
+  entityId: string;
+  binding: TelemetryBindingComponent;
+  disabled: boolean;
+  commit: (patch: Partial<TelemetryBindingComponent>) => void;
+}) {
+  const scene = useEditorStore((state) => state.scene);
+  const catalog = useMemo(() => collectPaintingLineStopperCatalog(scene), [scene]);
+  const options = useMemo(() => {
+    const mapCounts = new Map<string, number>();
+    for (const entry of catalog) mapCounts.set(entry.id, (mapCounts.get(entry.id) ?? 0) + 1);
+    const byId = new Map<string, { value: string; label: string; keywords: string[] }>();
+    for (const entry of catalog) {
+      if (!byId.has(entry.id)) {
+        byId.set(entry.id, {
+          value: entry.id,
+          label: (mapCounts.get(entry.id) ?? 1) > 1 ? `${entry.id}（${entry.mapEntityName}）` : entry.id,
+          keywords: [entry.id, entry.mapEntityName],
+        });
+      }
+    }
+    for (const id of [props.binding.upstreamStopperId, props.binding.downstreamStopperId]) {
+      if (id && !byId.has(id)) {
+        byId.set(id, { value: id, label: `${id}（未在线体图中）`, keywords: [id] });
+      }
+    }
+    return [...byId.values()].sort((left, right) => left.value.localeCompare(right.value, undefined, { numeric: true }));
+  }, [catalog, props.binding.upstreamStopperId, props.binding.downstreamStopperId]);
+
+  const upstream = props.binding.upstreamStopperId ?? '';
+  const downstream = props.binding.downstreamStopperId ?? '';
+  const liftEntity = scene.entities[props.entityId];
+  const autoMatched = useMemo(
+    () => (liftEntity ? findAutoPaintingLineLiftStoppers(scene, liftEntity) : null),
+    [scene, liftEntity],
+  );
+  const effectiveUpstream = upstream || autoMatched?.upstreamStopperId || '';
+  const effectiveDownstream = downstream || autoMatched?.downstreamStopperId || '';
+  const fieldErrors = validatePaintingLineLiftStopperFields({
+    upstreamStopperId: effectiveUpstream,
+    downstreamStopperId: effectiveDownstream,
+  });
+
+  function handleAutoMatch(): void {
+    const entity = scene.entities[props.entityId];
+    if (!entity) return;
+    const matched = findAutoPaintingLineLiftStoppers(scene, entity);
+    if (matched) props.commit(matched);
+  }
+
+  return (
+    <div className="painting-line-lift-bindings">
+      <p className="muted">涂装线提升机：小车进出时机、车号、车型与货物颜色均以上下游停止器（stopper_tz）为准；本机 lift_tz 消息作辅助动画参考。</p>
+      <div className="model-generator-inline-actions">
+        <button
+          type="button"
+          disabled={props.disabled || options.length === 0}
+          onClick={handleAutoMatch}
+          title="按业务图断口端点与提升机空间位置自动匹配相邻上下游停止器"
+        >
+          自动匹配断口停止器
+        </button>
+      </div>
+      <label className="inspector-row">
+        <span>上游停止器</span>
+        <SearchableSelect
+          ariaLabel="提升机上游停止器"
+          disabled={props.disabled}
+          options={options}
+          value={upstream}
+          missingLabel={(value) => `${value}（未在线体图中）`}
+          onChange={(value) => props.commit({ upstreamStopperId: value || undefined })}
+        />
+      </label>
+      <label className="inspector-row">
+        <span>下游停止器</span>
+        <SearchableSelect
+          ariaLabel="提升机下游停止器"
+          disabled={props.disabled}
+          options={options}
+          value={downstream}
+          missingLabel={(value) => `${value}（未在线体图中）`}
+          onChange={(value) => props.commit({ downstreamStopperId: value || undefined })}
+        />
+      </label>
+      {(!upstream || !downstream) && (effectiveUpstream || effectiveDownstream) ? (
+        <p className="muted">留空项按断口自动匹配：上游 {effectiveUpstream || '未匹配'} / 下游 {effectiveDownstream || '未匹配'}</p>
+      ) : null}
+      {fieldErrors.map(error => <p className="telemetry-runtime-error" key={error}>{error}</p>)}
+      <label className="inspector-row">
+        <span>转运模式</span>
+        <select
+          disabled={props.disabled}
+          value={props.binding.paintingLineLiftMode ?? 'auto'}
+          onChange={(event) => props.commit({ paintingLineLiftMode: event.target.value as TelemetryBindingComponent['paintingLineLiftMode'] })}
+        >
+          <option value="auto">自动（按上下游停止器标高判定）</option>
+          <option value="level">上下层切换</option>
+          <option value="ground">地面装卸循环</option>
+        </select>
+      </label>
+      <p className="muted">自动模式：上下游停止器标高不同则直接上下层切换；标高相同则下降到地面卸货/装货后抬升回线体层位。</p>
+      <label className="number-row">
+        <span>载货台升降速度(m/s)</span>
+        <input
+          type="number"
+          disabled={props.disabled}
+          min="0.05"
+          max="20"
+          step="0.05"
+          placeholder="默认 0.5"
+          value={props.binding.liftHoistSpeedMetersPerSecond ?? ''}
+          onChange={(event) => {
+            const raw = event.target.value.trim();
+            const next = raw === '' ? undefined : Number(raw);
+            props.commit({ liftHoistSpeedMetersPerSecond: next !== undefined && Number.isFinite(next) && next > 0 ? next : undefined });
+          }}
+        />
+      </label>
+      <label className="number-row">
+        <span>地面装卸停留(s)</span>
+        <input
+          type="number"
+          disabled={props.disabled}
+          min="0"
+          max="600"
+          step="0.5"
+          placeholder="默认 8"
+          value={props.binding.liftGroundDwellSeconds ?? ''}
+          onChange={(event) => {
+            const raw = event.target.value.trim();
+            const next = raw === '' ? undefined : Number(raw);
+            props.commit({ liftGroundDwellSeconds: next !== undefined && Number.isFinite(next) && next >= 0 ? next : undefined });
+          }}
+        />
+      </label>
+      <label className="number-row">
+        <span>地面高度偏移(m)</span>
+        <input
+          type="number"
+          disabled={props.disabled}
+          min="-50"
+          max="50"
+          step="0.05"
+          placeholder="默认 0"
+          value={props.binding.liftGroundHeightOffsetMeters ?? ''}
+          onChange={(event) => {
+            const raw = event.target.value.trim();
+            const next = raw === '' ? undefined : Number(raw);
+            props.commit({ liftGroundHeightOffsetMeters: next !== undefined && Number.isFinite(next) ? next : undefined });
+          }}
+        />
+      </label>
+      <p className="muted">lift_tz 辅助点位：lowerInPosition=1 下到位、upperInPosition=1 上到位、carInStart=1 进车启动、carOutStart=1 出车启动。</p>
+    </div>
+  );
+}
+
 /** 数据驱动 Inspector：编辑实体级 telemetryBinding 与实例校准，默认驱动映射由模型包声明。 */export function TelemetryBindingInspector(props: Props) {
   const binding = props.binding;
+  const isPaintingLineLift = props.dataDrivenConfig?.device.devType === 'lift_tz';
   if (!binding) {
     return (
       <fieldset className="transform-fieldset">
         <legend>数据驱动</legend>
-        <p className="muted">当前模型没有启用遥测绑定。</p>
+        <p className="muted">{isPaintingLineLift
+          ? '当前为涂装线提升机（lift_tz），默认按模型资产编号匹配 lift_tz 报文；启用绑定并关联上下游停止器后可独立驱动载货台。'
+          : '当前模型没有启用遥测绑定。'}</p>
         {props.secondAssetCodeRequired ? <p className="telemetry-runtime-error">请恢复默认绑定并手动填写第二设备号 assetCode；未填写前该逻辑设备不参与 MQTT 驱动。</p> : null}
-        <button type="button" disabled={props.disabled} onClick={props.onRestoreDefault}>恢复模型默认绑定</button>
+        <button type="button" disabled={props.disabled} onClick={props.onRestoreDefault}>
+          {isPaintingLineLift ? '启用涂装线提升机绑定（自动匹配停止器）' : '恢复模型默认绑定'}
+        </button>
         <TelemetryRuntimeDiagnosticsView entityId={props.entityId} binding={props.binding} modelAssetCode={props.modelAssetCode} />
       </fieldset>
     );
@@ -506,7 +675,7 @@ function LiftLayerBindingsEditor(props: {
       <label className="inspector-row"><span>assetCode 覆盖</span><input disabled={props.disabled} value={binding.assetCode ?? ''} onChange={(event) => commit({ assetCode: event.target.value || undefined })} /></label>
       <label className="number-row"><span>expected(ms)</span><input type="number" disabled={props.disabled} min="1" value={binding.expectedIntervalMs} onChange={(event) => commit({ expectedIntervalMs: Number(event.target.value) })} /></label>
       <label className="number-row"><span>stale(ms)</span><input type="number" disabled={props.disabled} min="1" value={binding.staleAfterMs} onChange={(event) => commit({ staleAfterMs: Number(event.target.value) })} /></label>
-      <p className="muted">deviceType：{binding.deviceType}（由模型包 dataDriven 声明，只读）</p>
+      <p className="muted">deviceType：{binding.deviceType}（{binding.deviceType === 'lift_tz' ? '涂装线提升机 lift_tz 驱动' : '由模型包 dataDriven 声明，只读'}）</p>
       {props.secondAssetCodeRequired && !(binding.assetCode ?? props.modelAssetCode).trim() ? (
         <p className="telemetry-runtime-error">第二设备号未填写。请手动输入 assetCode；未填写前该逻辑设备不参与 MQTT 驱动。</p>
       ) : null}
@@ -717,6 +886,14 @@ function LiftLayerBindingsEditor(props: {
           config={binding.rgvMotionArrows}
           disabled={props.disabled}
           onChange={(rgvMotionArrows) => commit({ rgvMotionArrows })}
+        />
+      ) : null}
+      {binding.deviceType === 'lift_tz' ? (
+        <PaintingLineLiftTelemetryEditor
+          entityId={props.entityId}
+          binding={binding}
+          disabled={props.disabled}
+          commit={commit}
         />
       ) : null}
       {binding.deviceType === 'lift' || binding.deviceType === 'hclift' ? (

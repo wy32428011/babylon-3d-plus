@@ -9,6 +9,13 @@ import {
 import type { PaintingLineRigMeasurements } from '../../../../editor/model/paintingLineRig';
 import { solvePaintingLineCarrier } from './paintingLineKinematics';
 import { createPaintingLinePolylineTrack, type PaintingLineTrack, type PaintingLineTrackSample } from './paintingLineTrack';
+import {
+  PaintingLineLiftTrafficCoordinator,
+  type PaintingLineLiftAuxTelemetry,
+  type PaintingLineLiftCarriageState,
+  type PaintingLineLiftLinkConfig,
+  type PaintingLineLiftVehiclePose,
+} from './paintingLineLiftTraffic';
 
 export const PAINTING_LINE_STOPPER_DEVICE_TYPE = 'stopper_tz';
 const STOPPER_END_MARGIN_METERS = 0.05;
@@ -70,12 +77,14 @@ export type PaintingLineTrafficVehicle = {
   readonly skidNo: string;
   route: PaintingLineTrafficRoute;
   distanceMeters: number;
-  state: 'queued' | 'moving';
+  state: 'queued' | 'moving' | 'lift';
   stopperId: string | null;
   originStopperId: string | null;
   positionInitialized: boolean;
   workpieceType: string | null;
   paintColorValue: string | null;
+  /** state === 'lift' 时由提升机协调器逐帧写入的小车装配基准位置（owner 空间）。 */
+  liftPose?: PaintingLineLiftVehiclePose;
 };
 
 type TrafficVehicleHooks = {
@@ -157,6 +166,9 @@ export class PaintingLineTrafficGraph {
   private readonly outgoing = new Map<string, PaintingLineMapSegment[]>();
   private readonly incoming = new Map<string, PaintingLineMapSegment[]>();
   private readonly junctions = new Map<string, PaintingLineMapSegment>();
+  private readonly controlPositions = new Map<string, PaintingLineMapPoint>();
+  private liftRouteLinks: Array<{ upstreamStopperId: string; downstreamStopperId: string; planarLengthMeters: number }> = [];
+  private liftRouteLinksSignature = '';
   private readonly downstreamStoppers = new Map<string, ReadonlyMap<string, number>>();
   private readonly departureRouteCache = new Map<string, PaintingLineTrafficRoute | null>();
   private readonly extendedDepartureRouteCache = new Map<string, PaintingLineResolvedDepartureRoute>();
@@ -165,6 +177,9 @@ export class PaintingLineTrafficGraph {
   constructor(declaration: PaintingLineMapDeclaration) {
     if (declaration.version !== 2) throw new Error('停止器调度需要 paintingLineMap v2 业务图。');
     const geometry = resolvePaintingLineBusinessGeometry(declaration.segments);
+    for (const [nodeId, control] of geometry.controls) {
+      this.controlPositions.set(nodeId, { ...control.position });
+    }
     for (const segment of geometry.segments) {
       this.segments.set(segment.id, segment);
       const rawPoints = decodePaintingLinePath(segment.geometry.path) ?? [];
@@ -180,6 +195,59 @@ export class PaintingLineTrafficGraph {
 
   hasStopper(stopperId: string): boolean {
     return this.outgoing.has(stopperId) || this.incoming.has(stopperId) || this.junctions.has(stopperId);
+  }
+
+  /** 节点控制点在当前图坐标系（产生器 owner 空间）中的位置。 */
+  getNodePosition(nodeId: string): PaintingLineMapPoint | null {
+    const position = this.controlPositions.get(nodeId);
+    return position ? { ...position } : null;
+  }
+
+  /** 登记跨提升机断口的逻辑连接（仅用于下游可达/所有权计算，不进入普通线体轨迹寻路）。 */
+  setLiftRouteLinks(links: readonly { upstreamStopperId: string; downstreamStopperId: string }[]): void {
+    const signature = links.map(link => `${link.upstreamStopperId}>${link.downstreamStopperId}`).join('|');
+    if (signature === this.liftRouteLinksSignature) return;
+    this.liftRouteLinksSignature = signature;
+    this.liftRouteLinks = links.map(link => {
+      const up = this.controlPositions.get(link.upstreamStopperId);
+      const down = this.controlPositions.get(link.downstreamStopperId);
+      const planarLengthMeters = up && down ? Math.hypot(down.x - up.x, down.z - up.z) : 5;
+      return { ...link, planarLengthMeters };
+    });
+    this.downstreamStoppers.clear();
+  }
+
+  /** 断口停止器（如下游无进入段的提升机后停止器）的水平直线到达路线，标高固定为该停止器标高。 */
+  createFlatArrivalRouteAtNode(
+    nodeId: string,
+    approachDirection: { x: number; z: number },
+    requiredLengthMeters: number,
+  ): PaintingLineTrafficRoute | null {
+    const position = this.controlPositions.get(nodeId);
+    if (!position) return null;
+    const rawLength = Math.hypot(approachDirection.x, approachDirection.z);
+    const dirX = rawLength > 1e-6 ? approachDirection.x / rawLength : 1;
+    const dirZ = rawLength > 1e-6 ? approachDirection.z / rawLength : 0;
+    const lengthMeters = Math.max(12, requiredLengthMeters);
+    const start = { x: position.x - dirX * lengthMeters, y: position.y, z: position.z - dirZ * lengthMeters };
+    const end = { x: position.x, y: position.y, z: position.z };
+    const track = createPaintingLinePolylineTrack([start, end], false);
+    if (!Number.isFinite(track.lengthMeters) || track.lengthMeters <= STOPPER_END_MARGIN_METERS * 2) return null;
+    const segmentIds = [`__lift_flat_arrival__:${nodeId}`];
+    return {
+      key: `flat:${nodeId}:${dirX.toFixed(5)},${dirZ.toFixed(5)}:${lengthMeters.toFixed(3)}`,
+      segmentIds,
+      segmentIdSet: new Set(segmentIds),
+      nodeIdSet: new Set([nodeId]),
+      heightMeters: track.heightMeters ?? position.y,
+      track,
+      originStopperId: null,
+      destinationStopperId: nodeId,
+      destinationReported: true,
+      switchDistances: [],
+      prefixSegmentCount: 0,
+      prefixLengthMeters: 0,
+    };
   }
 
   hasNearMerge(route: PaintingLineTrafficRoute, withinMeters: number): boolean {
@@ -245,6 +313,14 @@ export class PaintingLineTrafficGraph {
           nodeId: segment.to,
           segmentIds: [],
           distanceMeters: current.distanceMeters + segmentLength(segment),
+        });
+      }
+      for (const link of this.liftRouteLinks) {
+        if (link.upstreamStopperId !== current.nodeId || visited.has(link.downstreamStopperId)) continue;
+        queue.push({
+          nodeId: link.downstreamStopperId,
+          segmentIds: [],
+          distanceMeters: current.distanceMeters + link.planarLengthMeters,
         });
       }
     }
@@ -639,6 +715,7 @@ export class PaintingLineStopperTrafficController {
   private vehicleRestSpanMeters = 0;
   private measurements: PaintingLineRigMeasurements | null = null;
   private solvableEndCache = new WeakMap<PaintingLineTrafficRoute, number>();
+  private readonly liftCoordinator: PaintingLineLiftTrafficCoordinator;
 
   constructor(
     private readonly graph: PaintingLineTrafficGraph,
@@ -647,6 +724,17 @@ export class PaintingLineStopperTrafficController {
   ) {
     this.speedMetersPerSecond = options.speedMetersPerSecond;
     this.gapMeters = options.gapMeters;
+    this.liftCoordinator = new PaintingLineLiftTrafficCoordinator({
+      getVehicle: skidNo => this.vehicles.get(skidNo),
+      isReportedAtStopper: (skidNo, stopperId) => (
+        this.owners.get(skidNo) === stopperId
+        && this.states.get(stopperId)?.occupiedSkidNos.includes(skidNo) === true
+      ),
+      createDownstreamArrivalRoute: (downstreamStopperId, approachDirection, queueLengthHintMeters) => (
+        this.graph.createFlatArrivalRouteAtNode(downstreamStopperId, approachDirection, queueLengthHintMeters)
+      ),
+      removeLiftVehicle: vehicle => this.removeVehicle(vehicle),
+    });
   }
 
   getVehicles(): readonly PaintingLineTrafficVehicle[] { return [...this.vehicles.values()]; }
@@ -658,6 +746,38 @@ export class PaintingLineStopperTrafficController {
   updateOptions(options: { speedMetersPerSecond: number; gapMeters: number }): void {
     this.speedMetersPerSecond = options.speedMetersPerSecond;
     this.gapMeters = options.gapMeters;
+    this.liftCoordinator.updateKinematics({
+      speedMetersPerSecond: options.speedMetersPerSecond,
+      spacingMeters: this.getSpacingMeters(),
+    });
+  }
+
+  /** 同步当前产生器接管的提升机断口配置；配置签名不变时不重建在途会话。 */
+  setLiftLinks(configs: readonly PaintingLineLiftLinkConfig[]): void {
+    const signature = JSON.stringify(configs);
+    if (signature === this.liftLinksSignature) return;
+    this.liftLinksSignature = signature;
+    this.liftCoordinator.updateKinematics({
+      speedMetersPerSecond: this.speedMetersPerSecond,
+      spacingMeters: this.getSpacingMeters(),
+      restSpanMeters: this.vehicleRestSpanMeters > 0 ? this.vehicleRestSpanMeters : undefined,
+      measurements: this.measurements,
+    });
+    this.liftCoordinator.syncLinks(configs);
+    const seenUpstream = new Set<string>();
+    const routeLinks: Array<{ upstreamStopperId: string; downstreamStopperId: string }> = [];
+    for (const config of configs) {
+      if (!config.upstreamStopperId || !config.downstreamStopperId || seenUpstream.has(config.upstreamStopperId)) continue;
+      seenUpstream.add(config.upstreamStopperId);
+      routeLinks.push({ upstreamStopperId: config.upstreamStopperId, downstreamStopperId: config.downstreamStopperId });
+    }
+    this.graph.setLiftRouteLinks(routeLinks);
+  }
+
+  private liftLinksSignature = '';
+
+  getLiftCarriageStates(): PaintingLineLiftCarriageState[] {
+    return this.liftCoordinator.getCarriageStates();
   }
 
   setVehicleEnvelope(pairLengthsMeters: readonly number[], baseLengthMeters: number): void {
@@ -675,6 +795,11 @@ export class PaintingLineStopperTrafficController {
       };
       this.solvableEndCache = new WeakMap();
     }
+    this.liftCoordinator.updateKinematics({
+      restSpanMeters: this.vehicleRestSpanMeters > 0 ? this.vehicleRestSpanMeters : undefined,
+      spacingMeters: this.getSpacingMeters(),
+      measurements: this.measurements,
+    });
   }
 
   sync(states: readonly PaintingLineStopperState[]): void {
@@ -743,8 +868,13 @@ export class PaintingLineStopperTrafficController {
         this.removeVehicle(vehicle);
         continue;
       }
-      if (!nextState.occupiedSkidNos.includes(vehicle.skidNo)) {
-        this.releaseVehicle(vehicle, effectiveStates);
+      const removed = !nextState.occupiedSkidNos.includes(vehicle.skidNo);
+      const staleAtLiftUpstream = this.liftCoordinator.hasLinkForUpstreamStopper(vehicle.stopperId)
+        && this.isStaleReport(vehicle.stopperId, vehicle.skidNo);
+      if (removed || staleAtLiftUpstream) {
+        if (!this.liftCoordinator.captureReleasedVehicle(vehicle)) {
+          this.releaseVehicle(vehicle, effectiveStates);
+        }
       }
     }
 
@@ -768,10 +898,15 @@ export class PaintingLineStopperTrafficController {
         if (this.owners.get(skidNo) !== state.assetCode) continue;
         if (this.vehicles.has(skidNo) || this.hooks.isVehicleKnown?.(skidNo)) continue;
         const queueIndex = this.effectiveQueue(state.assetCode).indexOf(skidNo);
-        const route = this.graph.createArrivalRoute(
-          state.assetCode,
-          (Math.max(0, queueIndex) + 1) * this.getSpacingMeters() + this.vehicleRestSpanMeters + 8,
-        );
+        const requiredRouteLength = (Math.max(0, queueIndex) + 1) * this.getSpacingMeters() + this.vehicleRestSpanMeters + 8;
+        const route = this.graph.createArrivalRoute(state.assetCode, requiredRouteLength)
+          ?? (this.liftCoordinator.hasLinkForDownstreamStopper(state.assetCode)
+            ? this.graph.createFlatArrivalRouteAtNode(
+              state.assetCode,
+              this.liftCoordinator.getApproachDirectionForDownstream(state.assetCode) ?? { x: 1, z: 0 },
+              requiredRouteLength,
+            )
+            : null);
         if (!route) {
           this.issues.add(`${state.assetCode} 缺少可供 ${skidNo} 排队的上游路线。`);
           continue;
@@ -795,8 +930,9 @@ export class PaintingLineStopperTrafficController {
     }
   }
 
-  tick(deltaSeconds: number): void {
+  tick(deltaSeconds: number, liftAuxByLiftId?: ReadonlyMap<string, PaintingLineLiftAuxTelemetry>): void {
     if (!Number.isFinite(deltaSeconds) || deltaSeconds < 0) return;
+    this.liftCoordinator.tick(deltaSeconds, liftAuxByLiftId);
     const travel = Math.max(0, this.speedMetersPerSecond) * Math.min(deltaSeconds, 0.25);
     const spacingContext = this.createSpacingContext();
 
@@ -810,6 +946,7 @@ export class PaintingLineStopperTrafficController {
     };
     const entries: TickEntry[] = [];
     for (const vehicle of this.vehicles.values()) {
+      if (vehicle.state === 'lift') continue;
       const target = vehicle.state === 'queued'
         ? this.queueTargetDistance(vehicle)
         : this.movingTargetDistance(vehicle);
@@ -884,6 +1021,8 @@ export class PaintingLineStopperTrafficController {
 
   reset(): void {
     for (const vehicle of [...this.vehicles.values()]) this.removeVehicle(vehicle);
+    this.liftCoordinator.reset();
+    this.liftLinksSignature = '';
     this.states.clear();
     this.owners.clear();
     this.staleReports.clear();
@@ -990,10 +1129,15 @@ export class PaintingLineStopperTrafficController {
       const owner = this.owners.get(vehicle.skidNo);
       if (!owner || owner === vehicle.stopperId) continue;
       const queueIndex = this.effectiveQueue(owner).indexOf(vehicle.skidNo);
-      const route = this.graph.createArrivalRoute(
-        owner,
-        (Math.max(0, queueIndex) + 1) * this.getSpacingMeters() + this.vehicleRestSpanMeters + 8,
-      );
+      const requiredRouteLength = (Math.max(0, queueIndex) + 1) * this.getSpacingMeters() + this.vehicleRestSpanMeters + 8;
+      const route = this.graph.createArrivalRoute(owner, requiredRouteLength)
+        ?? (this.liftCoordinator.hasLinkForDownstreamStopper(owner)
+          ? this.graph.createFlatArrivalRouteAtNode(
+            owner,
+            this.liftCoordinator.getApproachDirectionForDownstream(owner) ?? { x: 1, z: 0 },
+            requiredRouteLength,
+          )
+          : null);
       if (!route) {
         this.issues.add(`${owner} 缺少可供 ${vehicle.skidNo} 排队的上游路线。`);
         continue;
@@ -1042,7 +1186,7 @@ export class PaintingLineStopperTrafficController {
       if (other === vehicle || !other.positionInitialized) continue;
       if (other.route.key === baseRoute.key) continue;
       if (Math.abs(baseRoute.heightMeters - other.route.heightMeters) >= VERTICAL_LAYER_SEPARATION_METERS) continue;
-      const otherCenter = this.sampleVehicleCenter(other, other.distanceMeters).position;
+      const otherCenter = this.sampleCurrentVehicleCenter(other).position;
       if (Math.hypot(startCenter.x - otherCenter.x, startCenter.z - otherCenter.z) < minDist) {
         return true;
       }
@@ -1230,6 +1374,19 @@ export class PaintingLineStopperTrafficController {
     return low;
   }
 
+  private sampleCurrentVehicleCenter(
+    vehicle: PaintingLineTrafficVehicle,
+  ): PaintingLineTrackSample & { y: number } {
+    if (vehicle.state === 'lift' && vehicle.liftPose) {
+      return {
+        position: { x: vehicle.liftPose.centerX, z: vehicle.liftPose.centerZ },
+        tangent: { x: vehicle.liftPose.dirX, z: vehicle.liftPose.dirZ },
+        y: vehicle.liftPose.axleY,
+      };
+    }
+    return this.sampleVehicleCenter(vehicle, vehicle.distanceMeters);
+  }
+
   private sampleVehicleCenter(
     vehicle: PaintingLineTrafficVehicle,
     distanceMeters: number,
@@ -1255,9 +1412,9 @@ export class PaintingLineStopperTrafficController {
       cellSize,
     };
     for (const vehicle of this.vehicles.values()) {
-      appendMapValue(context.routeVehicles, vehicle.route.key, vehicle);
+      if (vehicle.state !== 'lift') appendMapValue(context.routeVehicles, vehicle.route.key, vehicle);
       if (!vehicle.positionInitialized) continue;
-      const sample = this.sampleVehicleCenter(vehicle, vehicle.distanceMeters);
+      const sample = this.sampleCurrentVehicleCenter(vehicle);
       const cellX = Math.floor(sample.position.x / cellSize);
       const cellZ = Math.floor(sample.position.z / cellSize);
       context.poses.set(vehicle, {
@@ -1430,8 +1587,8 @@ export class PaintingLineStopperTrafficController {
         const otherPose = context?.poses.get(other);
         const otherCenter = otherPose
           ? otherPose.center
-          : this.sampleVehicleCenter(other, other.distanceMeters).position;
-        const otherY = otherPose ? otherPose.y : other.route.heightMeters;
+          : this.sampleCurrentVehicleCenter(other).position;
+        const otherY = otherPose ? otherPose.y : this.sampleCurrentVehicleCenter(other).y;
         if (Math.abs(vehicle.route.heightMeters - otherY) >= VERTICAL_LAYER_SEPARATION_METERS) continue;
         const minDist = routesShareTopology(vehicle, other) ? relatedMin : physicalMin;
         if (Math.hypot(center.x - otherCenter.x, center.z - otherCenter.z) < minDist) {

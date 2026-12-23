@@ -1,5 +1,6 @@
 import { collectAlarmIndependentEntityIds } from './alarmManager';
 import { collectDigitalTwinEffectTargetIds } from './digitalTwinEffect';
+import { collectPaintingLineLiftIndependentEntityIds } from './paintingLineLift';
 import type { Entity } from './Entity';
 import { createEntityHierarchyStateMap, type EntityHierarchyState } from './entityHierarchy';
 import type { ModelAssetComponent } from './components';
@@ -248,7 +249,11 @@ export function createEditModeModelThinInstancePlan(
   const referencedSourceIds = collectReferencedModelArraySourceIds(scene);
   const hierarchyStateByEntityId = createEntityHierarchyStateMap(scene.entityIds, scene.entities);
   const builtInSlotHostIds = collectBuiltInSlotHostIds(scene);
-  const independentIds = new Set([...collectAlarmIndependentEntityIds(scene), ...collectDigitalTwinEffectTargetIds(scene)]);
+  const independentIds = new Set([
+    ...collectAlarmIndependentEntityIds(scene),
+    ...collectDigitalTwinEffectTargetIds(scene),
+    ...collectPaintingLineLiftIndependentEntityIds(scene),
+  ]);
   const motionExcludedModelArrayEntityIds = new Set([...collectMotionExcludedModelArrayEntityIds(scene), ...independentIds]);
   const groups = new Map<string, Entity[]>();
   const compositionScopeById = new Map<string, string>();

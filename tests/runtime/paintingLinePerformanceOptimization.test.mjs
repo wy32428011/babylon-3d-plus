@@ -2637,3 +2637,69 @@ test('PaintingLineCarrierBatchRenderer 材质覆盖隔离 InstancedMesh、刚性
     engine.dispose();
   }
 });
+
+test('PaintingLineCarrierBatchRenderer 大批次 Swap-and-Pop 移除多非尾槽位并移动前序槽位时脏行严格递增不报错', () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const renderer = new PaintingLineCarrierBatchRenderer(scene);
+  try {
+    const sharedMat = new StandardMaterial('carrier_sparse_swap_mat', scene);
+    const sourceBox = MeshBuilder.CreateBox('carrier_sparse_swap_src', { size: 1 }, scene);
+    sourceBox.material = sharedMat;
+    sourceBox.setEnabled(false);
+    const makeCarrier = (key, x) => {
+      const root = new TransformNode(`sparse_root_${key}`, scene);
+      root.position.set(x, 0, 0);
+      const body = sourceBox.createInstance(`sparse_body_${key}`);
+      body.parent = root;
+      body.metadata = { generatedUnitId: key };
+      root.computeWorldMatrix(true);
+      body.computeWorldMatrix(true);
+      return {
+        key,
+        root,
+        dirty: true,
+        minimumWorld: new Vector3(x - 0.5, -0.5, -0.5),
+        maximumWorld: new Vector3(x + 0.5, 0.5, 0.5),
+      };
+    };
+
+    const carriers = Array.from({ length: 20 }, (_, i) => makeCarrier(`C${i}`, i * 3));
+    renderer.sync(carriers);
+    const initialBatch = scene.meshes.find(mesh => mesh.name.startsWith('painting_line_carrier_batch_'));
+    assert.ok(initialBatch);
+    assert.equal(initialBatch.thinInstanceCount, 20);
+
+    // 移动前序保留槽位 C1，同时移除多个非尾部槽位（2、10、15），并新增 2 辆车，确保脏行乱序插入后仍能正确稀疏上传。
+    carriers[1].root.position.set(3.5, 1, 0);
+    carriers[1].root.computeWorldMatrix(true);
+    carriers[1].dirty = true;
+    const added = [makeCarrier('C20', 60), makeCarrier('C21', 63)];
+    const next = [
+      ...carriers.filter((_, idx) => idx !== 2 && idx !== 10 && idx !== 15),
+      ...added,
+    ];
+    for (const entry of next) {
+      if (entry.key !== 'C1' && entry.key !== 'C20' && entry.key !== 'C21') entry.dirty = false;
+    }
+
+    assert.doesNotThrow(() => renderer.sync(next));
+    const patchedBatch = scene.meshes.find(mesh => mesh.name.startsWith('painting_line_carrier_batch_'));
+    assert.equal(patchedBatch, initialBatch, '应走 Swap-and-Pop 原地修补复用同一批次 Mesh');
+    assert.equal(patchedBatch.thinInstanceCount, 19);
+    const expectedX = new Map(next.map(entry => [entry.key, entry.root.position.x]));
+    const matrices = patchedBatch.thinInstanceGetWorldMatrices();
+    assert.equal(matrices.length, 19);
+    const actualIds = [];
+    for (let i = 0; i < 19; i += 1) {
+      const id = patchedBatch.metadata.generatedUnitInstances[i].generatedUnitId;
+      actualIds.push(id);
+      assert.ok(Math.abs(matrices[i].m[12] - expectedX.get(id)) < 1e-4, `槽位 ${i}(${id}) X 坐标不匹配`);
+    }
+    assert.deepEqual(actualIds.sort(), next.map(entry => entry.key).sort());
+  } finally {
+    renderer.dispose();
+    scene.dispose();
+    engine.dispose();
+  }
+});

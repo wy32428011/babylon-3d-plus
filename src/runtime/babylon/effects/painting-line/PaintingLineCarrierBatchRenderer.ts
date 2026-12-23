@@ -682,8 +682,9 @@ export class PaintingLineCarrierBatchRenderer {
       const dirtyRows = batch.dirtyRows;
       dirtyRows.length = 0;
       for (const slot of dirtySlotSet) {
-        if (slot < batch.entries.length) dirtyRows.push(slot);
+        if (slot >= 0 && slot < batch.entries.length) dirtyRows.push(slot);
       }
+      dirtyRows.sort((left, right) => left - right);
       if (dirtyRows.length > 0) {
         if (batch.entries.length >= SPARSE_UPLOAD_MIN_INSTANCES) {
           const ranges = matrixUploadRangesForRows(dirtyRows, batch.entries.length);

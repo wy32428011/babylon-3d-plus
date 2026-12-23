@@ -68,6 +68,7 @@ let loadPaintingLineRuntime;
 let createDefaultPaintingLineGeneratorConfig;
 let createPaintingLineTrack;
 let createPaintingLinePolylineTrack;
+let PAINTING_LINE_MODEL_TRACK_WHEEL_CENTER_OFFSET_METERS;
 let kinematics;
 let paintingLineSimulationSession;
 let resolvePaintingLineTrackPoints;
@@ -88,7 +89,11 @@ try {
   ({ analyzePaintingLineBusiness } = await import(new URL('editor/model/paintingLineBusiness.ts', SOURCE_ROOT).href));
   ({ PaintingLineDeviceMarkerRuntime } = await import(new URL('runtime/babylon/effects/painting-line/PaintingLineDeviceMarkerRuntime.ts', SOURCE_ROOT).href));
   ({ EditorPaintingLineDeviceRuntime } = await import(new URL('editor/panels/scene-view/EditorPaintingLineDeviceRuntime.ts', SOURCE_ROOT).href));
-  ({ createPaintingLineTrack, createPaintingLinePolylineTrack } = await import(new URL('runtime/babylon/effects/painting-line/paintingLineTrack.ts', SOURCE_ROOT).href));
+  ({
+    createPaintingLineTrack,
+    createPaintingLinePolylineTrack,
+    PAINTING_LINE_MODEL_TRACK_WHEEL_CENTER_OFFSET_METERS,
+  } = await import(new URL('runtime/babylon/effects/painting-line/paintingLineTrack.ts', SOURCE_ROOT).href));
   kinematics = await import(new URL('runtime/babylon/effects/painting-line/paintingLineKinematics.ts', SOURCE_ROOT).href);
   await loadPaintingLineRuntime();
 } finally {
@@ -660,7 +665,7 @@ test('场景线体主路线随线体统一缩放、旋转和移动驱动真实�
   for (let index = 0; index < 4; index += 1) {
     const sample = track.sampleAtDistance(distances[index] / 1.2);
     const expected = Vector3.TransformCoordinates(
-      new Vector3(sample.position.x, track.heightMeters, sample.position.z),
+      new Vector3(sample.position.x, track.heightMeters + PAINTING_LINE_MODEL_TRACK_WHEEL_CENTER_OFFSET_METERS, sample.position.z),
       mapRoot.getWorldMatrix(),
     );
     assert.ok(Math.abs(centers[index].x - expected.x) < 0.001, JSON.stringify({ index, actual: centers[index].asArray(), expected: expected.asArray() }));

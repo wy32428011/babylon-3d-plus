@@ -13870,7 +13870,7 @@
       "prerequisites": [
         "安装锁定依赖，使用独立 Node 进程和 Babylon NullEngine（合成几何，不依赖本机 SharedResources 资产）。"
       ],
-      "sha256": "e49bd87af84a5d74219b886e0f3332ae1ef8ed2a919b6b3c9cc87440bb9ec572",
+      "sha256": "338c7b8e46306eda96c01806606ba8fa233c1015505c97e6894f64e6e5b29344",
       "evidence": [
         {
           "line": 1,

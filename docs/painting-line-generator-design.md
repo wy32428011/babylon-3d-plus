@@ -3,7 +3,7 @@
 > 状态：业务图与后台解析已实施；真实线体加载及主路线运动学验收仍阻塞<br>
 > 设计日期：2026-12-04<br>
 > 实施日期：2026-12-07<br>
-> 最近更新：2026-12-18（修复升级线体的中心线折返与小接缝连接）<br>
+> 最近更新：2026-12-23（新增涂装线提升机 lift_tz 断口转运与地面装卸循环）<br>
 > 目标小车：`SharedResources/Assets/Models/Model-2126240832634290178-涂装线小车/ZYF_EQ_TZXC.glb`<br>
 > 目标线体：`SharedResources/Assets/Models/Model-2129821371589033986-涂装线线体/ZYF_EQ_TZJFX_optimized.glb`
 
@@ -609,3 +609,80 @@ v2 业务图改造后，编辑器配置、保存和复制回归继续通过；�
 - `npm test` 的 lift-motion-arrows 组实际 76 项通过后，后续 `test:digital-twin:unit` 被当前 Node 26 环境拒绝既有 `--experimental-transform-types` 参数而中止；未将其表述为 core 通过，也未绕过项目标准入口。
 
 以上各项不表述为全仓质量门禁通过。核心构建、功能定向测试、真实 Editor WebGL、SOURCE/DIST 和正式 Viewer 均按实际命令单独记录。
+
+## 17. 涂装线提升机（lift_tz）断口转运与地面装卸循环
+
+> 实施日期：2026-12-23<br>
+> 目标提升机：`SharedResources/Assets/Models/Model-2127948109300957186-涂装线提升机/ZYF_EQ_TZTSJ(1).glb`<br>
+> MQTT 设备类型：`lift_tz`；停止器设备类型：`stopper_tz`
+
+### 17.1 业务断口与参考场景布局
+
+`paintingLineMap` v2 业务图中，提升机断口在几何上表现为成对的两个停止器控制点：
+
+- **上游停止器 U**：有进入段、无普通离开段的断口到达端（`ST...` 为线段 `to`）。例如 `ST110_ST111` 终止于 `ST111`。
+- **下游停止器 D**：无普通进入段、有离开段的断口出发端（`ST...` 为线段 `from`）。例如 `ST112_ST113` 起始于 `ST112`。
+- 参考 `诺力五期-AGV.scene.json` 中的 11 台 `ECB1`–`ECB11`（多数实体带 `modelArrayInstance` 指向 `ECB2`），上下标高分布为：
+  - 上下层跨层（`upstreamTrackY ≠ downstreamTrackY`）：ECB3、ECB5、ECB9（上层 8.597 → 下层 4.207），ECB4、ECB6、ECB10（下层 4.207 → 上层 8.597）。
+  - 同层断口（`upstreamTrackY == downstreamTrackY`）：ECB1、ECB2（下层 4.207 → 4.207），ECB7、ECB8、ECB11（上层 8.597 → 8.597）。
+
+### 17.2 模型与配置契约
+
+- **模型包 `meta.json` 声明（方案 B）**：`meta.json` 增加 `"dataDriven": { "device": { "devType": "lift_tz" }, "fixedNodes": [] }`（与 LED 最小声明同构；`scriptAssets` 为空，`syncExternalModelScripts` 不创建外部脚本运行时）。扫描后进入 `modelAsset.dataDrivenConfig`，`createModelEntity` 因此为新拖入/新建的提升机实体自动生成 `createDefaultTelemetryBinding('lift_tz')`（`enabled: true`）。本地 `SharedResources/Assets/Models/Model-2127948109300957186-涂装线提升机/meta.json` 已按此更新，并通过官方 `npm run refresh:model-assets`（显式指定 `BABYLON_MODEL_ROOT=SharedResources` 与 `BABYLON_MODEL_FILTER` 限定单包）刷新 `asset-index.json` 对应唯一条目；该目录属数据平台同步镜像且被 gitignore，跨机器持久生效需同步更新数据平台源模型包 `2127948109300957186` 的源 `meta.json`。
+- 模型识别 `isPaintingLineLiftModelSource`：支持 `metaExtensions.paintingLineLift` 声明、`deviceType === 'lift_tz'`、`dataDrivenConfig.device.devType === 'lift_tz'`（`meta.json` `dataDriven` 进入该字段），并兼容现有包路径中的 `涂装线提升机` / `TZTSJ` 标识。仅凭 `dataDrivenConfig` 即可识别，路径改名后依然生效。
+- 绑定挂在 `telemetryBinding`（`deviceType: 'lift_tz'`）上，复用数据驱动绑定桥：
+  - `upstreamStopperId`、`downstreamStopperId`：关联的上下游停止器 `ST` 编号（`TelemetryBindingComponent` 字段纳入 `normalizeTelemetryBindingComponent` 清洗、`SceneSerializer` 往返与撤销重做）。方案 B 默认绑定可不写这两项：运行时经 `resolvePaintingLineLiftConfig(entity, scene)` 按断口自动匹配动态补齐（手动值优先，不落盘），移动到新断口后自动跟随布局；Inspector 留空但自动匹配成功时不报错并显示实际匹配到的 ST 编号。显式点击“自动匹配断口停止器”或“恢复默认绑定”也可将匹配结果写入组件。
+  - `paintingLineLiftMode`：`'auto'`（默认省略）/ `'level'` / `'ground'`。
+  - `liftHoistSpeedMetersPerSecond`（默认 0.5）、`liftGroundDwellSeconds`（默认 8）、`liftGroundHeightOffsetMeters`（默认 0）。
+  - `assetCode` 覆盖缺省取 `modelAsset.assetCode`（场景中原有提升机为 `ECB1`…`ECB11`；新 `createModelEntity` 实体为 `createModelAssetCode` 生成的前缀-短 ID 编号，`lift_tz` 仅作辅助参考不锁死流程，需要辅助点位精确对号时在 Inspector 填覆盖 `assetCode`）；`enabled: false` 表示停用提升机并回到普通静态模型阵列。
+- 未显式禁用且绑定类型匹配（或未设置绑定）的提升机模型默认按 `lift_tz` 解析，因此 `SceneRuntime` 在 `independentIds` 中将其（以及引用其为 `sourceEntityId` 的阵列副本）剥离 `modelArrayInstance`，统一走独立 `ModelRuntimeEntry` 加载。编辑态薄实例计划与 `serializeScene` 的持久化薄实例快照共用 `collectPaintingLineLiftIndependentEntityIds`，保证三处形态一致。禁用后恢复原阵列关系，不写盘修改旧文件。
+- **旧实体与旧场景边界**：已保存实体的 `modelAsset` 快照若不含 `dataDrivenConfig` 且无 `telemetryBinding`，仅改源 `meta.json` 不会在打开旧文件时改其实体；若后续通过模型资产刷新/更新使快照带上 `dataDrivenConfig`，则 `SceneSerializer` 按既有通用规则在反序列化“缺 `telemetryBinding` 且 `dataDrivenConfig.device.devType` 非空”的实体时自动补 `lift_tz` 默认绑定（内存生效，不自行写盘，保存后才持久化）。无 `dataDrivenConfig` 快照的纯路径识别模型默认 U/D 仍为空，需显式绑定后才接入断口转运。
+
+### 17.3 时机、数据与小车模型权威
+
+用户约束：提升机参数配置关联一个上游停止器和一个下游停止器；提升机自身 `lift_tz` 消息仅作辅助动画参考，具体时机、数据和小车模型依赖上下游停止器。
+
+- **进车触发（上游停止器）**：`PaintingLineStopperTrafficController` 对 `queued` 车辆检查 `occupiedSkidNos` 移出时，若 `vehicle.stopperId` 是已生效提升机的上游 `U`，则移交提升机协调器（`state = 'lift'`），不再调用普通 `releaseVehicle` 寻路。车在进梯前已有 `workpieceType` / `paintColorValue`（来自上游停止器数组），协调器不覆盖它们。
+- **到达确认（下游停止器）**：车辆在 `exit` / `await-receive` 阶段位于下游车位，仅当 `D` 的 `occupiedSkidNos` 包含该车且 `owners.get(skidNo) === D`（最下游持有者）时，才交接回 `state = 'queued'`、`stopperId = D`。交接使用下游停止器标高（`downPoint.y`）的水平直线到达路线，且 `distanceMeters` 直接落在 `queueTargetDistance` 上，位置连续无跳变。若下游在 20 s 后仍未登记该车，超时清理释放该车并推进下一辆等待车（下游实际报告的其它编号仍由停止器队列逻辑生成，不滞留在梯上）。
+- **车型与颜色**：车辆在梯途中复用同一个 `VehicleVisual`（不销毁重建、不进池换号）。下游 `D` 一旦在 `occupiedSkidNos` 中上报该 `skidNo`，现有 `resolveVehicleAppearances` 即把下游的 `workpieceType` / `paintColor` 写到车上，`skidTypeRules` 车型模板和货物着色自动更新（适配地面装货后换型/换色），全程 `this.vehicles.has(skidNo)` 防止重复生成。
+- **提升机 `lift_tz` 辅助参考**：
+  - `lowerInPosition == 1` / `upperInPosition == 1`：空轿厢且无等待车辆时，待机轿厢目标轮轴标高参考低层 `min(up, down)` 或高层 `max(up, down)`。
+  - `carInStart == 1` / `carOutStart == 1`：新鲜 `lift_tz` 快照中对应字段非空时，进出车水平速度参考系数为 1（非 1 时 0.65，始终推进不锁死）；地面装卸完成后新鲜 `carOutStart == 1` 可在最短 1 s 停留后提前结束停留。
+  - 缺少或断流 `lift_tz`（`staleAfterMs`）时全部按默认系数与目标高度由停止器驱动推进，绝不让辅助信号成为唯一推进条件。
+
+### 17.4 两类场景状态机
+
+纯 TS 协调器位于 `src/runtime/babylon/effects/painting-line/paintingLineLiftTraffic.ts`（不导入 Babylon），挂在 `PaintingLineStopperTrafficController` 上。`mode = 'auto'` 时按 `|downAxleY - upAxleY| > 0.3` 判定 `level` 与 `ground`：
+
+- **层间切换（`level`）**：`idle`（轿厢对齐上游层位 `upAxleY`）→ `enter`（小车沿 `U→D` 水平线从上游车位滑入载货台中心 `sCarriage`）→ `hoist`（轿厢与小车同步升降到下游标高 `downAxleY`）→ `exit`（小车水平滑至下游停止器车位 `sDownQueue`）→ 交接回下游 `queued`。
+- **地面装卸循环（`ground`）**：`enter` → `hoist`（下降到地面轮轴标高 `groundAxleY = groundBaseY + axleAboveGround + groundHeightOffset`）→ `ground-dwell`（停留配置时长，参考 `carOutStart` 可提前结束）→ `hoist-exit`（抬升回下游线体层位 `downAxleY`）→ `exit` → 交接。
+- 同一提升机同时只承载一台作业车；上游同时释放多台时进入 `waitingSkidNos`，等待车在上游队列位按 `spacing` 排队（`liftPose` 逐帧平滑补位，参与空间网格防撞，但不参与旧路线里程排序）。
+- 多台提升机跨 `stopper` 产生器共存时按最小 `runtimeInstanceId` 单一归属；同一 `U` 只绑定一台提升机。
+
+### 17.5 载货台/配重运动与小车四轮摆位
+
+- **载货台标高基准（下轨道底面平齐）**：线体 `scene_optimized_v2.glb` 底部归零后下层轨道（高 10 cm）底面位于 `normY = 8.5970 m` / `4.2070 m`（即 `paintingLineMap` 路径的 `y` 值）；GLB `Axis1_Lift_Carriage` 下轨道（`C4` / `C5` 两条钢轨，高 10 cm）局部 `Y ∈ [0.28, 0.38]`。运行时以 `PAINTING_LINE_LIFT_CARRIAGE_AXLE_LOCAL_Y = 0.28` 作为载货台下轨道底面参考点，按当前父节点与 `ownerRoot` 世界矩阵由目标 owner 标高直接解算载货台局部 `position`（基线绝对定位 `copyFrom`），写入后立即 `computeWorldMatrix(true)` 同步，重复调用幂等无漂移。驱动前若节点 `isWorldMatrixFrozen` 先解除冻结，避免缓存冻结矩阵阻止机械零件运动。
+- **牵引线缆同步伸缩**：首次驱动提升机时，按单实例将 `ZYF_EQ_TZTSJ_Drive_And_Chains` 拆分为独立的运行时子网格（静态顶驱机构 + 轿厢两根牵引线缆 + 配重两根牵引线缆），隐藏原节点自身绘制（不修改共享 `sourceMesh` 顶点缓冲，保证 `InstancedMesh` 多实例严格隔离）。两对牵引线缆均以顶部滑轮中心为锚点，随载货台与（钳制后）配重的实时位移同步缩放 `scaling.y` 伸长/缩减；`Drive_And_Chains` 同步纳入动静合批 `moving` 排除集合，并在 `removeMissing` / `dispose` / 节点替换时释放运行时子网格并恢复原节点可见性。
+- **配重**：按载货台自基线累计位移做 `-0.5 × ΔY` 反向绝对联动，并钳制在提升机地面以上 `[0.8, 7.65] m` 安全行程内（配重高 1.48 m，上限避开约 9.26 m 起的顶驱机构主体），不穿出机架顶部或与顶驱干涉。
+- **载货台节点承载小车（高度直接取自机械节点，滚轮嵌入轨槽）**：线体 `paintingLineMap` 与载货台对齐标高均以 100 mm 下轨道外底面（`localY = 0`）为基准，而 C 型轨道内腔为 `[+0.009, +0.091]` m（中心 `+0.050` m），小车滚轮直径约 `0.082` m。`PaintingLineGeneratorRuntime`（仅 `route.kind === 'model'`，内置路线保持轮轴中心语义）和 `PaintingLineTrafficRuntime` 在常规轨道驱动与提升机转运中统一叠加 `PAINTING_LINE_MODEL_TRACK_WHEEL_CENTER_OFFSET_METERS = 0.05` m（模型路线按线体到 `ownerRoot` 缩放比例换算），使滚轮完整嵌入线体与载货台轨槽内腔且进出提升机无高度跳变。`tick` 中先执行 `applyLiftCarriages` 驱动 `ZYF_EQ_TZTSJ_Axis1_Lift_Carriage` 到目标高度并读取其实际达到的 owner 下轨道底面标高 `actualAxleOwnerY`，再执行 `applyLiftVehicle`：梯内小车 `rig.apply` 的第三参数使用该机械节点实际标高加滚轮嵌入偏移（仅当模型未加载时回退逻辑 `pose.axleY`），因此小车升降位移在结构上严格等于载货台节点位移。`PaintingLineRig.apply` 面向水平 XZ 轨道工作，水平方向沿 lift 轴向直线 `PaintingLineTrack` 以 `createRestCarrierDistances(lead, measurements)`（`lead = uCenter - meanRestDistances`）计算四轮里程，四轮严格同高落在轿厢轨道内腔中心且 `baseCenter` 落在目标 XZ。渲染仍走 `PaintingLineCarrierBatchRenderer` 的 `dynamicJoints` 与包围球，支持既有复用池、`skidTypeRules` 换模型与 `cargoPaint` 着色。
+- **绑定兜底**：显式 `lift_tz` 绑定已启用但 `upstreamStopperId`/`downstreamStopperId` 留空时，`resolvePaintingLineLiftConfig(entity, scene)` 在运行时按断口自动匹配结果补齐缺项（未给 `scene` 的纯实体解析保持原值，不写回文档）；自动匹配缺项配置不进入弱缓存，避免线体业务图晚加载后匹配结果不刷新。
+- **动静合批排除**：`SpecializedTelemetryRuntime.getLightingMotionNodes` 对 `lift_tz` 提升机模型显式返回载货台与配重节点为 `moving`（找不到载货台时 `known: false`），避免 `MotionStaticBatchRuntime` 把活动载货台并入静态批次；同时 `lift_tz` 不进入 `SpecializedTelemetryRuntime` 的 `lift` 驱动分桶，也不被其常规诊断清理覆盖。
+
+### 17.6 图拓扑与队列兼容
+
+- `PaintingLineTrafficGraph.setLiftRouteLinks` 只把提升机连接用于 `getDownstreamStoppers` BFS（跨断口下游可达距离），使 `resolveDownstreamOwner` 跨提升机正确判定最下游持有者；不把虚拟线段加入普通线体 `outgoing` 轨迹寻路，普通车辆不会沿直线空走穿过提升机竖井。
+- 初始报文已在下游 `D` 排队、但 `D` 无进入段的停止器，通过 `createFlatArrivalRouteAtNode` 在 `D` 标高处生成水平到达路线建立队列；随后 `D` 正常释放走真实 `outgoing` 线段驶离。
+
+### 17.7 测试与验收
+
+- `tests/runtime/paintingLineLiftTraffic.test.mjs`（14 项，纳入 `npm run test:painting-line`）：覆盖 `lift_tz` 清洗与识别、欧拉变换矩阵对照、真实业务图自动匹配、薄实例剥离与序列化往返、场景 1 跨层切换（车型/颜色随下游更新且交接零跳变）、场景 2 地面装卸与多车排队/超时、辅助 `lift_tz` 调制不锁死、真实提升机 GLB 载货台/配重精确升降、真实小车 rig 四轮等高摆位、完整 `PaintingLineTrafficRuntime` 消费 `stopper_tz`+`lift_tz` 端到端转运与诊断、真实 257 段业务图 11 处断口同时接入后多提升机并发流转、显式 `lift_tz` 缺 U/D 自动匹配兜底、`InstancedMesh`（共享实例路径）+ 非均匀缩放 `scale.y=0.984` + 初始冻结矩阵下载货台先动且小车每帧位移与载货台真实世界位移误差 `<1e-3`、方案 B `dataDriven` 声明经 `createModelEntity` 自动绑定与无路径识别/手动 U/D 优先/序列化往返与旧实体补绑定边界。
+- `tests/editor/paintingLineGenerator.integration.test.mjs` 新增 2 项：`restoreSelectedTelemetryBindingDefault`/`updateSelectedTelemetryBinding` 撤销重做与保存重开，以及真实 `SceneRuntime` 下 `modelArrayInstance` 剥离为独立模型、禁用后可逆恢复。
+- 另对参考 `诺力五期-AGV.scene.json` 做了只读内存验收（不修改用户文件）：11 台提升机自动匹配 11/11 正确；全绑定、仅绑数组子实例、仅绑源宿主三种组合下完整 `SceneRuntime.beginTelemetryPreview` 均完成进车→升降→出车→交接回下游队列→待机全过程且载货台节点矩阵同步移动。真实 Chrome WebGL 下对同一共享容器实例化的多台提升机只驱动其中一台载货台，左右未驱动实例像素变化为 0、被驱动实例载货台区域像素显著变化且复位后像素差为 0（机械零件 GPU 渲染同步确认）。生产 MQTT 实机联调需在对应现场环境另行验收。
+
+本轮实际执行的门禁与结果（本机 Node v26.13.0）：
+
+- 通过：`npm run typecheck`、`npm run typecheck:quality`、`npm run lint`（0 error，既有 117 warning）、`npm run format:check`、`npm run test:entries`、`node scripts/generate-test-inventory.mjs` 及 `--check`（`unclassified: 0`）、`p4TestInventory`/`p4QualityGates`（8 项）、邻域薄实例/遥测/告警集成测试（40 项）。
+- 定向测试：`paintingLineGenerator.integration.test.mjs` 17/17 通过（含新增 2 项）；`paintingLineLiftTraffic.test.mjs` 11/11 通过；`paintingLineStopperTraffic.test.mjs` 33/34（仅既有 1 项“旧颜色批次网格应释放”基线失败，改动前后一致）；`paintingLineGenerator.test.mjs` 10/16（6 项失败均为 changelog 已记录的本机模型包替换基线失败）。`test:painting-line` 脚本因 `&&` 链在既有失败处提前中止，故四文件单独执行核对。
+- core 本机边界：`npm test` 中 `test:lift-motion-arrows` 76 项通过后，`test:digital-twin:unit` 因本机 Node v26 已移除 `--experimental-transform-types` 参数而报 `bad option` 中止；`test:viewport-antialiasing` 同因未跑。其余 7 个兼容子项（`test:build-analysis`、`test:dev-asset-paths`、`test:typescript-build`、`test:expression`、`test:groups`、`test:warehouse-lighting`、`test:model-optimization-tiering`）共 68 项全部通过。
+- `test:encoding`：`utf8Integrity` 3 项与 `cadTextEncoding` 全部通过；`utf8Transport.test.ts` 因引用未生成的 `electron/shared/dataPlatformJson.js`（Git 未跟踪该 `.js`）失败，与本次改动无关。
+- `npm run analyze -- --check-budget`：viewer 首屏 `5,433,530 B` 通过（上限 `5,477,447 B`）；editor 首屏 `6,759,876 B` 超上限 `6,540,845 B`。已用 `git archive HEAD` 隔离干净 HEAD 实测基线为 `6,747,646 B`（HEAD 本身就超该上限，本次增量约 +12.2 KB，未改写 `build-size-baseline.json`）。
