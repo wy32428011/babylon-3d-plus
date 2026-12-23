@@ -20,7 +20,12 @@ import {
   type CarrierDistances,
 } from './paintingLineKinematics';
 import { PaintingLineRig } from './PaintingLineRig';
-import { createPaintingLinePolylineTrack, createPaintingLineTrack, type PaintingLineTrack } from './paintingLineTrack';
+import {
+  PAINTING_LINE_MODEL_TRACK_WHEEL_CENTER_OFFSET_METERS,
+  createPaintingLinePolylineTrack,
+  createPaintingLineTrack,
+  type PaintingLineTrack,
+} from './paintingLineTrack';
 import {
   applyPaintingLineOwnerTransform,
   copyMatrixValues,
@@ -76,6 +81,7 @@ export class PaintingLineGeneratorRuntime {
   private traffic: PaintingLineTrafficRuntime | null = null;
   private trafficMapVersion = -1;
   private mapToOwnerMatrix = Matrix.Identity();
+  private mapToOwnerScale = 1;
   private readonly stopperInteraction: PaintingLineStopperInteractionRuntime;
   private stopperClickEnabled = false;
   private resolvedMap: PaintingLineResolvedMap | null = null;
@@ -325,7 +331,9 @@ export class PaintingLineGeneratorRuntime {
       return;
     }
     this.previous = result.solution.distances;
-    this.rig.apply(this.track, result.solution.distances, this.track.heightMeters ?? this.config.route.heightMeters);
+    const heightMeters = (this.track.heightMeters ?? this.config.route.heightMeters)
+      + this.resolveModelWheelCenterOffsetOwnerY();
+    this.rig.apply(this.track, result.solution.distances, heightMeters);
     this.status = {
       state: !simulating && this.config.drive.mode === 'external' ? 'external' : 'ready',
       message: simulating
@@ -369,6 +377,7 @@ export class PaintingLineGeneratorRuntime {
         this.config.defaultTarget,
         { skidTypeRules: this.config.skidTypeRules, cargoPaint: this.config.cargoPaint },
         this.liftDeps,
+        PAINTING_LINE_MODEL_TRACK_WHEEL_CENTER_OFFSET_METERS * this.mapToOwnerScale,
       );
       this.trafficMapVersion = this.mapTransformVersion;
     }
@@ -489,6 +498,8 @@ export class PaintingLineGeneratorRuntime {
     }
     const matrix = mapWorld.multiply(ownerInverse);
     this.mapToOwnerMatrix = matrix.clone();
+    const verticalScale = Math.hypot(matrix.m[4], matrix.m[5], matrix.m[6]);
+    this.mapToOwnerScale = Number.isFinite(verticalScale) && verticalScale > 1e-6 ? verticalScale : 1;
     const points = resolvedTrack.points.map(point => {
       const transformed = Vector3.TransformCoordinates(new Vector3(point.x, point.y, point.z), matrix);
       return { x: transformed.x, y: transformed.y, z: transformed.z };
@@ -514,10 +525,17 @@ export class PaintingLineGeneratorRuntime {
     this.rebuildPath();
   }
 
+  private resolveModelWheelCenterOffsetOwnerY(): number {
+    return this.config?.route.kind === 'model'
+      ? PAINTING_LINE_MODEL_TRACK_WHEEL_CENTER_OFFSET_METERS * this.mapToOwnerScale
+      : 0;
+  }
+
   private rebuildPath(): void {
     this.disposePath();
     if (!this.config) return;
-    const height = this.track.heightMeters ?? this.config.route.heightMeters;
+    const height = (this.track.heightMeters ?? this.config.route.heightMeters)
+      + this.resolveModelWheelCenterOffsetOwnerY();
     const points = this.track.getPathPoints().map(point => new Vector3(point.x, height, point.z));
     const path = MeshBuilder.CreateLines(`${this.id}_paintingLinePath`, { points }, this.scene);
     const start = this.track.sampleAtDistance(0);

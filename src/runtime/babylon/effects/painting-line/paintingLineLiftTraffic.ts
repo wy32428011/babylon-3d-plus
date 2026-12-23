@@ -6,8 +6,8 @@ import type {
 } from './paintingLineStopperTraffic';
 
 export const PAINTING_LINE_LIFT_DEVICE_TYPE = 'lift_tz';
-/** 载货台轮轴参考点相对载货台节点局部原点的 Y 偏移：GLB 静止 8.22 + 0.3775 = 8.5975（线体上层轮轴标高 8.597）。 */
-export const PAINTING_LINE_LIFT_CARRIAGE_AXLE_LOCAL_Y = 0.3775;
+/** 载货台下轨道底面相对载货台节点局部原点的 Y 偏移：GLB 下轨道局部 Y ∈ [0.28, 0.38]，与线体下轨道底面（paintingLineMap 标高 8.5970 / 4.2070）平齐对齐。 */
+export const PAINTING_LINE_LIFT_CARRIAGE_AXLE_LOCAL_Y = 0.28;
 /** 小车四轮轮轴中心到小车最低点（吊挂货底）的标定距离，用于地面装卸支撑高度。 */
 export const PAINTING_LINE_LIFT_DEFAULT_AXLE_ABOVE_GROUND_METERS = 2.451;
 export const PAINTING_LINE_LIFT_HANDOFF_TIMEOUT_SECONDS = 20;
@@ -51,6 +51,7 @@ export type PaintingLineLiftVehiclePose = {
   axleY: number;
   dirX: number;
   dirZ: number;
+  followCarriageHeight?: boolean;
 };
 
 export type PaintingLineLiftPhase =
@@ -102,6 +103,8 @@ type LiftSession = {
   /** 捕获瞬间车辆在轴线上的 s 坐标，保证等待车位从当前位置平滑补位不跳变。 */
   waitingStartS: Map<string, number>;
   initialAxleSynced: boolean;
+  idleTargetAxleY: number | null;
+  hasAuxPositionSignal: boolean;
 };
 
 export type PaintingLineLiftTrafficHost = {
@@ -184,6 +187,10 @@ export class PaintingLineLiftTrafficCoordinator {
           existing.carriageAxleY = config.initialCarriageAxleY;
           existing.initialAxleSynced = true;
         }
+        if (Math.abs(existing.config.upPoint.y - config.upPoint.y) > 1e-6
+          || Math.abs(existing.config.downPoint.y - config.downPoint.y) > 1e-6) {
+          existing.idleTargetAxleY = null;
+        }
         existing.config = config;
         existing.geometry = buildLiftGeometry(config, this.restSpanMeters, this.baseCenterOffsetMeters);
         existing.modeResolved = resolveLiftTransferMode(config.mode, existing.geometry);
@@ -203,6 +210,8 @@ export class PaintingLineLiftTrafficCoordinator {
         waitingSkidNos: [],
         waitingStartS: new Map(),
         initialAxleSynced: config.initialCarriageAxleY != null && Number.isFinite(config.initialCarriageAxleY),
+        idleTargetAxleY: null,
+        hasAuxPositionSignal: false,
       });
     }
     this.rebuildIndexes();
@@ -242,7 +251,7 @@ export class PaintingLineLiftTrafficCoordinator {
     vehicle.originStopperId = session.config.upstreamStopperId;
     session.waitingSkidNos.push(vehicle.skidNo);
     session.waitingStartS.set(vehicle.skidNo, initialS);
-    vehicle.liftPose = makePose(session, initialS, session.geometry.upAxleY);
+    vehicle.liftPose = makePose(session, initialS, session.geometry.upAxleY, false);
     this.tryStartNextFromQueue(session);
     this.syncSessionVehicles(session, 0);
     return true;
@@ -292,6 +301,7 @@ export class PaintingLineLiftTrafficCoordinator {
         session.activeSkidNo = null;
         session.phase = 'idle';
         session.phaseElapsed = 0;
+        session.idleTargetAxleY = session.hasAuxPositionSignal ? session.carriageAxleY : null;
       }
     }
     session.waitingSkidNos = session.waitingSkidNos.filter(skidNo => {
@@ -398,6 +408,7 @@ export class PaintingLineLiftTrafficCoordinator {
           session.activeSkidNo = null;
           session.phase = 'idle';
           session.phaseElapsed = 0;
+          session.idleTargetAxleY = session.hasAuxPositionSignal ? session.carriageAxleY : null;
           if (vehicle) this.host.removeLiftVehicle(vehicle);
           this.tryStartNextFromQueue(session);
         }
@@ -427,6 +438,7 @@ export class PaintingLineLiftTrafficCoordinator {
     session.activeSkidNo = null;
     session.phase = 'idle';
     session.phaseElapsed = 0;
+    session.idleTargetAxleY = session.hasAuxPositionSignal ? session.carriageAxleY : null;
     if (!vehicle) return;
     const downstreamId = session.config.downstreamStopperId;
     const geo = session.geometry;
@@ -466,15 +478,17 @@ export class PaintingLineLiftTrafficCoordinator {
         ? projectS(geo, vehicle.liftPose.centerX, vehicle.liftPose.centerZ)
         : (session.waitingStartS.get(vehicle.skidNo) ?? targetS);
       const nextS = dt > 0 ? moveTowards(currentS, targetS, transferSpeed * dt) : currentS;
-      vehicle.liftPose = makePose(session, nextS, geo.upAxleY);
+      vehicle.liftPose = makePose(session, nextS, geo.upAxleY, false);
     }
     if (!session.activeSkidNo) return;
     const active = this.host.getVehicle(session.activeSkidNo);
     if (!active) return;
+    const inEnterPhase = session.phase === 'enter';
     active.liftPose = makePose(
       session,
       session.centerS,
-      session.phase === 'enter' ? geo.upAxleY : session.carriageAxleY,
+      inEnterPhase ? geo.upAxleY : session.carriageAxleY,
+      !inEnterPhase,
     );
   }
 
@@ -544,17 +558,30 @@ function buildLiftGeometry(
 function resolveIdleTargetAxleY(session: LiftSession, aux: PaintingLineLiftAuxTelemetry | undefined): number {
   const geo = session.geometry;
   if (aux?.fresh) {
-    if (aux.upperInPosition === 1 && aux.lowerInPosition !== 1) return Math.max(geo.upAxleY, geo.downAxleY);
-    if (aux.lowerInPosition === 1 && aux.upperInPosition !== 1) return Math.min(geo.upAxleY, geo.downAxleY);
+    if (aux.upperInPosition === 1 && aux.lowerInPosition !== 1) {
+      session.hasAuxPositionSignal = true;
+      session.idleTargetAxleY = Math.max(geo.upAxleY, geo.downAxleY);
+      return session.idleTargetAxleY;
+    }
+    if (aux.lowerInPosition === 1 && aux.upperInPosition !== 1) {
+      session.hasAuxPositionSignal = true;
+      session.idleTargetAxleY = Math.min(geo.upAxleY, geo.downAxleY);
+      return session.idleTargetAxleY;
+    }
   }
-  return geo.upAxleY;
+  return session.idleTargetAxleY ?? geo.upAxleY;
 }
 
 function projectS(geo: LiftGeometry, x: number, z: number): number {
   return (x - geo.upX) * geo.dirX + (z - geo.upZ) * geo.dirZ;
 }
 
-function makePose(session: LiftSession, centerS: number, axleY: number): PaintingLineLiftVehiclePose {
+function makePose(
+  session: LiftSession,
+  centerS: number,
+  axleY: number,
+  followCarriageHeight: boolean,
+): PaintingLineLiftVehiclePose {
   const geo = session.geometry;
   return {
     liftId: session.config.liftId,
@@ -563,6 +590,7 @@ function makePose(session: LiftSession, centerS: number, axleY: number): Paintin
     axleY,
     dirX: geo.dirX,
     dirZ: geo.dirZ,
+    followCarriageHeight,
   };
 }
 

@@ -14,6 +14,7 @@ import { decodePaintingLinePath, type PaintingLineMapPoint } from '../../../elec
 export { PAINTING_LINE_LIFT_DEVICE_TYPE } from './telemetryBinding';
 export const PAINTING_LINE_LIFT_CARRIAGE_NODE_NAME = 'ZYF_EQ_TZTSJ_Axis1_Lift_Carriage';
 export const PAINTING_LINE_LIFT_COUNTERWEIGHT_NODE_NAME = 'ZYF_EQ_TZTSJ_Axis2_Counterweight';
+export const PAINTING_LINE_LIFT_DRIVE_AND_CHAINS_NODE_NAME = 'ZYF_EQ_TZTSJ_Drive_And_Chains';
 export const PAINTING_LINE_LIFT_DEFAULT_HOIST_SPEED = 0.5;
 export const PAINTING_LINE_LIFT_DEFAULT_GROUND_DWELL_SECONDS = 8;
 export const PAINTING_LINE_LIFT_DEFAULT_STALE_AFTER_MS = 2000;

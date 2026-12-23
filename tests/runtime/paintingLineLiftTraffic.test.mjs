@@ -85,6 +85,7 @@ let deserializeScene;
 let createRestCarrierDistances;
 let computeRestBaseCenterOffset;
 let PAINTING_LINE_LIFT_CARRIAGE_AXLE_LOCAL_Y;
+let PAINTING_LINE_MODEL_TRACK_WHEEL_CENTER_OFFSET_METERS;
 
 try {
   ({ PaintingLineStopperTrafficController, PaintingLineTrafficGraph } = await import(new URL(
@@ -129,6 +130,9 @@ try {
   ).href));
   ({ computeRestBaseCenterOffset, PAINTING_LINE_LIFT_CARRIAGE_AXLE_LOCAL_Y } = await import(new URL(
     'runtime/babylon/effects/painting-line/paintingLineLiftTraffic.ts', SOURCE_ROOT,
+  ).href));
+  ({ PAINTING_LINE_MODEL_TRACK_WHEEL_CENTER_OFFSET_METERS } = await import(new URL(
+    'runtime/babylon/effects/painting-line/paintingLineTrack.ts', SOURCE_ROOT,
   ).href));
 } finally {
   hooks.deregister();
@@ -1375,4 +1379,429 @@ test('方案 B：meta.json dataDriven 声明使新模型实体自动绑定 lift_
   const reopenedLegacy = deserializeScene(serializeScene(legacyScene)).entities[entity.id];
   assert.equal(reopenedLegacy.components.telemetryBinding?.deviceType, 'lift_tz');
   assert.equal(resolvePaintingLineLiftConfig(reopenedLegacy, legacyScene).downstreamStopperId, 'ST125');
+});
+
+test('跨层提升机待机到位后在辅助报文过期、0/0 过渡态和缺失字段间不折返振荡，接车时立即回升', () => {
+  const declaration = createGapDeclaration({ up: [-5, 8.597, 0], down: [0, 4.207, 0] });
+  const graph = new PaintingLineTrafficGraph(declaration);
+  const link = makeLiftLink({
+    liftAssetCode: 'ECB3',
+    upstreamStopperId: 'ST21',
+    downstreamStopperId: 'ST22',
+    upPoint: graph.getNodePosition('ST21'),
+    downPoint: graph.getNodePosition('ST22'),
+    hoistSpeedMetersPerSecond: 1.5,
+  });
+  const controller = new PaintingLineStopperTrafficController(
+    graph,
+    { createVehicle: () => {}, disposeVehicle: () => {} },
+    { speedMetersPerSecond: 1.2, gapMeters: 0.5 },
+  );
+  controller.setVehicleEnvelope([1.12, 1.12], 2.0);
+  controller.setLiftLinks([link]);
+
+  const tickWith = (aux, frames = 1) => {
+    const map = new Map([[link.liftId, aux]]);
+    for (let i = 0; i < frames; i += 1) controller.tick(0.1, map);
+    return controller.getLiftCarriageStates()[0].axleOwnerY;
+  };
+
+  const atLower = tickWith({
+    lowerInPosition: 1, upperInPosition: 0, carInStart: 0, carOutStart: 0, fresh: true,
+  }, 40);
+  assert.ok(Math.abs(atLower - 4.207) < 1e-3, `lowerInPosition=1 应稳定降至下层 4.207，实际 ${atLower}`);
+
+  // 报文过期、过渡态 0/0、部分点位 null/null 交替出现时不得向上折返到 upAxleY。
+  const afterStale = tickWith({
+    lowerInPosition: 1, upperInPosition: 0, carInStart: 0, carOutStart: 0, fresh: false,
+  }, 30);
+  assert.ok(Math.abs(afterStale - 4.207) < 1e-3, `辅助报文过期时应保持在下层 4.207，实际 ${afterStale}`);
+  const afterZero = tickWith({
+    lowerInPosition: 0, upperInPosition: 0, carInStart: 0, carOutStart: 0, fresh: true,
+  }, 30);
+  assert.ok(Math.abs(afterZero - 4.207) < 1e-3, `过渡态 0/0 时应保持在下层 4.207，实际 ${afterZero}`);
+  const afterNull = tickWith({
+    lowerInPosition: null, upperInPosition: null, carInStart: null, carOutStart: null, fresh: true,
+  }, 30);
+  assert.ok(Math.abs(afterNull - 4.207) < 1e-3, `缺失点位 null/null 时应保持在下层 4.207，实际 ${afterNull}`);
+
+  // 收到新鲜的 upperInPosition=1 才平滑回升至上层。
+  const atUpper = tickWith({
+    lowerInPosition: 0, upperInPosition: 1, carInStart: 0, carOutStart: 0, fresh: true,
+  }, 40);
+  assert.ok(Math.abs(atUpper - 8.597) < 1e-3, `upperInPosition=1 应平滑升至上层 8.597，实际 ${atUpper}`);
+
+  // 再次降至下层并过期期间上游释放小车：必须立刻回升到上层 8.597 接车，等待车保持在上游高度不跟随轿厢。
+  tickWith({
+    lowerInPosition: 1, upperInPosition: 0, carInStart: 0, carOutStart: 0, fresh: true,
+  }, 40);
+  controller.sync([stopperState('ST21', ['WAIT1']), stopperState('ST22', [])]);
+  controller.sync([stopperState('ST21', []), stopperState('ST22', [])]);
+  const waitVehicle = findVehicle(controller, 'WAIT1');
+  assert.ok(waitVehicle?.liftPose);
+  assert.equal(waitVehicle.liftPose.followCarriageHeight, false, '上游等待小车不得跟随载货台高度浮动');
+  assert.ok(Math.abs(waitVehicle.liftPose.axleY - 8.597) < 1e-3);
+
+  const staleAux = {
+    lowerInPosition: 1, upperInPosition: 0, carInStart: 0, carOutStart: 0, fresh: false,
+  };
+  let sawHoistFollow = false;
+  for (let i = 0; i < 400; i += 1) {
+    tickWith(staleAux, 1);
+    const v = findVehicle(controller, 'WAIT1');
+    const st = controller.getLiftCarriageStates()[0];
+    if (st.phase === 'hoist' && v?.liftPose?.followCarriageHeight === true) sawHoistFollow = true;
+    if (st.phase === 'exit') {
+      controller.sync([stopperState('ST21', []), stopperState('ST22', ['WAIT1'])]);
+    }
+    if (v?.state === 'queued' && v.stopperId === 'ST22') break;
+  }
+  assert.equal(sawHoistFollow, true, '上梯进入升降阶段后小车应开启跟随载货台高度');
+  assert.equal(findVehicle(controller, 'WAIT1')?.state, 'queued');
+  assert.equal(findVehicle(controller, 'WAIT1')?.stopperId, 'ST22');
+});
+
+test('上下游停止器短暂重叠上报同车号时平滑入梯并交接，不误报缺少排队路线', () => {
+  const declaration = createGapDeclaration({ up: [-5, 8.597, 0], down: [0, 4.207, 0] });
+  const graph = new PaintingLineTrafficGraph(declaration);
+  const link = makeLiftLink({
+    liftAssetCode: 'ECB3',
+    upstreamStopperId: 'ST21',
+    downstreamStopperId: 'ST22',
+    upPoint: graph.getNodePosition('ST21'),
+    downPoint: graph.getNodePosition('ST22'),
+    hoistSpeedMetersPerSecond: 2,
+  });
+  const controller = new PaintingLineStopperTrafficController(
+    graph,
+    { createVehicle: () => {}, disposeVehicle: () => {} },
+    { speedMetersPerSecond: 1.5, gapMeters: 0.5 },
+  );
+  controller.setVehicleEnvelope([1.12, 1.12], 2.0);
+  controller.setLiftLinks([link]);
+
+  controller.sync([stopperState('ST21', ['OV1']), stopperState('ST22', [])]);
+  // 下游停止器提前上报 OV1，同时上游仍保留（典型跨站交接重叠帧）。
+  controller.sync([stopperState('ST21', ['OV1']), stopperState('ST22', ['OV1'])]);
+  assert.equal(findVehicle(controller, 'OV1')?.state, 'lift', '重叠上报时上游车辆应平滑进入提升机流程');
+  assert.deepEqual(controller.getIssues(), [], '重叠上报不得产生缺少排队上游路线错误');
+
+  for (let i = 0; i < 400; i += 1) {
+    controller.tick(0.05);
+    const v = findVehicle(controller, 'OV1');
+    if (v?.state === 'queued' && v.stopperId === 'ST22') break;
+  }
+  const handedOff = findVehicle(controller, 'OV1');
+  assert.equal(handedOff?.state, 'queued');
+  assert.equal(handedOff?.stopperId, 'ST22');
+  assert.deepEqual(controller.getIssues(), []);
+});
+
+test('提升机下轨道底面平齐对齐且轿厢/配重牵引线缆同步伸长缩减（含 InstancedMesh 多实例隔离与释放恢复）', async t => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const liftContainer = await SceneLoader.LoadAssetContainerAsync(
+    '',
+    `data:model/gltf-binary;base64,${readFileSync(LIFT_GLB_PATH).toString('base64')}`,
+    scene,
+    null,
+    '.glb',
+  );
+  liftContainer.removeAllFromScene();
+  t.after(() => {
+    liftContainer.dispose();
+    scene.dispose();
+    engine.dispose();
+  });
+
+  const buildInstance = (name, scaleY) => {
+    const modelRoot = new TransformNode(`${name}_modelRoot`, scene);
+    const contentRoot = new TransformNode(`${name}_contentRoot`, scene);
+    contentRoot.parent = modelRoot;
+    const inst = liftContainer.instantiateModelsToScene(n => n, false, { doNotInstantiate: false });
+    for (const node of inst.rootNodes) node.parent = contentRoot;
+    modelRoot.computeWorldMatrix(true);
+    let min = new Vector3(Infinity, Infinity, Infinity);
+    let max = new Vector3(-Infinity, -Infinity, -Infinity);
+    for (const mesh of contentRoot.getChildMeshes(false).filter(m => m.getTotalVertices() > 0)) {
+      mesh.computeWorldMatrix(true);
+      mesh.refreshBoundingInfo();
+      min = Vector3.Minimize(min, mesh.getBoundingInfo().boundingBox.minimumWorld);
+      max = Vector3.Maximize(max, mesh.getBoundingInfo().boundingBox.maximumWorld);
+    }
+    const localBC = Vector3.TransformCoordinates(
+      new Vector3((min.x + max.x) / 2, min.y, (min.z + max.z) / 2),
+      Matrix.Invert(modelRoot.getWorldMatrix()),
+    );
+    for (const child of modelRoot.getChildren()) child.position.subtractInPlace(localBC);
+    modelRoot.scaling.set(1, scaleY, 1);
+    modelRoot.computeWorldMatrix(true);
+    for (const mesh of contentRoot.getChildMeshes(false)) mesh.computeWorldMatrix(true);
+    return { modelRoot, contentRoot, inst };
+  };
+
+  assert.equal(PAINTING_LINE_LIFT_CARRIAGE_AXLE_LOCAL_Y, 0.28, '下轨道底面局部偏移应为 0.28 m');
+
+  for (const scaleY of [1, 0.984]) {
+    const driven = buildInstance(`driven_${scaleY}`, scaleY);
+    const peer = buildInstance(`peer_${scaleY}`, scaleY);
+    const ownerRoot = new TransformNode(`owner_${scaleY}`, scene);
+    ownerRoot.computeWorldMatrix(true);
+
+    const drivenNodes = findPaintingLineLiftNodes(driven.modelRoot);
+    const peerNodes = findPaintingLineLiftNodes(peer.modelRoot);
+    assert.ok(drivenNodes.carriage && drivenNodes.counterweight && drivenNodes.driveAndChains);
+    assert.ok(peerNodes.driveAndChains);
+    assert.equal(drivenNodes.driveAndChains.getClassName(), 'InstancedMesh');
+    const sourceVertCount = drivenNodes.driveAndChains.sourceMesh.getTotalVertices();
+
+    const animator = new PaintingLineLiftNodeAnimator();
+    animator.applyTarget('L_CABLE', driven.modelRoot, ownerRoot, 8.597);
+
+    // 验证多实例隔离：未驱动兄弟实例不受影响，共享 sourceMesh 顶点不变。
+    assert.equal(drivenNodes.driveAndChains.isVisible, false, '驱动实例原 Drive_And_Chains 应隐藏');
+    assert.equal(peerNodes.driveAndChains.isVisible, true, '未驱动实例原 Drive_And_Chains 必须保持可见');
+    assert.equal(peerNodes.driveAndChains.getChildMeshes(true).length, 0, '未驱动实例不得创建运行时线缆子网格');
+    assert.equal(drivenNodes.driveAndChains.sourceMesh.getTotalVertices(), sourceVertCount);
+
+    const children = drivenNodes.driveAndChains.getChildMeshes(true);
+    const staticMesh = children.find(m => m.name.endsWith('_drive_static'));
+    const carCables = children.find(m => m.name.endsWith('_carriage_cables'));
+    const cwCables = children.find(m => m.name.endsWith('_counterweight_cables'));
+    assert.ok(staticMesh && carCables && cwCables, '应拆分出静态顶驱、轿厢线缆与配重线缆三个子网格');
+    assert.equal(carCables.getTotalVertices(), 48, '轿厢牵引线缆应包含 2 根杆件共 48 顶点');
+    assert.equal(cwCables.getTotalVertices(), 48, '配重牵引线缆应包含 2 根杆件共 48 顶点');
+
+    const measureWorldYRange = mesh => {
+      mesh.computeWorldMatrix(true);
+      mesh.refreshBoundingInfo(true);
+      const bb = mesh.getBoundingInfo().boundingBox;
+      return { minY: bb.minimumWorld.y, maxY: bb.maximumWorld.y };
+    };
+
+    const initialCarTop = measureWorldYRange(carCables).maxY;
+    const initialCwTop = measureWorldYRange(cwCables).maxY;
+    const lengths = [];
+
+    for (const targetY of [8.597, 4.207, 2.451]) {
+      assert.ok(animator.applyTarget('L_CABLE', driven.modelRoot, ownerRoot, targetY));
+      const railWorldY = Vector3.TransformCoordinates(
+        new Vector3(0, 0.28, 0),
+        drivenNodes.carriage.computeWorldMatrix(true),
+      ).y;
+      assert.ok(Math.abs(railWorldY - targetY) < 1e-3, `scaleY=${scaleY} 目标 ${targetY}，下轨道底面实际 ${railWorldY}`);
+
+      const carOriginY = drivenNodes.carriage.computeWorldMatrix(true).m[13];
+      const cwOriginY = drivenNodes.counterweight.computeWorldMatrix(true).m[13];
+      const carRange = measureWorldYRange(carCables);
+      const cwRange = measureWorldYRange(cwCables);
+
+      // 顶端锚点固定在顶驱滑轮处不动。
+      assert.ok(Math.abs(carRange.maxY - initialCarTop) < 1e-3, `轿厢线缆顶端锚点偏移：${carRange.maxY} vs ${initialCarTop}`);
+      assert.ok(Math.abs(cwRange.maxY - initialCwTop) < 1e-3, `配重线缆顶端锚点偏移：${cwRange.maxY} vs ${initialCwTop}`);
+
+      // 底端精确贴合载货台顶梁（local 1.046）与配重顶面（local 1.48）。
+      const expectedCarAttachY = carOriginY + 1.046 * scaleY;
+      const expectedCwAttachY = cwOriginY + 1.48 * scaleY;
+      assert.ok(Math.abs(carRange.minY - expectedCarAttachY) < 1e-3,
+        `scaleY=${scaleY} target=${targetY} 轿厢线缆底端 ${carRange.minY} 应贴合顶梁 ${expectedCarAttachY}`);
+      assert.ok(Math.abs(cwRange.minY - expectedCwAttachY) < 1e-3,
+        `scaleY=${scaleY} target=${targetY} 配重线缆底端 ${cwRange.minY} 应贴合配重顶面 ${expectedCwAttachY}`);
+      lengths.push({
+        targetY,
+        carLen: carRange.maxY - carRange.minY,
+        cwLen: cwRange.maxY - cwRange.minY,
+      });
+    }
+
+    // 轿厢下降时轿厢线缆伸长，配重上升时配重线缆缩减。
+    assert.ok(lengths[1].carLen > lengths[0].carLen + 3.5, '轿厢从上层降至下层时轿厢线缆应明显伸长');
+    assert.ok(lengths[2].carLen > lengths[1].carLen + 1.5, '轿厢从下层降至地面时轿厢线缆应继续伸长');
+    assert.ok(lengths[1].cwLen < lengths[0].cwLen - 1.0, '配重反向上升时配重线缆应明显缩减');
+
+    // 释放后清理全部运行时子网格并恢复原 Drive_And_Chains 可见性。
+    animator.dispose();
+    assert.equal(drivenNodes.driveAndChains.isVisible, true, 'dispose 后应恢复原 Drive_And_Chains 可见性');
+    assert.equal(drivenNodes.driveAndChains.getChildMeshes(true).length, 0, 'dispose 后应释放全部运行时子网格');
+    driven.inst.dispose();
+    peer.inst.dispose();
+    driven.modelRoot.dispose();
+    peer.modelRoot.dispose();
+    ownerRoot.dispose();
+  }
+});
+
+test('小车滚轮完整嵌入线体与提升机载货台下轨道内腔且进出无高度跳变', async t => {
+  deviceTelemetryStore.clear();
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const carrierGlb = await SceneLoader.LoadAssetContainerAsync(
+    '',
+    `data:model/gltf-binary;base64,${readFileSync(resolveGlbPath(CARRIER_MODEL_DIR, 'unused.glb')).toString('base64')}`,
+    scene,
+    null,
+    '.glb',
+  );
+  const liftGlb = await SceneLoader.ImportMeshAsync(
+    '',
+    '',
+    `data:model/gltf-binary;base64,${readFileSync(LIFT_GLB_PATH).toString('base64')}`,
+    scene,
+    undefined,
+    '.glb',
+  );
+  const liftModelRoot = new TransformNode('lift_embed_modelRoot', scene);
+  const liftContentRoot = new TransformNode('lift_embed_contentRoot', scene);
+  liftContentRoot.parent = liftModelRoot;
+  for (const mesh of liftGlb.meshes) {
+    if (!mesh.parent) mesh.parent = liftContentRoot;
+  }
+  liftModelRoot.computeWorldMatrix(true);
+  for (const node of scene.transformNodes) node.computeWorldMatrix(true);
+
+  const upRailBottomY = 8.597;
+  const downRailBottomY = 4.207;
+  const declaration = createGapDeclaration({
+    up: [-5, upRailBottomY, 0],
+    down: [0, downRailBottomY, 0],
+  });
+  const ownerRoot = new TransformNode('generator_embed_owner', scene);
+  const roots = new Map();
+  const runtime = new PaintingLineTrafficRuntime(
+    scene,
+    ownerRoot,
+    declaration,
+    skidNo => {
+      const root = new TransformNode(`${skidNo}_embedRoot`, scene);
+      const instantiated = carrierGlb.instantiateModelsToScene(name => name, false, { doNotInstantiate: false });
+      for (const node of instantiated.rootNodes) node.parent = root;
+      for (const node of root.getDescendants(false)) node.name = node.name.replace(/\.\d+$/, '');
+      roots.set(skidNo, root);
+      return {
+        getRoot: () => (root.isDisposed() ? null : root),
+        getRigDeclaration: () => carrierRig,
+        getError: () => null,
+        dispose: () => { instantiated.dispose(); if (!root.isDisposed()) root.dispose(false, false); },
+      };
+    },
+    { speedMetersPerSecond: 2, vehicleGapMeters: 0.5 },
+    { kind: 'model', assetId: 'carrier', modelAsset: { metaExtensions: { paintingLineRig: carrierRig } } },
+    undefined,
+    {
+      getLiftConfigs: () => [{
+        entityId: 'lift_embed',
+        liftAssetCode: 'ECB88',
+        sourceId: 'default',
+        staleAfterMs: 60000,
+        upstreamStopperId: 'ST21',
+        downstreamStopperId: 'ST22',
+        mode: 'auto',
+        hoistSpeedMetersPerSecond: 3,
+        groundDwellSeconds: 1,
+        groundHeightOffsetMeters: 0,
+      }],
+      resolveLiftModelRoot: id => (id === 'lift_embed' ? liftModelRoot : null),
+    },
+  );
+  t.after(() => {
+    runtime.dispose();
+    carrierGlb.dispose();
+    deviceTelemetryStore.clear();
+    scene.dispose();
+    engine.dispose();
+  });
+
+  assert.equal(PAINTING_LINE_MODEL_TRACK_WHEEL_CENTER_OFFSET_METERS, 0.05);
+
+  const measureWheelBounds = skidNo => {
+    const root = roots.get(skidNo);
+    assert.ok(root, `未找到小车 ${skidNo}`);
+    const wheels = carrierRig.rockers.flatMap(r => r.wheels);
+    return wheels.map(wheel => {
+      const mesh = root.getDescendants(false).find(n => n.name === wheel.trackMesh);
+      assert.ok(mesh, `未找到滚轮网格 ${wheel.trackMesh}`);
+      mesh.computeWorldMatrix(true);
+      mesh.refreshBoundingInfo(true);
+      const bb = mesh.getBoundingInfo().boundingBox;
+      return {
+        name: wheel.trackMesh,
+        minY: bb.minimumWorld.y,
+        maxY: bb.maximumWorld.y,
+        centerY: (bb.minimumWorld.y + bb.maximumWorld.y) * 0.5,
+      };
+    });
+  };
+  const assertEmbeddedInRail = (label, wheelBounds, railBottomY) => {
+    const expectedCenterY = railBottomY + PAINTING_LINE_MODEL_TRACK_WHEEL_CENTER_OFFSET_METERS;
+    for (const w of wheelBounds) {
+      assert.ok(Math.abs(w.centerY - expectedCenterY) < 2e-3,
+        `${label} ${w.name} 中心 Y=${w.centerY.toFixed(4)} 应等于 ${expectedCenterY.toFixed(4)}`);
+      assert.ok(w.minY > railBottomY && w.maxY < railBottomY + 0.1,
+        `${label} ${w.name} [${w.minY.toFixed(4)}, ${w.maxY.toFixed(4)}] 应嵌入下轨道 [${railBottomY.toFixed(4)}, ${(railBottomY + 0.1).toFixed(4)}]`);
+    }
+  };
+
+  let seq = 0;
+  let clock = Date.now();
+  const publish = (deviceType, assetCode, fields) => {
+    clock += 10;
+    ingestDeviceTelemetryMessage(
+      `dt/factory/logistics/${deviceType}/${assetCode}/twindatadriven/joint`,
+      JSON.stringify({
+        seq: ++seq,
+        ts: new Date(clock).toISOString(),
+        deviceCode: assetCode,
+        deviceType,
+        data: Object.entries(fields).map(([p, v]) => ({ e: assetCode, p, v })),
+      }),
+      { receivedAt: clock },
+    );
+  };
+
+  publish('lift_tz', 'ECB88', { lowerInPosition: 0, upperInPosition: 1, carInStart: 0, carOutStart: 0 });
+  publish('stopper_tz', 'ST21', { occupiedSkidNos: ['EMB_1'] });
+  publish('stopper_tz', 'ST22', { occupiedSkidNos: [] });
+  for (let i = 0; i < 5; i += 1) runtime.tick(0.05);
+
+  const trackWheels = measureWheelBounds('EMB_1');
+  assertEmbeddedInRail('上游普通轨道', trackWheels, upRailBottomY);
+
+  const carriageNode = findPaintingLineLiftNodes(liftModelRoot).carriage;
+  const readCarriageRailBottomY = () => {
+    carriageNode.computeWorldMatrix(true);
+    return Vector3.TransformCoordinates(
+      new Vector3(0, PAINTING_LINE_LIFT_CARRIAGE_AXLE_LOCAL_Y, 0),
+      carriageNode.getWorldMatrix(),
+    ).y;
+  };
+
+  // 上游释放后立即进入提升机接管阶段，校验与上游轨道无高度跳变。
+  publish('stopper_tz', 'ST21', { occupiedSkidNos: [] });
+  runtime.tick(0.05);
+  const enterWheels = measureWheelBounds('EMB_1');
+  assertEmbeddedInRail('进入提升机瞬间', enterWheels, upRailBottomY);
+  for (let i = 0; i < 4; i += 1) {
+    assert.ok(Math.abs(enterWheels[i].centerY - trackWheels[i].centerY) < 1e-3,
+      `上游轨道→提升机切换滚轮 ${enterWheels[i].name} 不得发生高度跳变`);
+  }
+
+  let sawHoist = false;
+  let downReported = false;
+  for (let frame = 0; frame < 800; frame += 1) {
+    if (!downReported && frame === 220) {
+      downReported = true;
+      publish('stopper_tz', 'ST22', { occupiedSkidNos: ['EMB_1'] });
+    }
+    runtime.tick(0.05);
+    const diag = telemetryRuntimeDiagnosticsStore.getSnapshot('lift_embed');
+    if (diag?.message.startsWith('层间升降中')) {
+      sawHoist = true;
+      assertEmbeddedInRail('提升机升降中', measureWheelBounds('EMB_1'), readCarriageRailBottomY());
+    }
+  }
+  assert.ok(sawHoist, '应观察到提升机升降阶段');
+
+  const diagAfter = telemetryRuntimeDiagnosticsStore.getSnapshot('lift_embed');
+  assert.ok(diagAfter?.message.startsWith('待机'), `下游登记后应回到待机，实际：${diagAfter?.message}`);
+  assertEmbeddedInRail('下游普通轨道', measureWheelBounds('EMB_1'), downRailBottomY);
 });

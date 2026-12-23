@@ -94,7 +94,9 @@ export class SpecializedTelemetryRuntime implements SpecializedTelemetryDriverCo
     if (isPaintingLineLiftTelemetryModel(model)) {
       const moving = model.contentRoot.getDescendants(false).filter(node => {
         const name = String(node?.name ?? '');
-        return name.includes('Axis1_Lift_Carriage') || name.includes('Axis2_Counterweight');
+        return name.includes('Axis1_Lift_Carriage')
+          || name.includes('Axis2_Counterweight')
+          || name.includes('Drive_And_Chains');
       });
       return { moving, fixed: [], known: moving.some(node => String(node.name).includes('Axis1_Lift_Carriage')) };
     }

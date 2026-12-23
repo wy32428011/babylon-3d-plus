@@ -868,7 +868,10 @@ export class PaintingLineStopperTrafficController {
         this.removeVehicle(vehicle);
         continue;
       }
-      if (!nextState.occupiedSkidNos.includes(vehicle.skidNo)) {
+      const removed = !nextState.occupiedSkidNos.includes(vehicle.skidNo);
+      const staleAtLiftUpstream = this.liftCoordinator.hasLinkForUpstreamStopper(vehicle.stopperId)
+        && this.isStaleReport(vehicle.stopperId, vehicle.skidNo);
+      if (removed || staleAtLiftUpstream) {
         if (!this.liftCoordinator.captureReleasedVehicle(vehicle)) {
           this.releaseVehicle(vehicle, effectiveStates);
         }
@@ -1126,10 +1129,15 @@ export class PaintingLineStopperTrafficController {
       const owner = this.owners.get(vehicle.skidNo);
       if (!owner || owner === vehicle.stopperId) continue;
       const queueIndex = this.effectiveQueue(owner).indexOf(vehicle.skidNo);
-      const route = this.graph.createArrivalRoute(
-        owner,
-        (Math.max(0, queueIndex) + 1) * this.getSpacingMeters() + this.vehicleRestSpanMeters + 8,
-      );
+      const requiredRouteLength = (Math.max(0, queueIndex) + 1) * this.getSpacingMeters() + this.vehicleRestSpanMeters + 8;
+      const route = this.graph.createArrivalRoute(owner, requiredRouteLength)
+        ?? (this.liftCoordinator.hasLinkForDownstreamStopper(owner)
+          ? this.graph.createFlatArrivalRouteAtNode(
+            owner,
+            this.liftCoordinator.getApproachDirectionForDownstream(owner) ?? { x: 1, z: 0 },
+            requiredRouteLength,
+          )
+          : null);
       if (!route) {
         this.issues.add(`${owner} 缺少可供 ${vehicle.skidNo} 排队的上游路线。`);
         continue;
