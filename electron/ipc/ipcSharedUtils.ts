@@ -1,8 +1,7 @@
-import { ZipArchive } from 'archiver';
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, createWriteStream, promises as fs } from 'node:fs';
+import { createReadStream, promises as fs } from 'node:fs';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
+import { writeStreamingZipDirectoryWithSha256 } from './streamingZipWriter.ts';
 
 const WINDOWS_FS_RETRY_DELAYS_MS = [50, 100, 200, 400, 800, 1_200, 1_600] as const;
 const WINDOWS_FS_RETRY_ERROR_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
@@ -413,8 +412,9 @@ export type ArchiveDirectoryWithSha256Options = {
 };
 
 /**
- * 将暂存目录压缩为 ZIP 并在写盘流经 PassThrough 时同步计算 SHA-256 与字节数，
+ * 将暂存目录压缩为 ZIP 并在写盘时同步计算 SHA-256 与字节数，
  * 避免大工程包落盘后再整包从磁盘重读一遍计算哈希。
+ * 所有 STORE 条目在 Local File Header 中直接写入真实 CRC32 与尺寸且不设 Data Descriptor（兼容 Java ZipInputStream 等严格流式解压器）。
  * 默认使用 zlib level 6，并对高熵/已压缩二进制（图片、音视频、.ktx2/.br/.gz/.wasm/已压缩 .glb 等）自动 STORE；
  * 调用方显式 entryTransform 返回的 store 布尔值始终优先生效。
  */
@@ -461,43 +461,10 @@ export async function archiveDirectoryWithSha256(
       return shouldStore ? { ...transformed, store: true } : transformed;
     }
     : options.entryTransform;
-  const hash = createHash('sha256');
-  let bytes = 0;
-  await new Promise<void>((resolve, reject) => {
-    const output = createWriteStream(archivePath, { flags: 'wx' });
-    const hasher = new PassThrough();
-    const archive = new ZipArchive({ zlib: { level: zlibLevel } });
-    let settled = false;
-    const settle = (error?: unknown): void => {
-      if (settled) return;
-      settled = true;
-      signal.removeEventListener('abort', abort);
-      if (error) reject(error);
-      else resolve();
-    };
-    const abort = (): void => {
-      const abortError = new Error(options.abortMessage);
-      abortError.name = 'AbortError';
-      void archive.abort();
-      hasher.destroy(abortError);
-      output.destroy(abortError);
-      settle(abortError);
-    };
-    hasher.on('data', (chunk: Buffer) => {
-      hash.update(chunk);
-      bytes += chunk.byteLength;
-    });
-    signal.addEventListener('abort', abort, { once: true });
-    output.once('close', () => settle());
-    output.once('error', settle);
-    hasher.once('error', settle);
-    archive.once('error', settle);
-    archive.once('warning', settle);
-    archive.pipe(hasher).pipe(output);
-    if (resolvedEntryTransform) archive.directory(stagingRoot, false, resolvedEntryTransform);
-    else archive.directory(stagingRoot, false);
-    void archive.finalize().catch(settle);
+  return writeStreamingZipDirectoryWithSha256(stagingRoot, archivePath, signal, {
+    zlibLevel,
+    abortMessage: options.abortMessage,
+    throwIfAborted: options.throwIfAborted,
+    entryTransform: resolvedEntryTransform,
   });
-  options.throwIfAborted(signal);
-  return { sha256: hash.digest('hex'), bytes };
 }

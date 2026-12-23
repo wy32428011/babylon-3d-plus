@@ -1,5 +1,10 @@
 import { Camera } from '@babylonjs/core/Cameras/camera.js';
 import type { ArcRotateCamera } from '@babylonjs/core';
+import {
+  DEFAULT_SLOT_FOCUS_SETTINGS,
+  SLOT_INTERACTION_RANGES,
+  type SlotFocusSettings,
+} from '../../editor/model/sceneSlotInteraction.ts';
 
 /** 数字孪生相机灵敏度；数值只调整运动幅度，不允许改变原有键位。 */
 export type DigitalTwinCameraSensitivity = {
@@ -126,6 +131,129 @@ export function resolveDigitalTwinCameraFocusRadius(
  */
 export function resolveDigitalTwinCameraFocusBeta(): number {
   return DIGITAL_TWIN_CAMERA_CONTROL_STANDARD.focus.defaultBetaRadians;
+}
+
+/** 将虚拟货格聚焦俯角（度，水平面向上夹角）转换为 Babylon ArcRotateCamera 的极角 beta（弧度）。 */
+export function resolveSlotFocusCameraBeta(pitchDegrees: number): number {
+  const { min, max } = SLOT_INTERACTION_RANGES.pitchDegrees;
+  const fallback = DEFAULT_SLOT_FOCUS_SETTINGS.pitchDegrees;
+  const pitch = typeof pitchDegrees === 'number' && Number.isFinite(pitchDegrees)
+    ? Math.min(max, Math.max(min, pitchDegrees))
+    : fallback;
+  return ((90 - pitch) * Math.PI) / 180;
+}
+
+/**
+ * 基于货格世界正面法向轴（局部 +Z 在 XZ 平面的投影）计算聚焦水平角 alpha：
+ * 自动选取与当前相机视线方向点积更大的一侧（即离当前相机更近的巷道开口正面）；
+ * 法向缺失或退化时回退保留当前水平角。
+ */
+export function resolveSlotFocusCameraAlpha(
+  currentAlpha: number,
+  frontAxisXZ: { x: number; z: number } | null | undefined,
+  cameraPositionXZ?: { x: number; z: number },
+  targetXZ?: { x: number; z: number },
+): number {
+  if (!frontAxisXZ || !Number.isFinite(frontAxisXZ.x) || !Number.isFinite(frontAxisXZ.z)) {
+    return currentAlpha;
+  }
+  const length = Math.hypot(frontAxisXZ.x, frontAxisXZ.z);
+  if (length < 1e-6) return currentAlpha;
+  const nx = frontAxisXZ.x / length;
+  const nz = frontAxisXZ.z / length;
+
+  let vx = Math.cos(currentAlpha);
+  let vz = Math.sin(currentAlpha);
+  if (
+    cameraPositionXZ
+    && targetXZ
+    && Number.isFinite(cameraPositionXZ.x)
+    && Number.isFinite(cameraPositionXZ.z)
+    && Number.isFinite(targetXZ.x)
+    && Number.isFinite(targetXZ.z)
+  ) {
+    const dx = cameraPositionXZ.x - targetXZ.x;
+    const dz = cameraPositionXZ.z - targetXZ.z;
+    if (Math.hypot(dx, dz) > 1e-4) {
+      vx = dx;
+      vz = dz;
+    }
+  }
+
+  const sign = nx * vx + nz * vz >= 0 ? 1 : -1;
+  return Math.atan2(nz * sign, nx * sign);
+}
+
+/**
+ * 计算虚拟货格聚焦半径：先按 fitDistance * 1.08 * radiusScale 扩展留白，再按 [minRadiusMeters, maxRadiusMeters] 钳制。
+ * maxRadiusMeters <= 0 表示无上限；显式调用上限（若传入）优先收紧。
+ */
+export function resolveSlotFocusCameraRadius(
+  fitDistanceMeters: number,
+  settings: Pick<SlotFocusSettings, 'radiusScale' | 'minRadiusMeters' | 'maxRadiusMeters'>,
+  explicitMaxRadiusMeters?: number,
+): number {
+  const safeFit = Number.isFinite(fitDistanceMeters) && fitDistanceMeters > 0 ? fitDistanceMeters : 0;
+  const scale = Number.isFinite(settings.radiusScale) && settings.radiusScale > 0
+    ? settings.radiusScale
+    : DEFAULT_SLOT_FOCUS_SETTINGS.radiusScale;
+  const minRadius = Math.max(
+    DIGITAL_TWIN_CAMERA_CONTROL_STANDARD.zoom.minRadiusMeters,
+    Number.isFinite(settings.minRadiusMeters)
+      ? settings.minRadiusMeters
+      : DEFAULT_SLOT_FOCUS_SETTINGS.minRadiusMeters,
+  );
+  const configuredMax = Number.isFinite(settings.maxRadiusMeters) && settings.maxRadiusMeters > 0
+    ? Math.max(minRadius, settings.maxRadiusMeters)
+    : Number.POSITIVE_INFINITY;
+  const maxRadius = typeof explicitMaxRadiusMeters === 'number'
+    && Number.isFinite(explicitMaxRadiusMeters)
+    && explicitMaxRadiusMeters > 0
+    ? Math.min(
+        configuredMax,
+        Math.max(DIGITAL_TWIN_CAMERA_CONTROL_STANDARD.zoom.minRadiusMeters, explicitMaxRadiusMeters),
+      )
+    : configuredMax;
+  const scaledDistance = safeFit * 1.08 * scale;
+  return clampDigitalTwinCameraRadius(Math.min(maxRadius, Math.max(minRadius, scaledDistance)));
+}
+
+/**
+ * 透视聚焦防钻地保护：当 targetY + radius * cos(beta) 低于地面安全高度时，
+ * 自动减小 beta 将相机托起至安全高度以上（适用于 preserve 及所有透视聚焦模式）。
+ */
+export function resolveSafeFocusCameraPoseBelowGround(
+  radiusMeters: number,
+  betaRadians: number,
+  targetYMeters: number,
+  minCameraHeightMeters: number = DIGITAL_TWIN_CAMERA_CONTROL_STANDARD.focus.minCameraHeightMeters,
+  maxRadiusMeters: number = Number.POSITIVE_INFINITY,
+): { radius: number; beta: number } {
+  const safeRadius = clampDigitalTwinCameraRadius(radiusMeters);
+  if (!Number.isFinite(betaRadians) || !Number.isFinite(targetYMeters) || !Number.isFinite(minCameraHeightMeters)) {
+    return { radius: safeRadius, beta: betaRadians };
+  }
+  const cameraY = targetYMeters + safeRadius * Math.cos(betaRadians);
+  if (cameraY >= minCameraHeightMeters - 1e-9) {
+    return { radius: safeRadius, beta: betaRadians };
+  }
+
+  const neededCos = (minCameraHeightMeters - targetYMeters) / safeRadius;
+  if (neededCos <= 1) {
+    const safeBeta = Math.max(0.01, Math.min(Math.PI - 0.01, Math.acos(Math.max(-1, neededCos))));
+    return { radius: safeRadius, beta: safeBeta };
+  }
+
+  // 目标深埋于地下、当前半径正上方也达不到地面高度时，抬升到斜上方 45° 并在上限内拉高半径。
+  const safeBeta = Math.min(betaRadians, DIGITAL_TWIN_CAMERA_CONTROL_STANDARD.focus.defaultBetaRadians);
+  const neededRadius = (minCameraHeightMeters - targetYMeters) / Math.max(0.01, Math.cos(safeBeta));
+  const upperBound = Number.isFinite(maxRadiusMeters) && maxRadiusMeters > 0
+    ? maxRadiusMeters
+    : Number.POSITIVE_INFINITY;
+  return {
+    radius: clampDigitalTwinCameraRadius(Math.min(upperBound, Math.max(safeRadius, neededRadius))),
+    beta: safeBeta,
+  };
 }
 
 /**

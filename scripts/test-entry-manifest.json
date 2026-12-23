@@ -870,6 +870,12 @@
       "command": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/editorHighDpiViewport.test.mjs tests/runtime/antiAliasingPipeline.test.ts",
       "category": "legacy",
       "reason": "编辑器高分屏 DPR 适配与交互/辅助视觉补偿、SSAO textureSamples/MSAA、后处理 SSAO2->FXAA 顺序及环境材质高光抗锯齿与 16x 各向异性过滤的隔离 Node/NullEngine 回归；纳入 core 组，真实高分屏 WebGL 渲染单独验收。"
+    },
+    {
+      "name": "test:slot-interaction",
+      "command": "node --experimental-transform-types --test --test-concurrency=1 tests/editor/sceneSlotInteractionConfig.test.ts tests/runtime/slotHighlightOverlay.test.ts tests/digitalTwin/slotFocusAndPicking.test.ts",
+      "category": "legacy",
+      "reason": "场景级虚拟货格高亮与聚焦配置（模型/预设/序列化零漂移/撤销/面板）、单Mesh无缝线框与遮挡/软边光晕/脉冲渲染及拾取/智能聚焦算法的隔离 Node/NullEngine 回归；纳入 core 组，真实 WebGL 与 Electron 视觉交互单独验收。"
     }
   ]
 }

@@ -1,5 +1,6 @@
 import type { HistoryReplaySettings } from '../../../runtime/history/historyReplayContract';
 import { type SceneModelEntranceSettings } from '../../model/sceneModelEntrance';
+import { type SceneSlotInteractionSettings } from '../../model/sceneSlotInteraction';
 import { type SceneOpeningConfig } from '../../model/sceneOpeningAnimation';
 import { type FailedSceneResources } from '../../assets/restoreFailedSceneResources';
 import { type AlarmManagerComponent } from '../../model/alarmManager';
@@ -253,6 +254,10 @@ export type EditorState = {
   openingAnimationPreviewRequest: OpeningAnimationPreviewRequest | null;
   updateSceneOpeningAnimation: (patch: SceneOpeningConfig | null) => void;
   updateSceneModelEntranceSettings: (patch: Partial<SceneModelEntranceSettings>) => void;
+  updateSceneSlotInteractionSettings: (
+    next: SceneSlotInteractionSettings | null,
+    label?: string,
+  ) => void;
   requestOpeningAnimationPreview: (action: OpeningAnimationPreviewRequest['action']) => void;
   consumeOpeningAnimationPreviewRequest: (requestId: string, sceneSessionId: string) => void;
   regionViewRequest: RegionViewRequest | null;

@@ -284,8 +284,13 @@ export function useSceneSelectionHandlers({
           }
         }
         if (resolution.kind === 'trigger-cell') {
+          clickProductHighlightIdRef.current = null;
           state.selectSpawnedDevice(null);
           state.setEnvironmentAdjustmentActive(false);
+          // 与发布 Viewer（viewerModelClick.ts）保持一致：点击单格时清除旧的整实体选区与描边。
+          runtimeRef.current?.setClickHighlightTrackExclusion([]);
+          runtimeRef.current?.setLocalHighlightEntityIds([]);
+          state.selectEntity(null);
           if (resolution.effects.includes('highlight')) {
             runtimeRef.current?.setLocalSlotHighlight(resolution.locatorEntityId, resolution.cell);
           } else {
@@ -296,14 +301,26 @@ export function useSceneSelectionHandlers({
             manualRoamRef.current?.setEnabled(false);
             viewportRef.current?.followOnBounds(
               () => runtimeRef.current?.getLocatorCellWorldBounds(resolution.locatorEntityId, resolution.cell) ?? null,
-              { animate: true, durationMs: CLICK_EVENT_FOCUS_DURATION_MS, useModelFocusAngle: false, radiusScale: CLICK_EVENT_FOCUS_RADIUS_SCALE },
+              {
+                animate: true,
+                durationMs: CLICK_EVENT_FOCUS_DURATION_MS,
+                useModelFocusAngle: false,
+                radiusScale: CLICK_EVENT_FOCUS_RADIUS_SCALE,
+                ...runtimeRef.current?.getSlotFocusTransitionOptions?.(),
+              },
             );
           } else if (resolution.effects.includes('focus') && !manualRoamRef.current?.getSnapshot().enabled) {
             autoPatrolPlaybackRef.current?.stop();
             const bounds = runtimeRef.current?.getLocatorCellWorldBounds(resolution.locatorEntityId, resolution.cell);
             if (bounds) {
               manualRoamRef.current?.setEnabled(false);
-              viewportRef.current?.focusOnBounds(bounds, { animate: true, durationMs: CLICK_EVENT_FOCUS_DURATION_MS, useModelFocusAngle: false, radiusScale: CLICK_EVENT_FOCUS_RADIUS_SCALE });
+              viewportRef.current?.focusOnBounds(bounds, {
+                animate: true,
+                durationMs: CLICK_EVENT_FOCUS_DURATION_MS,
+                useModelFocusAngle: false,
+                radiusScale: CLICK_EVENT_FOCUS_RADIUS_SCALE,
+                ...runtimeRef.current?.getSlotFocusTransitionOptions?.(),
+              });
             }
           }
         } else if (resolution.kind === 'trigger') {

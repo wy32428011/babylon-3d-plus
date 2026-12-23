@@ -2,6 +2,8 @@ import { prepareSceneSkyboxEnvironments } from '../../assets/skyboxPreparationSe
 import { confirmSceneLeave, isSceneLeaveApprovalCurrent } from '../../project/sceneLeaveGuard';
 import { updateSceneModelEntranceCommand } from '../../commands/sceneModelEntranceCommands';
 import { normalizeSceneModelEntranceSettings } from '../../model/sceneModelEntrance';
+import { updateSceneSlotInteractionCommand } from '../../commands/sceneSlotInteractionCommands';
+import { normalizeSceneSlotInteractionSettings } from '../../model/sceneSlotInteraction';
 import { normalizeSceneOpeningConfig } from '../../model/sceneOpeningAnimation';
 import { updateSceneOpeningAnimationCommand } from '../../commands/sceneOpeningAnimationCommands';
 import { compositionDescendants } from '../../composition/composition';
@@ -99,6 +101,7 @@ export const createSceneDocumentSlice: EditorSlice<
   "resetSceneToBlank" |
   "setDefaultCargoGenerator" |
   "updateSceneModelEntranceSettings" |
+  "updateSceneSlotInteractionSettings" |
   "updateSceneOpeningAnimation" |
   "createMesh" |
   "createLocator" |
@@ -238,6 +241,23 @@ export const createSceneDocumentSlice: EditorSlice<
       const after = normalizeSceneModelEntranceSettings({ ...current, ...patch });
       if (JSON.stringify(current) === JSON.stringify(after)) return state;
       return executeCommand(state.scene, state.history, updateSceneModelEntranceCommand(before, after));
+    });
+  },
+  updateSceneSlotInteractionSettings: (next, label = '修改虚拟货格交互配置') => {
+    set((state) => {
+      if (isRuntimePreviewState(state)) return guardRuntimePreviewMutation(state, label);
+      const before = state.scene.sceneSettings.slotInteraction;
+      const normalizedBefore = normalizeSceneSlotInteractionSettings(before);
+      const after = next === null ? undefined : normalizeSceneSlotInteractionSettings(next);
+      if (normalizedBefore === undefined && after === undefined) return state;
+      if (normalizedBefore !== undefined && after !== undefined && areJsonValuesEqual(normalizedBefore, after)) {
+        return state;
+      }
+      return executeCommand(
+        state.scene,
+        state.history,
+        updateSceneSlotInteractionCommand(before, after, label),
+      );
     });
   },
   updateSceneOpeningAnimation: patch => {

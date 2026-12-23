@@ -211,7 +211,8 @@
     "test:large-scene-p2": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/largeSceneP2Optimization.test.mjs",
     "test:p0-optimization": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/p0RenderHotpathOptimization.test.mjs tests/runtime/p0StartupOptimization.test.ts tests/dataPlatform/dataPlatformWarmOpen.test.ts",
     "test:p1-optimization": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/p1MaterialAndStaticDtx.test.ts tests/runtime/p1MeshBvhAndGpuPicking.test.ts tests/runtime/p1ShaderShadowOptimization.test.ts tests/runtime/p1VramAndGpuMonitor.test.ts tests/runtime/p1CacheAndOpfs.test.ts",
-    "test:p2-optimization": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/p2SpatialGridPvs.test.ts tests/runtime/p2ChunkStreamingAndColdHot.test.ts tests/runtime/p2WorkerMotionMatrices.test.ts tests/runtime/p2WebGpuFrameGraphAndTiles.test.ts tests/runtime/p2GovernanceAndBridge.test.ts"
+    "test:p2-optimization": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/p2SpatialGridPvs.test.ts tests/runtime/p2ChunkStreamingAndColdHot.test.ts tests/runtime/p2WorkerMotionMatrices.test.ts tests/runtime/p2WebGpuFrameGraphAndTiles.test.ts tests/runtime/p2GovernanceAndBridge.test.ts",
+    "test:slot-interaction": "node --experimental-transform-types --test --test-concurrency=1 tests/editor/sceneSlotInteractionConfig.test.ts tests/runtime/slotHighlightOverlay.test.ts tests/digitalTwin/slotFocusAndPicking.test.ts"
   },
   "engines": {
     "node": "^22.15.0 || >=24.0.0"

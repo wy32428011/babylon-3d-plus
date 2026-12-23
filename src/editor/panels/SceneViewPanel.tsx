@@ -2192,6 +2192,7 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
       gizmo.cancelActiveDrag();
       gizmo.attachToTarget(null, null);
       runtime.clearFolderGroupGizmoTarget();
+      runtime.setSlotInteractionSettings?.(currentSceneDocument.sceneSettings.slotInteraction);
       runtime.beginTelemetryPreview();
       client.updateConfig(mqttConfig);
       publishSelectedInspectorSpatialInfo(runtime, selectedEntityIdRef.current);
@@ -2512,6 +2513,7 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
     viewport.setSensitivity(currentDocument.sceneSettings.sensitivity);
     if (sceneRuntimeStartupDeferred) return;
     runtime.syncDefaultCargoGenerator(currentDocument.sceneSettings.defaultCargoGeneratorId);
+    runtime.setSlotInteractionSettings?.(currentDocument.sceneSettings.slotInteraction);
     runtime.syncAppearance(currentDocument);
     runtime.syncLighting(currentDocument);
     runtime.syncSkybox(currentDocument);

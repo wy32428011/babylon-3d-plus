@@ -1,5 +1,6 @@
 import { skyboxRuntimeStatus } from '../loading/skyboxRuntimeStatus';
 import { SceneModelEntrancePanel } from './SceneModelEntrancePanel';
+import { SceneSlotInteractionPanel } from './SceneSlotInteractionPanel';
 import { SceneModelStatisticsPanel } from './SceneModelStatisticsPanel';
 import { SceneOpeningAnimationPanel } from './SceneOpeningAnimationPanel';
 import { EnvironmentBuildingEffectPanel } from './EnvironmentBuildingEffectPanel';
@@ -572,6 +573,8 @@ export function SceneSettingsPanel(props: SceneSettingsPanelProps) {
       <SceneOpeningAnimationPanel readOnly={props.readOnly} />
 
       <SceneModelEntrancePanel readOnly={props.readOnly} />
+
+      <SceneSlotInteractionPanel readOnly={props.readOnly} />
 
       <CollapsibleFieldset title="相机运动幅度（统一标准）">
         <p className="muted">

@@ -25,6 +25,8 @@ import { runSceneRuntimeCleanup } from './scene-runtime/sceneRuntimeCleanup';
 import { type SceneLightingBakeSnapshot, type LightingClassificationEntry } from '../../../electron/shared/sceneLightingBakeContract';
 import type { SceneModelStatisticsSnapshot } from '../../editor/model/sceneModelStatistics';
 import { type SceneModelEntranceSettings } from '../../editor/model/sceneModelEntrance';
+import { type SceneSlotInteractionSettings } from '../../editor/model/sceneSlotInteraction';
+import type { BabylonFocusOptions } from './createEngine';
 import { createStackerFocusView } from './stackerFocusBounds';
 import { type AlarmActivation } from './AlarmManagerRuntime';
 import type { GeneratedUnitClickHit } from '../../editor/model/clickEventBinding';
@@ -1118,7 +1120,32 @@ export class SceneRuntime {
     notReadyEntityCount: number;
     missingEntityIds: string[];
     notReadyEntityIds: string[];
+    isSlotCell: true;
+    slotFrontAxisXZ?: { x: number; z: number };
   } | null { return this.bounds.getLocatorCellWorldBounds(entityId, coordinate); }
+
+  /** 主动更新运行时虚拟货格交互样式配置（同步刷新已激活的 local/external 货格高亮 overlay）。 */
+  setSlotInteractionSettings(settings?: SceneSlotInteractionSettings): void {
+    this.locators.setSlotInteractionSettings(settings);
+  }
+
+  /** 读取当前场景生效的虚拟货格高亮与聚焦配置（优先反映最新实时调参，缺省按默认值解析）。 */
+  getSlotInteractionSettings(): SceneSlotInteractionSettings {
+    return this.locators.getSlotInteractionSettings();
+  }
+
+  /** 为点击单元或外部搜索构造统一的货格聚焦选项，确保编辑器预览与发布 Viewer 行为一致。 */
+  getSlotFocusTransitionOptions(mode: 'click' | 'external-search' = 'click'): BabylonFocusOptions | undefined {
+    const focus = this.getSlotInteractionSettings().focus;
+    if (mode === 'external-search') {
+      return focus.applyToExternalSearch ? { slotFocus: focus } : undefined;
+    }
+    return {
+      animate: focus.durationMs > 0,
+      durationMs: focus.durationMs,
+      slotFocus: focus,
+    };
+  }
 
   setLocalHighlightEntityIds(entityIds: readonly string[]): void { return this.selection.setLocalHighlightEntityIds(entityIds); }
 

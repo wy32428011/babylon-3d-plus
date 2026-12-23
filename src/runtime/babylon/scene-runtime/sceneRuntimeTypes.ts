@@ -350,10 +350,26 @@ export type LocatorSlotHighlightState = {
 export type LocatorSlotHighlightOverlay = {
   entityId: string;
   coordinate: { row: number; column: number; layer: number };
-  fillMesh: Mesh;
-  edgeFrame: TransformNode;
-  material: StandardMaterial;
+  root: TransformNode;
+  edgeMesh: Mesh;
   edgeMaterial: StandardMaterial;
+  fillMesh: Mesh | null;
+  fillMaterial: StandardMaterial | null;
+  glowMesh: Mesh | null;
+  glowMaterial: StandardMaterial | null;
+  occludedEdgeMesh: Mesh | null;
+  occludedEdgeMaterial: StandardMaterial | null;
+  occludedFillMesh: Mesh | null;
+  occludedFillMaterial: StandardMaterial | null;
+  occludedGlowMesh: Mesh | null;
+  occludedGlowMaterial: StandardMaterial | null;
+  meshes: Mesh[];
+  materials: StandardMaterial[];
+  pulseBase: {
+    fillAlpha: number;
+    glowIntensity: number;
+    occludedOpacity: number;
+  };
 };
 
 /** 绑定货格渲染网格时使用的实测步距；缺省时回退货格自身 长度+间隔 公式。 */

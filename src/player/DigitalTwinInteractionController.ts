@@ -39,6 +39,10 @@ export type DigitalTwinFocusBounds = {
   requestedEntityCount: number;
   resolvedEntityCount: number;
   geometryReadyEntityCount: number;
+  /** 命中虚拟货格单元格时标记，供 Viewer 按场景 slotInteraction.focus.applyToExternalSearch 决定聚焦策略。 */
+  isSlotCell?: boolean;
+  /** 货格局部 +Z 在 XZ 平面的单位方向，供 front-normal 聚焦自动选择靠近相机的一侧巷道。 */
+  slotFrontAxisXZ?: { x: number; z: number };
 };
 export type DigitalTwinPatrolPhase = 'idle' | 'moving' | 'dwelling' | 'paused' | 'completed' | 'returning';
 
@@ -674,7 +678,8 @@ export class DigitalTwinInteractionController {
         if (this.highlightRequestId === request.requestId) this.clearHighlight();
       }, EXTERNAL_HIGHLIGHT_DURATION_MS);
 
-      runtime.focusOnBounds(bounds, {
+      const focusBounds = request.slot && !bounds.isSlotCell ? { ...bounds, isSlotCell: true } : bounds;
+      runtime.focusOnBounds(focusBounds, {
         // 模型聚焦是位置约束，不应在过渡帧暴露旧的距离或观察方向。
         animate: false,
         onCompleted: () => this.finishSuccess(request),

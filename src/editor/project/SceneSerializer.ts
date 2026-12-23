@@ -6,6 +6,7 @@ import { collectSceneSkyboxReferences } from '../../../electron/shared/sceneReso
 import { normalizeSkyboxEnvironmentResource } from '../../../electron/shared/sceneSkyboxContract.ts';
 import { CURRENT_SCENE_FILE_VERSION, isSupportedSceneFileVersion } from '../../../electron/shared/sceneFileVersion.js';
 import { normalizeSceneModelEntranceSettings } from '../model/sceneModelEntrance';
+import { normalizeSceneSlotInteractionSettings } from '../model/sceneSlotInteraction';
 import { normalizeSceneOpeningConfig } from '../model/sceneOpeningAnimation';
 import { isConveyorArrowEffectKind } from '../model/conveyorArrowEffect';
 import type { ConveyorArrowEffectConfig } from '../model/components';
@@ -175,16 +176,20 @@ function createSerializableSceneSnapshot(scene: SceneDocument, includePrepared: 
   );
   const sceneSettings = scene.sceneSettings as SceneSettings | undefined;
   if (sceneSettings === undefined) return { ...scene, entities };
+  const slotInteraction = normalizeSceneSlotInteractionSettings(sceneSettings.slotInteraction);
+  const nextSceneSettings: SceneSettings = {
+    ...sceneSettings,
+    skybox: preparedSkyboxSnapshot(normalizeSceneSkyboxSettings(sceneSettings.skybox), includePrepared),
+    openingAnimation: normalizeSceneOpeningConfig(sceneSettings.openingAnimation),
+    modelEntrance: normalizeSceneModelEntranceSettings(sceneSettings.modelEntrance),
+    ...(sceneSettings.historyReplay === undefined ? {} : { historyReplay: normalizeHistoryReplaySettings(sceneSettings.historyReplay) }),
+  };
+  if (slotInteraction !== undefined) nextSceneSettings.slotInteraction = slotInteraction;
+  else delete nextSceneSettings.slotInteraction;
   return {
     ...scene,
     entities,
-    sceneSettings: {
-      ...sceneSettings,
-      skybox: preparedSkyboxSnapshot(normalizeSceneSkyboxSettings(sceneSettings.skybox), includePrepared),
-      openingAnimation: normalizeSceneOpeningConfig(sceneSettings.openingAnimation),
-      modelEntrance: normalizeSceneModelEntranceSettings(sceneSettings.modelEntrance),
-      ...(sceneSettings.historyReplay === undefined ? {} : { historyReplay: normalizeHistoryReplaySettings(sceneSettings.historyReplay) }),
-    },
+    sceneSettings: nextSceneSettings,
   };
 }
 
@@ -387,6 +392,7 @@ function normalizeSceneSettings(value: unknown): SceneSettings {
   const camera = settings.camera === undefined ? createDefaultSceneSettings().camera : assertPlainObject(settings.camera);
   const sensitivity = settings.sensitivity === undefined ? undefined : assertPlainObject(settings.sensitivity);
 
+  const slotInteraction = normalizeSceneSlotInteractionSettings(settings.slotInteraction);
   return sanitizeSceneSettings({
     ...settings,
     lighting: normalizeSceneLightingConfig(settings.lighting),
@@ -395,6 +401,7 @@ function normalizeSceneSettings(value: unknown): SceneSettings {
     regionViews: settings.regionViews as SceneSettings['regionViews'],
     openingAnimation: normalizeSceneOpeningConfig(settings.openingAnimation),
     modelEntrance: normalizeSceneModelEntranceSettings(settings.modelEntrance),
+    ...(slotInteraction === undefined ? {} : { slotInteraction }),
     camera: {
       savedPose: normalizeSceneCameraPose(camera.savedPose),
       savedOrientation: normalizeSceneCameraOrientation(camera.savedOrientation),

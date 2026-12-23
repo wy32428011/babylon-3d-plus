@@ -7,7 +7,7 @@ import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { gzipSync } from 'node:zlib';
+import { crc32, gzipSync, inflateRawSync } from 'node:zlib';
 
 const electronRoot = new URL('../../electron/', import.meta.url);
 const moduleHooks = registerHooks({
@@ -55,38 +55,28 @@ const moduleHooks = registerHooks({
   },
 });
 
-const [
-  electronStub,
-  {
-    archiveDirectoryWithSha256,
-    collectPrecompressedGlbArchiveStorePaths,
-    inspectGlbCompressionHeuristics,
-    isPrecompressedArchiveEntryPath,
-  },
-  { buildDigitalTwinSourcePackage },
-  { buildDigitalTwinDistPackage, estimateDistArchiveLowerBoundBytes },
-  { authorizeAssetRoot },
-  { createViewerTemplateCapabilities, VIEWER_TEMPLATE_CAPABILITIES_PATH },
-  {
-    computeChunkUploadTimeoutMs,
-    DEFAULT_UPLOAD_CHUNK_CONCURRENCY,
-    DigitalTwinApiError,
-    DigitalTwinUploadClient,
-    resetUploadConcurrencyFallbacksForTests,
-  },
-  { normalizeSceneAppearanceConfig, normalizeSceneLightingConfig },
-] = await Promise.all([
-  import('electron' as string) as Promise<{
-    app: { setPath: (name: string, value: string) => void; __setAppPath: (value: string) => void };
-  }>,
-  import('../../electron/ipc/ipcSharedUtils.ts'),
-  import('../../electron/ipc/digitalTwinSourcePackage.ts'),
-  import('../../electron/ipc/digitalTwinDistPackage.ts'),
-  import('../../electron/ipc/assetRegistry.ts'),
-  import('../../electron/ipc/viewerTemplateCapabilities.ts'),
-  import('../../electron/ipc/digitalTwinUploadClient.ts'),
-  import('../../electron/shared/sceneLightingConfig.ts'),
-]);
+// 顺序动态加载避免 Node 22 在 Promise.all 并发加载含 require(ESM) 模块时触发模块状态竞态。
+const electronStub = await import('electron' as string) as {
+  app: { setPath: (name: string, value: string) => void; __setAppPath: (value: string) => void };
+};
+const {
+  archiveDirectoryWithSha256,
+  collectPrecompressedGlbArchiveStorePaths,
+  inspectGlbCompressionHeuristics,
+  isPrecompressedArchiveEntryPath,
+} = await import('../../electron/ipc/ipcSharedUtils.ts');
+const { buildDigitalTwinSourcePackage } = await import('../../electron/ipc/digitalTwinSourcePackage.ts');
+const { buildDigitalTwinDistPackage, estimateDistArchiveLowerBoundBytes } = await import('../../electron/ipc/digitalTwinDistPackage.ts');
+const { authorizeAssetRoot } = await import('../../electron/ipc/assetRegistry.ts');
+const { createViewerTemplateCapabilities, VIEWER_TEMPLATE_CAPABILITIES_PATH } = await import('../../electron/ipc/viewerTemplateCapabilities.ts');
+const {
+  computeChunkUploadTimeoutMs,
+  DEFAULT_UPLOAD_CHUNK_CONCURRENCY,
+  DigitalTwinApiError,
+  DigitalTwinUploadClient,
+  resetUploadConcurrencyFallbacksForTests,
+} = await import('../../electron/ipc/digitalTwinUploadClient.ts');
+const { normalizeSceneAppearanceConfig, normalizeSceneLightingConfig } = await import('../../electron/shared/sceneLightingConfig.ts');
 
 test.after(() => {
   moduleHooks.deregister();
@@ -112,6 +102,188 @@ const NO_SKYBOX_CACHE = { getSharedProjectSkyboxRoot: () => null };
 
 function sha256(data: Buffer | string): string {
   return createHash('sha256').update(data).digest('hex');
+}
+
+/** 从 ZIP extra 字段中解析 ZIP64 扩展尺寸（若存在）。 */
+function parseZip64ExtraSizes(
+  extra: Buffer,
+  compressedSize32: number,
+  uncompressedSize32: number,
+): { compressedSize: bigint; uncompressedSize: bigint } {
+  let compressedSize = BigInt(compressedSize32);
+  let uncompressedSize = BigInt(uncompressedSize32);
+  let cursor = 0;
+  while (cursor + 4 <= extra.byteLength) {
+    const headerId = extra.readUInt16LE(cursor);
+    const dataSize = extra.readUInt16LE(cursor + 2);
+    const dataStart = cursor + 4;
+    const dataEnd = dataStart + dataSize;
+    if (dataEnd > extra.byteLength) break;
+    if (headerId === 0x0001) {
+      let fieldCursor = dataStart;
+      if (uncompressedSize32 === 0xffffffff && fieldCursor + 8 <= dataEnd) {
+        uncompressedSize = extra.readBigUInt64LE(fieldCursor);
+        fieldCursor += 8;
+      }
+      if (compressedSize32 === 0xffffffff && fieldCursor + 8 <= dataEnd) {
+        compressedSize = extra.readBigUInt64LE(fieldCursor);
+      }
+      break;
+    }
+    cursor = dataEnd;
+  }
+  return { compressedSize, uncompressedSize };
+}
+
+/**
+ * 严格按 OpenJDK `java.util.zip.ZipInputStream.readLOC()` 语义顺序遍历原始 ZIP 字节流：
+ * 1. 禁止任何非 DEFLATED 条目（含 STORED 文件与目录）设置 bit 3 (DATA_DESCRIPTOR)；
+ * 2. STORED 条目必须在 LFH 中直接给出精确 CRC32 与尺寸且后方紧邻下一个 header（无 Data Descriptor）；
+ * 3. DEFLATED + DATA_DESCRIPTOR 条目必须携带 PK\x07\x08 且与 inflateRawSync 解压字节/CRC32 一致；
+ * 4. 顺序遍历完毕必须精确落在大目录起始偏移 PK\x01\x02，且条目集合与 Central Directory 100% 一致。
+ */
+async function assertJavaZipInputStreamCompatible(zipFilePath: string): Promise<Map<string, {
+  method: number;
+  flags: number;
+  crc: number;
+  compressedSize: bigint;
+  uncompressedSize: bigint;
+}>> {
+  const bytes = await readFile(zipFilePath);
+  const eocdMinOffset = Math.max(0, bytes.byteLength - 65_557);
+  let eocdOffset = -1;
+  for (let i = bytes.byteLength - 22; i >= eocdMinOffset; i -= 1) {
+    if (bytes.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  assert.ok(eocdOffset >= 0, `缺少 EOCD：${zipFilePath}`);
+  let cdOffset = BigInt(bytes.readUInt32LE(eocdOffset + 16));
+  let cdSize = BigInt(bytes.readUInt32LE(eocdOffset + 12));
+  let expectedCount = BigInt(bytes.readUInt16LE(eocdOffset + 10));
+  if (eocdOffset >= 20 && bytes.readUInt32LE(eocdOffset - 20) === 0x07064b50) {
+    const zip64EocdOffset = Number(bytes.readBigUInt64LE(eocdOffset - 12));
+    assert.equal(bytes.readUInt32LE(zip64EocdOffset), 0x06064b50, 'ZIP64 EOCD 签名无效');
+    expectedCount = bytes.readBigUInt64LE(zip64EocdOffset + 32);
+    cdSize = bytes.readBigUInt64LE(zip64EocdOffset + 40);
+    cdOffset = bytes.readBigUInt64LE(zip64EocdOffset + 48);
+  }
+
+  // 解析 Central Directory（仅作为 DEFLATED+DD 载荷边界及条目集合对照）
+  const cdEntries = new Map<string, {
+    method: number;
+    flags: number;
+    crc: number;
+    compressedSize: bigint;
+    uncompressedSize: bigint;
+  }>();
+  let cdCursor = Number(cdOffset);
+  const cdEnd = cdCursor + Number(cdSize);
+  while (cdCursor < cdEnd) {
+    assert.equal(bytes.readUInt32LE(cdCursor), 0x02014b50, `CFH 签名无效（offset=${cdCursor}）`);
+    const flags = bytes.readUInt16LE(cdCursor + 8);
+    const method = bytes.readUInt16LE(cdCursor + 10);
+    const crc = bytes.readUInt32LE(cdCursor + 16);
+    const csize32 = bytes.readUInt32LE(cdCursor + 20);
+    const usize32 = bytes.readUInt32LE(cdCursor + 24);
+    const nameLen = bytes.readUInt16LE(cdCursor + 28);
+    const extraLen = bytes.readUInt16LE(cdCursor + 30);
+    const commentLen = bytes.readUInt16LE(cdCursor + 32);
+    const nameStart = cdCursor + 46;
+    const name = bytes.subarray(nameStart, nameStart + nameLen).toString('utf8');
+    const extra = bytes.subarray(nameStart + nameLen, nameStart + nameLen + extraLen);
+    const sizes = parseZip64ExtraSizes(extra, csize32, usize32);
+    cdEntries.set(name, { method, flags, crc, ...sizes });
+    cdCursor = nameStart + nameLen + extraLen + commentLen;
+  }
+  assert.equal(BigInt(cdEntries.size), expectedCount, 'Central Directory 条目数不一致');
+
+  // 严格从偏移 0 顺序解析 Local File Header 流
+  const lfhEntries = new Map<string, {
+    method: number;
+    flags: number;
+    crc: number;
+    compressedSize: bigint;
+    uncompressedSize: bigint;
+  }>();
+  let cursor = 0;
+  const cdStart = Number(cdOffset);
+  while (cursor < cdStart) {
+    const signature = bytes.readUInt32LE(cursor);
+    assert.equal(signature, 0x04034b50, `LFH 流失同步（offset=${cursor}, sig=0x${signature.toString(16)}）`);
+    const flags = bytes.readUInt16LE(cursor + 6);
+    const method = bytes.readUInt16LE(cursor + 8);
+    const lfhCrc = bytes.readUInt32LE(cursor + 14);
+    const lfhCsize32 = bytes.readUInt32LE(cursor + 18);
+    const lfhUsize32 = bytes.readUInt32LE(cursor + 22);
+    const nameLen = bytes.readUInt16LE(cursor + 26);
+    const extraLen = bytes.readUInt16LE(cursor + 28);
+    const nameStart = cursor + 30;
+    const name = bytes.subarray(nameStart, nameStart + nameLen).toString('utf8');
+    const extra = bytes.subarray(nameStart + nameLen, nameStart + nameLen + extraLen);
+    const dataStart = nameStart + nameLen + extraLen;
+
+    const hasDataDescriptor = (flags & 0x0008) !== 0;
+    assert.ok(
+      !(hasDataDescriptor && method !== 8),
+      `条目 ${name} 触发 OpenJDK ZipInputStream 错误：only DEFLATED entries can have EXT descriptor (method=${method}, flags=0x${flags.toString(16)})`,
+    );
+    const cd = cdEntries.get(name);
+    assert.ok(cd, `LFH 条目未在 Central Directory 中出现：${name}`);
+
+    if (method === 0) {
+      assert.equal(hasDataDescriptor, false, `STORED 条目禁止设置 DATA_DESCRIPTOR：${name}`);
+      const sizes = parseZip64ExtraSizes(extra, lfhCsize32, lfhUsize32);
+      assert.equal(sizes.compressedSize, sizes.uncompressedSize, `STORED 条目尺寸不一致：${name}`);
+      const dataEnd = dataStart + Number(sizes.compressedSize);
+      const payload = bytes.subarray(dataStart, dataEnd);
+      const actualCrc = crc32(payload) >>> 0;
+      assert.equal(lfhCrc, actualCrc, `STORED 条目 LFH CRC32 不匹配：${name}`);
+      assert.equal(cd.crc, actualCrc, `STORED 条目 CFH CRC32 不匹配：${name}`);
+      assert.equal(cd.compressedSize, sizes.compressedSize, `STORED 条目 CFH compressedSize 不匹配：${name}`);
+      assert.equal(cd.uncompressedSize, sizes.uncompressedSize, `STORED 条目 CFH uncompressedSize 不匹配：${name}`);
+      lfhEntries.set(name, { method, flags, crc: lfhCrc, ...sizes });
+      cursor = dataEnd;
+    } else if (method === 8) {
+      const compressedEnd = dataStart + Number(cd.compressedSize);
+      const compressedPayload = bytes.subarray(dataStart, compressedEnd);
+      const inflated = inflateRawSync(compressedPayload);
+      const actualCrc = crc32(inflated) >>> 0;
+      assert.equal(BigInt(inflated.byteLength), cd.uncompressedSize, `DEFLATED 解压大小不匹配：${name}`);
+      assert.equal(actualCrc, cd.crc, `DEFLATED CRC32 不匹配：${name}`);
+      if (hasDataDescriptor) {
+        assert.equal(bytes.readUInt32LE(compressedEnd), 0x08074b50, `DEFLATED 缺少 Data Descriptor 签名：${name}`);
+        const ddCrc = bytes.readUInt32LE(compressedEnd + 4);
+        const isZip64 = cd.uncompressedSize >= 0xffffffffn || cd.compressedSize >= 0xffffffffn;
+        const ddCsize = isZip64
+          ? bytes.readBigUInt64LE(compressedEnd + 8)
+          : BigInt(bytes.readUInt32LE(compressedEnd + 8));
+        const ddUsize = isZip64
+          ? bytes.readBigUInt64LE(compressedEnd + 16)
+          : BigInt(bytes.readUInt32LE(compressedEnd + 12));
+        assert.equal(ddCrc, actualCrc, `Data Descriptor CRC32 不匹配：${name}`);
+        assert.equal(ddCsize, cd.compressedSize, `Data Descriptor compressedSize 不匹配：${name}`);
+        assert.equal(ddUsize, cd.uncompressedSize, `Data Descriptor uncompressedSize 不匹配：${name}`);
+        cursor = compressedEnd + (isZip64 ? 24 : 16);
+      } else {
+        assert.equal(lfhCrc, actualCrc, `DEFLATED LFH CRC32 不匹配：${name}`);
+        cursor = compressedEnd;
+      }
+      lfhEntries.set(name, {
+        method,
+        flags,
+        crc: actualCrc,
+        compressedSize: cd.compressedSize,
+        uncompressedSize: cd.uncompressedSize,
+      });
+    } else {
+      assert.fail(`不支持的 ZIP 压缩方式：${name} (method=${method})`);
+    }
+  }
+  assert.equal(cursor, cdStart, '顺序遍历完所有 LFH 后游标必须精确停在 Central Directory 起点');
+  assert.equal(lfhEntries.size, cdEntries.size, 'LFH 与 Central Directory 条目数量不一致');
+  return lfhEntries;
 }
 
 function buildGlbBuffer(json: Record<string, unknown>, binaryPayload: Buffer): Buffer {
@@ -316,6 +488,7 @@ test('archiveDirectoryWithSha256 对高熵/已压缩后缀与已压缩 GLB 自�
   const actualBytes = await readFile(defaultZipPath);
   assert.equal(archived.bytes, actualBytes.length);
   assert.equal(archived.sha256, sha256(actualBytes));
+  await assertJavaZipInputStreamCompatible(defaultZipPath);
 
   const zip = await unzipper.Open.file(defaultZipPath);
   const byPath = new Map(zip.files.map((entry) => [entry.path.replace(/\\/g, '/'), entry]));
@@ -372,6 +545,7 @@ test('archiveDirectoryWithSha256 对高熵/已压缩后缀与已压缩 GLB 自�
     },
   });
   const overrideZip = await unzipper.Open.file(overrideZipPath);
+  await assertJavaZipInputStreamCompatible(overrideZipPath);
   const overrideByPath = new Map(overrideZip.files.map((entry) => [entry.path.replace(/\\/g, '/'), entry]));
   assert.equal(overrideByPath.get('assets/raw.bin')!.compressionMethod, 0, '显式 store:true 必须优先生效');
   assert.equal(overrideByPath.get('assets/photo.png')!.compressionMethod, 8, '显式 store:false 必须覆盖默认 STORE');
@@ -444,6 +618,7 @@ test('SOURCE 打包受控并发复制多个资源包保持确定性完整性，�
   });
 
   assert.equal(result.resourceFileCount, 24);
+  await assertJavaZipInputStreamCompatible(result.filePath);
   const archive = await unzipper.Open.file(result.filePath);
   const entryMap = new Map(archive.files.map((entry) => [entry.path.replace(/\\/g, '/'), entry]));
   for (const model of expectedModels) {
@@ -511,6 +686,7 @@ test('estimateDistArchiveLowerBoundBytes 精确提供严格下界且避免超限
     abortMessage: 'aborted',
     throwIfAborted: (s) => s.throwIfAborted(),
   });
+  await assertJavaZipInputStreamCompatible(actualZipPath);
 
   // 严格数学下界：绝不会高于实际 ZIP 体积（零误杀）
   assert.ok(
@@ -585,6 +761,9 @@ test('estimateDistArchiveLowerBoundBytes 精确提供严格下界且避免超限
   assert.equal(budgeted.precompression?.zipBudgetFallback, true);
   assert.equal(budgeted.precompression?.generatedFiles, 0);
   assert.ok(budgeted.fileSize <= tightBudget);
+  await assertJavaZipInputStreamCompatible(withSidecars.filePath);
+  await assertJavaZipInputStreamCompatible(withoutSidecars.filePath);
+  await assertJavaZipInputStreamCompatible(budgeted.filePath);
   const fallbackIndex = progressEvents.findIndex((event) => event.percent === 90);
   const archiveIndexes = progressEvents
     .map((event, idx) => (event.percent === 86 ? idx : -1))
@@ -1302,6 +1481,7 @@ test('DIST 打包安全接入 P0-1 optimizeDistAssetsInDirectory：清单哈希�
   assert.equal(sha256(sourceAfterBytes), sourceGlbSha256, 'DIST 优化严禁改写 SOURCE 源文件');
 
   // 校验 DIST ZIP 内 GLB、asset-manifest.json、release-cache-manifest.json 三方字节与 SHA-256 100% 一致
+  await assertJavaZipInputStreamCompatible(distFirst.filePath);
   const firstZip = await unzipper.Open.file(distFirst.filePath);
   const firstEntries = new Map(
     await Promise.all(
@@ -1345,6 +1525,7 @@ test('DIST 打包安全接入 P0-1 optimizeDistAssetsInDirectory：清单哈希�
   });
   assert.equal(distSecond.assetOptimization?.cacheHitCount, 1);
   assert.equal(distSecond.assetOptimization?.optimizedCount, 0);
+  await assertJavaZipInputStreamCompatible(distSecond.filePath);
   const secondZip = await unzipper.Open.file(distSecond.filePath);
   const secondGlbEntry = secondZip.files.find((entry) => entry.path.replace(/\\/g, '/') === glbKey);
   assert.ok(secondGlbEntry);
@@ -1362,6 +1543,7 @@ test('DIST 打包安全接入 P0-1 optimizeDistAssetsInDirectory：清单哈希�
     assetOptimization: { enabled: false, cacheRootDir },
   });
   assert.equal(distDisabledByOption.assetOptimization?.enabled, false);
+  await assertJavaZipInputStreamCompatible(distDisabledByOption.filePath);
   const disabledZip = await unzipper.Open.file(distDisabledByOption.filePath);
   const disabledGlbEntry = disabledZip.files.find((entry) => entry.path.replace(/\\/g, '/') === glbKey);
   assert.ok(disabledGlbEntry);
@@ -1381,8 +1563,122 @@ test('DIST 打包安全接入 P0-1 optimizeDistAssetsInDirectory：清单哈希�
       assetOptimization: { cacheRootDir },
     });
     assert.equal(distDisabledByEnv.assetOptimization?.enabled, false);
+    await assertJavaZipInputStreamCompatible(distDisabledByEnv.filePath);
   } finally {
     if (previousToggle === undefined) delete process.env.ZENDING_DIST_ASSET_OPTIMIZATION;
     else process.env.ZENDING_DIST_ASSET_OPTIMIZATION = previousToggle;
   }
+});
+
+test('archiveDirectoryWithSha256 流式 ZIP 回归：>4 MiB 大文件 STORED、0 字节、UTF-8 路径、空/隐藏目录、取消与 EEXIST 保护', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'zending-streaming-zip-regression-'));
+  t.after(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+  const staging = path.join(root, 'staging');
+  await Promise.all([
+    mkdir(path.join(staging, '资源'), { recursive: true }),
+    mkdir(path.join(staging, '.babylon-editor'), { recursive: true }),
+    mkdir(path.join(staging, 'empty-dir'), { recursive: true }),
+  ]);
+
+  // 构造 > 4 MiB（5 MiB）的确定性高熵 .png 载荷以覆盖两遍流式 STORED 写入分支
+  const fiveMiB = 5 * 1024 * 1024;
+  const largePng = Buffer.allocUnsafe(fiveMiB);
+  largePng.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  for (let i = 8; i < fiveMiB; i += 1) {
+    largePng[i] = (i * 131 + (i >>> 8) * 17) & 0xff;
+  }
+  const utf8Json = JSON.stringify({ name: '诺力五期-AGV', items: ['货架', '涂装线'] });
+  const utf8Png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6]);
+  const manifestJson = '{"schema":"zending.digital-twin-source"}';
+
+  await Promise.all([
+    writeFile(path.join(staging, 'large.png'), largePng),
+    writeFile(path.join(staging, 'empty.png'), Buffer.alloc(0)),
+    writeFile(path.join(staging, 'empty.txt'), Buffer.alloc(0)),
+    writeFile(path.join(staging, '资源', '贴图.png'), utf8Png),
+    writeFile(path.join(staging, '资源', '配置.json'), utf8Json, 'utf8'),
+    writeFile(path.join(staging, '.babylon-editor', 'manifest.json'), manifestJson, 'utf8'),
+  ]);
+
+  const zipPath = path.join(root, 'regression.zip');
+  const archived = await archiveDirectoryWithSha256(staging, zipPath, new AbortController().signal, {
+    abortMessage: 'aborted',
+    throwIfAborted: (s) => s.throwIfAborted(),
+  });
+  const rawZip = await readFile(zipPath);
+  assert.equal(archived.bytes, rawZip.byteLength);
+  assert.equal(archived.sha256, sha256(rawZip));
+
+  const lfhMap = await assertJavaZipInputStreamCompatible(zipPath);
+  // 校验所有目录、STORED 文件与 UTF-8 标志
+  assert.equal(lfhMap.get('empty-dir/')?.method, 0);
+  assert.equal((lfhMap.get('empty-dir/')!.flags & 0x0008), 0);
+  assert.equal(lfhMap.get('.babylon-editor/')?.method, 0);
+  assert.equal((lfhMap.get('.babylon-editor/')!.flags & 0x0008), 0);
+  assert.equal(lfhMap.get('large.png')?.method, 0);
+  assert.equal((lfhMap.get('large.png')!.flags & 0x0008), 0);
+  assert.equal(lfhMap.get('large.png')?.uncompressedSize, BigInt(fiveMiB));
+  assert.equal(lfhMap.get('empty.png')?.method, 0);
+  assert.equal((lfhMap.get('empty.png')!.flags & 0x0008), 0);
+  assert.equal(lfhMap.get('empty.png')?.uncompressedSize, 0n);
+  assert.equal(lfhMap.get('empty.txt')?.method, 8);
+  assert.equal(lfhMap.get('资源/贴图.png')?.method, 0);
+  assert.equal((lfhMap.get('资源/贴图.png')!.flags & 0x0800), 0x0800, 'UTF-8 文件名必须设置 bit 11');
+  assert.equal((lfhMap.get('资源/贴图.png')!.flags & 0x0008), 0);
+  assert.equal(lfhMap.get('资源/配置.json')?.method, 8);
+  assert.equal((lfhMap.get('资源/配置.json')!.flags & 0x0800), 0x0800, 'UTF-8 文件名必须设置 bit 11');
+  assert.equal(lfhMap.get('.babylon-editor/manifest.json')?.method, 8);
+
+  const zip = await unzipper.Open.file(zipPath);
+  const byPath = new Map(zip.files.map((entry) => [entry.path.replace(/\\/g, '/'), entry]));
+  assert.deepEqual(await byPath.get('large.png')!.buffer(), largePng);
+  assert.deepEqual(await byPath.get('empty.png')!.buffer(), Buffer.alloc(0));
+  assert.deepEqual(await byPath.get('empty.txt')!.buffer(), Buffer.alloc(0));
+  assert.deepEqual(await byPath.get('资源/贴图.png')!.buffer(), utf8Png);
+  assert.equal((await byPath.get('资源/配置.json')!.buffer()).toString('utf8'), utf8Json);
+  assert.equal((await byPath.get('.babylon-editor/manifest.json')!.buffer()).toString('utf8'), manifestJson);
+  assert.equal(byPath.get('empty-dir/')!.type, 'Directory');
+
+  // 预先取消 AbortSignal：抛 AbortError 且不创建文件
+  const preAbortedPath = path.join(root, 'pre-aborted.zip');
+  const preAbort = new AbortController();
+  preAbort.abort();
+  await assert.rejects(
+    archiveDirectoryWithSha256(staging, preAbortedPath, preAbort.signal, {
+      abortMessage: '已取消归档',
+      throwIfAborted: (s) => s.throwIfAborted(),
+    }),
+    { name: 'AbortError' },
+  );
+  await assert.rejects(readFile(preAbortedPath), { code: 'ENOENT' });
+
+  // 中途取消 AbortSignal：抛 AbortError 且清理残缺 ZIP
+  const midAbortedPath = path.join(root, 'mid-aborted.zip');
+  const midAbort = new AbortController();
+  await assert.rejects(
+    archiveDirectoryWithSha256(staging, midAbortedPath, midAbort.signal, {
+      abortMessage: '中途取消归档',
+      throwIfAborted: (s) => s.throwIfAborted(),
+      entryTransform: (entry) => {
+        if (entry.name === 'large.png') midAbort.abort();
+        return entry;
+      },
+    }),
+    { name: 'AbortError' },
+  );
+  await assert.rejects(readFile(midAbortedPath), { code: 'ENOENT' });
+
+  // 目标文件已存在时拒绝覆盖（EEXIST），且绝不误删已有文件
+  const existingPath = path.join(root, 'existing.zip');
+  await writeFile(existingPath, 'keep-existing-content', 'utf8');
+  await assert.rejects(
+    archiveDirectoryWithSha256(staging, existingPath, new AbortController().signal, {
+      abortMessage: 'aborted',
+      throwIfAborted: (s) => s.throwIfAborted(),
+    }),
+    { code: 'EEXIST' },
+  );
+  assert.equal(await readFile(existingPath, 'utf8'), 'keep-existing-content');
 });

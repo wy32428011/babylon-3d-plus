@@ -173,7 +173,7 @@ export class SceneWorldBoundsController {
       sizeMeters: { x: size.x, y: size.y, z: size.z }, radiusMeters: Math.max(0.5, size.length() / 2) };
   }
 
-  /** 按货格「排-列-层」返回单格世界包围盒，供发布 Viewer 搜索聚焦；找不到格子时返回 null。 */
+  /** 按货格「排-列-层」返回单格世界包围盒与正面水平法向轴，供点击与搜索聚焦；找不到格子时返回 null。 */
   getLocatorCellWorldBounds(entityId: string, coordinate: { row: number; column: number; layer: number }): {
     center: Vector3Data;
     sizeMeters: Vector3Data;
@@ -186,6 +186,8 @@ export class SceneWorldBoundsController {
     notReadyEntityCount: number;
     missingEntityIds: string[];
     notReadyEntityIds: string[];
+    isSlotCell: true;
+    slotFrontAxisXZ?: { x: number; z: number };
   } | null {
     const locator = this.dependencies.locators.locators.get(entityId);
     if (!locator || locator.root.isDisposed()) return null;
@@ -197,6 +199,12 @@ export class SceneWorldBoundsController {
     const center = bounds.minimum.add(bounds.maximum).scale(0.5);
     const size = bounds.maximum.subtract(bounds.minimum);
     const radiusMeters = Math.max(0.5, size.length() / 2);
+    // 货格局部 +Z 沿进深垂直于列面；投影到 XZ 平面后供 front-normal 自动选离相机更近的巷道正面。
+    const worldFront = Vector3.TransformNormal(Vector3.Forward(), locator.root.getWorldMatrix());
+    const planarLength = Math.hypot(worldFront.x, worldFront.z);
+    const slotFrontAxisXZ = Number.isFinite(planarLength) && planarLength > 1e-6
+      ? { x: worldFront.x / planarLength, z: worldFront.z / planarLength }
+      : undefined;
     return {
       center: { x: center.x, y: center.y, z: center.z },
       sizeMeters: { x: size.x, y: size.y, z: size.z },
@@ -209,6 +217,8 @@ export class SceneWorldBoundsController {
       notReadyEntityCount: hostReady ? 0 : 1,
       missingEntityIds: [],
       notReadyEntityIds: hostReady || !hostEntityId ? [] : [hostEntityId],
+      isSlotCell: true,
+      ...(slotFrontAxisXZ ? { slotFrontAxisXZ } : {}),
     };
   }
   /** 判断实体的真实几何是否已就绪，避免模型加载或外置脚本初始化中的临时包围盒参与正式阵列。 */
@@ -263,9 +273,13 @@ export class SceneWorldBoundsController {
     if (this.dependencies.environment.skyboxRuntime.hasEntity(entityId)) return null;
 
     const locator = this.dependencies.locators.locators.get(entityId);
-    if (locator) {
-      // fillMesh 的局部包围盒已覆盖全部薄实例格子，直接读世界包围盒即可。
-      const bounds = getMeshWorldBounds(locator.fillMesh);
+    if (locator && !locator.root.isDisposed() && !locator.fillMesh.isDisposed()) {
+      locator.root.computeWorldMatrix(true);
+      // 非连续货格（带间隙或货架层板/立柱厚度）采用薄实例填充体；getMeshWorldBounds 会故意剥离薄实例只读原始单格，
+      // 必须优先用 getThinInstanceMeshWorldBounds 合并全部格子，避免按 F 或多格搜索飞到原点单格下方。
+      const bounds = locator.fillMesh.thinInstanceCount > 0
+        ? getThinInstanceMeshWorldBounds(locator.fillMesh) ?? getMeshWorldBounds(locator.fillMesh)
+        : getMeshWorldBounds(locator.fillMesh);
       if (bounds) return bounds;
     }
 

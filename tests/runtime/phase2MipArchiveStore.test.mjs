@@ -4,11 +4,12 @@ import { once } from 'node:events';
 import { createWriteStream, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
 import test from 'node:test';
+import { crc32 } from 'node:zlib';
 import { ZipArchive } from 'archiver';
 import unzipper from 'unzipper';
 import ts from 'typescript';
+import { archiveDirectoryWithSha256 as realArchiveDirectoryWithSha256 } from '../../electron/ipc/ipcSharedUtils.ts';
 import { encodeLightingLightmapMips } from '../../electron/shared/sceneLightingLightmapMips.ts';
 import { collectLightingMipArchiveStorePaths, applyLightingMipArchiveStore } from '../../electron/ipc/lightingMipArchiveStore.ts';
 
@@ -19,8 +20,59 @@ const packagerSources = await Promise.all(['digitalTwinDistPackage', 'digitalTwi
 }));
 const fsSource = await fs.readFile(new URL('../../electron/ipc/deploymentExportFileSystem.ts', import.meta.url), 'utf8');
 const fsAst = ts.createSourceFile('deploymentExportFileSystem.ts', fsSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-const sharedUtilsSource = await fs.readFile(new URL('../../electron/ipc/ipcSharedUtils.ts', import.meta.url), 'utf8');
-const sharedUtilsAst = ts.createSourceFile('ipcSharedUtils.ts', sharedUtilsSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+
+async function readLocalFileHeaders(zipPath) {
+  const bytes = await fs.readFile(zipPath);
+  let eocdOffset = -1;
+  for (let i = bytes.byteLength - 22; i >= Math.max(0, bytes.byteLength - 65_557); i -= 1) {
+    if (bytes.readUInt32LE(i) === 0x06054b50) { eocdOffset = i; break; }
+  }
+  assert.ok(eocdOffset >= 0, `缺少 EOCD：${zipPath}`);
+  const cdStart = bytes.readUInt32LE(eocdOffset + 16);
+  const cdEnd = cdStart + bytes.readUInt32LE(eocdOffset + 12);
+  const cdSizes = new Map();
+  let cdCursor = cdStart;
+  while (cdCursor < cdEnd) {
+    assert.equal(bytes.readUInt32LE(cdCursor), 0x02014b50);
+    const csize = bytes.readUInt32LE(cdCursor + 20);
+    const nameLen = bytes.readUInt16LE(cdCursor + 28);
+    const extraLen = bytes.readUInt16LE(cdCursor + 30);
+    const commentLen = bytes.readUInt16LE(cdCursor + 32);
+    const name = bytes.subarray(cdCursor + 46, cdCursor + 46 + nameLen).toString('utf8');
+    cdSizes.set(name, csize);
+    cdCursor += 46 + nameLen + extraLen + commentLen;
+  }
+  const headers = new Map();
+  let cursor = 0;
+  while (cursor < cdStart) {
+    assert.equal(bytes.readUInt32LE(cursor), 0x04034b50, `LFH 流失同步（offset=${cursor}）`);
+    const flags = bytes.readUInt16LE(cursor + 6);
+    const method = bytes.readUInt16LE(cursor + 8);
+    const crc = bytes.readUInt32LE(cursor + 14);
+    const compressedSize = bytes.readUInt32LE(cursor + 18);
+    const uncompressedSize = bytes.readUInt32LE(cursor + 22);
+    const nameLen = bytes.readUInt16LE(cursor + 26);
+    const extraLen = bytes.readUInt16LE(cursor + 28);
+    const nameStart = cursor + 30;
+    const name = bytes.subarray(nameStart, nameStart + nameLen).toString('utf8');
+    const dataStart = nameStart + nameLen + extraLen;
+    if (method === 0) {
+      assert.equal(flags & 0x0008, 0, `STORED 条目禁止设置 DATA_DESCRIPTOR：${name}`);
+      assert.equal(compressedSize, uncompressedSize);
+      const payload = bytes.subarray(dataStart, dataStart + compressedSize);
+      assert.equal(crc, crc32(payload) >>> 0, `STORED 条目 LFH CRC32 不匹配：${name}`);
+      headers.set(name, { method, flags, crc, compressedSize, uncompressedSize });
+      cursor = dataStart + compressedSize;
+      continue;
+    }
+    const cdCsize = cdSizes.get(name);
+    assert.ok(typeof cdCsize === 'number', `CFH 缺少条目：${name}`);
+    headers.set(name, { method, flags, crc, compressedSize: cdCsize, uncompressedSize });
+    cursor = dataStart + cdCsize + ((flags & 0x0008) !== 0 ? 16 : 0);
+  }
+  assert.equal(cursor, cdStart, '顺序遍历完所有 LFH 后游标必须精确停在 Central Directory 起点');
+  return headers;
+}
 function functionText(ast, name) {
   const declaration = ast.statements.find(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === name);
   assert.ok(declaration, '真实产品函数不存在：' + name);
@@ -52,15 +104,11 @@ function extractArchiveOptionsExpression(packager) {
   return optionsArg.getText(packager.ast);
 }
 function createObservedArchiveWithSha256(directoryCalls) {
-  class ObservedArchive extends ZipArchive {
-    directory(...args) { directoryCalls.push({ argumentCount: args.length, callback: typeof args[2] === 'function' }); return super.directory(...args); }
-  }
-  const code = ts.transpileModule(functionText(sharedUtilsAst, 'archiveDirectoryWithSha256'), {
-    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-  }).outputText;
-  // 直接执行真实共享ZIP归档与SHA-256流式writer，仅注入Node/archiver依赖；不替换归档逻辑。
-  return new Function('createHash', 'createWriteStream', 'PassThrough', 'ZipArchive', code + '\nreturn archiveDirectoryWithSha256;')(
-    createHash, createWriteStream, PassThrough, ObservedArchive);
+  return async (...args) => {
+    const options = args[3];
+    directoryCalls.push({ argumentCount: 3, callback: typeof options?.entryTransform === 'function' });
+    return realArchiveDirectoryWithSha256(...args);
+  };
 }
 function archiveWriter(packager, directoryCalls) {
   const archiveDirectoryWithSha256 = createObservedArchiveWithSha256(directoryCalls);
@@ -227,13 +275,21 @@ for (const packager of packagerSources) {
     assert.deepEqual(await mip.buffer(), Buffer.from(f.bytes));
     assert.equal(zip.files.find(file => file.path === 'ordinary.bin').compressionMethod, 8);
     assert.equal(zip.files.find(file => file.path === 'ordinary.png').compressionMethod, 0);
+    const lfh = await readLocalFileHeaders(storedZip);
+    assert.equal(lfh.get(f.relative)?.method, 0);
+    assert.equal((lfh.get(f.relative)?.flags ?? 0) & 0x0008, 0, 'mip LFH 不得设置 DATA_DESCRIPTOR');
+    assert.equal(lfh.get(f.relative)?.uncompressedSize, f.bytes.length);
+    assert.equal(lfh.get(f.relative)?.crc, crc32(f.bytes) >>> 0);
+    assert.equal(lfh.get('ordinary.png')?.method, 0);
+    assert.equal((lfh.get('ordinary.png')?.flags ?? 0) & 0x0008, 0, 'ordinary.png LFH 不得设置 DATA_DESCRIPTOR');
+    assert.equal(lfh.get('ordinary.bin')?.method, 8);
     const defaultZip = path.join(f.root, packager.name + '-default.zip');
     await writer(f.staging, defaultZip, new AbortController().signal, new Set());
     zip = await unzipper.Open.file(defaultZip);
     assert.equal(zip.files.find(file => file.path === f.relative).compressionMethod, 8, '不能按bin/magic推断STORE');
     assert.equal(zip.files.find(file => file.path === 'ordinary.bin').compressionMethod, 8);
     assert.equal(zip.files.find(file => file.path === 'ordinary.png').compressionMethod, 0);
-    assert.deepEqual(calls, [{ argumentCount: 3, callback: true }, { argumentCount: 3, callback: true }]);
+    assert.deepEqual(calls, [{ argumentCount: 3, callback: true }, { argumentCount: 3, callback: false }]);
     const abort = new AbortController(); abort.abort();
     const canceled = path.join(f.root, packager.name + '-cancel.zip');
     await assert.rejects(writer(f.staging, canceled, abort.signal, paths), { name: 'AbortError' });

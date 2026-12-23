@@ -1247,6 +1247,7 @@ export function PlayerApp() {
                 animate: true,
                 durationMs: CLICK_EVENT_FOCUS_DURATION_MS,
                 ...(cell ? { useModelFocusAngle: false, radiusScale: CLICK_EVENT_FOCUS_RADIUS_SCALE } : {}),
+                ...(cell ? runtime?.getSlotFocusTransitionOptions?.() : undefined),
               });
             }
           },
@@ -1256,6 +1257,7 @@ export function PlayerApp() {
               animate: true,
               durationMs: CLICK_EVENT_FOCUS_DURATION_MS,
               ...(cell ? { useModelFocusAngle: false, radiusScale: CLICK_EVENT_FOCUS_RADIUS_SCALE } : {}),
+              ...(cell ? runtime?.getSlotFocusTransitionOptions?.() : undefined),
             });
           },
           triggerManualEvents: (entityId) => { autoPatrolPlayback?.triggerManualEventsForTarget(entityId); },
@@ -1412,7 +1414,11 @@ export function PlayerApp() {
           focusOnBounds: (bounds, options) => {
             cancelOpeningForCommand();
             manualRoam?.setEnabled(false);
-            viewport!.focusOnBounds(bounds, options);
+            const slotFocusOptions = bounds.isSlotCell
+              ? runtime!.getSlotFocusTransitionOptions('external-search')
+              : undefined;
+            // options 中的 animate: false 放在后面，保留外部 focusAsset 瞬切不暴露中间帧的协议契约。
+            viewport!.focusOnBounds(bounds, slotFocusOptions ? { ...slotFocusOptions, ...options } : options);
           },
           triggerTargetClick: (entityId, slot) => {
             pauseHistoryReplay();

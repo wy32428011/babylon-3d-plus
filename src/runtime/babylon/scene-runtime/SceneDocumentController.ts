@@ -11,6 +11,7 @@ import { isEntityLocalSyncChange } from '../../../editor/model/editModeModelThin
 import type { TransformComponent } from '../../../editor/model/components';
 import { getCompositionArrayInfo } from '../../../editor/model/modelArray';
 import { type SceneDocument } from '../../../editor/model/SceneDocument';
+import type { SceneSlotInteractionSettings } from '../../../editor/model/sceneSlotInteraction';
 import { isConveyorModelAsset } from '../telemetry/specialized/specializedModelAssets';
 import { parseSpawnedDeviceEntityId } from '../telemetry/spawner/DeviceSpawnerRuntime';
 import { mergeSceneRuntimeHighlightEntityIds } from '../sceneRuntimeHighlight';
@@ -43,7 +44,9 @@ type Dependencies = {
   readonly outputs: Pick<GeneratedModelOutputController, 'defaultCargoGeneratorId' | 'modelGenerators' | 'disposeModelGenerator' | 'deviceSpawnerMarkers' | 'disposeDeviceSpawnerMarker' | 'applyModelGeneratorPresentation' | 'syncModelGeneratorEntity' | 'syncDeviceSpawnerEntity' | 'spawnedDeviceModels'>;
   readonly patrol: Pick<ScenePatrolAndRoamController, 'autoPatrolMarkerRuntime' | 'manualRoamSpawnRuntime'>;
   readonly presentation: Pick<SceneMeshPresentationController, 'meshes' | 'disposeMesh' | 'conveyorTrajectories' | 'disposeConveyorTrajectory' | 'lights' | 'disposeLight' | 'lightMarkerRuntime' | 'applyMeshInteractivity' | 'applyPrimitiveMeshAppearance' | 'applyTransform' | 'refreshConveyorTrajectoryRoot' | 'syncPrimitiveMeshEntity' | 'syncDataPlatformScreenEntity' | 'syncLightEntity'>;
-  readonly locators: Pick<SceneLocatorController, 'locators' | 'disposeLocator' | 'rebuildLocatorTargetIndex' | 'applyLocatorStyle' | 'applyLocatorInteractivity' | 'syncLocatorEntity'>;
+  readonly locators: Pick<SceneLocatorController, 'locators' | 'disposeLocator' | 'rebuildLocatorTargetIndex' | 'applyLocatorStyle' | 'applyLocatorInteractivity' | 'syncLocatorEntity'> & {
+    setSlotInteractionSettings?: (settings?: SceneSlotInteractionSettings) => void;
+  };
   readonly cad: Pick<SceneCadReferenceController, 'cadReferences' | 'disposeCadReference' | 'applyCadReferenceInteractivity' | 'syncCadReferenceEntity'>;
   readonly assets: Pick<ModelAssetRuntimeController, 'models' | 'disposeModel' | 'applyModelInteractivity' | 'syncModelArrayInstanceEntity' | 'syncModelEntity'>;
 };
@@ -444,6 +447,7 @@ export class SceneDocumentController {
     for (const [id, node] of this.dependencies.effects.effectPoseNodes) if (!document.entities[id]) { node.dispose(); this.dependencies.effects.effectPoseNodes.delete(id); }
     this.dependencies.environment.syncAppearance(document);
     this.dependencies.environment.syncLighting(document);
+    this.dependencies.locators.setSlotInteractionSettings?.(document.sceneSettings.slotInteraction);
     const previousEntityStates = new Map(this.entityStates);
     const previousHighlightedEntityIds = mergeSceneRuntimeHighlightEntityIds(
       this.dependencies.selection.selectedEntityIds,

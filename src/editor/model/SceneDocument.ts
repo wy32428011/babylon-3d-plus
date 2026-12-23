@@ -4,6 +4,10 @@ import { normalizeHistoryReplaySettings, type HistoryReplaySettings } from '../.
 import { modelRuntimeCapabilitiesField } from '../../../electron/shared/modelRuntimeCapabilities.ts';
 import { normalizeSkyboxEnvironmentResource, skyboxEnvironmentMatchesSource, type SkyboxEnvironmentResource } from '../../../electron/shared/sceneSkyboxContract.ts';
 import { normalizeSceneModelEntranceSettings, type SceneModelEntranceSettings } from './sceneModelEntrance';
+import {
+  normalizeSceneSlotInteractionSettings,
+  type SceneSlotInteractionSettings,
+} from './sceneSlotInteraction';
 import { normalizeSceneOpeningConfig, type SceneOpeningConfig } from './sceneOpeningAnimation';
 import { DEFAULT_SPOT_ANGLE, DEFAULT_SPOT_EXPONENT, DEFAULT_AREA_LIGHT_SIZE } from './lightSettings';
 import { createId } from '../../shared/ids';
@@ -270,6 +274,8 @@ export type SceneSettings = {
   regionViews: SceneRegionView[];
   openingAnimation?: SceneOpeningConfig;
   modelEntrance?: SceneModelEntranceSettings;
+  /** 场景级虚拟货格高亮与聚焦配置；旧场景缺省不写入，运行时回退新版默认体验。 */
+  slotInteraction?: SceneSlotInteractionSettings;
   sensitivity: SceneSensitivitySettings;
   environment: SceneEnvironmentSettings | null;
   skybox: SceneSkyboxSettings | null;
@@ -853,8 +859,9 @@ export function sanitizeSceneSettings(settings: SceneSettings): SceneSettings {
   const savedProjection = savedPose && isSceneCameraProjection(settings.camera.savedProjection)
     ? settings.camera.savedProjection
     : SCENE_CAMERA_PROJECTION_DEFAULT;
+  const slotInteraction = normalizeSceneSlotInteractionSettings(settings.slotInteraction);
 
-  return {
+  const sanitized: SceneSettings = {
     ...migrated,
     camera: {
       savedPose,
@@ -878,6 +885,9 @@ export function sanitizeSceneSettings(settings: SceneSettings): SceneSettings {
     defaultCargoGeneratorId: sanitizeDefaultCargoGeneratorId(settings.defaultCargoGeneratorId),
     viewportScreen: normalizeDataPlatformViewportScreen(settings.viewportScreen),
   };
+  if (slotInteraction !== undefined) sanitized.slotInteraction = slotInteraction;
+  else delete sanitized.slotInteraction;
+  return sanitized;
 }
 
 /** 场景默认模型生成器 ID：非字符串或 trim 后为空一律回退 null。 */

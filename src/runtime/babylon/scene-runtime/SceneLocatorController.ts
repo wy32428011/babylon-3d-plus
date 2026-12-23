@@ -1,4 +1,3 @@
-import { Constants } from '@babylonjs/core/Engines/constants.js';
 import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial.js';
 import { DynamicTexture } from '@babylonjs/core/Materials/Textures/dynamicTexture.js';
 import { Color3 } from '@babylonjs/core/Maths/math.color.js';
@@ -8,9 +7,16 @@ import { LinesMesh } from '@babylonjs/core/Meshes/linesMesh.js';
 import { Mesh } from '@babylonjs/core/Meshes/mesh.js';
 import { MeshBuilder } from '@babylonjs/core/Meshes/meshBuilder.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
+import type { Observer } from '@babylonjs/core/Misc/observable.js';
+import type { Scene } from '@babylonjs/core/scene.js';
 import type { Entity } from '../../../editor/model/Entity';
 import type { LocatorComponent, LocatorStorageDepth } from '../../../editor/model/components';
 import { deriveColumnSplitFromBinding, resolveBuiltInSlotFirstCellCenterX } from '../../../editor/model/builtInSlotBinding';
+import {
+  cloneSceneSlotInteractionSettings,
+  resolveSceneSlotInteractionSettings,
+  type SceneSlotInteractionSettings,
+} from '../../../editor/model/sceneSlotInteraction';
 import { type SceneDocument } from '../../../editor/model/SceneDocument';
 import { LocatorFetchRuntime } from '../LocatorFetchRuntime';
 import { resolveLocatorBoxIndex, resolveLocatorCellLocalBounds, resolveLocatorCellLocalIndex, resolveLocatorCellSupportWorldPosition } from '../telemetry/stackerStorageLocation';
@@ -30,7 +36,12 @@ import type { SceneLocatorFetchController } from './SceneLocatorFetchController'
 import type { SceneTriangleAndReadinessController } from './SceneTriangleAndReadinessController';
 import type { SceneTransformPreviewController } from './SceneTransformPreviewController';
 import type { SceneTelemetryController } from './SceneTelemetryController';
-import { SELECTED_MATERIAL_COLOR, LOCATOR_EDGE_COLOR, LOCATOR_SURFACE_ALPHA, SELECTED_LOCATOR_SURFACE_ALPHA, LOCATOR_CONTIGUOUS_EPSILON, LOCATOR_COLUMN_LABEL_TEXTURE_SIZE, LOCATOR_COLUMN_LABEL_MIN_SIZE, LOCATOR_COLUMN_LABEL_MAX_SIZE, SLOT_HIGHLIGHT_SIZE_SCALE, SLOT_HIGHLIGHT_SURFACE_ALPHA, SLOT_HIGHLIGHT_EDGE_THICKNESS, EDITOR_ENTITY_ID_METADATA_KEY, type ModelRuntimeEntry, type ModelGeneratorRuntimeEntry, type LocatorColumnLabel, type LocatorRuntimeEntry, type LocatorSlotHighlightOverlay, type LocatorBindingSteps, type BuiltInSlotRowLayoutInfo, type BuiltInSlotLayoutInfo, type LayerChangePlatformLayoutInfo } from './sceneRuntimeTypes';
+import { SELECTED_MATERIAL_COLOR, LOCATOR_EDGE_COLOR, LOCATOR_SURFACE_ALPHA, SELECTED_LOCATOR_SURFACE_ALPHA, LOCATOR_CONTIGUOUS_EPSILON, LOCATOR_COLUMN_LABEL_TEXTURE_SIZE, LOCATOR_COLUMN_LABEL_MIN_SIZE, LOCATOR_COLUMN_LABEL_MAX_SIZE, EDITOR_ENTITY_ID_METADATA_KEY, readRuntimeTimestampMs, type ModelRuntimeEntry, type ModelGeneratorRuntimeEntry, type LocatorColumnLabel, type LocatorRuntimeEntry, type LocatorBindingSteps, type BuiltInSlotRowLayoutInfo, type BuiltInSlotLayoutInfo, type LayerChangePlatformLayoutInfo } from './sceneRuntimeTypes';
+import {
+  applySlotHighlightOverlayPulse,
+  buildSlotHighlightOverlay,
+  createSlotHighlightStyleSignature,
+} from './slotHighlightOverlayGeometry';
 
 /** 解析内置货格的运动父节点；未声明或节点尚未就绪时保持原有模型根挂载。 */
 export function resolveBuiltInSlotLayoutParent(
@@ -79,6 +90,39 @@ export class SceneLocatorController {
   private readonly disposedLocators = new WeakSet<LocatorRuntimeEntry>();
   private readonly builtInSlotByHostEntityId = new Map<string, Set<LocatorRuntimeEntry>>();
   private readonly builtInHostByLocatorEntityId = new Map<string, string>();
+  private slotInteractionSettings: SceneSlotInteractionSettings =
+    resolveSceneSlotInteractionSettings(undefined);
+  private slotHighlightStyleSignature = createSlotHighlightStyleSignature(
+    this.slotInteractionSettings.highlight,
+  );
+  private slotHighlightPulseObserver: Observer<Scene> | null = null;
+  private slotHighlightPulseElapsedSeconds = 0;
+  private slotHighlightPulseLastTimestampMs: number | null = null;
+
+  /** 返回当前生效的场景级虚拟货格交互配置独立副本。 */
+  public getSlotInteractionSettings(): SceneSlotInteractionSettings {
+    return cloneSceneSlotInteractionSettings(this.slotInteractionSettings)!;
+  }
+
+  /**
+   * 同步场景级虚拟货格交互样式配置；高亮视觉字段变化时立即刷新当前所有激活的
+   * local / external 单格高亮 overlay，实现场景设置面板实时所见即所得预览。
+   */
+  public setSlotInteractionSettings(settings?: SceneSlotInteractionSettings): void {
+    if (this.disposed) return;
+    const resolved = resolveSceneSlotInteractionSettings(settings);
+    const nextSignature = createSlotHighlightStyleSignature(resolved.highlight);
+    this.slotInteractionSettings = resolved;
+    if (nextSignature === this.slotHighlightStyleSignature) return;
+    this.slotHighlightStyleSignature = nextSignature;
+    if (this.dependencies.selection.localSlotHighlight) {
+      this.refreshSlotHighlightOverlay('local');
+    }
+    if (this.dependencies.selection.externalSlotHighlight) {
+      this.refreshSlotHighlightOverlay('external');
+    }
+    this.syncSlotHighlightPulseObserver();
+  }
 
   /** 仅遮蔽定位器自身几何，避免禁用根节点影响挂载的货物和遥测。 */
   setModelEntranceHidden(hidden: boolean): void {
@@ -98,8 +142,7 @@ export class SceneLocatorController {
     }
     for (const overlay of [this.dependencies.selection.localSlotHighlightOverlay, this.dependencies.selection.externalSlotHighlightOverlay]) {
       if (!overlay) continue;
-      this.hideEntranceMesh(overlay.fillMesh);
-      for (const mesh of overlay.edgeFrame.getChildMeshes(false)) this.hideEntranceMesh(mesh);
+      for (const mesh of overlay.meshes) this.hideEntranceMesh(mesh);
     }
   }
 
@@ -113,6 +156,7 @@ export class SceneLocatorController {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.disposeSlotHighlightPulseObserver();
     this.locatorTargets.clear();
     this.locatorDeviceIndex.clear();
     this.locatorAisleIndex.clear();
@@ -1084,10 +1128,11 @@ export class SceneLocatorController {
     if (!this.dependencies.document.isEntityVisible(entity.id)) return false;
     const highlighted = this.dependencies.selection.isEntityHighlighted(binding.hostEntityId, selectedEntityIds)
       || this.dependencies.selection.isEntityHighlighted(entity.id, selectedEntityIds)
-      || this.dependencies.selection.externalSlotHighlight?.entityId === entity.id;
+      || this.dependencies.selection.externalSlotHighlight?.entityId === entity.id
+      || this.dependencies.selection.localSlotHighlight?.entityId === entity.id;
     if (this.dependencies.telemetry.telemetryPreviewActive) {
       // 发布 Viewer / 运行预览默认隐藏内置货格；外部搜索描边露出整架线框，
-      // 点击单元的单格高亮仅启用 root 供 overlay 渲染，货格自身线框在 applyLocatorInteractivity 中隐藏。
+      // 本地点击与外部搜索单格高亮均仅启用 root 供 overlay 渲染，货格自身线框在 applyLocatorInteractivity 中隐藏。
       return this.dependencies.selection.externalHighlightedEntityIds.has(entity.id)
         || this.dependencies.selection.externalSlotHighlight?.entityId === entity.id
         || this.dependencies.selection.localSlotHighlight?.entityId === entity.id;
@@ -1113,8 +1158,11 @@ export class SceneLocatorController {
     this.dependencies.presentation.applyMeshInteractivity(locator.fillMesh, entity.id);
     locator.edgeLines.isVisible = this.dependencies.document.isEntityVisible(entity.id);
     locator.columnLabelsRoot.isVisible = locator.edgeLines.isVisible;
-    if (this.dependencies.selection.localSlotHighlight?.entityId === entity.id) {
-      // 点击单元高亮时隐藏货格自身蓝色线框/填充/列号，只呈现独立的单格 overlay。
+    const hasActiveSlotOverlay =
+      this.dependencies.selection.localSlotHighlight?.entityId === entity.id
+      || this.dependencies.selection.externalSlotHighlight?.entityId === entity.id;
+    if (hasActiveSlotOverlay) {
+      // 单格高亮（本地点击或外部搜索）激活时隐藏货格自身蓝色线框/填充/列号，只呈现独立的单格 overlay。
       locator.fillMesh.isVisible = false;
       locator.fillMesh.isPickable = false;
       locator.edgeLines.isVisible = false;
@@ -1137,22 +1185,26 @@ export class SceneLocatorController {
   /** 释放指定来源产生的单格 overlay。 */
   public disposeSlotHighlightOverlay(source: 'local' | 'external'): void {
     const overlay = source === 'local' ? this.dependencies.selection.localSlotHighlightOverlay : this.dependencies.selection.externalSlotHighlightOverlay;
-    if (!overlay) return;
+    if (!overlay) {
+      this.syncSlotHighlightPulseObserver();
+      return;
+    }
     if (source === 'local') this.dependencies.selection.localSlotHighlightOverlay = null;
     else this.dependencies.selection.externalSlotHighlightOverlay = null;
     const label = `${source}/${overlay.entityId}`;
-    runSceneRuntimeCleanup(this.context, `单格选区填充解绑 ${label}`, () => { overlay.fillMesh.parent = null; });
-    runSceneRuntimeCleanup(this.context, `单格选区边框解绑 ${label}`, () => { overlay.edgeFrame.parent = null; });
-    runSceneRuntimeCleanup(this.context, `单格选区填充 ${label}`, () => overlay.fillMesh.dispose(false, false));
-    for (const mesh of overlay.edgeFrame.getChildMeshes()) {
-      runSceneRuntimeCleanup(this.context, `单格选区边线 ${label}/${mesh.name}`, () => mesh.dispose(false, false));
+    runSceneRuntimeCleanup(this.context, `单格选区根节点解绑 ${label}`, () => { overlay.root.parent = null; });
+    for (const mesh of overlay.meshes) {
+      this.entranceLayerMasks.delete(mesh);
+      runSceneRuntimeCleanup(this.context, `单格选区网格 ${label}/${mesh.name}`, () => mesh.dispose(false, false));
     }
-    runSceneRuntimeCleanup(this.context, `单格选区边框 ${label}`, () => overlay.edgeFrame.dispose(false, false));
-    runSceneRuntimeCleanup(this.context, `单格选区填充材质 ${label}`, () => overlay.material.dispose());
-    runSceneRuntimeCleanup(this.context, `单格选区边框材质 ${label}`, () => overlay.edgeMaterial.dispose());
+    for (const material of overlay.materials) {
+      runSceneRuntimeCleanup(this.context, `单格选区材质 ${label}/${material.name}`, () => material.dispose(false, false));
+    }
+    runSceneRuntimeCleanup(this.context, `单格选区根节点 ${label}`, () => overlay.root.dispose(false, false));
+    this.syncSlotHighlightPulseObserver();
   }
 
-  /** 按指定来源当前的货格坐标重建略微放大的单格填充盒与 12 边线框。 */
+  /** 按当前场景货格样式配置重建指定来源的单格合并无缝线框、填充面、软边光晕及 xray 透视层。 */
   public refreshSlotHighlightOverlay(source: 'local' | 'external'): void {
     if (this.disposed) return;
     const highlight = source === 'local' ? this.dependencies.selection.localSlotHighlight : this.dependencies.selection.externalSlotHighlight;
@@ -1165,81 +1217,85 @@ export class SceneLocatorController {
     const local = resolveLocatorCellLocalBounds(locator, boxIndex);
     if (!local) return;
 
-    const material = new StandardMaterial(`${source}_${highlight.entityId}_slotHighlightMat`, this.context.scene);
-    material.disableLighting = true;
-    material.alpha = SLOT_HIGHLIGHT_SURFACE_ALPHA;
-    const color3 = Color3.FromHexString(SELECTED_MATERIAL_COLOR);
-    material.diffuseColor = color3;
-    material.emissiveColor = color3;
-    // 高亮 overlay 不做深度测试，始终画在最上层不被货架/货物遮挡。
-    material.depthFunction = Constants.ALWAYS;
-
-    const sizeX = local.size.x * SLOT_HIGHLIGHT_SIZE_SCALE;
-    const sizeY = local.size.y * SLOT_HIGHLIGHT_SIZE_SCALE;
-    const sizeZ = local.size.z * SLOT_HIGHLIGHT_SIZE_SCALE;
-    const fillMesh = MeshBuilder.CreateBox(`${source}_${highlight.entityId}_slotHighlightFill`, {
-      width: sizeX,
-      height: sizeY,
-      depth: sizeZ,
-    }, this.context.scene);
-    fillMesh.parent = locator.root;
-    fillMesh.position.set(local.center.x, local.center.y, local.center.z);
-    fillMesh.material = material;
-    fillMesh.isPickable = false;
-    fillMesh.renderingGroupId = 1;
-    this.hideEntranceMesh(fillMesh);
-
-    const hx = sizeX / 2;
-    const hy = sizeY / 2;
-    const hz = sizeZ / 2;
-    const t = SLOT_HIGHLIGHT_EDGE_THICKNESS;
-    const edgeMaterial = new StandardMaterial(`${source}_${highlight.entityId}_slotHighlightEdgeMat`, this.context.scene);
-    edgeMaterial.disableLighting = true;
-    edgeMaterial.diffuseColor = color3;
-    edgeMaterial.emissiveColor = color3;
-    edgeMaterial.depthFunction = Constants.ALWAYS;
-
-    const edgeFrame = new TransformNode(`${source}_${highlight.entityId}_slotHighlightEdges`, this.context.scene);
-    edgeFrame.parent = locator.root;
-    edgeFrame.position.set(local.center.x, local.center.y, local.center.z);
-    const edgeSpecs: { size: [number, number, number]; center: [number, number, number] }[] = [
-      { size: [sizeX, t, t], center: [0, -hy, -hz] },
-      { size: [sizeX, t, t], center: [0, -hy, hz] },
-      { size: [sizeX, t, t], center: [0, hy, -hz] },
-      { size: [sizeX, t, t], center: [0, hy, hz] },
-      { size: [t, sizeY, t], center: [-hx, 0, -hz] },
-      { size: [t, sizeY, t], center: [hx, 0, -hz] },
-      { size: [t, sizeY, t], center: [-hx, 0, hz] },
-      { size: [t, sizeY, t], center: [hx, 0, hz] },
-      { size: [t, t, sizeZ], center: [-hx, -hy, 0] },
-      { size: [t, t, sizeZ], center: [hx, -hy, 0] },
-      { size: [t, t, sizeZ], center: [-hx, hy, 0] },
-      { size: [t, t, sizeZ], center: [hx, hy, 0] },
-    ];
-    edgeSpecs.forEach((spec, index) => {
-      const edge = MeshBuilder.CreateBox(`${source}_${highlight.entityId}_slotHighlightEdge_${index}`, {
-        width: spec.size[0],
-        height: spec.size[1],
-        depth: spec.size[2],
-      }, this.context.scene);
-      edge.parent = edgeFrame;
-      edge.position.set(spec.center[0], spec.center[1], spec.center[2]);
-      edge.material = edgeMaterial;
-      edge.isPickable = false;
-      edge.renderingGroupId = 1;
-      this.hideEntranceMesh(edge);
-    });
-
-    const overlay: LocatorSlotHighlightOverlay = {
+    const style = this.slotInteractionSettings.highlight;
+    const overlay = buildSlotHighlightOverlay({
+      scene: this.context.scene,
+      source,
       entityId: highlight.entityId,
       coordinate: highlight.coordinate,
-      fillMesh,
-      edgeFrame,
-      material,
-      edgeMaterial,
-    };
+      parent: locator.root,
+      localCenter: local.center,
+      localSize: local.size,
+      style,
+    });
+    for (const mesh of overlay.meshes) {
+      this.hideEntranceMesh(mesh);
+    }
+
     if (source === 'local') this.dependencies.selection.localSlotHighlightOverlay = overlay;
     else this.dependencies.selection.externalSlotHighlightOverlay = overlay;
+    this.syncSlotHighlightPulseObserver();
+  }
+
+  /** 仅当 pulseEnabled 且存在激活的单格 overlay 时挂载唯一帧前观察者，平时零每帧开销。 */
+  private syncSlotHighlightPulseObserver(): void {
+    const hasActiveOverlay =
+      this.dependencies.selection.localSlotHighlightOverlay !== null
+      || this.dependencies.selection.externalSlotHighlightOverlay !== null;
+    const shouldPulse =
+      !this.disposed
+      && !this.context.scene.isDisposed
+      && this.slotInteractionSettings.highlight.pulseEnabled
+      && hasActiveOverlay;
+
+    if (!shouldPulse) {
+      this.disposeSlotHighlightPulseObserver();
+      return;
+    }
+    if (this.slotHighlightPulseObserver) return;
+    this.slotHighlightPulseElapsedSeconds = 0;
+    this.slotHighlightPulseLastTimestampMs = readRuntimeTimestampMs();
+    this.slotHighlightPulseObserver = this.context.scene.onBeforeRenderObservable.add(() => {
+      this.tickSlotHighlightPulse();
+    });
+  }
+
+  private disposeSlotHighlightPulseObserver(): void {
+    if (this.slotHighlightPulseObserver) {
+      this.context.scene.onBeforeRenderObservable.remove(this.slotHighlightPulseObserver);
+      this.slotHighlightPulseObserver = null;
+    }
+    this.slotHighlightPulseElapsedSeconds = 0;
+    this.slotHighlightPulseLastTimestampMs = null;
+  }
+
+  private tickSlotHighlightPulse(): void {
+    if (this.disposed) {
+      this.disposeSlotHighlightPulseObserver();
+      return;
+    }
+    const localOverlay = this.dependencies.selection.localSlotHighlightOverlay;
+    const externalOverlay = this.dependencies.selection.externalSlotHighlightOverlay;
+    if (!localOverlay && !externalOverlay) {
+      this.disposeSlotHighlightPulseObserver();
+      return;
+    }
+    const nowMs = readRuntimeTimestampMs();
+    const wallDeltaMs =
+      this.slotHighlightPulseLastTimestampMs !== null
+        ? Math.max(0, nowMs - this.slotHighlightPulseLastTimestampMs)
+        : 0;
+    this.slotHighlightPulseLastTimestampMs = nowMs;
+    const engineDeltaMs = Math.max(0, this.context.scene.getEngine().getDeltaTime());
+    const deltaSeconds = Math.min(0.25, Math.max(wallDeltaMs, engineDeltaMs) / 1000);
+    this.slotHighlightPulseElapsedSeconds += deltaSeconds;
+    const pulseSpeed = this.slotInteractionSettings.highlight.pulseSpeed;
+    if (localOverlay) {
+      applySlotHighlightOverlayPulse(localOverlay, pulseSpeed, this.slotHighlightPulseElapsedSeconds);
+    }
+    if (externalOverlay) {
+      applySlotHighlightOverlayPulse(externalOverlay, pulseSpeed, this.slotHighlightPulseElapsedSeconds);
+    }
   }
 
   /** 根据选中状态更新 locator 填充面与边线颜色；列号标签按需懒创建，取消选中或运行预览态立即释放。 */

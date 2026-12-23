@@ -24,10 +24,15 @@ import {
   attachDigitalTwinCameraControl,
   resolveDigitalTwinCameraFocusBeta,
   resolveDigitalTwinCameraFocusRadius,
+  resolveSafeFocusCameraPoseBelowGround,
+  resolveSlotFocusCameraAlpha,
+  resolveSlotFocusCameraBeta,
+  resolveSlotFocusCameraRadius,
   clampDigitalTwinCameraRadius,
   syncDigitalTwinCameraPanScale,
   setDigitalTwinCameraDepthPrecision,
 } from './cameraControlStandard';
+import type { SlotFocusSettings } from '../../editor/model/sceneSlotInteraction';
 import type { Vector3Data } from '../../editor/model/math';
 import {
   SCENE_VIEW_DISTANCE_DEFAULT,
@@ -73,6 +78,8 @@ export type EditorWorldBounds = {
   radiusMeters: number;
   /** 可选的模型专用透视取景；未声明距离上限时沿用普通模型 3m 规则。 */
   focusView?: Pick<SceneCameraPose, 'target' | 'alpha' | 'beta'> & { maxRadiusMeters?: number };
+  /** 可选的货格世界正面法向轴（局部 +Z 在 XZ 平面的单位投影），供 front-normal 聚焦自动选择靠近相机的一侧。 */
+  slotFrontAxisXZ?: { x: number; z: number };
 };
 
 export type BabylonViewportRuntimeStatus =
@@ -126,6 +133,12 @@ export type BabylonFocusOptions = CameraViewTransitionOptions & {
   maxOrbitBetaRadians?: number;
   /** 超大范围聚焦（如多公里级 CAD 参考图）时自动抬升相机 maxZ 与 upperRadiusLimit，避免远裁剪面裁空。 */
   ensureBoundsVisible?: boolean;
+  /** 场景级虚拟货格聚焦配置；传入时按角度模式、俯仰角、距离倍率与上下限计算聚焦位姿。 */
+  slotFocus?: SlotFocusSettings;
+  /** 显式指定的货格世界正面水平法向轴，缺省读取 bounds.slotFrontAxisXZ。 */
+  preferredFrontNormal?: { x: number; z: number };
+  /** 透视聚焦防钻地最低相机高度（米），默认 0.05。 */
+  minCameraHeightMeters?: number;
 };
 
 export type BabylonViewport = {
@@ -292,17 +305,11 @@ export function isSoftwareWebGLFallbackAllowed(): boolean {
   }
 }
 
-/**
- * 根据包围球、相机 FOV 与实际画布宽高比计算几何取景距离。
- * 旧的固定 2.2 倍半径在窄画布或超长场景中会把左右边缘裁出视野；这里取水平/垂直较窄半角，
- * 先得到带少量编辑边距的完整显示距离；普通模型再由聚焦规则硬钳制到 3m，非模型目标保留原有完整取景规则。
- */
-function getFocusCameraRadius(
+/** 根据包围球、相机 FOV 与画布宽高比计算恰好完整容纳目标的理论距离（不含边距）。 */
+function getFocusFitDistance(
   bounds: EditorWorldBounds,
   camera: ArcRotateCamera,
   engine: AbstractEngine,
-  maxRadiusMeters?: number,
-  useModelFocusAngle: boolean = true,
 ): number {
   const radiusMeters = Number.isFinite(bounds.radiusMeters) ? Math.max(bounds.radiusMeters, 0.5) : 1;
   const renderWidth = Math.max(1, engine.getRenderWidth());
@@ -316,12 +323,106 @@ function getFocusCameraRadius(
     ? configuredHalfFov
     : Math.atan(Math.tan(configuredHalfFov) * aspectRatio);
   const limitingHalfFov = Math.max(0.01, Math.min(verticalHalfFov, horizontalHalfFov));
-  const fitDistance = radiusMeters / Math.sin(limitingHalfFov);
+  return radiusMeters / Math.sin(limitingHalfFov);
+}
+
+/**
+ * 根据包围球、相机 FOV 与实际画布宽高比计算几何取景距离。
+ * 旧的固定 2.2 倍半径在窄画布或超长场景中会把左右边缘裁出视野；这里取水平/垂直较窄半角，
+ * 先得到带少量编辑边距的完整显示距离；普通模型再由聚焦规则硬钳制到 3m，非模型目标保留原有完整取景规则。
+ */
+function getFocusCameraRadius(
+  bounds: EditorWorldBounds,
+  camera: ArcRotateCamera,
+  engine: AbstractEngine,
+  maxRadiusMeters?: number,
+  useModelFocusAngle: boolean = true,
+): number {
+  const fitDistance = getFocusFitDistance(bounds, camera, engine);
   if (!useModelFocusAngle) {
     const requestedRadiusMeters = Math.max(fitDistance * 1.08, 2.5);
     return clampDigitalTwinCameraRadius(Math.min(maxRadiusMeters ?? Number.POSITIVE_INFINITY, requestedRadiusMeters));
   }
   return resolveDigitalTwinCameraFocusRadius(fitDistance * 1.08, bounds.center.y, maxRadiusMeters);
+}
+
+/** 由当前 ArcRotateCamera 轨道参数推算实时 XZ 世界坐标，不依赖本帧已执行过 render/getViewMatrix。 */
+function getCurrentCameraXZ(camera: ArcRotateCamera): { x: number; z: number } {
+  const target = camera.getTarget();
+  const sinBeta = Math.sin(camera.beta);
+  const radius = clampDigitalTwinCameraRadius(camera.radius);
+  return {
+    x: target.x + radius * sinBeta * Math.cos(camera.alpha),
+    z: target.z + radius * sinBeta * Math.sin(camera.alpha),
+  };
+}
+
+/** 根据场景级虚拟货格聚焦配置计算聚焦位姿（先应用 radiusScale 再按 min/max 钳制，并启用防钻地保护）。 */
+function getSlotFocusCameraPose(
+  camera: ArcRotateCamera,
+  engine: AbstractEngine,
+  bounds: EditorWorldBounds,
+  slotFocus: SlotFocusSettings,
+  options: BabylonFocusOptions,
+  isStandardView: boolean,
+): { pose: SceneCameraPose; preserveOrientation: boolean } {
+  const target = { ...bounds.center };
+  const fitDistance = getFocusFitDistance(bounds, camera, engine);
+  const effectiveMaxRadius = typeof options.maxRadiusMeters === 'number'
+    && Number.isFinite(options.maxRadiusMeters)
+    && options.maxRadiusMeters > 0
+    ? options.maxRadiusMeters
+    : undefined;
+  let radius = resolveSlotFocusCameraRadius(fitDistance, slotFocus, effectiveMaxRadius);
+
+  if (camera.mode === Camera.ORTHOGRAPHIC_CAMERA) {
+    return {
+      pose: { alpha: camera.alpha, beta: camera.beta, radius, target },
+      preserveOrientation: true,
+    };
+  }
+
+  let alpha = camera.alpha;
+  let beta = camera.beta;
+  let preserveOrientation = false;
+  if (slotFocus.angleMode === 'front-normal') {
+    const frontAxis = options.preferredFrontNormal ?? bounds.slotFrontAxisXZ;
+    alpha = resolveSlotFocusCameraAlpha(
+      camera.alpha,
+      frontAxis,
+      getCurrentCameraXZ(camera),
+      { x: target.x, z: target.z },
+    );
+    beta = resolveSlotFocusCameraBeta(slotFocus.pitchDegrees);
+  } else if (slotFocus.angleMode === 'fixed-isometric') {
+    beta = resolveSlotFocusCameraBeta(slotFocus.pitchDegrees);
+  } else {
+    preserveOrientation = true;
+  }
+
+  // 所有透视自由轨道模式（含 preserve）均受地面防穿模高度保护，防止仰视点低层货格钻入地下。
+  if (!isStandardView || !preserveOrientation) {
+    const configuredMax = slotFocus.maxRadiusMeters > 0
+      ? Math.max(slotFocus.minRadiusMeters, slotFocus.maxRadiusMeters)
+      : Number.POSITIVE_INFINITY;
+    const upperBound = effectiveMaxRadius !== undefined
+      ? Math.min(configuredMax, effectiveMaxRadius)
+      : configuredMax;
+    const safePose = resolveSafeFocusCameraPoseBelowGround(
+      radius,
+      beta,
+      target.y,
+      options.minCameraHeightMeters ?? DIGITAL_TWIN_CAMERA_CONTROL_STANDARD.focus.minCameraHeightMeters,
+      upperBound,
+    );
+    radius = safePose.radius;
+    beta = safePose.beta;
+  }
+
+  return {
+    pose: { alpha, beta, radius, target },
+    preserveOrientation,
+  };
 }
 
 /** 只计算聚焦位姿，供同步聚焦与相机控制器动画共用同一套距离和位置规则。 */
@@ -375,25 +476,53 @@ export function focusArcRotateCameraViewOnBounds(
   options?: BabylonFocusOptions,
 ): void {
   const isStandardView = cameraViewController.getCameraOrientation() !== 'orbit';
-  // 正交投影只允许平移观察中心和缩放，不能因模型聚焦切换方向或解除六面硬锁。
-  const preserveOrientation =
-    camera.mode === Camera.ORTHOGRAPHIC_CAMERA
-    || options?.useModelFocusAngle === false;
-  const useModelFocusAngle = !preserveOrientation;
-  const pose = getFocusCameraPose(camera, engine, bounds, options?.maxRadiusMeters, useModelFocusAngle);
-  if (
-    preserveOrientation
-    && !isStandardView
-    && camera.mode !== Camera.ORTHOGRAPHIC_CAMERA
-    && typeof options?.maxOrbitBetaRadians === 'number'
-    && Number.isFinite(options.maxOrbitBetaRadians)
-    && pose.beta > options.maxOrbitBetaRadians
-  ) {
-    pose.beta = Math.max(0.01, options.maxOrbitBetaRadians);
-  }
-  const radiusScale = options?.radiusScale;
-  if (typeof radiusScale === 'number' && Number.isFinite(radiusScale) && radiusScale > 0) {
-    pose.radius *= radiusScale;
+  let preserveOrientation: boolean;
+  let pose: SceneCameraPose;
+
+  if (options?.slotFocus) {
+    const resolved = getSlotFocusCameraPose(camera, engine, bounds, options.slotFocus, options, isStandardView);
+    pose = resolved.pose;
+    preserveOrientation = resolved.preserveOrientation;
+  } else {
+    // 正交投影只允许平移观察中心和缩放，不能因模型聚焦切换方向或解除六面硬锁。
+    preserveOrientation =
+      camera.mode === Camera.ORTHOGRAPHIC_CAMERA
+      || options?.useModelFocusAngle === false;
+    const useModelFocusAngle = !preserveOrientation;
+    pose = getFocusCameraPose(camera, engine, bounds, options?.maxRadiusMeters, useModelFocusAngle);
+    if (
+      preserveOrientation
+      && !isStandardView
+      && camera.mode !== Camera.ORTHOGRAPHIC_CAMERA
+      && typeof options?.maxOrbitBetaRadians === 'number'
+      && Number.isFinite(options.maxOrbitBetaRadians)
+      && pose.beta > options.maxOrbitBetaRadians
+    ) {
+      pose.beta = Math.max(0.01, options.maxOrbitBetaRadians);
+    }
+    const radiusScale = options?.radiusScale;
+    if (typeof radiusScale === 'number' && Number.isFinite(radiusScale) && radiusScale > 0) {
+      pose.radius *= radiusScale;
+      if (
+        typeof options?.maxRadiusMeters === 'number'
+        && Number.isFinite(options.maxRadiusMeters)
+        && options.maxRadiusMeters > 0
+      ) {
+        pose.radius = clampDigitalTwinCameraRadius(Math.min(options.maxRadiusMeters, pose.radius));
+      }
+    }
+    // 透视自由轨道在 preserveOrientation 下同样执行防钻地保护，避免仰视低位目标时相机低于地面。
+    if (preserveOrientation && !isStandardView && camera.mode !== Camera.ORTHOGRAPHIC_CAMERA) {
+      const safePose = resolveSafeFocusCameraPoseBelowGround(
+        pose.radius,
+        pose.beta,
+        pose.target.y,
+        options?.minCameraHeightMeters ?? DIGITAL_TWIN_CAMERA_CONTROL_STANDARD.focus.minCameraHeightMeters,
+        options?.maxRadiusMeters ?? Number.POSITIVE_INFINITY,
+      );
+      pose.radius = safePose.radius;
+      pose.beta = safePose.beta;
+    }
   }
   if (options?.ensureBoundsVisible) {
     const safeBoundsRadius = Number.isFinite(bounds.radiusMeters) ? Math.max(bounds.radiusMeters, 0.5) : 1;
@@ -410,10 +539,15 @@ export function focusArcRotateCameraViewOnBounds(
       camera.maxZ = requiredMaxZ;
     }
   }
+  const slotDurationMs = options?.slotFocus?.durationMs;
+  const resolvedDurationMs = options?.durationMs ?? slotDurationMs;
+  const resolvedAnimate = options?.animate ?? (
+    slotDurationMs !== undefined ? slotDurationMs > 0 : undefined
+  );
   const transitionOptions: CameraViewTransitionOptions = options
     ? {
-        animate: options.animate,
-        durationMs: options.durationMs,
+        animate: resolvedAnimate,
+        durationMs: resolvedDurationMs,
         onCompleted: options.onCompleted,
         onCancelled: options.onCancelled,
       }

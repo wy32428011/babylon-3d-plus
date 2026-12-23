@@ -489,13 +489,21 @@ export class ScenePickingAndSelectionController {
     let bestDistance = Number.POSITIVE_INFINITY;
 
     for (const [entityId, entry] of this.dependencies.locators.locators) {
-      if (entry.fillMesh.isDisposed()) continue;
+      if (entry.root.isDisposed() || entry.fillMesh.isDisposed()) continue;
       // 只有普通内置绑定货格参与点击单元拾取；独立线框与换层站台都不算单元。
       if (entry.kind === 'layerChangePlatform') continue;
       const hostEntityId = this.dependencies.document.syncedEntities.get(entityId)?.components.locator?.builtInBinding?.hostEntityId;
       if (!hostEntityId) continue;
+      // 隐藏货架或隐藏内置货格不可被点击穿透命中。
+      if (!this.dependencies.document.isEntityVisible(entityId) || !this.dependencies.document.isEntityVisible(hostEntityId)) {
+        continue;
+      }
+      if (Math.abs(entry.cellSteps.columnStepX) < 1e-8 || Math.abs(entry.cellSteps.layerStepY) < 1e-8) {
+        continue;
+      }
 
-      const worldMatrix = entry.root.getWorldMatrix();
+      // 预览/发布态下内置货格 root 默认禁用，Babylon 渲染循环不会自动刷新其世界矩阵；拾取前必须强制刷新父链矩阵。
+      const worldMatrix = entry.root.computeWorldMatrix(true);
       // Matrix.invert() 原地修改，而 getWorldMatrix() 返回节点内部矩阵引用，
       // 原地逆转会腐蚀该节点世界矩阵并使下方 worldPoint 计算失真；必须用静态版生成新矩阵。
       const inverseWorld = Matrix.Invert(worldMatrix);
