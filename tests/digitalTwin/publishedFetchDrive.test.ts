@@ -88,3 +88,47 @@ test('发布 Viewer 在自身生命周期已取消时不再启动 Fetch 请求',
   await startPublishedFetchDrive(runtime, PUBLISHED_FETCH_CONFIG, controller.signal);
   assert.equal(callCount, 1);
 });
+
+test('发布 Viewer 将中台或包内的同源相对 Fetch 地址按当前页面 origin 解析并保留查询参数', () => {
+  const fromRuntimeHttp = resolvePublishedFetchConfig(
+    PUBLISHED_FETCH_CONFIG,
+    createRuntimeConfig('/api/v1/dataflow/open/inventory/parent?storageKey=all'),
+    'http://192.168.1.20:8000/digital-twin/2054201280000000001/index.html',
+  );
+  assert.deepEqual(fromRuntimeHttp, {
+    url: 'http://192.168.1.20:8000/api/v1/dataflow/open/inventory/parent?storageKey=all',
+    apiKey: '',
+    method: 'GET',
+    syncIntervalSeconds: 30,
+  });
+
+  const fromPackageHttps = resolvePublishedFetchConfig(
+    { ...PUBLISHED_FETCH_CONFIG, url: '/api/v1/inventory?zone=A', method: 'POST' },
+    null,
+    'https://10.0.0.5:8443/digital-twin/2054201280000000001/',
+  );
+  assert.deepEqual(fromPackageHttps, {
+    url: 'https://10.0.0.5:8443/api/v1/inventory?zone=A',
+    apiKey: '',
+    method: 'POST',
+    syncIntervalSeconds: 30,
+  });
+
+  const withoutBaseUrl = resolvePublishedFetchConfig(
+    PUBLISHED_FETCH_CONFIG,
+    createRuntimeConfig('/api/v1/dataflow/open/inventory/parent?storageKey=all'),
+  );
+  assert.equal(withoutBaseUrl.url, '/api/v1/dataflow/open/inventory/parent?storageKey=all');
+
+  for (const invalidPath of ['//evil.com/inventory', '/../secret', '/api/%2e%2e/secret', '/api/inv#hash', '/api/inv?token=1']) {
+    assert.throws(
+      () => resolvePublishedFetchConfig(
+        PUBLISHED_FETCH_CONFIG,
+        createRuntimeConfig(invalidPath),
+        'https://10.0.0.5:8443/digital-twin/1/',
+      ),
+      /.+/,
+      invalidPath,
+    );
+  }
+});

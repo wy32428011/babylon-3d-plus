@@ -40,25 +40,68 @@ type Dependencies = {
   readonly readiness: Pick<SceneTriangleAndReadinessController, 'invalidateModelStatistics'>;
 };
 
+function resolveFetchRequestBaseUrl(pageBaseUrl?: string): string | undefined {
+  const explicit = pageBaseUrl?.trim();
+  if (explicit) return explicit;
+  const documentBaseUri = typeof globalThis.document?.baseURI === 'string'
+    ? globalThis.document.baseURI
+    : '';
+  if (documentBaseUri) return documentBaseUri;
+  const locationHref = typeof globalThis.location?.href === 'string'
+    ? globalThis.location.href
+    : '';
+  return locationHref || undefined;
+}
+
 /** POST 保持 JSON rows 请求体；GET 以重复 rows 查询参数传排号，空数组表示全量且不追加参数。 */
 export function createFetchInventoryRequest(
   fetchConfig: FetchConfig,
   rows: string[],
   signal: AbortSignal,
+  pageBaseUrl?: string,
 ): { url: string; init: RequestInit } {
   const headers: Record<string, string> = {};
   if (fetchConfig.apiKey) headers['X-API-Key'] = fetchConfig.apiKey;
+  const rawUrl = fetchConfig.url.trim();
+  const isRootRelative = rawUrl.startsWith('/');
+  if (rawUrl.startsWith('//') || (isRootRelative && rawUrl.includes('\\'))) {
+    throw new Error('Fetch 地址不允许使用协议相对或包含反斜杠的相对 URL。');
+  }
+  const baseUrl = resolveFetchRequestBaseUrl(pageBaseUrl);
 
   if (fetchConfig.method === 'GET') {
-    const url = new URL(fetchConfig.url, globalThis.location?.href);
+    if (isRootRelative && !baseUrl) {
+      const url = new URL(rawUrl, 'http://placeholder.local');
+      if (url.origin !== 'http://placeholder.local') {
+        throw new Error('Fetch 相对地址不允许跨出当前页面同源。');
+      }
+      url.searchParams.delete('rows');
+      for (const row of rows) url.searchParams.append('rows', row);
+      return {
+        url: `${url.pathname}${url.search}${url.hash}`,
+        init: { method: 'GET', headers, signal },
+      };
+    }
+    const url = new URL(rawUrl, baseUrl);
+    if (isRootRelative && baseUrl && url.origin !== new URL(baseUrl).origin) {
+      throw new Error('Fetch 相对地址不允许跨出当前页面同源。');
+    }
     url.searchParams.delete('rows');
     for (const row of rows) url.searchParams.append('rows', row);
     return { url: url.toString(), init: { method: 'GET', headers, signal } };
   }
 
   headers['Content-Type'] = 'application/json; charset=utf-8';
+  let postUrl = rawUrl;
+  if (isRootRelative && baseUrl) {
+    const resolved = new URL(rawUrl, baseUrl);
+    if (resolved.origin !== new URL(baseUrl).origin) {
+      throw new Error('Fetch 相对地址不允许跨出当前页面同源。');
+    }
+    postUrl = resolved.toString();
+  }
   return {
-    url: fetchConfig.url,
+    url: postUrl,
     init: { method: 'POST', headers, body: JSON.stringify({ rows }), signal },
   };
 }

@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createRuntimeMqttConfig, isSafeBrowserMqttAddress as isSafeExportBrowserMqttAddress } from '../../electron/ipc/deploymentExportAuditAndRewrite.ts';
 import {
   assertNoSensitiveRuntimeConfig,
+  isSafeBrowserMqttAddress,
+  isSafeRootRelativeRuntimePath,
   isSensitiveRuntimeConfigKey,
+  resolveBrowserFetchUrl,
+  resolveBrowserMqttUrl,
+  resolveRuntimeBrowserUrl,
 } from '../../src/player/runtimeConfigSecurity.ts';
 import { importIsolatedTypeScriptModules } from '../helpers/extensionlessTypeScriptTestBootstrap.ts';
 
@@ -182,4 +188,348 @@ test('项目扩展配置 configJson.effects.apiBaseUrl 可显式覆盖特效服�
       /无凭据、无查询参数和无片段的 HTTP\(S\) 地址/,
     );
   }
+});
+
+test('项目运行配置支持合法同源根相对路径并保留查询参数，且不把根路径误删为空串', () => {
+  const parsed = runtimeConfigModule.parseDigitalTwinProjectRuntimeConfig({
+    success: true,
+    data: {
+      projectId: '1001',
+      mqttBrokerUrl: '/mqtt',
+      apiBaseUrl: '/api/v1/dataflow/open/inventory/parent?storageKey=all',
+      runtimeEnabled: true,
+    },
+  });
+  assert.equal(parsed.mqttBrokerUrl, '/mqtt');
+  assert.equal(parsed.apiBaseUrl, '/api/v1/dataflow/open/inventory/parent?storageKey=all');
+
+  const rootAndTrailingSlash = runtimeConfigModule.parseDigitalTwinProjectRuntimeConfig({
+    success: true,
+    data: {
+      projectId: '1001',
+      mqttBrokerUrl: '/',
+      apiBaseUrl: '/api/v1/shelf/stock/',
+      runtimeEnabled: true,
+    },
+  });
+  assert.equal(rootAndTrailingSlash.mqttBrokerUrl, '/');
+  assert.equal(rootAndTrailingSlash.apiBaseUrl, '/api/v1/shelf/stock');
+
+  const relativeWithQuerySlash = runtimeConfigModule.parseDigitalTwinProjectRuntimeConfig({
+    success: true,
+    data: {
+      projectId: '1001',
+      mqttBrokerUrl: ' /ws/mqtt?client=viewer ',
+      apiBaseUrl: '/api/v1/shelf/stock?warehouse=A&path=/zone-1/',
+      runtimeEnabled: true,
+    },
+  });
+  assert.equal(relativeWithQuerySlash.mqttBrokerUrl, '/ws/mqtt?client=viewer');
+  assert.equal(relativeWithQuerySlash.apiBaseUrl, '/api/v1/shelf/stock?warehouse=A&path=/zone-1/');
+
+  const blankValues = runtimeConfigModule.parseDigitalTwinProjectRuntimeConfig({
+    success: true,
+    data: {
+      projectId: '1001',
+      mqttBrokerUrl: '   ',
+      apiBaseUrl: '   ',
+      runtimeEnabled: true,
+    },
+  });
+  assert.equal(blankValues.mqttBrokerUrl, null);
+  assert.equal(blankValues.apiBaseUrl, null);
+});
+
+test('项目运行配置与根相对路径校验拒绝协议相对地址、路径穿越、非法字符、片段及敏感查询参数', () => {
+  const invalidPaths = [
+    '//evil.com/mqtt',
+    '/./mqtt',
+    '/a/./b',
+    '/a/.',
+    '/%2e/mqtt',
+    '/%252e/b',
+    '/%25252e/b',
+    '/../mqtt',
+    '/api/../secret',
+    '/api/%2e%2e/secret',
+    '/api/%2E%2E/secret',
+    '/api/%2e%2e%2fsecret',
+    '/api/%252e%252e/secret',
+    '/api/%25252e%25252e/secret',
+    '/%00/mqtt',
+    '/%0a/mqtt',
+    '/%2500/mqtt',
+    '/mqtt\r\n',
+    '\t/mqtt',
+    '/mqtt#hash',
+    '/mqtt\\evil',
+    '/mqtt bad',
+    '/mqtt\u0000',
+    '/mqtt\u007f',
+    '/api/%ZZ',
+    '/mqtt?token=1',
+    '/api/v1/inventory?api_key=secret',
+    '/api/v1/inventory?refresh-token=abc',
+  ];
+
+  for (const invalidPath of invalidPaths) {
+    assert.equal(isSafeRootRelativeRuntimePath(invalidPath), false, invalidPath);
+    assert.equal(isSafeBrowserMqttAddress(invalidPath), false, invalidPath);
+    assert.equal(isSafeExportBrowserMqttAddress(invalidPath), false, invalidPath);
+    assert.throws(
+      () => runtimeConfigModule.parseDigitalTwinProjectRuntimeConfig({
+        success: true,
+        data: {
+          projectId: '1001',
+          mqttBrokerUrl: invalidPath,
+          runtimeEnabled: true,
+        },
+      }),
+      /.+/,
+      `mqttBrokerUrl should reject: ${invalidPath}`,
+    );
+    assert.throws(
+      () => runtimeConfigModule.parseDigitalTwinProjectRuntimeConfig({
+        success: true,
+        data: {
+          projectId: '1001',
+          apiBaseUrl: invalidPath,
+          runtimeEnabled: true,
+        },
+      }),
+      /.+/,
+      `apiBaseUrl should reject: ${invalidPath}`,
+    );
+  }
+
+  assert.throws(
+    () => runtimeConfigModule.parseDigitalTwinProjectRuntimeConfig({
+      success: true,
+      data: {
+        projectId: '1001',
+        mqttBrokerUrl: '/mqtt?token=1',
+        runtimeEnabled: true,
+      },
+    }),
+    /不能包含敏感查询参数/,
+  );
+});
+
+test('浏览器相对运行地址解析支持 HTTP→WS、HTTPS→WSS、保留查询参数并拒绝不安全相对路径', () => {
+  assert.equal(
+    resolveBrowserMqttUrl('/mqtt', 'http://192.168.1.20:8000/digital-twin/1001/index.html'),
+    'ws://192.168.1.20:8000/mqtt',
+  );
+  assert.equal(
+    resolveBrowserMqttUrl('/mqtt?client=viewer', 'https://10.0.0.5:8443/digital-twin/1001/'),
+    'wss://10.0.0.5:8443/mqtt?client=viewer',
+  );
+  assert.equal(
+    resolveBrowserMqttUrl('/mqtt', 'https://twin.internal/digital-twin/1001/'),
+    'wss://twin.internal/mqtt',
+  );
+  assert.equal(
+    resolveBrowserFetchUrl(
+      '/api/v1/dataflow/open/inventory/parent?storageKey=all',
+      'http://192.168.1.20:8000/digital-twin/1001/index.html',
+    ),
+    'http://192.168.1.20:8000/api/v1/dataflow/open/inventory/parent?storageKey=all',
+  );
+  assert.equal(
+    resolveBrowserFetchUrl(
+      '/api/v1/dataflow/open/inventory/parent?storageKey=all',
+      'https://10.0.0.5:8443/digital-twin/1001/',
+    ),
+    'https://10.0.0.5:8443/api/v1/dataflow/open/inventory/parent?storageKey=all',
+  );
+  assert.equal(
+    resolveRuntimeBrowserUrl('wss://broker.example.test:8084/mqtt', 'mqtt', 'http://192.168.1.20:8000/'),
+    'wss://broker.example.test:8084/mqtt',
+  );
+  assert.equal(
+    resolveBrowserMqttUrl('/mqtt'),
+    '/mqtt',
+  );
+
+  for (const invalidPath of ['//evil.com/mqtt', '/../mqtt', '/%2e%2e/mqtt', '/mqtt#hash', '/mqtt?token=1']) {
+    assert.throws(
+      () => resolveBrowserMqttUrl(invalidPath, 'https://10.0.0.5:8443/digital-twin/1001/'),
+      /.+/,
+      invalidPath,
+    );
+  }
+});
+
+test('parsePlayerRuntimeConfig 与导出 createRuntimeMqttConfig 均支持同源相对 MQTT 地址并拦截不安全地址', () => {
+  const originalDocument = globalThis.document;
+  (globalThis as { document?: { baseURI: string } }).document = {
+    baseURI: 'https://10.0.0.5:8443/digital-twin/1001/index.html',
+  };
+  try {
+    const rawConfig = {
+      ...basePlayerConfig('/api/v1/digital-twin/runtime-config/detail'),
+      mqtt: {
+        ...basePlayerConfig().mqtt,
+        enabled: true,
+        address: '/mqtt',
+        simulatorScenario: 'cycle',
+        subscriptions: [{ topic: 'factory/+/joint', qos: 0, adapter: { kind: 'epv' } }],
+      },
+    };
+    const parsed = runtimeConfigModule.parsePlayerRuntimeConfig(rawConfig);
+    assert.equal(parsed.mqtt.address, '/mqtt');
+
+    const rootAddress = runtimeConfigModule.parsePlayerRuntimeConfig({
+      ...rawConfig,
+      mqtt: { ...rawConfig.mqtt, address: '/' },
+    });
+    assert.equal(rootAddress.mqtt.address, '/');
+
+    for (const badAddress of [
+      '//evil.com/mqtt',
+      '/./mqtt',
+      '/../mqtt',
+      '/%2e%2e/mqtt',
+      '/%25252e%25252e/mqtt',
+      '/mqtt\r\n',
+      '\t/mqtt',
+      '/mqtt#hash',
+      '/mqtt?token=1',
+    ]) {
+      assert.throws(
+        () => runtimeConfigModule.parsePlayerRuntimeConfig({
+          ...rawConfig,
+          mqtt: { ...rawConfig.mqtt, address: badAddress },
+        }),
+        /runtime-config\.mqtt\.address/,
+        badAddress,
+      );
+    }
+  } finally {
+    if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
+    else globalThis.document = originalDocument;
+  }
+
+  const exportWarnings: string[] = [];
+  const exported = createRuntimeMqttConfig({
+    enabled: true,
+    ip: '',
+    address: '/mqtt',
+    topic: 'factory/+/joint',
+    subscriptions: [{ topic: 'factory/+/joint', qos: 0, adapter: { kind: 'epv' } }],
+    simulatorEnabled: true,
+    simulatorAssetCode: 'DDJ1',
+    simulatorScenario: 'cycle',
+    simulatorIntervalMs: 500,
+  }, exportWarnings);
+  assert.equal(exported.enabled, true);
+  assert.equal(exported.address, '/mqtt');
+  assert.deepEqual(exportWarnings, []);
+
+  const unsafeWarnings: string[] = [];
+  const exportedUnsafe = createRuntimeMqttConfig({
+    enabled: true,
+    ip: '',
+    address: '//evil.com/mqtt',
+    topic: 'factory/+/joint',
+    subscriptions: [{ topic: 'factory/+/joint', qos: 0, adapter: { kind: 'epv' } }],
+    simulatorEnabled: false,
+    simulatorAssetCode: '',
+    simulatorScenario: 'cycle',
+    simulatorIntervalMs: 500,
+  }, unsafeWarnings);
+  assert.equal(exportedUnsafe.enabled, false);
+  assert.equal(exportedUnsafe.address, '');
+  assert.equal(unsafeWarnings.length, 1);
+});
+
+test('applyDigitalTwinRuntimeConfig 在中台覆盖与 runtimeConfig === null 时均解析同源相对 MQTT 地址', () => {
+  const createConfigWithMqtt = (address: string) => ({
+    ...basePlayerConfig('/api/v1/digital-twin/runtime-config/detail'),
+    mqtt: {
+      ...basePlayerConfig().mqtt,
+      enabled: true,
+      address,
+      simulatorScenario: 'cycle' as const,
+      subscriptions: [{ topic: 'factory/+/joint', qos: 0 as const, adapter: { kind: 'epv' as const } }],
+    },
+  });
+
+  // 1. 中台下发相对路径：HTTP → ws://，HTTPS → wss://
+  const httpApplied = runtimeConfigModule.applyDigitalTwinRuntimeConfig(
+    createConfigWithMqtt('ws://192.168.60.154:8083/mqtt'),
+    {
+      projectId: '1001',
+      mqttBrokerUrl: '/mqtt',
+      apiBaseUrl: null,
+      runtimeEnabled: true,
+      config: {},
+    },
+    'http://192.168.1.20:8000/digital-twin/1001/index.html',
+  );
+  assert.equal(httpApplied.mqtt.address, 'ws://192.168.1.20:8000/mqtt');
+  assert.equal(httpApplied.mqtt.enabled, true);
+
+  const httpsApplied = runtimeConfigModule.applyDigitalTwinRuntimeConfig(
+    createConfigWithMqtt('ws://192.168.60.154:8083/mqtt'),
+    {
+      projectId: '1001',
+      mqttBrokerUrl: '/ws/mqtt?client=twin',
+      apiBaseUrl: null,
+      runtimeEnabled: true,
+      config: {},
+    },
+    'https://10.0.0.5:8443/digital-twin/1001/index.html',
+  );
+  assert.equal(httpsApplied.mqtt.address, 'wss://10.0.0.5:8443/ws/mqtt?client=twin');
+  assert.equal(httpsApplied.mqtt.enabled, true);
+
+  // 2. runtimeConfig === null 但发布包自身 mqtt.address 为 '/mqtt'，也必须解析为 ws(s)://
+  const standaloneApplied = runtimeConfigModule.applyDigitalTwinRuntimeConfig(
+    createConfigWithMqtt('/mqtt'),
+    null,
+    'https://10.0.0.5:8443/viewer/index.html',
+  );
+  assert.equal(standaloneApplied.mqtt.address, 'wss://10.0.0.5:8443/mqtt');
+  assert.equal(standaloneApplied.mqtt.enabled, true);
+
+  // 3. runtimeConfig.mqttBrokerUrl === null 时回退包内 '/mqtt' 并解析
+  const fallbackApplied = runtimeConfigModule.applyDigitalTwinRuntimeConfig(
+    createConfigWithMqtt('/mqtt'),
+    {
+      projectId: '1001',
+      mqttBrokerUrl: null,
+      apiBaseUrl: null,
+      runtimeEnabled: true,
+      config: {},
+    },
+    'http://192.168.1.20:8000/digital-twin/1001/',
+  );
+  assert.equal(fallbackApplied.mqtt.address, 'ws://192.168.1.20:8000/mqtt');
+  assert.equal(fallbackApplied.mqtt.enabled, true);
+
+  // 4. runtimeConfig === null 且包内已经是绝对 ws:// URL，保持原引用不变
+  const absoluteConfig = createConfigWithMqtt('ws://broker.internal:8083/mqtt');
+  const unchanged = runtimeConfigModule.applyDigitalTwinRuntimeConfig(
+    absoluteConfig,
+    null,
+    'https://10.0.0.5:8443/viewer/index.html',
+  );
+  assert.equal(unchanged, absoluteConfig);
+
+  // 5. 项目已停用时继续阻断启动
+  assert.throws(
+    () => runtimeConfigModule.applyDigitalTwinRuntimeConfig(
+      createConfigWithMqtt('/mqtt'),
+      {
+        projectId: '1001',
+        mqttBrokerUrl: '/mqtt',
+        apiBaseUrl: null,
+        runtimeEnabled: false,
+        config: {},
+      },
+      'https://10.0.0.5:8443/viewer/index.html',
+    ),
+    /已在数据中台停用/,
+  );
 });

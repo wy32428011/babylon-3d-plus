@@ -7,7 +7,24 @@ import type {
   MqttConfig,
   MqttSubscriptionConfig,
 } from '../editor/model/SceneDocument';
-import { assertNoSensitiveRuntimeConfig, isSensitiveRuntimeConfigKey } from './runtimeConfigSecurity';
+import {
+  assertNoSensitiveRuntimeConfig,
+  containsAsciiControlOrDel,
+  isSafeBrowserMqttAddress,
+  isSafeRootRelativeRuntimePath,
+  isSensitiveRuntimeConfigKey,
+  parseSafeRootRelativeRuntimePath,
+  resolveBrowserFetchUrl,
+  resolveBrowserMqttUrl,
+  resolveRuntimeBrowserUrl,
+} from './runtimeConfigSecurity';
+export {
+  isSafeBrowserMqttAddress,
+  isSafeRootRelativeRuntimePath,
+  resolveBrowserFetchUrl,
+  resolveBrowserMqttUrl,
+  resolveRuntimeBrowserUrl,
+};
 import {
   isLargeScenePerformanceProfileId,
   type LargeScenePerformanceProfileId,
@@ -256,17 +273,6 @@ function parseMqttSubscription(value: unknown, index: number): MqttSubscriptionC
   };
 }
 
-/** 校验浏览器 MQTT 地址不包含账号、密码或常见敏感查询参数。 */
-function isSafeBrowserMqttAddress(address: string): boolean {
-  try {
-    const url = new URL(address);
-    if (!['ws:', 'wss:'].includes(url.protocol) || url.username || url.password) return false;
-    return [...url.searchParams.keys()].every((key) => !isSensitiveRuntimeConfigKey(key));
-  } catch {
-    return false;
-  }
-}
-
 /** 严格解析 Viewer MQTT 配置。 */
 function parseMqttConfig(value: unknown): MqttConfig {
   const path = 'runtime-config.mqtt';
@@ -279,14 +285,18 @@ function parseMqttConfig(value: unknown): MqttConfig {
   if (!Number.isInteger(mqtt.simulatorIntervalMs) || Number(mqtt.simulatorIntervalMs) < 100) {
     throw new Error(`${path}.simulatorIntervalMs 必须是大于等于 100 的整数。`);
   }
+  const rawAddress = typeof mqtt.address === 'string' ? mqtt.address : '';
   const address = assertString(mqtt.address, `${path}.address`, 2048, true);
-  if (address && !isSafeBrowserMqttAddress(address)) {
-    throw new Error(`${path}.address 必须是无凭据、无敏感查询参数的 ws:// 或 wss:// URL。`);
+  if (address && !isSafeBrowserMqttAddress(rawAddress)) {
+    throw new Error(`${path}.address 必须是无凭据、无敏感查询参数的 ws://、wss:// URL 或同源相对路径。`);
   }
+  const normalizedAddress = address.startsWith('/')
+    ? (parseSafeRootRelativeRuntimePath(rawAddress, `${path}.address`) ?? address)
+    : address;
   return {
     enabled: assertBoolean(mqtt.enabled, `${path}.enabled`),
     ip: assertString(mqtt.ip, `${path}.ip`, 256, true),
-    address,
+    address: normalizedAddress,
     topic: assertString(mqtt.topic, `${path}.topic`, 2048, true),
     subscriptions: mqtt.subscriptions.map(parseMqttSubscription),
     simulatorEnabled: assertBoolean(mqtt.simulatorEnabled, `${path}.simulatorEnabled`),
@@ -326,9 +336,40 @@ export function parseDigitalTwinProjectRuntimeConfig(value: unknown): DigitalTwi
   };
 }
 
+/** 合并数据中台项目运行配置与发布包配置，并将同源相对 MQTT 地址按页面基准解析为 ws(s):// URL。 */
+export function applyDigitalTwinRuntimeConfig(
+  config: PlayerRuntimeConfig,
+  runtimeConfig: DigitalTwinProjectRuntimeConfig | null,
+  pageBaseUrl?: string,
+): PlayerRuntimeConfig {
+  if (runtimeConfig && !runtimeConfig.runtimeEnabled) {
+    throw new Error('该数字孪生项目当前已在数据中台停用。');
+  }
+  // 中台未配置地址时沿用已校验的发布包地址，避免空值覆盖导致 MQTT 被禁用；
+  // 即使无中台覆盖，也把发布包内同源相对路径解析为完整 ws(s):// 地址。
+  const rawAddress = runtimeConfig?.mqttBrokerUrl ?? config.mqtt.address;
+  const address = rawAddress ? resolveBrowserMqttUrl(rawAddress, pageBaseUrl) : '';
+  if (!runtimeConfig && address === config.mqtt.address) return config;
+  return {
+    ...config,
+    mqtt: {
+      ...config.mqtt,
+      address,
+      enabled: config.mqtt.enabled && Boolean(address) && config.mqtt.subscriptions.length > 0,
+    },
+  };
+}
+
 function parseOptionalSafeUrl(value: unknown, path: string, protocols: string[]): string | null {
-  if (value === null || value === undefined || value === '') return null;
-  const source = assertString(value, path, 2048);
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string') throw new Error(`${path} 必须是字符串。`);
+  const source = value.trim();
+  if (!source) return null;
+  if (containsAsciiControlOrDel(value)) throw new Error(`${path} 不能包含控制字符。`);
+  if (source.length > 2048) throw new Error(`${path} 内容无效。`);
+  if (source.startsWith('/')) {
+    return parseSafeRootRelativeRuntimePath(value, path);
+  }
   let url: URL;
   try {
     url = new URL(source);

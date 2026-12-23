@@ -886,7 +886,7 @@ export function PlayerApp() {
             : fetchJson(manifestUrl, abortController.signal),
           projectRuntimeConfigPromise,
         ]);
-        const parsedConfig = applyDigitalTwinRuntimeConfig(baseConfig, projectRuntimeConfig);
+        const parsedConfig = applyDigitalTwinRuntimeConfig(baseConfig, projectRuntimeConfig, document.baseURI);
         if (disposed || initialLoadFailed) return;
         openingBridge = new GeographicOpeningBridge({
           enabled: true, embedded: window.parent !== window, parentWindow: window.parent,
@@ -966,7 +966,11 @@ export function PlayerApp() {
         const digitalTwinSlotIndex = buildDigitalTwinSlotIndex(sceneDocument);
         dataPlatformScreenContextRef.current = { sceneDocument, assetIndex: digitalTwinAssetIndex };
         if (parsedConfig.digitalTwin) {
-          sceneDocument.fetchConfig = resolvePublishedFetchConfig(sceneDocument.fetchConfig, projectRuntimeConfig);
+          sceneDocument.fetchConfig = resolvePublishedFetchConfig(
+            sceneDocument.fetchConfig,
+            projectRuntimeConfig,
+            document.baseURI,
+          );
         }
         if (projectRuntimeConfig) {
           (globalThis as typeof globalThis & { __ZENDING_DIGITAL_TWIN_CONFIG__?: Record<string, unknown> })

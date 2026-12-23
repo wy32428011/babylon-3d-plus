@@ -505,6 +505,56 @@ test('GET 全量库存请求不传 rows，空 API Key 不发送鉴权头', () =>
   assert.equal(request.init.body, undefined);
 });
 
+test('GET 与 POST 库存请求均支持同源相对路径并拒绝协议相对地址', () => {
+  const getWithBase = createFetchInventoryRequest({
+    url: '/api/v1/dataflow/open/inventory/parent?storageKey=all',
+    apiKey: '',
+    method: 'GET',
+    syncIntervalSeconds: 60,
+  }, ['2', '3'], new AbortController().signal, 'https://10.0.0.5:8443/digital-twin/1001/index.html');
+  assert.equal(
+    getWithBase.url,
+    'https://10.0.0.5:8443/api/v1/dataflow/open/inventory/parent?storageKey=all&rows=2&rows=3',
+  );
+  assert.equal(getWithBase.init.method, 'GET');
+
+  const getWithoutBase = createFetchInventoryRequest({
+    url: '/api/v1/dataflow/open/inventory/parent?storageKey=all',
+    apiKey: '',
+    method: 'GET',
+    syncIntervalSeconds: 60,
+  }, ['2'], new AbortController().signal);
+  assert.equal(
+    getWithoutBase.url,
+    '/api/v1/dataflow/open/inventory/parent?storageKey=all&rows=2',
+  );
+
+  const postWithBase = createFetchInventoryRequest({
+    url: '/api/v1/inventory',
+    apiKey: '',
+    method: 'POST',
+    syncIntervalSeconds: 60,
+  }, ['2'], new AbortController().signal, 'http://192.168.1.20:8000/digital-twin/1001/index.html');
+  assert.equal(postWithBase.url, 'http://192.168.1.20:8000/api/v1/inventory');
+  assert.equal(postWithBase.init.method, 'POST');
+  assert.equal(postWithBase.init.body, JSON.stringify({ rows: ['2'] }));
+
+  for (const unsafeUrl of ['//evil.com/inventory', '/\\evil.com/inventory']) {
+    for (const method of ['GET', 'POST'] as const) {
+      assert.throws(
+        () => createFetchInventoryRequest({
+          url: unsafeUrl,
+          apiKey: '',
+          method,
+          syncIntervalSeconds: 60,
+        }, [], new AbortController().signal, 'https://10.0.0.5:8443/digital-twin/1001/'),
+        /协议相对|反斜杠|同源/,
+        `${method} ${unsafeUrl}`,
+      );
+    }
+  }
+});
+
 test('新库存 GET 接口直接读取 data.result，并忽略批次元数据', () => {
   const first = createRecord(35, 6, { row: '3', stackingRow: '3' });
   const second = createRecord(77, 5, { row: '5', stackingRow: '5' });

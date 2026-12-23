@@ -70,7 +70,9 @@ const [
   {
     computeChunkUploadTimeoutMs,
     DEFAULT_UPLOAD_CHUNK_CONCURRENCY,
+    DigitalTwinApiError,
     DigitalTwinUploadClient,
+    resetUploadConcurrencyFallbacksForTests,
   },
   { normalizeSceneAppearanceConfig, normalizeSceneLightingConfig },
 ] = await Promise.all([
@@ -814,6 +816,388 @@ test('DigitalTwinUploadClient 支持受控并发分片上传、断点续传、�
   cancelController.abort();
   releaseGate?.();
   await assert.rejects(uploadPromise, { name: 'AbortError' });
+});
+
+test('DigitalTwinUploadClient 兼容旧版中台并发丢片：自动查漏串行补传自愈并按 Origin 记忆降级', async (t) => {
+  resetUploadConcurrencyFallbacksForTests();
+  const root = await mkdtemp(path.join(tmpdir(), 'zending-p0-upload-legacy-fallback-'));
+  t.after(async () => {
+    resetUploadConcurrencyFallbacksForTests();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const chunkSize = 4096;
+  const makePayload = (size: number, seed: number): Buffer => {
+    const buf = Buffer.allocUnsafe(size);
+    for (let i = 0; i < size; i += 1) {
+      buf[i] = (i * seed + 23) & 0xff;
+    }
+    return buf;
+  };
+  const sourcePayload = makePayload(chunkSize * 9 + 1357, 29);
+  const distPayload = makePayload(chunkSize * 7 + 987, 37);
+  const sourceFilePath = path.join(root, 'source.zip');
+  const distFilePath = path.join(root, 'dist.zip');
+  await Promise.all([
+    writeFile(sourceFilePath, sourcePayload),
+    writeFile(distFilePath, distPayload),
+  ]);
+  const sourceSha256 = sha256(sourcePayload);
+  const distSha256 = sha256(distPayload);
+
+  type LegacyMockUploadState = {
+    uploadId: string;
+    packageType: 'SOURCE' | 'DIST';
+    fileName: string;
+    fileSize: number;
+    sha256: string;
+    totalChunks: number;
+    persistedChunks: Set<number>;
+    receivedBodies: Map<number, Buffer>;
+    droppedChunks: Set<number>;
+    repairedChunks: number[];
+    inFlight: number;
+    maxInFlight: number;
+    repairPhase: boolean;
+    repairMaxInFlight: number;
+    detailCalls: number;
+    completeCalls: number;
+    completeMissingErrors: number;
+    forceCompleteMissingEvenWhenFull?: boolean;
+    forceCompleteMissingForever?: boolean;
+  };
+
+  const sessions = new Map<string, LegacyMockUploadState>();
+  const makeSessionResponse = (
+    state: LegacyMockUploadState,
+    options: { status?: string; chunksOverride?: ReadonlySet<number> } = {},
+  ) => {
+    const status = options.status ?? 'UPLOADING';
+    const chunkSet = options.chunksOverride ?? state.persistedChunks;
+    const uploadedChunks = [...chunkSet].sort((a, b) => a - b);
+    const receivedBytes = uploadedChunks.reduce(
+      (sum, idx) => sum + Math.min(chunkSize, state.fileSize - idx * chunkSize),
+      0,
+    );
+    return {
+      uploadId: state.uploadId,
+      packageType: state.packageType,
+      fileName: state.fileName,
+      fileSize: state.fileSize,
+      sha256: state.sha256,
+      chunkSize,
+      totalChunks: state.totalChunks,
+      uploadedChunks,
+      receivedBytes,
+      status,
+      completedFileId: status === 'COMPLETED' ? `file-${state.uploadId}`.replace(/\D/g, '') : null,
+      expiresAt: '2026-12-31T00:00:00Z',
+    };
+  };
+
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const handle = async () => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const chunks: Buffer[] = [];
+      for await (const piece of req) chunks.push(Buffer.from(piece));
+      const body = Buffer.concat(chunks);
+
+      const detailMatch = /^\/(?:nested\/)?api\/v1\/digital-twin\/uploads\/(\d+)$/.exec(url.pathname);
+      if (req.method === 'GET' && detailMatch) {
+        const state = sessions.get(detailMatch[1]);
+        assert.ok(state);
+        state!.detailCalls += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            success: true,
+            code: 'SUCCESS',
+            message: 'ok',
+            data: makeSessionResponse(state!),
+          }),
+        );
+        return;
+      }
+
+      const chunkMatch = /^\/(?:nested\/)?api\/v1\/digital-twin\/uploads\/(\d+)\/chunks\/(\d+)$/.exec(
+        url.pathname,
+      );
+      if (req.method === 'PUT' && chunkMatch) {
+        const state = sessions.get(chunkMatch[1]);
+        assert.ok(state);
+        const chunkIndex = Number(chunkMatch[2]);
+        state!.inFlight += 1;
+        state!.maxInFlight = Math.max(state!.maxInFlight, state!.inFlight);
+        if (state!.repairPhase) {
+          state!.repairMaxInFlight = Math.max(state!.repairMaxInFlight, state!.inFlight);
+        }
+        try {
+          const sawConcurrencyAtStart = state!.inFlight > 1;
+          await new Promise((resolve) => setTimeout(resolve, 30));
+          const isConcurrent = sawConcurrencyAtStart || state!.inFlight > 1;
+          // 精确模拟旧版 @Transactional + synchronized 竞态：并发在途时发生 Lost Update 漏记部分分片，串行 100% 准确落库
+          const lostUpdate = isConcurrent && chunkIndex % 2 === 1;
+          const responseChunks = new Set(state!.persistedChunks);
+          responseChunks.add(chunkIndex);
+          if (lostUpdate) {
+            state!.droppedChunks.add(chunkIndex);
+          } else {
+            state!.persistedChunks.add(chunkIndex);
+            state!.receivedBodies.set(chunkIndex, body);
+            if (state!.repairPhase) {
+              state!.repairedChunks.push(chunkIndex);
+            }
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              success: true,
+              code: 'SUCCESS',
+              message: 'ok',
+              data: makeSessionResponse(state!, { chunksOverride: responseChunks }),
+            }),
+          );
+        } finally {
+          state!.inFlight -= 1;
+        }
+        return;
+      }
+
+      const completeMatch = /^\/(?:nested\/)?api\/v1\/digital-twin\/uploads\/(\d+)\/complete$/.exec(
+        url.pathname,
+      );
+      if (req.method === 'POST' && completeMatch) {
+        const state = sessions.get(completeMatch[1]);
+        assert.ok(state);
+        state!.completeCalls += 1;
+        const missingFromDb = state!.persistedChunks.size < state!.totalChunks;
+        if (
+          missingFromDb
+          || state!.forceCompleteMissingEvenWhenFull
+          || state!.forceCompleteMissingForever
+        ) {
+          state!.completeMissingErrors += 1;
+          state!.repairPhase = true;
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              success: false,
+              code: 'DIGITAL_TWIN_UPLOAD_CHUNK_MISSING',
+              message: '上传分片尚未完成',
+              data: null,
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            success: true,
+            code: 'SUCCESS',
+            message: 'ok',
+            data: makeSessionResponse(state!, { status: 'COMPLETED' }),
+          }),
+        );
+        return;
+      }
+
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ success: false, code: 'NOT_FOUND', message: url.pathname, data: null }));
+    };
+    void handle();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  t.after(async () => {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+  });
+
+  // 1. 第 1 个包（模拟 SOURCE）：4 并发触发旧版后端竞态丢片 -> 自动捕获缺片 -> 查 detail -> 串行补传 -> complete 成功
+  const sourceState: LegacyMockUploadState = {
+    uploadId: '2001',
+    packageType: 'SOURCE',
+    fileName: 'source.zip',
+    fileSize: sourcePayload.length,
+    sha256: sourceSha256,
+    totalChunks: 10,
+    persistedChunks: new Set(),
+    receivedBodies: new Map(),
+    droppedChunks: new Set(),
+    repairedChunks: [],
+    inFlight: 0,
+    maxInFlight: 0,
+    repairPhase: false,
+    repairMaxInFlight: 0,
+    detailCalls: 0,
+    completeCalls: 0,
+    completeMissingErrors: 0,
+  };
+  sessions.set(sourceState.uploadId, sourceState);
+
+  const sourceClient = new DigitalTwinUploadClient(baseUrl, { chunkConcurrency: 4 });
+  const sourceProgressLog: number[] = [];
+  const completedSource = await sourceClient.uploadPackage(
+    makeSessionResponse(sourceState),
+    sourceFilePath,
+    new AbortController().signal,
+    (uploaded) => sourceProgressLog.push(uploaded),
+  );
+
+  assert.equal(completedSource.status, 'COMPLETED');
+  assert.ok(sourceState.maxInFlight > 1, `SOURCE 首轮应走多并发（实际 maxInFlight=${sourceState.maxInFlight}）`);
+  assert.ok(sourceState.droppedChunks.size > 0, '旧版 mock 后端应在并发期间触发 Lost Update 丢片');
+  assert.equal(sourceState.completeMissingErrors, 1, '应仅触发一次 DIGITAL_TWIN_UPLOAD_CHUNK_MISSING 并在补传后成功');
+  assert.equal(sourceState.completeCalls, 2);
+  assert.equal(sourceState.detailCalls, 2, '仅在初始查询与缺片自愈时各查一次 uploadDetail');
+  assert.equal(sourceState.repairMaxInFlight, 1, '缺片补传阶段必须严格串行（并发度 1）');
+  assert.deepEqual(
+    [...sourceState.repairedChunks].sort((a, b) => a - b),
+    [...sourceState.droppedChunks].sort((a, b) => a - b),
+    '仅串行补传服务端实际缺失的分片',
+  );
+  const reassembledSource = Buffer.concat(
+    Array.from({ length: sourceState.totalChunks }, (_, i) => sourceState.receivedBodies.get(i)!),
+  );
+  assert.equal(sha256(reassembledSource), sourceSha256, '自愈补传后重组 SOURCE SHA-256 必须 100% 一致');
+  for (let i = 1; i < sourceProgressLog.length; i += 1) {
+    assert.ok(
+      sourceProgressLog[i] >= sourceProgressLog[i - 1],
+      `补传期间进度必须单调不回退：${sourceProgressLog.join(',')}`,
+    );
+  }
+  assert.equal(sourceProgressLog[sourceProgressLog.length - 1], sourcePayload.length);
+
+  // 2. 第 2 个包（模拟同 Origin 紧接着的 DIST，即使新实例化或带子路径）：自动降级为并发度 1 串行上传，0 丢片 0 失败一次成功
+  const distState: LegacyMockUploadState = {
+    uploadId: '2002',
+    packageType: 'DIST',
+    fileName: 'dist.zip',
+    fileSize: distPayload.length,
+    sha256: distSha256,
+    totalChunks: 8,
+    persistedChunks: new Set(),
+    receivedBodies: new Map(),
+    droppedChunks: new Set(),
+    repairedChunks: [],
+    inFlight: 0,
+    maxInFlight: 0,
+    repairPhase: false,
+    repairMaxInFlight: 0,
+    detailCalls: 0,
+    completeCalls: 0,
+    completeMissingErrors: 0,
+  };
+  sessions.set(distState.uploadId, distState);
+
+  const distClient = new DigitalTwinUploadClient(`${baseUrl}/nested`, { chunkConcurrency: 4 });
+  const distProgressLog: number[] = [];
+  const completedDist = await distClient.uploadPackage(
+    makeSessionResponse(distState),
+    distFilePath,
+    new AbortController().signal,
+    (uploaded) => distProgressLog.push(uploaded),
+  );
+
+  assert.equal(completedDist.status, 'COMPLETED');
+  assert.equal(distState.maxInFlight, 1, '同 Origin 后续包必须自动降级为严格串行（maxInFlight === 1）');
+  assert.equal(distState.droppedChunks.size, 0, '串行降级后应 0 次触发后端并发丢片');
+  assert.equal(distState.completeMissingErrors, 0, '串行降级后应 0 次失败');
+  assert.equal(distState.detailCalls, 1);
+  assert.equal(distState.completeCalls, 1);
+  const reassembledDist = Buffer.concat(
+    Array.from({ length: distState.totalChunks }, (_, i) => distState.receivedBodies.get(i)!),
+  );
+  assert.equal(sha256(reassembledDist), distSha256, 'DIST 包重组 SHA-256 必须 100% 一致');
+  for (let i = 1; i < distProgressLog.length; i += 1) {
+    assert.ok(distProgressLog[i] >= distProgressLog[i - 1], 'DIST 串行上传进度必须单调不回退');
+  }
+  assert.equal(distProgressLog[distProgressLog.length - 1], distPayload.length);
+
+  // 3. 边界防御：清空记忆后，若服务端补传完仍持续报缺片，绝不死循环且如实抛出 DigitalTwinApiError
+  resetUploadConcurrencyFallbacksForTests();
+  const stuckState: LegacyMockUploadState = {
+    uploadId: '2003',
+    packageType: 'DIST',
+    fileName: 'dist.zip',
+    fileSize: distPayload.length,
+    sha256: distSha256,
+    totalChunks: 8,
+    persistedChunks: new Set(),
+    receivedBodies: new Map(),
+    droppedChunks: new Set(),
+    repairedChunks: [],
+    inFlight: 0,
+    maxInFlight: 0,
+    repairPhase: false,
+    repairMaxInFlight: 0,
+    detailCalls: 0,
+    completeCalls: 0,
+    completeMissingErrors: 0,
+    forceCompleteMissingForever: true,
+  };
+  sessions.set(stuckState.uploadId, stuckState);
+
+  const stuckClient = new DigitalTwinUploadClient(baseUrl, { chunkConcurrency: 4 });
+  await assert.rejects(
+    stuckClient.uploadPackage(
+      makeSessionResponse(stuckState),
+      distFilePath,
+      new AbortController().signal,
+      () => undefined,
+    ),
+    (error: unknown) =>
+      error instanceof DigitalTwinApiError
+      && error.code === 'DIGITAL_TWIN_UPLOAD_CHUNK_MISSING'
+      && error.message.includes('上传分片尚未完成'),
+  );
+  assert.equal(stuckState.completeCalls, 2, '仅允许一次查漏补传重试，绝不死循环');
+
+  // 4. 边界防御：若 complete 报缺片但 detail 显示无缺失分片，直接抛出原始错误且不误记降级
+  resetUploadConcurrencyFallbacksForTests();
+  const phantomMissingState: LegacyMockUploadState = {
+    uploadId: '2004',
+    packageType: 'DIST',
+    fileName: 'dist.zip',
+    fileSize: distPayload.length,
+    sha256: distSha256,
+    totalChunks: 8,
+    persistedChunks: new Set([1, 3, 5, 7]),
+    receivedBodies: new Map([
+      [1, distPayload.subarray(chunkSize, 2 * chunkSize)],
+      [3, distPayload.subarray(3 * chunkSize, 4 * chunkSize)],
+      [5, distPayload.subarray(5 * chunkSize, 6 * chunkSize)],
+      [7, distPayload.subarray(7 * chunkSize)],
+    ]),
+    droppedChunks: new Set(),
+    repairedChunks: [],
+    inFlight: 0,
+    maxInFlight: 0,
+    repairPhase: false,
+    repairMaxInFlight: 0,
+    detailCalls: 0,
+    completeCalls: 0,
+    completeMissingErrors: 0,
+    forceCompleteMissingEvenWhenFull: true,
+  };
+  sessions.set(phantomMissingState.uploadId, phantomMissingState);
+  await assert.rejects(
+    stuckClient.uploadPackage(
+      makeSessionResponse(phantomMissingState),
+      distFilePath,
+      new AbortController().signal,
+      () => undefined,
+    ),
+    (error: unknown) =>
+      error instanceof DigitalTwinApiError && error.code === 'DIGITAL_TWIN_UPLOAD_CHUNK_MISSING',
+  );
+  assert.equal(phantomMissingState.completeCalls, 1, '无缺失分片时不重复调用 complete');
+  assert.equal(phantomMissingState.repairedChunks.length, 0, '无缺失分片时不重复补传');
 });
 
 test('DIST 打包安全接入 P0-1 optimizeDistAssetsInDirectory：清单哈希一致、不污染 SOURCE、支持缓存命中与显式关闭', async (t) => {

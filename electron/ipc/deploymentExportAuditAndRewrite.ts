@@ -444,8 +444,9 @@ export function createSafePathSegment(value: string): string {
 
 /** 从原场景生成默认关闭的浏览器 MQTT 配置，并拒绝不安全地址。 */
 export function createRuntimeMqttConfig(source: PlainObject, warnings: string[]): PlainObject {
+  const rawAddress = typeof source.address === 'string' ? source.address : '';
   const address = readBoundedString(source.address, 2048);
-  const safeAddress = address && isSafeBrowserMqttAddress(address) ? address : '';
+  const safeAddress = address && isSafeBrowserMqttAddress(rawAddress) ? address : '';
   const subscriptions = sanitizeMqttSubscriptions(source.subscriptions);
   const requestedEnabled = source.enabled === true;
   const enabled = requestedEnabled && Boolean(safeAddress) && subscriptions.length > 0;
@@ -556,13 +557,79 @@ function sanitizeMqttAdapter(value: unknown): PlainObject | null {
   };
 }
 
-function isSafeBrowserMqttAddress(address: string): boolean {
+const SENSITIVE_RUNTIME_QUERY_KEYS = new Set([
+  'token', 'accesstoken', 'password', 'username', 'secret', 'apikey', 'authorization', 'cookie',
+  'clientsecret', 'credential', 'credentials',
+]);
+
+function isSensitiveRuntimeQueryKey(key: string): boolean {
+  const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, '');
+  return SENSITIVE_RUNTIME_QUERY_KEYS.has(normalized)
+    || normalized.endsWith('token')
+    || normalized.endsWith('password')
+    || normalized.endsWith('secret')
+    || normalized.endsWith('apikey')
+    || normalized.endsWith('apikeys')
+    || normalized.endsWith('credential')
+    || normalized.endsWith('credentials');
+}
+
+function containsAsciiControlOrDel(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function isSafeRootRelativeMqttPath(address: string): boolean {
+  const trimmed = address.trim();
+  if (!trimmed || containsAsciiControlOrDel(address)) return false;
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return false;
+  if (trimmed.includes('\\') || trimmed.includes('#') || /\s/.test(trimmed)) return false;
+  const queryIndex = trimmed.indexOf('?');
+  const rawPath = queryIndex >= 0 ? trimmed.slice(0, queryIndex) : trimmed;
+  for (const segment of rawPath.split('/')) {
+    if (segment === '.' || segment === '..') return false;
+    let decoded = segment;
+    for (let pass = 0; pass < 3; pass += 1) {
+      try {
+        const nextDecoded = decodeURIComponent(decoded);
+        if (nextDecoded === decoded && pass > 0) break;
+        decoded = nextDecoded;
+      } catch {
+        if (pass === 0) return false;
+        break;
+      }
+      if (
+        decoded === '.'
+        || decoded === '..'
+        || decoded.includes('\\')
+        || decoded.split('/').some((part) => part === '.' || part === '..')
+        || containsAsciiControlOrDel(decoded)
+      ) {
+        return false;
+      }
+    }
+  }
   try {
-    const url = new URL(address);
+    const url = new URL(trimmed, 'http://placeholder.local');
+    if (url.origin !== 'http://placeholder.local' || url.hash) return false;
+    return [...url.searchParams.keys()].every((key) => !isSensitiveRuntimeQueryKey(key));
+  } catch {
+    return false;
+  }
+}
+
+export function isSafeBrowserMqttAddress(address: string): boolean {
+  const trimmed = address.trim();
+  if (!trimmed || containsAsciiControlOrDel(address)) return false;
+  if (trimmed.startsWith('/')) return isSafeRootRelativeMqttPath(address);
+  try {
+    const url = new URL(trimmed);
     if (url.protocol !== 'ws:' && url.protocol !== 'wss:') return false;
-    if (url.username || url.password) return false;
-    const sensitiveKeys = new Set(['token', 'access_token', 'password', 'username', 'secret', 'apikey', 'api_key']);
-    return [...url.searchParams.keys()].every((key) => !sensitiveKeys.has(key.toLowerCase()));
+    if (url.username || url.password || url.hash) return false;
+    return [...url.searchParams.keys()].every((key) => !isSensitiveRuntimeQueryKey(key));
   } catch {
     return false;
   }
@@ -595,7 +662,7 @@ export function assertNoLocalMachinePaths(value: unknown, location = '$'): void 
 
 /** 生成部署包内 README，说明运行方式与安全边界。 */
 export function createDeploymentReadme(exportName: string): string {
-  return `# ${exportName}\n\n此目录是 ZENDING 3D EDITOR 导出的只读 Web 部署工程。\n\n## 使用方式\n\n1. 将整个目录部署到支持静态文件的 HTTP/HTTPS 服务器。\n2. 不要直接双击 index.html；浏览器需要通过 HTTP/HTTPS 加载模型、脚本和 Worker。\n3. 页面、资源路径和 MQTT 配置位于 runtime-config.json，修改后刷新页面即可生效。\n4. MQTT 是否启用取自安全清理后的场景配置；本地模拟器默认关闭，地址必须使用 ws:// 或 wss://，且配置中不得包含账号、密码或长期 Token。\n\n## 目录说明\n\n- index.html / assets：只读 Web Viewer。\n- runtime-config.json：部署期可修改配置。\n- project/scene.json：已移除本机路径的运行时场景。\n- project/asset-manifest.json：资源 URL、相对路径、大小和 SHA-256。\n- project/assets：模型、环境、天空盒、CAD、脚本与贴图资源。\n\n带外置 TypeScript 模型脚本的工程需要部署站点 CSP 允许可信脚本运行链路所需的 unsafe-eval。\n`;
+  return `# ${exportName}\n\n此目录是 ZENDING 3D EDITOR 导出的只读 Web 部署工程。\n\n## 使用方式\n\n1. 将整个目录部署到支持静态文件的 HTTP/HTTPS 服务器。\n2. 不要直接双击 index.html；浏览器需要通过 HTTP/HTTPS 加载模型、脚本和 Worker。\n3. 页面、资源路径和 MQTT 配置位于 runtime-config.json，修改后刷新页面即可生效。\n4. MQTT 是否启用取自安全清理后的场景配置；本地模拟器默认关闭，地址必须使用 ws://、wss:// 或同源相对路径（如 /mqtt），且配置中不得包含账号、密码或长期 Token。\n\n## 目录说明\n\n- index.html / assets：只读 Web Viewer。\n- runtime-config.json：部署期可修改配置。\n- project/scene.json：已移除本机路径的运行时场景。\n- project/asset-manifest.json：资源 URL、相对路径、大小和 SHA-256。\n- project/assets：模型、环境、天空盒、CAD、脚本与贴图资源。\n\n带外置 TypeScript 模型脚本的工程需要部署站点 CSP 允许可信脚本运行链路所需的 unsafe-eval。\n`;
 }
 
 /** 读取长度受限的字符串字段。 */

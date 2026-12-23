@@ -18,6 +18,14 @@ const CHUNK_TIMEOUT_OVERHEAD_MS = 15_000;
 const MAX_CHUNK_UPLOAD_TIMEOUT_MS = 5 * 60_000;
 export const DEFAULT_UPLOAD_CHUNK_CONCURRENCY = 4;
 const MAX_UPLOAD_CHUNK_CONCURRENCY = 8;
+const MAX_LEGACY_SERIAL_UPLOAD_ORIGINS = 64;
+const UPLOAD_CHUNK_MISSING_ERROR_CODE = 'DIGITAL_TWIN_UPLOAD_CHUNK_MISSING';
+const legacySerialUploadOrigins = new Set<string>();
+
+/** 仅用于测试隔离：清空进程内旧版中台串行上传降级记忆。 */
+export function resetUploadConcurrencyFallbacksForTests(): void {
+  legacySerialUploadOrigins.clear();
+}
 
 export type DigitalTwinUploadClientOptions = {
   /** 分片上传受控并发度（默认 4，范围 1-8）。 */
@@ -209,88 +217,141 @@ export class DigitalTwinUploadClient {
     onProgress: (uploadedBytes: number, totalBytes: number) => void,
   ): Promise<DigitalTwinUploadSession> {
     const stat = await fs.stat(filePath);
-    if (!stat.isFile() || stat.size !== session.fileSize) throw new Error(`待上传 ${session.packageType} 工程包大小已变化。`);
-    let current = await this.uploadDetail(session.uploadId, signal);
-    assertMatchingUploadSession(session, current);
-    const pending = createPendingChunkIndexes(stat.size, current.chunkSize, current.uploadedChunks);
-    const uploadedChunkSet = new Set<number>(current.uploadedChunks);
+    if (!stat.isFile() || stat.size !== session.fileSize) {
+      throw new Error(`待上传 ${session.packageType} 工程包大小已变化。`);
+    }
+    const originKey = resolveUploadOriginKey(this.baseUrl);
+    const effectiveConcurrency = originKey && legacySerialUploadOrigins.has(originKey)
+      ? 1
+      : this.chunkConcurrency;
+    const initialDetail = await this.uploadDetail(session.uploadId, signal);
+    assertMatchingUploadSession(session, initialDetail);
+    const { uploadId, chunkSize } = initialDetail;
+    const pending = createPendingChunkIndexes(stat.size, chunkSize, initialDetail.uploadedChunks);
+    const uploadedChunkSet = new Set<number>(initialDetail.uploadedChunks);
     let uploadedBytes = Math.min(
-      Math.max(current.receivedBytes, sumUploadedChunkBytes(uploadedChunkSet, stat.size, current.chunkSize)),
+      Math.max(
+        initialDetail.receivedBytes,
+        sumUploadedChunkBytes(uploadedChunkSet, stat.size, chunkSize),
+      ),
       stat.size,
     );
     onProgress(uploadedBytes, stat.size);
+
+    const uploadOneChunk = async (
+      handle: Awaited<ReturnType<typeof fs.open>>,
+      chunkIndex: number,
+      activeSignal: AbortSignal,
+    ): Promise<void> => {
+      throwIfAborted(activeSignal);
+      const offset = chunkIndex * chunkSize;
+      const expectedBytes = Math.min(chunkSize, stat.size - offset);
+      const buffer = Buffer.allocUnsafe(expectedBytes);
+      const read = await handle.read(buffer, 0, expectedBytes, offset);
+      if (read.bytesRead !== expectedBytes) throw new Error(`读取上传分片 ${chunkIndex} 不完整。`);
+      const updated = await retryTransient(
+        () => this.uploadChunk(uploadId, chunkIndex, buffer, activeSignal),
+        activeSignal,
+      );
+      assertMatchingUploadSession(session, updated);
+      uploadedChunkSet.add(chunkIndex);
+      for (const serverChunk of updated.uploadedChunks) uploadedChunkSet.add(serverChunk);
+      const localReceived = sumUploadedChunkBytes(uploadedChunkSet, stat.size, chunkSize);
+      const nextUploaded = Math.min(
+        Math.max(uploadedBytes, updated.receivedBytes, localReceived),
+        stat.size,
+      );
+      if (nextUploaded >= uploadedBytes) {
+        uploadedBytes = nextUploaded;
+        onProgress(uploadedBytes, stat.size);
+      }
+    };
+
+    let usedParallelUpload = false;
     const handle = await fs.open(filePath, 'r');
     try {
-      const uploadOneChunk = async (chunkIndex: number, activeSignal: AbortSignal): Promise<void> => {
-        throwIfAborted(activeSignal);
-        const offset = chunkIndex * current.chunkSize;
-        const expectedBytes = Math.min(current.chunkSize, stat.size - offset);
-        const buffer = Buffer.allocUnsafe(expectedBytes);
-        const read = await handle.read(buffer, 0, expectedBytes, offset);
-        if (read.bytesRead !== expectedBytes) throw new Error(`读取上传分片 ${chunkIndex} 不完整。`);
-        const updated = await retryTransient(
-          () => this.uploadChunk(current.uploadId, chunkIndex, buffer, activeSignal),
-          activeSignal,
-        );
-        assertMatchingUploadSession(session, updated);
-        current = updated;
-        uploadedChunkSet.add(chunkIndex);
-        for (const serverChunk of updated.uploadedChunks) uploadedChunkSet.add(serverChunk);
-        const localReceived = sumUploadedChunkBytes(uploadedChunkSet, stat.size, current.chunkSize);
-        const nextUploaded = Math.min(Math.max(uploadedBytes, updated.receivedBytes, localReceived), stat.size);
-        if (nextUploaded >= uploadedBytes) {
-          uploadedBytes = nextUploaded;
-          onProgress(uploadedBytes, stat.size);
-        }
-      };
-
       if (pending.length > 0) {
         // 先上传首片探测会话可用性，避免服务端故障或立即取消时并发发送多片大块载荷。
-        await uploadOneChunk(pending[0], signal);
+        await uploadOneChunk(handle, pending[0], signal);
       }
       if (pending.length > 1) {
         const remaining = pending.slice(1);
-        const batchController = new AbortController();
-        const onParentAbort = (): void => batchController.abort();
-        if (signal.aborted) batchController.abort();
-        else signal.addEventListener('abort', onParentAbort, { once: true });
-        let nextCursor = 0;
-        let failed = false;
-        let firstError: unknown;
-        try {
-          const workerCount = Math.min(this.chunkConcurrency, remaining.length);
-          await Promise.all(Array.from({ length: workerCount }, async () => {
-            while (!failed && !batchController.signal.aborted) {
-              const currentIndex = nextCursor;
-              nextCursor += 1;
-              if (currentIndex >= remaining.length) return;
-              try {
-                await uploadOneChunk(remaining[currentIndex], batchController.signal);
-              } catch (error) {
-                if (!failed) {
-                  failed = true;
-                  firstError = error;
-                  batchController.abort();
+        const workerCount = Math.min(effectiveConcurrency, remaining.length);
+        if (workerCount <= 1) {
+          for (const chunkIndex of remaining) {
+            await uploadOneChunk(handle, chunkIndex, signal);
+          }
+        } else {
+          usedParallelUpload = true;
+          const batchController = new AbortController();
+          const onParentAbort = (): void => batchController.abort();
+          if (signal.aborted) batchController.abort();
+          else signal.addEventListener('abort', onParentAbort, { once: true });
+          let nextCursor = 0;
+          let failed = false;
+          let firstError: unknown;
+          try {
+            await Promise.all(
+              Array.from({ length: workerCount }, async () => {
+                while (!failed && !batchController.signal.aborted) {
+                  const currentIndex = nextCursor;
+                  nextCursor += 1;
+                  if (currentIndex >= remaining.length) return;
+                  try {
+                    await uploadOneChunk(handle, remaining[currentIndex], batchController.signal);
+                  } catch (error) {
+                    if (!failed) {
+                      failed = true;
+                      firstError = error;
+                      batchController.abort();
+                    }
+                    return;
+                  }
                 }
-                return;
-              }
-            }
-          }));
-        } finally {
-          signal.removeEventListener('abort', onParentAbort);
-          batchController.abort();
-        }
-        if (failed) {
-          if (signal.aborted) throw createAbortError();
-          throw firstError;
+              }),
+            );
+          } finally {
+            signal.removeEventListener('abort', onParentAbort);
+            batchController.abort();
+          }
+          if (failed) {
+            if (signal.aborted) throw createAbortError();
+            throw firstError;
+          }
         }
       }
     } finally {
       await handle.close();
     }
-    const completed = await this.completeUpload(current.uploadId, signal);
-    assertMatchingUploadSession(session, completed);
-    return completed;
+
+    try {
+      const completed = await this.completeUpload(uploadId, signal);
+      assertMatchingUploadSession(session, completed);
+      return completed;
+    } catch (error) {
+      if (!usedParallelUpload || !isUploadChunkMissingError(error)) {
+        throw error;
+      }
+      const detail = await this.uploadDetail(uploadId, signal);
+      assertMatchingUploadSession(session, detail);
+      const missing = createPendingChunkIndexes(stat.size, detail.chunkSize, detail.uploadedChunks);
+      if (missing.length === 0) {
+        throw error;
+      }
+      // 确认该中台存在旧版并发丢片行为：记住 Origin，使紧接着的 DIST 与后续发布直接串行上传。
+      rememberLegacySerialUploadOrigin(originKey);
+      const repairHandle = await fs.open(filePath, 'r');
+      try {
+        for (const chunkIndex of missing) {
+          await uploadOneChunk(repairHandle, chunkIndex, signal);
+        }
+      } finally {
+        await repairHandle.close();
+      }
+      const completedAfterRepair = await this.completeUpload(uploadId, signal);
+      assertMatchingUploadSession(session, completedAfterRepair);
+      return completedAfterRepair;
+    }
   }
 
   async uploadDetail(uploadId: string, signal: AbortSignal): Promise<DigitalTwinUploadSession> {
@@ -420,6 +481,30 @@ export class DigitalTwinUploadClient {
       signal.removeEventListener('abort', abort);
     }
   }
+}
+
+function isUploadChunkMissingError(error: unknown): error is DigitalTwinApiError {
+  return error instanceof DigitalTwinApiError && error.code === UPLOAD_CHUNK_MISSING_ERROR_CODE;
+}
+
+function resolveUploadOriginKey(baseUrl: string): string | null {
+  try {
+    const origin = new URL(baseUrl).origin;
+    return origin && origin !== 'null' ? origin : null;
+  } catch {
+    return null;
+  }
+}
+
+function rememberLegacySerialUploadOrigin(originKey: string | null): void {
+  if (!originKey) return;
+  if (legacySerialUploadOrigins.has(originKey)) {
+    legacySerialUploadOrigins.delete(originKey);
+  } else if (legacySerialUploadOrigins.size >= MAX_LEGACY_SERIAL_UPLOAD_ORIGINS) {
+    const oldest = legacySerialUploadOrigins.values().next().value;
+    if (oldest !== undefined) legacySerialUploadOrigins.delete(oldest);
+  }
+  legacySerialUploadOrigins.add(originKey);
 }
 
 function sumUploadedChunkBytes(

@@ -5,6 +5,7 @@ import type { HistoryTimeRange } from '../runtime/history/historyReplayContract'
 import { readUtf8ResponseText } from '../shared/text/strictUtf8';
 import { parseDataPlatformJson } from '../../electron/shared/dataPlatformJson.ts';
 import {
+  applyDigitalTwinRuntimeConfig as applyDigitalTwinRuntimeConfigCore,
   parseDigitalTwinProjectRuntimeConfig,
   type DigitalTwinProjectRuntimeConfig,
   type PlayerRuntimeConfig,
@@ -98,19 +99,9 @@ export async function fetchDigitalTwinRuntimeConfig(
 export function applyDigitalTwinRuntimeConfig(
   config: PlayerRuntimeConfig,
   runtimeConfig: DigitalTwinProjectRuntimeConfig | null,
+  pageBaseUrl?: string,
 ): PlayerRuntimeConfig {
-  if (!runtimeConfig) return config;
-  if (!runtimeConfig.runtimeEnabled) throw new Error('该数字孪生项目当前已在数据中台停用。');
-  // 中台未配置地址时沿用已校验的发布包地址，避免空值覆盖导致 MQTT 被禁用。
-  const address = runtimeConfig.mqttBrokerUrl ?? config.mqtt.address;
-  return {
-    ...config,
-    mqtt: {
-      ...config.mqtt,
-      address,
-      enabled: config.mqtt.enabled && Boolean(address) && config.mqtt.subscriptions.length > 0,
-    },
-  };
+  return applyDigitalTwinRuntimeConfigCore(config, runtimeConfig, pageBaseUrl);
 }
 
 /** 按已确认的发布版本读取场景，保留 SceneSerializer 的统一校验入口。 */

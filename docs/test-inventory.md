@@ -397,7 +397,7 @@
 | tests/digitalTwin/publishedResponseCache.test.mjs | 包含文件/源码断言候选；node-contract/resources | test:contracts、test:contracts:resources | 未证明跨平台 | 前置 npm run build:electron；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/digitalTwin/publishedSkyboxCameraBounds.test.ts | NullEngine；包含文件/源码断言候选 | test、test:ci、test:digital-twin、test:digital-twin:unit、test:native-skybox | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/digitalTwin/regionViewProtocol.test.ts | Node 测试候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types | .github/workflows/ci.yml: windows-latest |
-| tests/digitalTwin/runtimeConfig.test.ts | Node 测试候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types | .github/workflows/ci.yml: windows-latest |
+| tests/digitalTwin/runtimeConfig.test.ts | Node 测试候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types；含全局状态/环境变量；保留独立进程 | .github/workflows/ci.yml: windows-latest |
 | tests/digitalTwin/sceneCadReferenceSanitizer.test.ts | Node 测试候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types | .github/workflows/ci.yml: windows-latest |
 | tests/digitalTwin/sceneFilePath.test.ts | Node 测试候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types | .github/workflows/ci.yml: windows-latest |
 | tests/digitalTwin/sceneFileVersion.test.ts | Node 测试候选 | test、test:ci、test:digital-twin、test:digital-twin:unit、test:lighting-unified | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
