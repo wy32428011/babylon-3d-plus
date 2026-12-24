@@ -4,6 +4,8 @@
 
 ## 最近完成
 
+- 2026-12-24：修复发布版涂装线停止器出现平行偏移副本及立标偶发不可见/懒加载失败不重试的问题。① `ModelAssetRuntimeController.normalizeModelContentOrigin` 改为仅平移 `model.contentRoot`，不再遍历平移 `model.root` 下的外来子节点，避免发布版大 GLB 下载完成前已挂载的停止器 `pinMesh`/`pickMesh` 被整组带偏而文字立标与聚焦包围盒仍在原位；② `PaintingLineStopperInteractionRuntime.syncLabels` 在 `mapRoot` 禁用态提前返回且不污染 `hasSyncedLabels` 与矩阵缓存，修复初始禁用后再启用时立标停留在世界原点被视锥剔除的问题；③ `loadPaintingLineRuntime` 与 `loadPaintingLineDeclarations` 在加载失败时清理 Promise 缓存并捕获调用侧拒绝，允许网络抖动后重试。
+
 - 2026-12-24：涂装线道岔（DC）文字立标同步抬升至控制点上方 2.2 m——编辑态 ST/DC 覆盖层中 ST 与 DC 立标统一使用 `PAINTING_LINE_DEVICE_LABEL_HEIGHT_OFFSET_METERS`（原常量 `PAINTING_LINE_STOPPER_LABEL_HEIGHT_OFFSET_METERS` 更名，值保持 2.2），运行态停止器交互立标同步引用该共享常量；圆球标记（+0.7 m）、引线及拾取/选择行为不变。
 
 - 2026-12-24：涂装线停止器文字立标抬升——立标中心由线体控制点上方 1.2 m 抬至 2.2 m（`PAINTING_LINE_STOPPER_LABEL_HEIGHT_OFFSET_METERS`），编辑态 ST/DC 覆盖层与运行预览/发布 Viewer 的停止器交互标记同步生效，使立标底边高于线体梁柱钢构顶部，减少与模型内梁柱重叠；停止器橙色圆球（+0.7 m）与引线位置不变，道岔（DC）标记与立标（+1.2 m）保持原高度，拾取、高亮与聚焦逻辑不变。

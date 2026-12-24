@@ -1065,11 +1065,8 @@ export class ModelAssetRuntimeController {
     const inverseRootMatrix = model.root.getWorldMatrix().clone().invert();
     const localBottomCenter = Vector3.TransformCoordinates(bottomCenter, inverseRootMatrix);
 
-    for (const child of model.root.getChildren()) {
-      if (child instanceof TransformNode) {
-        child.position.subtractInPlace(localBottomCenter);
-      }
-    }
+    // 仅平移模型自身内容节点，避免把异步加载完成前已挂到 root 下的停止器批次、内置货格或编辑标记一并带偏。
+    model.contentRoot.position.subtractInPlace(localBottomCenter);
     return result;
   }
 

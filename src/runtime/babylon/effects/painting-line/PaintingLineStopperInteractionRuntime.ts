@@ -348,26 +348,30 @@ export class PaintingLineStopperInteractionRuntime {
 
   private syncLabels(): void {
     if (!this.mapRoot) return;
+    const enabled = this.mapRoot.isEnabled();
+    if (!enabled) {
+      if (this.lastEnabled !== false) {
+        this.pinMesh?.setEnabled(false);
+        this.pickMesh?.setEnabled(false);
+        for (const proxy of this.highlightProxies.values()) {
+          if (!proxy.isDisposed()) proxy.setEnabled(false);
+        }
+        for (const batch of this.labelBatches) batch.mesh.setEnabled(false);
+        this.lastEnabled = false;
+      }
+      return;
+    }
     const worldMatrix = ensureSyncedWorldMatrix(this.mapRoot);
     const cameraMatrix = this.scene.activeCamera?.getWorldMatrix() ?? IDENTITY_MATRIX;
-    const enabled = this.mapRoot.isEnabled();
     const worldChanged = !this.hasSyncedLabels || !matrixValuesEqual(worldMatrix.m, this.lastWorldMatrixValues);
     const cameraChanged = !this.hasSyncedLabels || !matrixValuesEqual(cameraMatrix.m, this.lastCameraMatrixValues);
     if (!worldChanged && !cameraChanged && this.lastEnabled === enabled) {
       return;
     }
-    this.pinMesh?.setEnabled(enabled);
-    this.pickMesh?.setEnabled(enabled);
+    this.pinMesh?.setEnabled(true);
+    this.pickMesh?.setEnabled(true);
     for (const proxy of this.highlightProxies.values()) {
-      if (!proxy.isDisposed()) proxy.setEnabled(enabled);
-    }
-    if (!enabled) {
-      for (const batch of this.labelBatches) batch.mesh.setEnabled(false);
-      copyMatrixValues(worldMatrix.m, this.lastWorldMatrixValues);
-      copyMatrixValues(cameraMatrix.m, this.lastCameraMatrixValues);
-      this.hasSyncedLabels = true;
-      this.lastEnabled = false;
-      return;
+      if (!proxy.isDisposed()) proxy.setEnabled(true);
     }
     const worldScaling = this.mapRoot.absoluteScaling;
 

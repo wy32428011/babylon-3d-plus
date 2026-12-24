@@ -34,6 +34,9 @@ function loadPaintingLineDeclarations(): Promise<PaintingLineDeclarationReaders>
   ]).then(([rig, map]) => {
     paintingLineDeclarationReaders = { rig: rig.getPaintingLineRigDeclaration, map: map.getPaintingLineMapDeclaration };
     return paintingLineDeclarationReaders;
+  }).catch((error: unknown) => {
+    paintingLineDeclarationPromise = null;
+    throw error;
   });
 }
 import type { EffectRuntimeTarget } from '../../../editor/model/effectConfiguration';
@@ -385,7 +388,7 @@ export class ScenePoiAndEffectsController {
       resolvePaintingLineRig: id => {
         const source = this.dependencies.document.syncedEntities.get(id)?.components.modelAsset;
         if (!paintingLineDeclarationReaders) {
-          void loadPaintingLineDeclarations();
+          void loadPaintingLineDeclarations().catch(() => undefined);
           return null;
         }
         return paintingLineDeclarationReaders.rig(source);
@@ -393,7 +396,7 @@ export class ScenePoiAndEffectsController {
       resolvePaintingLineMap: id => {
         const root = this.dependencies.assets.models.get(id)?.root;
         if (!paintingLineDeclarationReaders) {
-          void loadPaintingLineDeclarations();
+          void loadPaintingLineDeclarations().catch(() => undefined);
           return null;
         }
         const declaration = paintingLineDeclarationReaders.map(

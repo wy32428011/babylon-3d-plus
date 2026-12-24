@@ -492,3 +492,35 @@ test('接触支撑位合并多个节点的底面中心，任一节点缺失时�
     engine.dispose();
   }
 });
+
+
+test('normalizeModelContentOrigin 仅平移 contentRoot，不带动已提前挂载到 root 下的同级外来子节点', () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  try {
+    const root = new TransformNode('map-root', scene);
+    const contentRoot = new TransformNode('map-content', scene);
+    contentRoot.parent = root;
+    const body = MeshBuilder.CreateBox('track-body', { width: 2, height: 2, depth: 2 }, scene);
+    body.parent = contentRoot;
+    body.position.set(12, 3, -7);
+
+    // 模拟异步 GLB 就绪前已挂在 model.root 下的停止器批次或内置货格节点。
+    const externalMesh = MeshBuilder.CreateBox('external-stopper-pin', { size: 0.5 }, scene);
+    externalMesh.parent = root;
+    const externalNode = new TransformNode('external-slot-root', scene);
+    externalNode.parent = root;
+
+    const controller = Object.create(ModelAssetRuntimeController.prototype) as ModelAssetRuntimeController;
+    assert.equal(controller.normalizeModelContentOrigin({ root, contentRoot } as never), 'bounds-bottom');
+
+    const bottomCenter = getMeshesWorldBottomCenter([body]);
+    assert.ok(bottomCenter);
+    assert.ok(Vector3.Distance(bottomCenter, new Vector3(0, 0, 0)) < 1e-6);
+    assert.ok(Vector3.Distance(externalMesh.position, new Vector3(0, 0, 0)) < 1e-6);
+    assert.ok(Vector3.Distance(externalNode.position, new Vector3(0, 0, 0)) < 1e-6);
+  } finally {
+    scene.dispose();
+    engine.dispose();
+  }
+});

@@ -75,6 +75,7 @@ let loadPaintingLineRuntime;
 let readGeneratedUnitClickTarget;
 let ScenePickingAndSelectionController;
 let SceneWorldBoundsController;
+let ModelAssetRuntimeController;
 let buildClickEventAssetClickedPayload;
 let resolveGeneratedUnitClick;
 let isDigitalTwinClickPayload;
@@ -176,6 +177,10 @@ try {
   ).href));
   ({ SceneWorldBoundsController } = await import(new URL(
     'runtime/babylon/scene-runtime/SceneWorldBoundsController.ts',
+    SOURCE_ROOT,
+  ).href));
+  ({ ModelAssetRuntimeController } = await import(new URL(
+    'runtime/babylon/scene-runtime/ModelAssetRuntimeController.ts',
     SOURCE_ROOT,
   ).href));
   ({ buildClickEventAssetClickedPayload, resolveGeneratedUnitClick } = await import(new URL(
@@ -509,6 +514,112 @@ test('PaintingLineStopperInteractionRuntime 相机移动原地 updateVerticesDat
       }
       assert.equal(setCalls, 0, '相机移动时不应重建 VBO (setVerticesData)');
       assert.equal(updateCalls, 3, '相机移动时应原地 updateVerticesData');
+    } finally {
+      runtime.dispose();
+      scene.dispose();
+      engine.dispose();
+    }
+  });
+});
+
+test('PaintingLineStopperInteractionRuntime 在 mapRoot 初始禁用后启用时仍正确计算标签世界坐标与包围盒', () => {
+  withMockOffscreenCanvas(() => {
+    const engine = new NullEngine();
+    const scene = new Scene(engine);
+    const camera = new FreeCamera('camera', new Vector3(0, 8, -20), scene);
+    camera.setTarget(new Vector3(15, 0, 0));
+    const mapRoot = new TransformNode('stopper_map_disabled', scene);
+    mapRoot.position.set(10, 2, 5);
+    mapRoot.setEnabled(false);
+    const declaration = createSyntheticDeclaration();
+    const runtime = new PaintingLineStopperInteractionRuntime(scene, 'gen-disabled');
+    try {
+      const options = { mapEntityId: 'map-1', mapRoot, declaration, enabled: true };
+      runtime.sync(options);
+      const labelMesh = scene.getMeshByName('gen-disabled_paintingLineStopperLabels_0');
+      const pinMesh = scene.getMeshByName('gen-disabled_paintingLineStopperMarkers');
+      const pickMesh = scene.getMeshByName('gen-disabled_paintingLineStopperPicks');
+      assert.ok(labelMesh && pinMesh && pickMesh);
+      assert.equal(labelMesh.isEnabled(), false);
+      assert.equal(pinMesh.isEnabled(), false);
+      assert.equal(pickMesh.isEnabled(), false);
+
+      // 保持 mapRoot 变换不变仅恢复启用，不得因禁用期缓存了矩阵而让标签停留在原点。
+      mapRoot.setEnabled(true);
+      runtime.sync(options);
+      assert.equal(labelMesh.isEnabled(), true);
+      assert.equal(pinMesh.isEnabled(), true);
+      assert.equal(pickMesh.isEnabled(), true);
+
+      const expectedBounds = runtime.getStopperWorldBounds(
+        createPaintingLineStopperRuntimeEntityId('gen-disabled', declaration.segments[0].from),
+      );
+      assert.ok(expectedBounds);
+      const expectedFirstX = (expectedBounds.minimum.x + expectedBounds.maximum.x) / 2;
+      const expectedFirstY = (expectedBounds.minimum.y + expectedBounds.maximum.y) / 2;
+      const expectedFirstZ = (expectedBounds.minimum.z + expectedBounds.maximum.z) / 2;
+
+      const center = labelMesh.getBoundingInfo().boundingBox.centerWorld;
+      assert.ok(center.x >= expectedFirstX, `标签包围盒 X 应位于停止器世界坐标而非原点，实际为 ${center.x}`);
+      assert.ok(center.y > expectedFirstY, `标签包围盒 Y 应位于停止器世界坐标而非原点，实际为 ${center.y}`);
+      assert.ok(Math.abs(center.z - expectedFirstZ) < 1e-4 || center.z >= expectedFirstZ, `标签包围盒 Z 应位于停止器世界坐标而非原点，实际为 ${center.z}`);
+
+      const positions = labelMesh.getVerticesData('position');
+      assert.ok(positions && positions.length >= 12);
+      const firstQuadCenterX = (positions[0] + positions[3] + positions[6] + positions[9]) / 4;
+      const firstQuadCenterY = (positions[1] + positions[4] + positions[7] + positions[10]) / 4;
+      const firstQuadCenterZ = (positions[2] + positions[5] + positions[8] + positions[11]) / 4;
+      assert.ok(Math.abs(firstQuadCenterX - expectedFirstX) < 1e-4, `首块标签顶点 X 应位于停止器世界坐标 ${expectedFirstX}，实际为 ${firstQuadCenterX}`);
+      assert.ok(firstQuadCenterY > expectedFirstY, `首块标签顶点 Y 应高于球体中心 ${expectedFirstY}，实际为 ${firstQuadCenterY}`);
+      assert.ok(Math.abs(firstQuadCenterZ - expectedFirstZ) < 1e-4, `首块标签顶点 Z 应位于停止器世界坐标 ${expectedFirstZ}，实际为 ${firstQuadCenterZ}`);
+    } finally {
+      runtime.dispose();
+      scene.dispose();
+      engine.dispose();
+    }
+  });
+});
+
+test('PaintingLineStopperInteractionRuntime 早于 GLB 挂载时不受 normalizeModelContentOrigin 平移偏移', () => {
+  withMockOffscreenCanvas(() => {
+    const engine = new NullEngine();
+    const scene = new Scene(engine);
+    const camera = new FreeCamera('camera', new Vector3(0, 8, -20), scene);
+    camera.setTarget(new Vector3(15, 0, 0));
+    const mapRoot = new TransformNode('stopper_map_race', scene);
+    const contentRoot = new TransformNode('stopper_map_content', scene);
+    contentRoot.parent = mapRoot;
+    const declaration = createSyntheticDeclaration();
+    const runtime = new PaintingLineStopperInteractionRuntime(scene, 'gen-race');
+    try {
+      const options = { mapEntityId: 'map-race', mapRoot, declaration, enabled: true };
+      runtime.sync(options);
+
+      // 模拟大 GLB 稍后加载完成且内容网格偏离原点。
+      const body = MeshBuilder.CreateBox('track_body', { width: 4, height: 2, depth: 4 }, scene);
+      body.parent = contentRoot;
+      body.position.set(25, 4, -12);
+
+      const controller = Object.create(ModelAssetRuntimeController.prototype);
+      assert.equal(controller.normalizeModelContentOrigin({ root: mapRoot, contentRoot }), 'bounds-bottom');
+
+      const pinMesh = scene.getMeshByName('gen-race_paintingLineStopperMarkers');
+      const pickMesh = scene.getMeshByName('gen-race_paintingLineStopperPicks');
+      const labelMesh = scene.getMeshByName('gen-race_paintingLineStopperLabels_0');
+      assert.ok(pinMesh && pickMesh && labelMesh);
+      assert.ok(Vector3.Distance(pinMesh.position, Vector3.Zero()) < 1e-6);
+      assert.ok(Vector3.Distance(pickMesh.position, Vector3.Zero()) < 1e-6);
+
+      const stopperId = declaration.segments[0].from;
+      const bounds = runtime.getStopperWorldBounds(createPaintingLineStopperRuntimeEntityId('gen-race', stopperId));
+      assert.ok(bounds);
+      const pinMatrices = pinMesh.thinInstanceGetWorldMatrices();
+      const firstPinCenter = pinMatrices[0].getTranslation();
+      const boundsCenter = bounds.minimum.add(bounds.maximum).scale(0.5);
+      assert.ok(
+        Vector3.Distance(firstPinCenter, boundsCenter) < 1e-4,
+        `停止器球体世界位置应与聚焦包围盒中心一致，actual=${firstPinCenter.toString()} expected=${boundsCenter.toString()}`,
+      );
     } finally {
       runtime.dispose();
       scene.dispose();

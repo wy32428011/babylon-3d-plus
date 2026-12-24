@@ -46,6 +46,9 @@ export function loadPaintingLineRuntime(): Promise<PaintingLineRuntimeConstructo
   return paintingLineRuntimePromise ??= import('./painting-line/PaintingLineGeneratorRuntime.ts').then(module => {
     paintingLineRuntimeConstructor = module.PaintingLineGeneratorRuntime;
     return paintingLineRuntimeConstructor;
+  }).catch((error: unknown) => {
+    paintingLineRuntimePromise = null;
+    throw error;
   });
 }
 
@@ -238,7 +241,7 @@ export class PoiEffectRuntime {
     if (!paintingLineRuntimeConstructor) {
       void loadPaintingLineRuntime().then(() => {
         if (!this.disposed) this.syncPaintingLine(entity, selected, visible, pickable);
-      });
+      }).catch(() => undefined);
       return;
     }
     const component = sanitizePaintingLineGeneratorConfig(raw);
