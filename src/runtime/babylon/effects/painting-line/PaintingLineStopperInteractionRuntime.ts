@@ -16,7 +16,7 @@ import {
   matrixValuesEqual,
 } from './paintingLineRuntimeTransforms';
 import './paintingLineStopperClickAdapter';
-import { PAINTING_LINE_STOPPER_LABEL_HEIGHT_OFFSET_METERS } from './paintingLineTrack';
+import { PAINTING_LINE_DEVICE_LABEL_HEIGHT_OFFSET_METERS } from './paintingLineTrack';
 
 export function createPaintingLineStopperRuntimeEntityId(generatorId: string, stopperId: string): string {
   return `runtime_painting_line_stopper:${generatorId}:${stopperId}`;
@@ -105,7 +105,7 @@ export class PaintingLineStopperInteractionRuntime {
         pinPosition: new Vector3(device.position.x, device.position.y + 0.7, device.position.z),
         labelPosition: new Vector3(
           device.position.x,
-          device.position.y + PAINTING_LINE_STOPPER_LABEL_HEIGHT_OFFSET_METERS,
+          device.position.y + PAINTING_LINE_DEVICE_LABEL_HEIGHT_OFFSET_METERS,
           device.position.z,
         ),
       };

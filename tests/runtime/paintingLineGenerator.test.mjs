@@ -459,10 +459,10 @@ test('线体旋转、平移和缩放时控制点 label 保持对应世界位置'
         `停止器 label=${label.absolutePosition.asArray()} expected=${expected.asArray()}`);
       assert.ok(Math.abs(pin.position.y - (st17.position.y + 0.7)) < 0.0001, '停止器圆球保持原高度');
       const expectedDc = Vector3.TransformCoordinates(
-        new Vector3(dc11.position.x, dc11.position.y + 1.2, dc11.position.z),
+        new Vector3(dc11.position.x, dc11.position.y + 2.2, dc11.position.z),
         worldMatrix,
       );
-      assert.ok(Vector3.Distance(dc11Label.absolutePosition, expectedDc) < 0.0001, '道岔 label 保持原高度');
+      assert.ok(Vector3.Distance(dc11Label.absolutePosition, expectedDc) < 0.0001, '道岔 label 同步抬升至 2.2m');
       assert.ok(Vector3.Distance(label.scaling, mapRoot.absoluteScaling) < 0.0001);
     };
     assertLabelPosition();

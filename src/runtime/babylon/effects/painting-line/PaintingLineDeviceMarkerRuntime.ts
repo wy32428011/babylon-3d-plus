@@ -23,7 +23,7 @@ import {
   matrixValuesEqual,
 } from './paintingLineRuntimeTransforms';
 import { setPaintingLineStaticHighlightOverride } from './paintingLineBatchSuppression';
-import { PAINTING_LINE_STOPPER_LABEL_HEIGHT_OFFSET_METERS } from './paintingLineTrack';
+import { PAINTING_LINE_DEVICE_LABEL_HEIGHT_OFFSET_METERS } from './paintingLineTrack';
 
 export type PaintingLineDevicePick = { entityId: string; deviceId: string };
 export type PaintingLineSegmentPick = { entityId: string; segmentId: string };
@@ -254,7 +254,7 @@ export class PaintingLineDeviceMarkerRuntime {
             mesh: label,
             localPosition: new Vector3(
               device.position.x,
-              device.position.y + (device.kind === 'switch' ? 1.2 : PAINTING_LINE_STOPPER_LABEL_HEIGHT_OFFSET_METERS),
+              device.position.y + PAINTING_LINE_DEVICE_LABEL_HEIGHT_OFFSET_METERS,
               device.position.z,
             ),
           });
