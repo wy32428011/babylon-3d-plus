@@ -26,6 +26,7 @@ const MICRO_STUB_DOT_THRESHOLD = 0.2;
 const JUNCTION_SLICE_GAP_THRESHOLD_METERS = 1.5;
 const ROUTE_BACKOFF_STEP_METERS = 0.02;
 const ROUTE_BACKOFF_MAX_METERS = 1.5;
+const CROSS_STOPPER_CLEARANCE_METERS = 0.35;
 
 export type PaintingLineStopperState = {
   assetCode: string;
@@ -48,11 +49,21 @@ type PaintingLineVehicleAppearance = {
   paintColorValue: string | null;
 };
 
+export type PaintingLineRouteSegmentSpan = {
+  segmentId: string;
+  from: string;
+  to: string;
+  kind: PaintingLineMapSegment['kind'];
+  startDistance: number;
+  endDistance: number;
+};
+
 export type PaintingLineTrafficRoute = {
   key: string;
   segmentIds: readonly string[];
   segmentIdSet: ReadonlySet<string>;
   nodeIdSet: ReadonlySet<string>;
+  segmentSpans: readonly PaintingLineRouteSegmentSpan[];
   heightMeters: number;
   track: PaintingLineTrack;
   originStopperId: string | null;
@@ -239,6 +250,14 @@ export class PaintingLineTrafficGraph {
       segmentIds,
       segmentIdSet: new Set(segmentIds),
       nodeIdSet: new Set([nodeId]),
+      segmentSpans: [{
+        segmentId: segmentIds[0],
+        from: nodeId,
+        to: nodeId,
+        kind: 'segment',
+        startDistance: 0,
+        endDistance: track.lengthMeters,
+      }],
       heightMeters: track.heightMeters ?? position.y,
       track,
       originStopperId: null,
@@ -612,9 +631,14 @@ export class PaintingLineTrafficGraph {
   private resolveTrafficRoutePoints(
     segmentIds: readonly string[],
     switchStartIndex: number,
-  ): { points: PaintingLineMapPoint[]; switchDistances: number[] } | null {
+  ): {
+    points: PaintingLineMapPoint[];
+    switchDistances: number[];
+    segmentSpans: PaintingLineRouteSegmentSpan[];
+  } | null {
     const points: PaintingLineMapPoint[] = [];
     const switchDistances: number[] = [];
+    const segmentSpans: PaintingLineRouteSegmentSpan[] = [];
     let planarArc = 0;
     for (let index = 0; index < segmentIds.length; index += 1) {
       const segmentId = segmentIds[index];
@@ -649,18 +673,27 @@ export class PaintingLineTrafficGraph {
       }
       const append = previous && gapMeters <= 0.1 ? segPts.slice(1) : segPts;
       for (const pt of append) added.push({ x: pt.x, y: pt.y, z: pt.z });
+      const spanStart = planarArc;
       for (const pt of added) {
         const prev = points[points.length - 1];
         if (prev) planarArc += Math.hypot(pt.x - prev.x, pt.z - prev.z);
         points.push(pt);
       }
+      segmentSpans.push({
+        segmentId: segment.id,
+        from: segment.from,
+        to: segment.to,
+        kind: segment.kind,
+        startDistance: spanStart,
+        endDistance: planarArc,
+      });
       if (index >= switchStartIndex && segment.kind !== 'junction' && segment.from.startsWith('DC')
         && (this.outgoing.get(segment.from)?.length ?? 0) > 1) {
         const segStartDistance = index === 0 ? 0 : Math.max(0, planarArc - polylinePlanarLength(segPts));
         switchDistances.push(segStartDistance);
       }
     }
-    return points.length >= 2 ? { points, switchDistances } : null;
+    return points.length >= 2 ? { points, switchDistances, segmentSpans } : null;
   }
 
   private createRoute(
@@ -691,6 +724,7 @@ export class PaintingLineTrafficGraph {
       segmentIds: [...segmentIds],
       segmentIdSet,
       nodeIdSet,
+      segmentSpans: resolved.segmentSpans,
       heightMeters: track.heightMeters ?? 0,
       track,
       originStopperId,
@@ -781,6 +815,8 @@ export class PaintingLineStopperTrafficController {
   }
 
   setVehicleEnvelope(pairLengthsMeters: readonly number[], baseLengthMeters: number): void {
+    const prevEnvelope = this.vehicleEnvelopeMeters;
+    const prevRestSpan = this.vehicleRestSpanMeters;
     const envelope = baseLengthMeters + Math.max(...pairLengthsMeters);
     const restSpan = baseLengthMeters + (pairLengthsMeters[0] + pairLengthsMeters[1]) / 2;
     if (Number.isFinite(envelope) && envelope > 0) this.vehicleEnvelopeMeters = envelope;
@@ -794,6 +830,10 @@ export class PaintingLineStopperTrafficController {
         baseLengthMeters,
       };
       this.solvableEndCache = new WeakMap();
+    }
+    if (this.vehicleEnvelopeMeters > prevEnvelope + 1e-6
+      || this.vehicleRestSpanMeters > prevRestSpan + 1e-6) {
+      this.ensureQueuedRoutesLongEnough();
     }
     this.liftCoordinator.updateKinematics({
       restSpanMeters: this.vehicleRestSpanMeters > 0 ? this.vehicleRestSpanMeters : undefined,
@@ -923,7 +963,7 @@ export class PaintingLineStopperTrafficController {
           workpieceType: appearance?.workpieceType ?? null,
           paintColorValue: appearance?.paintColorValue ?? null,
         };
-        vehicle.distanceMeters = this.findSpawnDistance(vehicle, this.queueTargetDistance(vehicle));
+        vehicle.distanceMeters = this.queueTargetDistance(vehicle);
         this.vehicles.set(skidNo, vehicle);
         this.hooks.createVehicle(vehicle);
       }
@@ -1146,7 +1186,7 @@ export class PaintingLineStopperTrafficController {
       vehicle.stopperId = owner;
       vehicle.originStopperId = null;
       vehicle.positionInitialized = false;
-      vehicle.distanceMeters = this.findSpawnDistance(vehicle, this.queueTargetDistance(vehicle));
+      vehicle.distanceMeters = this.queueTargetDistance(vehicle);
     }
   }
 
@@ -1471,6 +1511,21 @@ export class PaintingLineStopperTrafficController {
     });
   }
 
+  private getRequiredSpacing(
+    vehicle: PaintingLineTrafficVehicle,
+    other: PaintingLineTrafficVehicle,
+    forSpawn: boolean,
+  ): number {
+    const spacing = this.getSpacingMeters();
+    const base = forSpawn ? spacing * 0.9 : spacing;
+    if (vehicle.state === 'queued' && other.state === 'queued'
+      && vehicle.stopperId !== null && other.stopperId !== null
+      && vehicle.stopperId !== other.stopperId) {
+      return Math.min(base, Math.max(0.2, this.vehicleEnvelopeMeters + CROSS_STOPPER_CLEARANCE_METERS));
+    }
+    return base;
+  }
+
   private applySpacingConstraints(
     vehicle: PaintingLineTrafficVehicle,
     requested: number,
@@ -1515,12 +1570,7 @@ export class PaintingLineStopperTrafficController {
       const otherPose = context.poses.get(other)!;
       if (Math.abs(vehicle.route.heightMeters - otherPose.y) >= VERTICAL_LAYER_SEPARATION_METERS) continue;
 
-      let requiredSpacing = spacing;
-      if (vehicle.state === 'queued' && other.state === 'queued'
-        && vehicle.stopperId !== null && other.stopperId !== null
-        && vehicle.stopperId !== other.stopperId) {
-        requiredSpacing = Math.min(spacing, Math.max(0.2, this.vehicleEnvelopeMeters + 0.15));
-      }
+      const requiredSpacing = this.getRequiredSpacing(vehicle, other, false);
       const physicalMin = Math.min(requiredSpacing, basePhysicalMin);
       const currDist = Math.hypot(current.center.x - otherPose.center.x, current.center.z - otherPose.center.z);
       const candidateCenter = this.sampleVehicleCenter(vehicle, candidate).position;
@@ -1528,7 +1578,19 @@ export class PaintingLineStopperTrafficController {
       // 正在拉开距离时放行，确保前车能顺利驶离并解开短暂重叠或同时放行。
       if (candDist > currDist + 1e-6) continue;
 
-      const related = routesShareTopology(vehicle, other);
+      const related = routesShareActiveTopology(
+        vehicle,
+        vehicle.distanceMeters,
+        other,
+        otherPose.distance,
+        this.vehicleRestSpanMeters,
+      ) || routesShareActiveTopology(
+        vehicle,
+        candidate,
+        other,
+        otherPose.distance,
+        this.vehicleRestSpanMeters,
+      );
       let conflicts = false;
       if (related) {
         conflicts = candDist < requiredSpacing && (candDist < currDist - 1e-6 || currDist < requiredSpacing);
@@ -1577,40 +1639,90 @@ export class PaintingLineStopperTrafficController {
     positioned?: ReadonlySet<PaintingLineTrafficVehicle>,
   ): number {
     const spacing = this.getSpacingMeters();
-    const relatedMin = spacing * 0.9;
-    const physicalMin = Math.min(relatedMin, Math.max(0.2, this.vehicleEnvelopeMeters * 0.55));
-    const isOccupied = (candidate: number): boolean => {
-      const center = this.sampleVehicleCenter(vehicle, candidate).position;
-      for (const other of this.vehicles.values()) {
-        if (other === vehicle) continue;
-        if (positioned && !positioned.has(other)) continue;
+    const backoffStep = Math.min(spacing, Math.max(0.25, Math.min(0.5, spacing * 0.15)));
+    const basePhysicalMin = Math.max(0.2, this.vehicleEnvelopeMeters * 0.55);
+    const evaluateCandidate = (
+      probe: number,
+    ): { occupied: boolean; minMargin: number; minActual: number } => {
+      const center = this.sampleVehicleCenter(vehicle, probe).position;
+      let occupied = false;
+      let minMargin = Infinity;
+      let minActual = Infinity;
+      const checkOther = (other: PaintingLineTrafficVehicle): void => {
+        if (other === vehicle) return;
+        if (positioned && !positioned.has(other)) return;
         const otherPose = context?.poses.get(other);
         const otherCenter = otherPose
           ? otherPose.center
           : this.sampleCurrentVehicleCenter(other).position;
         const otherY = otherPose ? otherPose.y : this.sampleCurrentVehicleCenter(other).y;
-        if (Math.abs(vehicle.route.heightMeters - otherY) >= VERTICAL_LAYER_SEPARATION_METERS) continue;
-        const minDist = routesShareTopology(vehicle, other) ? relatedMin : physicalMin;
-        if (Math.hypot(center.x - otherCenter.x, center.z - otherCenter.z) < minDist) {
-          return true;
+        if (Math.abs(vehicle.route.heightMeters - otherY) >= VERTICAL_LAYER_SEPARATION_METERS) return;
+        const otherDistance = otherPose ? otherPose.distance : other.distanceMeters;
+        const related = routesShareActiveTopology(
+          vehicle,
+          probe,
+          other,
+          otherDistance,
+          this.vehicleRestSpanMeters,
+        );
+        const relatedMin = this.getRequiredSpacing(vehicle, other, true);
+        const physicalMin = Math.min(relatedMin, basePhysicalMin);
+        const minDist = related ? relatedMin : physicalMin;
+        const actual = Math.hypot(center.x - otherCenter.x, center.z - otherCenter.z);
+        const margin = actual - minDist;
+        if (actual < minActual) minActual = actual;
+        if (margin < minMargin) minMargin = margin;
+        if (actual < minDist) occupied = true;
+      };
+      if (context) {
+        const cellX = Math.floor(center.x / context.cellSize);
+        const cellZ = Math.floor(center.z / context.cellSize);
+        for (let x = cellX - 1; x <= cellX + 1; x += 1) {
+          for (let z = cellZ - 1; z <= cellZ + 1; z += 1) {
+            const bucket = context.grid.get(`${x}:${z}`);
+            if (!bucket) continue;
+            for (const other of bucket) checkOther(other);
+          }
         }
+      } else {
+        for (const other of this.vehicles.values()) checkOther(other);
       }
-      return false;
+      return { occupied, minMargin, minActual };
     };
 
-    let candidate = requested;
-    let extensionsLeft = 3;
+    let candidate = Math.max(STOPPER_END_MARGIN_METERS, requested);
+    let extensionsLeft = 12;
+    let bestFallbackDistance = candidate;
+    let bestFallbackActual = -Infinity;
+    let bestFallbackMargin = -Infinity;
+    const considerFallback = (
+      probe: number,
+      evaluation: { minMargin: number; minActual: number },
+    ): void => {
+      if (evaluation.minActual > bestFallbackActual + 1e-4
+        || (Math.abs(evaluation.minActual - bestFallbackActual) <= 1e-4
+          && evaluation.minMargin > bestFallbackMargin + 1e-4)) {
+        bestFallbackActual = evaluation.minActual;
+        bestFallbackMargin = evaluation.minMargin;
+        bestFallbackDistance = probe;
+      }
+    };
+
     while (true) {
-      while (candidate > STOPPER_END_MARGIN_METERS) {
-        if (!isOccupied(candidate)) return candidate;
-        candidate -= spacing;
+      while (candidate >= STOPPER_END_MARGIN_METERS - 1e-7) {
+        const probe = Math.max(STOPPER_END_MARGIN_METERS, candidate);
+        const evaluation = evaluateCandidate(probe);
+        if (!evaluation.occupied) return probe;
+        considerFallback(probe, evaluation);
+        if (probe <= STOPPER_END_MARGIN_METERS + 1e-7) break;
+        candidate = probe - backoffStep;
       }
       if (extensionsLeft > 0) {
         const extended = this.graph.extendRouteUpstream(
           vehicle.route,
           vehicle.route.track.lengthMeters + spacing * 3,
         );
-        if (extended) {
+        if (extended && extended.addedLengthMeters > 1e-6) {
           extensionsLeft -= 1;
           const oldRouteKey = vehicle.route.key;
           vehicle.route = extended.route;
@@ -1623,12 +1735,15 @@ export class PaintingLineStopperTrafficController {
             appendMapValue(context.routeVehicles, extended.route.key, vehicle);
           }
           requested += extended.addedLengthMeters;
-          candidate += extended.addedLengthMeters;
+          bestFallbackDistance += extended.addedLengthMeters;
+          candidate = Math.max(
+            STOPPER_END_MARGIN_METERS,
+            STOPPER_END_MARGIN_METERS + extended.addedLengthMeters - backoffStep,
+          );
           continue;
         }
       }
-      if (!isOccupied(STOPPER_END_MARGIN_METERS)) return STOPPER_END_MARGIN_METERS;
-      return requested;
+      return bestFallbackDistance;
     }
   }
 
@@ -1695,6 +1810,55 @@ function routesShareTopology(
   }
   for (const nodeId of left.route.nodeIdSet) {
     if (right.route.nodeIdSet.has(nodeId)) return true;
+  }
+  return false;
+}
+
+function findActiveSegmentIndex(
+  route: PaintingLineTrafficRoute,
+  centerDistanceMeters: number,
+): number {
+  const spans = route.segmentSpans;
+  const clamped = Math.min(route.track.lengthMeters, Math.max(0, centerDistanceMeters));
+  for (let i = 0; i < spans.length; i += 1) {
+    if (clamped <= spans[i].endDistance + 1e-6) return i;
+  }
+  return spans.length - 1;
+}
+
+function routesShareActiveTopology(
+  left: PaintingLineTrafficVehicle,
+  leftDistanceMeters: number,
+  right: PaintingLineTrafficVehicle,
+  rightDistanceMeters: number,
+  restSpanMeters: number,
+): boolean {
+  if (left.route.key === right.route.key) return true;
+  if (left.stopperId !== null && left.stopperId === right.stopperId) return true;
+  if (left.route.destinationStopperId !== null
+    && left.route.destinationStopperId === right.route.destinationStopperId) return true;
+  const leftSpans = left.route.segmentSpans;
+  const rightSpans = right.route.segmentSpans;
+  if (left.state === 'lift' || right.state === 'lift'
+    || leftSpans.length === 0 || rightSpans.length === 0) {
+    return routesShareTopology(left, right);
+  }
+  const halfSpan = restSpanMeters * 0.5;
+  const leftIdx = findActiveSegmentIndex(left.route, leftDistanceMeters + halfSpan);
+  const rightIdx = findActiveSegmentIndex(right.route, rightDistanceMeters + halfSpan);
+  const leftCurrentFrom = leftSpans[leftIdx].from;
+  const rightCurrentFrom = rightSpans[rightIdx].from;
+  for (let i = leftIdx; i < leftSpans.length; i += 1) {
+    const ls = leftSpans[i];
+    for (let j = rightIdx; j < rightSpans.length; j += 1) {
+      const rs = rightSpans[j];
+      if (ls.segmentId === rs.segmentId
+        || ls.to === rs.to
+        || ls.to === rightCurrentFrom
+        || rs.to === leftCurrentFrom) {
+        return true;
+      }
+    }
   }
   return false;
 }

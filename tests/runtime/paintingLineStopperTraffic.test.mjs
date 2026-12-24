@@ -1673,3 +1673,173 @@ test('PaintingLineStopperInteractionRuntime 多行图集 UV 与 DynamicTexture i
     globalThis.OffscreenCanvas = previous;
   }
 });
+
+test('平行分岔支路（DC24FS_ST133 与 DC14FS_ST145）不因已驶过上游节点 DC14 误判阻塞', () => {
+  const graph = new PaintingLineTrafficGraph(paintingLineMap);
+  const ctrl = new PaintingLineStopperTrafficController(
+    graph,
+    { createVehicle: () => {}, disposeVehicle: () => {} },
+    { speedMetersPerSecond: 0.6, gapMeters: 2.0 },
+  );
+  ctrl.setVehicleEnvelope([1.12, 1.12], 2.0);
+  const centerOf = v => v.route.track.sampleAtDistance(
+    Math.min(v.route.track.lengthMeters, v.distanceMeters + 1.56),
+  ).position;
+
+  ctrl.sync([
+    state('ST145', ['F1', 'F2', 'F3', 'F4']),
+    state('ST133', ['S1', 'S2', 'S3', 'S4']),
+  ]);
+  ctrl.tick(0.016);
+  for (const v of ctrl.getVehicles()) ctrl.markPositionInitialized(v);
+
+  // ST133 上的车辆路线仅在前置扩展时经过 DC14，与 ST145 平行（间距约 2.65m）不得相互阻塞。
+  ctrl.sync([
+    state('ST145', ['F1', 'F2', 'F3', 'F4']),
+    state('ST133', ['S2', 'S3', 'S4', 'S5']),
+  ]);
+  for (let i = 0; i < 60; i += 1) {
+    ctrl.tick(0.2);
+    for (const v of ctrl.getVehicles()) ctrl.markPositionInitialized(v);
+  }
+
+  const sList = ['S2', 'S3', 'S4', 'S5'].map(id => vehicle(ctrl, id));
+  assert.ok(sList.every(Boolean));
+  const pS2 = centerOf(sList[0]);
+  assert.ok(pS2.x > 4.5, `ST133 队首 S2 应顺利补位到站，不被 ST145 平行车道阻塞，实际 x=${pS2.x.toFixed(2)}`);
+  for (let i = 0; i < sList.length; i += 1) {
+    for (let j = i + 1; j < sList.length; j += 1) {
+      const a = centerOf(sList[i]);
+      const b = centerOf(sList[j]);
+      assert.ok(
+        Math.hypot(a.x - b.x, a.z - b.z) >= 4.5,
+        `ST133 同线车辆 ${sList[i].skidNo}/${sList[j].skidNo} 应保持安全间距`,
+      );
+    }
+  }
+});
+
+test('DC24FS_ST133 延迟到达与启动延迟加载 envelope 时均不发生重叠', () => {
+  const graph = new PaintingLineTrafficGraph(paintingLineMap);
+  const centerOf = v => v.route.track.sampleAtDistance(
+    Math.min(v.route.track.lengthMeters, v.distanceMeters + 1.56),
+  ).position;
+  const states = [
+    state('ST130', ['138', '163', '19', '76']),
+    state('ST131', ['132', '119', '278', '197', '261']),
+    state('ST132', ['208', '24', '190', '172']),
+    state('ST133', ['122', '278', '224', '243', '238']),
+    state('ST134', ['122', '17', '300', '244', '165', '206', '173', '262', '261', '238']),
+    state('ST135', ['300']),
+    state('ST145', ['172', '208', '24', '190']),
+    state('ST196', ['243', '224']),
+    state('ST197', ['190']),
+    state('ST198', [
+      '104', '247', '241', '198', '352', '153', '168', '105',
+      '63', '39', '50', '298', '31', '152', '140', '185',
+      '132', '205', '113', '154', '245', '60', '319', '156',
+    ]),
+  ];
+
+  // Case C: ST134 与周边先到并完成初始化，ST133 随后到达
+  const ctrl = new PaintingLineStopperTrafficController(
+    graph,
+    { createVehicle: () => {}, disposeVehicle: () => {} },
+    { speedMetersPerSecond: 0.6, gapMeters: 2.0 },
+  );
+  ctrl.sync(states.filter(item => item.assetCode !== 'ST133'));
+  ctrl.setVehicleEnvelope([1.12, 1.12], 2.0);
+  ctrl.tick(0.016);
+  for (const v of ctrl.getVehicles()) ctrl.markPositionInitialized(v);
+
+  ctrl.sync(states);
+  ctrl.tick(0.016);
+  for (const v of ctrl.getVehicles()) ctrl.markPositionInitialized(v);
+  for (let i = 0; i < 40; i += 1) ctrl.tick(0.1);
+
+  const on133OrUpstream = ctrl.getVehicles().filter(v => {
+    const p = centerOf(v);
+    return (v.stopperId === 'ST133' || v.stopperId === 'ST134')
+      && p.x >= -14 && p.x <= 10 && p.z >= 127 && p.z <= 130;
+  });
+  assert.ok(on133OrUpstream.length >= 2);
+  for (let i = 0; i < on133OrUpstream.length; i += 1) {
+    for (let j = i + 1; j < on133OrUpstream.length; j += 1) {
+      const a = centerOf(on133OrUpstream[i]);
+      const b = centerOf(on133OrUpstream[j]);
+      const dist = Math.hypot(a.x - b.x, a.z - b.z);
+      assert.ok(
+        dist >= 3.4,
+        `DC24FS_ST133 车辆 ${on133OrUpstream[i].skidNo}/${on133OrUpstream[j].skidNo} 重叠：dist=${dist.toFixed(3)}`,
+      );
+    }
+  }
+});
+
+test('短间距相邻停止器（ST138 -> ST139 -> ST140）各自停靠不回跳重叠', () => {
+  const graph = new PaintingLineTrafficGraph(paintingLineMap);
+  const ctrl = new PaintingLineStopperTrafficController(
+    graph,
+    { createVehicle: () => {}, disposeVehicle: () => {} },
+    { speedMetersPerSecond: 0.6, gapMeters: 2.0 },
+  );
+  ctrl.setVehicleEnvelope([1.12, 1.12], 2.0);
+  const centerOf = v => v.route.track.sampleAtDistance(
+    Math.min(v.route.track.lengthMeters, v.distanceMeters + 1.56),
+  ).position;
+
+  ctrl.sync([
+    state('ST138', ['A']),
+    state('ST139', ['B']),
+    state('ST140', ['C']),
+  ]);
+  ctrl.tick(0.016);
+  for (const v of ctrl.getVehicles()) ctrl.markPositionInitialized(v);
+  for (let i = 0; i < 20; i += 1) ctrl.tick(0.1);
+
+  const a = centerOf(vehicle(ctrl, 'A'));
+  const b = centerOf(vehicle(ctrl, 'B'));
+  const c = centerOf(vehicle(ctrl, 'C'));
+  assert.ok(Math.hypot(a.x - b.x, a.z - b.z) >= 3.4, 'ST138 与 ST139 间距应 >= 3.4m');
+  assert.ok(Math.hypot(b.x - c.x, b.z - c.z) >= 3.4, 'ST139 与 ST140 间距应 >= 3.4m');
+  assert.ok(Math.hypot(a.x - c.x, a.z - c.z) >= 3.4, 'ST138 与 ST140 间距应 >= 3.4m');
+});
+
+test('长溢出队列在 setVehicleEnvelope 前 sync 时自动扩展上游路线且无重叠', () => {
+  const graph = new PaintingLineTrafficGraph(paintingLineMap);
+  const ctrl = new PaintingLineStopperTrafficController(
+    graph,
+    { createVehicle: () => {}, disposeVehicle: () => {} },
+    { speedMetersPerSecond: 0.6, gapMeters: 2.0 },
+  );
+  const centerOf = v => v.route.track.sampleAtDistance(
+    Math.min(v.route.track.lengthMeters, v.distanceMeters + 1.56),
+  ).position;
+
+  const st174Cars = Array.from({ length: 14 }, (_, i) => `Q${i + 1}`);
+  const st198Cars = Array.from({ length: 24 }, (_, i) => `W${i + 1}`);
+  ctrl.sync([
+    state('ST174', st174Cars),
+    state('ST198', st198Cars),
+  ]);
+  // 模拟模型加载完成后才设置真实小车外廓尺寸
+  ctrl.setVehicleEnvelope([1.12, 1.12], 2.0);
+  ctrl.tick(0.016);
+  for (const v of ctrl.getVehicles()) ctrl.markPositionInitialized(v);
+  for (let i = 0; i < 20; i += 1) ctrl.tick(0.1);
+
+  for (const stopperId of ['ST174', 'ST198']) {
+    const list = ctrl.getVehicles().filter(v => v.stopperId === stopperId);
+    for (let i = 0; i < list.length; i += 1) {
+      for (let j = i + 1; j < list.length; j += 1) {
+        const a = centerOf(list[i]);
+        const b = centerOf(list[j]);
+        const dist = Math.hypot(a.x - b.x, a.z - b.z);
+        assert.ok(
+          dist >= 3.4,
+          `${stopperId} 溢出队列 ${list[i].skidNo}/${list[j].skidNo} 发生重叠：dist=${dist.toFixed(3)}`,
+        );
+      }
+    }
+  }
+});
