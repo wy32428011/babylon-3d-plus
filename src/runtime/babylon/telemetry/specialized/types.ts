@@ -254,6 +254,15 @@ export type StackerModelTelemetryState = {
   /** mode==4 放货到 conveyor 站台的延后交接：解绑落货时登记站台货格 entityId，收叉完毕才真正交付。 */
   frontCargoPendingPlatformLocatorId: string | null;
   backCargoPendingPlatformLocatorId: string | null;
+  /** 最近一次已完成站台交接但货叉尚未收回原位的站台货格 ID：目标提前驶离时立即收叉并锁定本次放货完成。 */
+  frontLastPlacedPlatformLocatorId: string | null;
+  backLastPlacedPlatformLocatorId: string | null;
+  /** 目标站台提前驶离触发强制收叉后置位，直至放货相位结束或切换货格才解除，防止旧指令重启伸叉或重复刷货。 */
+  frontForcedPlaceDone: boolean;
+  backForcedPlaceDone: boolean;
+  /** 当前正在从 rgv_nl 站台取货的货格 ID：用于对方驱动判断堆垛机是否仍在取货中，避免提前退回原位。 */
+  frontFetchPlatformLocatorId: string | null;
+  backFetchPlatformLocatorId: string | null;
   /** command 边沿检测：取货/放货完成只触发一次。 */
   frontLastCommand: number | null;
   backLastCommand: number | null;
@@ -454,6 +463,14 @@ export type RgvNlModelTelemetryState = {
   cargoKey: string | null;
   currentTask: string | null;
   lastTask: string | null;
+  /** 是否观测到显式 device_status / device_trajectory 协议字段；开启后不按旧 working_mode 自动回退/发车。 */
+  usesExplicitMotionProtocol: boolean;
+  /** 最近一次应用到本机的快照 receivedAt。 */
+  lastSnapshotReceivedAt: number;
+  /** 堆垛机取货时强制吸附到远端后的停泊锁：在旧快照未更新且堆垛机未完成取货前防止同帧退回原位。 */
+  stackerDockHold: boolean;
+  /** 置位 stackerDockHold 时的快照 receivedAt，用于识别后续新报文。 */
+  stackerDockHoldSnapshotAt: number;
 };
 
 export type RgvNlCargoRuntimeEntry = GeneratedCargoRuntimeEntry;
@@ -917,6 +934,12 @@ export interface SpecializedTelemetryDriverContext {
   isConveyorPlatformLocator?(locatorEntityId: string): boolean;
   /** stacker 专用：目标货格是否为 rgv_nl 内置站台，语义同 conveyor 站台但由独立驱动交接。 */
   isRgvNlPlatformLocator?(locatorEntityId: string): boolean;
+  /** 解析 rgv_nl 内置站台在远端对接位（stackerOffset）的固定支撑点世界坐标，避免堆垛机跟随移动载货台。 */
+  resolveRgvNlPlatformDockSupportPosition?(locatorEntityId: string, boxIndex?: number): Vector3 | null;
+  /** 当 rgv_nl 载货台提前离开对接位时，立即结束对应堆垛机的放货动作并返回滞留货物（如有）。 */
+  completeStackerPlatformDelivery?(locatorEntityId: string): { completed: boolean; cargo: GeneratedCargoRuntimeEntry | null };
+  /** 判断是否有堆垛机正在从指定内置站台取货。 */
+  isStackerFetchingFromPlatform?(locatorEntityId: string): boolean;
   /** shuttle 落货到 conveyor 站台时交接货物给该 conveyor；语义同 placeCargoIntoConveyorPlatform，货物来源为 shuttleCargoMeshes。 */
   placeShuttleCargoIntoConveyorPlatform(locatorEntityId: string, cargoKey: string): boolean;
   /** RGV 列接驳对齐用：列绑定实体为 conveyor 时返回其载货面中心（cargo.travel.nodes 包围盒中心）；非 conveyor 或实体不存在返回 null。 */

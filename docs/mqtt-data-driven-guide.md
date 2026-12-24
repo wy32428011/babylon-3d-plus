@@ -154,11 +154,13 @@ export const dataDriven = {
 
 诺力五期定制 RGV 使用独立设备类型 `rgv_nl` 和 `RgvNlTelemetryDriver`，不是 conveyor 变体，也不进入普通 RGV 驱动。`motion.deckTransfer.protocol='working_mode'` 只由该驱动读取；设备具有独立的 `rgvNlTelemetry` 状态与 `rgvNlCargoMeshes` 货物表，不消费普通 RGV 的列号、前后工位 command 或 conveyor 的 task 订阅链路。
 
-- `working_mode=1`：首条健康快照把载货台放在 B 端上下货位；光电有货且当前无货时刷出货物，`movement_x` 非零后向 A 端 stacker 对接位移动。只有到位后 stacker 才能从内置站台取货；取走后空台返回 B 端。光电明确归零时立即清理台上残留货物并返回 B 端，不等待 stacker 事件；光电未先恢复无货时不会重复刷货。
-- `working_mode=2`：首条健康快照把空载货台放在 A 端等待 stacker；只有到位且本机无货时才接受 stacker 放货。接货后返回 B 端，到位且光电明确消失后销毁货物，再回 A 端等待下一托。
+- `working_mode=1`：首条健康快照把载货台放在 B 端上下货位；光电有货且当前无货时刷出货物，`movement_x` 非零后向 A 端 stacker 对接位移动。取走后（旧 `working_mode` 模式）空台返回 B 端。光电明确归零时立即清理台上残留货物并返回 B 端，不等待 stacker 事件；光电未先恢复无货时不会重复刷货。
+- `working_mode=2`：首条健康快照把空载货台放在 A 端等待 stacker；接货后（旧 `working_mode` 模式）返回 B 端，到位且光电明确消失后销毁货物，再回 A 端等待下一托。
+- `device_status` 与 `device_trajectory`（缺省字段名，可通过 `motion.deckTransfer.deviceStatusField` / `deviceTrajectoryField` 覆盖）：`device_status=1` 表示在原位（B 端），`device_status=2` 表示在轨道另一端 / 远端（A 端 stacker 对接位）；`device_trajectory=1` 表示小车前进（向 A 端），`device_trajectory=2` 表示小车后退（向 B 端）。运行中 `device_trajectory` 优先于限位 `device_status`，首帧吸附优先使用 `device_status`；报文出现任一字段后即视为显式位置/方向协议，不再由旧 `working_mode` 自动拉回/发车。未携带这两个字段的旧报文保持原有 `working_mode` 行为。
+- 堆垛机固定对接位与时差纠偏：stacker 针对 `rgv_nl` 内置站台统一读取其在远端对接位（`stackerOffset`）的固定世界支撑点（`resolveRgvNlPlatformDockSupportPosition`），避免随移动载货台来回晃动。stacker 放货期间若 `rgv_nl` 提前返回原位（`device_trajectory=2`、朝向 B 端移动中，或 `device_status=1` 且带货/有货信号），会立即调用 `completeStackerPlatformDelivery` 结束放货动作、收回货叉并锁定本相位不再重刷或重复伸叉，滞留货物直接交给 `rgv_nl` 运回 B 端。stacker 取货时若 `rgv_nl` 尚未到达远端对接位，会立即将载货台吸附到远端并加停泊锁（`stackerDockHold`）等待旧快照刷新或取货结束，避免同帧退回原位，同时保留 `isRgvNlCargoReadyForExternalPull` 的严格到位门控以防全局 `task` 误抢在途货物。
 - 光电缺省兼容 `front_has_goods`、`back_has_goods`、`has_goods`，可由 `cargo.hasGoodsFields` 覆盖。故障帧冻结状态与运动；断流时仅继续已确定的端点运动，不凭空创建或销毁货物。
 - A/B 端中心行程由整机投影范围、载货台自身包络和 `aEndInset/bEndInset` 共同计算。站台声明 `builtInSlotLayout.parentNodeName` 后，Locator 直接挂在载货台节点下，布局坐标取台面节点局部空间；未声明该字段的旧模型仍挂模型根。
-- stacker 通过 `isRgvNlPlatformLocator` 识别其站台，并由运行时门面调用 `RgvNlTelemetryDriver` 取放；`isConveyorPlatformLocator` 仍只认 conveyor，多穿小车逻辑不变。
+- stacker 通过 `isRgvNlPlatformLocator` 识别其站台，并由运行时门面调用 `RgvNlTelemetryDriver` 取放与固定对接坐标换算；`isConveyorPlatformLocator` 仍只认 conveyor，多穿小车逻辑不变。
 
 stacker 的 `dataDriven` 则声明 `motion.travel/lift/fork` 的节点、速度、行程与限位，详见 `Assets/Models/Stacker/stacker.model.ts`；rgv 另以顶层 `cargo.frontNodes/backNodes` 声明载货台面节点、`fixedNodes` 声明固定轨道。
 

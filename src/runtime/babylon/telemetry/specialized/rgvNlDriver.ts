@@ -42,6 +42,8 @@ export type RgvNlConfig = {
   aEndInsetParam: string;
   bEndInsetParam: string;
   workingModeField: string;
+  deviceStatusField: string;
+  deviceTrajectoryField: string;
   movementFields: string[];
   hasGoodsFields: string[];
 };
@@ -65,6 +67,13 @@ function readNonNegativeNumber(value: unknown, fallback: number): number {
 
 function readString(value: unknown, fallback: string): string {
   return typeof value === 'string' && value.trim() ? value.trim() : fallback;
+}
+
+function readOptionalIntegerField(fields: Record<string, unknown>, key: string): number | null {
+  const raw = fields[key];
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === 'string' && raw.trim() === '') return null;
+  return readIntegerField(fields, key);
 }
 
 function readParameterNumber(model: ModelRuntimeEntry, key: string | null, fallback: number, positive = false): number {
@@ -99,6 +108,8 @@ export function readRgvNlConfig(model: ModelRuntimeEntry): RgvNlConfig | null {
       aEndInsetParam: readString(deck.aEndInsetParam, 'aEndInset'),
       bEndInsetParam: readString(deck.bEndInsetParam, 'bEndInset'),
       workingModeField: readString(deck.workingModeField, 'working_mode'),
+      deviceStatusField: readString(deck.deviceStatusField, 'device_status'),
+      deviceTrajectoryField: readString(deck.deviceTrajectoryField, 'device_trajectory'),
       movementFields: movementFields.length > 0 ? movementFields : ['movement_x'],
       hasGoodsFields: hasGoodsFields.length > 0 ? hasGoodsFields : DEFAULT_HAS_GOODS_FIELDS,
     };
@@ -123,20 +134,50 @@ export class RgvNlTelemetryDriver extends SpecializedKinematicDriverBase {
     if (!geometry) return;
 
     if (!snapshot.faulted) {
-      const workingModeValue = readIntegerField(snapshot.fields, config.workingModeField);
+      const workingModeValue = readOptionalIntegerField(snapshot.fields, config.workingModeField);
       const workingMode = workingModeValue === 1 || workingModeValue === 2 ? workingModeValue : null;
-      if (workingMode !== null && !state.initialized) {
+      const deviceStatusValue = readOptionalIntegerField(snapshot.fields, config.deviceStatusField);
+      const deviceStatus = deviceStatusValue === 1 || deviceStatusValue === 2 ? deviceStatusValue : null;
+      const deviceTrajectoryValue = readOptionalIntegerField(snapshot.fields, config.deviceTrajectoryField);
+      const deviceTrajectory = deviceTrajectoryValue === 1 || deviceTrajectoryValue === 2 ? deviceTrajectoryValue : null;
+      const hasDeviceStatusField = deviceStatusValue !== null;
+      const hasDeviceTrajectoryField = deviceTrajectoryValue !== null;
+      const hasExplicitMotionProtocol = hasDeviceStatusField || hasDeviceTrajectoryField;
+      if (hasExplicitMotionProtocol) state.usesExplicitMotionProtocol = true;
+
+      if (!state.initialized && (workingMode !== null || deviceStatus !== null || deviceTrajectory !== null)) {
         state.initialized = true;
         state.workingMode = workingMode;
-        state.currentOffset = workingMode === 1 ? state.homeOffset : state.stackerOffset;
+        if (deviceStatus === 1) state.currentOffset = state.homeOffset;
+        else if (deviceStatus === 2) state.currentOffset = state.stackerOffset;
+        else if (deviceTrajectory === 1) state.currentOffset = state.homeOffset;
+        else if (deviceTrajectory === 2) state.currentOffset = state.stackerOffset;
+        else state.currentOffset = workingMode === 2 ? state.stackerOffset : state.homeOffset;
         state.targetOffset = null;
       } else if (workingMode !== null && state.workingMode !== workingMode) {
         state.workingMode = workingMode;
-        state.targetOffset = null;
+        if (!hasExplicitMotionProtocol) state.targetOffset = null;
       }
 
+      const hasGoods = this.readHasGoods(snapshot, config);
       if (state.initialized) {
-        const hasGoods = this.readHasGoods(snapshot, config);
+        if (state.stackerDockHold) {
+          const platform = this.findOwnPlatformLocator(model);
+          const stackerStillFetching = platform
+            ? (this.context.isStackerFetchingFromPlatform?.(platform.entityId) ?? false)
+            : false;
+          const shouldRelease = deviceTrajectory === 2
+            || deviceStatus === 2
+            || (
+              snapshot.receivedAt !== state.stackerDockHoldSnapshotAt
+              && !stackerStillFetching
+              && (!hasExplicitMotionProtocol || (deviceStatus === 1 && hasGoods !== true))
+            );
+          if (shouldRelease) {
+            state.stackerDockHold = false;
+          }
+        }
+
         if (hasGoods === false) state.sensorSpawnBlocked = false;
         if (state.workingMode === 1) {
           if (state.cargoKey !== null && hasGoods === false) this.disposeCargo(model);
@@ -144,6 +185,44 @@ export class RgvNlTelemetryDriver extends SpecializedKinematicDriverBase {
             this.spawnCargo(model, snapshot);
             state.sensorSpawnBlocked = true;
           }
+        } else if (state.workingMode === null) {
+          if (state.cargoKey !== null && hasGoods === false) this.disposeCargo(model);
+        }
+
+        if (state.stackerDockHold) {
+          state.currentOffset = state.stackerOffset;
+          state.targetOffset = null;
+        } else if (hasExplicitMotionProtocol) {
+          if (deviceTrajectory === 1) {
+            state.targetOffset = state.stackerOffset;
+          } else if (deviceTrajectory === 2) {
+            state.targetOffset = state.homeOffset;
+          } else if (deviceStatus === 1) {
+            state.targetOffset = (
+              !hasDeviceTrajectoryField
+              && state.workingMode === 1
+              && state.cargoKey !== null
+              && this.readMovementActive(snapshot, config)
+            ) ? state.stackerOffset : state.homeOffset;
+          } else if (deviceStatus === 2) {
+            state.targetOffset = (
+              !hasDeviceTrajectoryField
+              && state.workingMode === 2
+              && state.cargoKey !== null
+              && this.readMovementActive(snapshot, config)
+            ) ? state.homeOffset : state.stackerOffset;
+          } else if (state.targetOffset === null) {
+            if (state.workingMode === 1) {
+              if (state.cargoKey === null) {
+                state.targetOffset = state.homeOffset;
+              } else if (this.readMovementActive(snapshot, config) && !this.isAtStackerEnd(model)) {
+                state.targetOffset = state.stackerOffset;
+              }
+            } else if (state.workingMode === 2) {
+              state.targetOffset = state.cargoKey !== null ? state.homeOffset : state.stackerOffset;
+            }
+          }
+        } else if (state.workingMode === 1) {
           if (state.cargoKey === null) {
             state.targetOffset = state.homeOffset;
           } else if (this.readMovementActive(snapshot, config) && !this.isAtStackerEnd(model)) {
@@ -152,7 +231,48 @@ export class RgvNlTelemetryDriver extends SpecializedKinematicDriverBase {
         } else if (state.workingMode === 2) {
           state.targetOffset = state.cargoKey !== null ? state.homeOffset : state.stackerOffset;
         }
+
+        if (!state.stackerDockHold) {
+          const headingHome = state.targetOffset !== null
+            && Math.abs(state.targetOffset - state.homeOffset) <= ENDPOINT_EPSILON;
+          const departingToHome = deviceTrajectory === 2
+            || (headingHome && !this.isAtHome(model))
+            || (deviceStatus === 1 && deviceTrajectory !== 1 && (state.cargoKey !== null || hasGoods === true));
+          if (departingToHome) {
+            const platform = this.findOwnPlatformLocator(model);
+            const result = platform ? this.context.completeStackerPlatformDelivery?.(platform.entityId) : null;
+            if (result?.cargo) {
+              if (state.cargoKey === null) {
+                const key = this.getCargoKey(model.assetCode);
+                const cargo = result.cargo;
+                cargo.assetCode = model.assetCode;
+                const surfacePosition = this.getSurfacePosition(geometry);
+                if (surfacePosition) {
+                  this.host.setGeneratedCargoRootPose(
+                    cargo,
+                    surfacePosition,
+                    cargo.lockedWorldRotation ?? createCargoSpawnWorldRotation(),
+                  );
+                }
+                cargo.handoff = null;
+                this.state.rgvNlCargoMeshes.set(key, cargo);
+                state.cargoKey = key;
+                state.currentTask = cargo.task || null;
+                if (cargo.task) state.lastTask = cargo.task;
+                state.targetOffset = state.homeOffset;
+              } else {
+                this.host.disposeGeneratedCargo(result.cargo);
+              }
+            }
+          }
+        }
+
+        if (state.workingMode === null && state.cargoKey === null && hasGoods === true && !state.sensorSpawnBlocked) {
+          this.spawnCargo(model, snapshot);
+          state.sensorSpawnBlocked = true;
+        }
       }
+      state.lastSnapshotReceivedAt = snapshot.receivedAt;
     }
 
     if (!snapshot.faulted && state.targetOffset !== null) {
@@ -170,7 +290,7 @@ export class RgvNlTelemetryDriver extends SpecializedKinematicDriverBase {
     if (!snapshot.faulted && state.initialized && state.workingMode === 2
       && state.cargoKey !== null && this.isAtHome(model) && this.readHasGoods(snapshot, config) === false) {
       this.disposeCargo(model);
-      state.targetOffset = state.stackerOffset;
+      if (!state.usesExplicitMotionProtocol) state.targetOffset = state.stackerOffset;
     }
     this.updateCargoPose(model, snapshot, geometry, deltaSeconds);
   }
@@ -187,17 +307,62 @@ export class RgvNlTelemetryDriver extends SpecializedKinematicDriverBase {
     };
   }
 
-  adoptPlatformCargoForStacker(model: ModelRuntimeEntry): RgvNlCargoRuntimeEntry | null {
+  /** 计算内置站台在远端对接位（stackerOffset）的固定支撑点世界坐标，避免堆垛机跟随移动载货台。 */
+  resolveStackerDockSupportWorldPosition(
+    model: ModelRuntimeEntry,
+    platform: LocatorRuntimeEntry,
+    boxIndex = 0,
+  ): Vector3 | null {
+    const currentSupport = resolveLocatorCellSupportWorldPosition(platform, boxIndex);
+    if (!currentSupport) return null;
+    const config = readRgvNlConfig(model);
+    if (!config) return currentSupport;
+    const geometry = this.resolveGeometry(model, config);
+    if (!geometry) return currentSupport;
+    const isOnDeck = platform.root === geometry.deck || platform.root.isDescendantOf(geometry.deck);
+    if (!isOnDeck) return currentSupport;
     const state = model.rgvNlTelemetry;
-    if (!state.initialized || state.workingMode !== 1 || state.cargoKey === null
-      || state.targetOffset !== null || !this.isAtStackerEnd(model)) return null;
+    const deltaOffset = state.stackerOffset - state.currentOffset;
+    return currentSupport.add(geometry.axis.scale(deltaOffset));
+  }
+
+  adoptPlatformCargoForStacker(model: ModelRuntimeEntry): RgvNlCargoRuntimeEntry | null {
+    const config = readRgvNlConfig(model);
+    if (!config) return null;
+    const geometry = this.resolveGeometry(model, config);
+    if (!geometry) return null;
+    const state = model.rgvNlTelemetry;
+    state.initialized = true;
+    const snapped = !this.isAtStackerEnd(model) || state.targetOffset !== null;
+    if (snapped) {
+      state.currentOffset = state.stackerOffset;
+      state.targetOffset = null;
+      this.applyDeckOffset(geometry, state.currentOffset);
+      state.stackerDockHold = true;
+      state.stackerDockHoldSnapshotAt = state.lastSnapshotReceivedAt;
+    }
+    state.sensorSpawnBlocked = true;
+    if (state.cargoKey === null || state.workingMode === 2) return null;
+    const cargo = this.state.rgvNlCargoMeshes.get(state.cargoKey);
+    if (cargo) {
+      const surfacePosition = this.getSurfacePosition(geometry);
+      if (surfacePosition) {
+        this.host.setGeneratedCargoRootPose(
+          cargo,
+          surfacePosition,
+          cargo.lockedWorldRotation ?? createCargoSpawnWorldRotation(),
+        );
+      }
+      cargo.handoff = null;
+    }
     return this.detachClaimedCargoByKey(state.cargoKey);
   }
 
   canAcceptPlatformPlacedCargo(model: ModelRuntimeEntry, platform: LocatorRuntimeEntry): boolean {
     const state = model.rgvNlTelemetry;
-    return state.initialized && state.workingMode === 2 && state.cargoKey === null
-      && state.targetOffset === null && this.isAtStackerEnd(model)
+    return readRgvNlConfig(model) !== null
+      && state.cargoKey === null
+      && state.workingMode !== 1
       && resolveLocatorCellSupportWorldPosition(platform, 0) !== null;
   }
 
@@ -207,15 +372,38 @@ export class RgvNlTelemetryDriver extends SpecializedKinematicDriverBase {
     cargo: RgvNlCargoRuntimeEntry,
   ): boolean {
     if (!this.canAcceptPlatformPlacedCargo(model, platform)) return false;
+    const config = readRgvNlConfig(model);
+    if (!config) return false;
+    const geometry = this.resolveGeometry(model, config);
+    if (!geometry) return false;
     const state = model.rgvNlTelemetry;
+    state.initialized = true;
+    const snapped = !this.isAtStackerEnd(model) || state.targetOffset !== null;
+    if (snapped) {
+      state.currentOffset = state.stackerOffset;
+      state.targetOffset = null;
+      this.applyDeckOffset(geometry, state.currentOffset);
+    }
     const key = this.getCargoKey(model.assetCode);
     cargo.assetCode = model.assetCode;
-    cargo.handoff = createCargoHandoffState(cargo);
+    if (snapped) {
+      const surfacePosition = this.getSurfacePosition(geometry);
+      if (surfacePosition) {
+        this.host.setGeneratedCargoRootPose(
+          cargo,
+          surfacePosition,
+          cargo.lockedWorldRotation ?? createCargoSpawnWorldRotation(),
+        );
+      }
+      cargo.handoff = null;
+    } else {
+      cargo.handoff = createCargoHandoffState(cargo);
+    }
     this.state.rgvNlCargoMeshes.set(key, cargo);
     state.cargoKey = key;
     state.currentTask = cargo.task || null;
     if (cargo.task) state.lastTask = cargo.task;
-    state.targetOffset = state.homeOffset;
+    if (!state.usesExplicitMotionProtocol) state.targetOffset = state.homeOffset;
     return true;
   }
 
@@ -247,7 +435,9 @@ export class RgvNlTelemetryDriver extends SpecializedKinematicDriverBase {
       if (state.cargoKey !== key) continue;
       state.cargoKey = null;
       state.currentTask = null;
-      if (state.initialized) state.targetOffset = state.workingMode === 1 ? state.homeOffset : state.stackerOffset;
+      if (state.initialized && !state.stackerDockHold && !state.usesExplicitMotionProtocol) {
+        state.targetOffset = state.workingMode === 1 ? state.homeOffset : state.stackerOffset;
+      }
     }
     this.state.rgvNlCargoMeshes.delete(key);
     return cargo;
@@ -255,6 +445,12 @@ export class RgvNlTelemetryDriver extends SpecializedKinematicDriverBase {
 
   disposeRgvNlCargoForAssetCode(assetCode: string): void {
     disposeCargoEntriesByAssetCode(this.state.rgvNlCargoMeshes, assetCode, (cargo) => this.host.disposeGeneratedCargo(cargo));
+  }
+
+  private findOwnPlatformLocator(model: ModelRuntimeEntry): LocatorRuntimeEntry | null {
+    const entityId = model.entitySnapshot?.id;
+    if (!entityId) return null;
+    return this.host.findBuiltInSlotLocatorForHostModel(entityId);
   }
 
   private getCargoKey(assetCode: string): string {

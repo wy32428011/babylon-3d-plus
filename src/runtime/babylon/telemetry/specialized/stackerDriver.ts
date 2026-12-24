@@ -161,6 +161,8 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
     // 任务下发即给出目的地，本体连续滑向目标，不等当前位 front_ 到位跳变再追赶；全 0/失配回退当前位驱动
     const toCell = this.resolveStackerToCell(model, snapshot);
     const targetOffsets = toCell ? this.resolveStackerTargetMotionOffsets(model, toCell.supportPosition) : frontOffsets;
+    this.updateStackerForcedPlaceDone(model, snapshot, 'front');
+    this.updateStackerForcedPlaceDone(model, snapshot, 'back');
     // 有效 command 每帧只解析一次（mode==4 时推进 signalBits 锁存机），三处消费点共用同一值
     const frontCommand = this.resolveStackerSideCommand(model, snapshot, 'front');
     const backCommand = this.resolveStackerSideCommand(model, snapshot, 'back');
@@ -188,6 +190,14 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
       const liftMoving = this.applyStackerLiftMotion(model, snapshot, targetOffsets?.liftOffset ?? null, deltaSeconds);
       bodyMoving = travelMoving || liftMoving;
       this.applyStackerForkMotion(model, snapshot, frontCell.cell, deltaSeconds, bodyMoving, frontCell.mismatch, frontCommand, backCommand);
+    }
+    if (Math.abs(state.frontForkOffset) < 1e-4) {
+      state.frontLastPlacedPlatformLocatorId = null;
+      if (frontCommand !== 1) state.frontFetchPlatformLocatorId = null;
+    }
+    if (Math.abs(state.backForkOffset) < 1e-4) {
+      state.backLastPlacedPlatformLocatorId = null;
+      if (backCommand !== 1) state.backFetchPlatformLocatorId = null;
     }
     this.pendingMotionModels.set(model, !snapshot.faulted && bodyMoving);
     this.applyStackerNodeMotionOffsets(model);
@@ -309,6 +319,13 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
     const extendedKey = side === 'front' ? 'frontSignalExtended' : 'backSignalExtended';
     const absoluteOffset = Math.abs(offset);
 
+    const forcedDoneKey = side === 'front' ? 'frontForcedPlaceDone' : 'backForcedPlaceDone';
+    if (state[forcedDoneKey]) {
+      state[actionKey] = null;
+      state[extendedKey] = false;
+      return 0;
+    }
+
     if (extending && absoluteOffset < 1e-3) {
       state[actionKey] = previousPresent ? 'place' : 'fetch';
       state[extendedKey] = false;
@@ -355,6 +372,12 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
     }
     state.lastFrontCellChangedAtMs = nowMs;
     state.lastFrontCellKey = key;
+    state.frontForcedPlaceDone = false;
+    state.backForcedPlaceDone = false;
+    state.frontLastPlacedPlatformLocatorId = null;
+    state.backLastPlacedPlatformLocatorId = null;
+    state.frontFetchPlatformLocatorId = null;
+    state.backFetchPlatformLocatorId = null;
     if (state.forkCatchUp) return;
 
     const forkDeployed = Math.abs(state.frontForkOffset) > 1e-3 || Math.abs(state.backForkOffset) > 1e-3;
@@ -475,7 +498,10 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
       toX,
       toY,
     });
-    const supportPosition = boxIndex === null ? null : resolveLocatorCellSupportWorldPosition(locator, boxIndex);
+    const supportPosition = boxIndex === null
+      ? null
+      : (this.context.resolveRgvNlPlatformDockSupportPosition?.(locator.entityId, boxIndex)
+        ?? resolveLocatorCellSupportWorldPosition(locator, boxIndex));
     if (!supportPosition) {
       const reportKey = `${locator.assetId}:${toX}:${toY}`;
       if (!this.state.reportedInvalidStackerBoxTargets.has(reportKey)) {
@@ -593,25 +619,51 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
     const frontForkSpeed = this.readSpeed(model, snapshot, 'front_rpm_z', 'fork', STACKER_DEFAULT_FORK_SPEED_METERS_PER_SECOND);
     const backForkSpeed = this.readSpeed(model, snapshot, 'back_rpm_z', 'fork', STACKER_DEFAULT_FORK_SPEED_METERS_PER_SECOND);
     const state = model.stackerTelemetry;
+    const frontForcedDone = state.frontForcedPlaceDone;
+    const backForcedDone = state.backForcedPlaceDone;
 
     // 平移/升降与货叉伸出互斥：本体移动期间两叉收回并保持原点
     if (bodyMoving) {
-      state.frontForkOffset = moveNumberTowards(state.frontForkOffset, 0, frontForkSpeed * deltaSeconds);
-      state.backForkOffset = moveNumberTowards(state.backForkOffset, 0, backForkSpeed * deltaSeconds);
-      state.frontClampPhase = 'idle';
-      state.backClampPhase = 'idle';
+      state.frontForkOffset = frontForcedDone ? 0 : moveNumberTowards(state.frontForkOffset, 0, frontForkSpeed * deltaSeconds);
+      state.backForkOffset = backForcedDone ? 0 : moveNumberTowards(state.backForkOffset, 0, backForkSpeed * deltaSeconds);
+      state.frontClampPhase = frontForcedDone ? 'done' : 'idle';
+      state.backClampPhase = backForcedDone ? 'done' : 'idle';
       return;
     }
 
     // 夹抱式：主动相位状态机（伸满即绑定/解绑并自动收叉，不等 movement_z 收放指令）
     if (this.resolveStackerCargoPlatformAnchor(model)) {
-      state.frontForkOffset = this.updateClampForkOffset(model, 'front', state.frontForkOffset, frontMovement, frontForkSpeed, cell, snapshot.faulted, deltaSeconds, frontCommand);
-      state.backForkOffset = this.updateClampForkOffset(model, 'back', state.backForkOffset, backMovement, backForkSpeed, cell, snapshot.faulted, deltaSeconds, backCommand);
+      if (frontForcedDone) {
+        state.frontForkOffset = 0;
+        state.frontForkTargetOffset = 0;
+        state.frontClampPhase = 'done';
+      } else {
+        state.frontForkOffset = this.updateClampForkOffset(model, 'front', state.frontForkOffset, frontMovement, frontForkSpeed, cell, snapshot.faulted, deltaSeconds, frontCommand);
+      }
+      if (backForcedDone) {
+        state.backForkOffset = 0;
+        state.backForkTargetOffset = 0;
+        state.backClampPhase = 'done';
+      } else {
+        state.backForkOffset = this.updateClampForkOffset(model, 'back', state.backForkOffset, backMovement, backForkSpeed, cell, snapshot.faulted, deltaSeconds, backCommand);
+      }
       return;
     }
 
-    state.frontForkOffset = this.updateForkOffset(model, 'front', state.frontForkOffset, frontMovement, frontForkSpeed, cell, snapshot.faulted, deltaSeconds);
-    state.backForkOffset = this.updateForkOffset(model, 'back', state.backForkOffset, backMovement, backForkSpeed, cell, snapshot.faulted, deltaSeconds);
+    if (frontForcedDone) {
+      state.frontForkOffset = 0;
+      state.frontForkTargetOffset = 0;
+      state.frontClampPhase = 'done';
+    } else {
+      state.frontForkOffset = this.updateForkOffset(model, 'front', state.frontForkOffset, frontMovement, frontForkSpeed, cell, snapshot.faulted, deltaSeconds);
+    }
+    if (backForcedDone) {
+      state.backForkOffset = 0;
+      state.backForkTargetOffset = 0;
+      state.backClampPhase = 'done';
+    } else {
+      state.backForkOffset = this.updateForkOffset(model, 'back', state.backForkOffset, backMovement, backForkSpeed, cell, snapshot.faulted, deltaSeconds);
+    }
   }
 
   /**
@@ -900,7 +952,8 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
     // 落货当场交付会让 conveyor 在货叉尚未退出时就把货拉走）
     const deferPlatformHandoff = readIntegerField(snapshot.fields, 'mode') === 4;
 
-    if (!snapshot.faulted) {
+    const forcedPlaceDone = side === 'front' ? state.frontForcedPlaceDone : state.backForcedPlaceDone;
+    if (!snapshot.faulted && !forcedPlaceDone) {
       // 取货伸叉开始瞬间才在当前货格刷出货物并接管该格口渲染；command 1 本身不刷货，
       // 避免货物在设备仍在就位途中时提前出现。cargoKey 保证一次取货只刷一次。
       if (command === 1 && (movement === 1 || movement === 3) && targetLocator && !this.getStackerForkCargoKey(model, side)) {
@@ -986,7 +1039,13 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
       const prevRawMovement = side === 'front' ? state.frontPrevRawMovementZ : state.backPrevRawMovementZ;
       if (pendingLocatorId !== null && (prevRawMovement === 2 || prevRawMovement === 4) && movement === 0) {
         const pendingCargoKey = this.getStackerForkCargoKey(model, side);
-        if (pendingCargoKey) this.context.placeCargoIntoConveyorPlatform(pendingLocatorId, pendingCargoKey);
+        if (pendingCargoKey && this.context.placeCargoIntoConveyorPlatform(pendingLocatorId, pendingCargoKey)) {
+          const forkOffsetNow = side === 'front' ? state.frontForkOffset : state.backForkOffset;
+          if (Math.abs(forkOffsetNow) > 1e-4) {
+            if (side === 'front') state.frontLastPlacedPlatformLocatorId = pendingLocatorId;
+            else state.backLastPlacedPlatformLocatorId = pendingLocatorId;
+          }
+        }
       }
     }
 
@@ -1027,6 +1086,10 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
 
     // 触发方已保证当前货格存在；防御空指针直接返回
     if (!targetLocator) return;
+
+    const isRgvNlPlatform = this.context.isRgvNlPlatformLocator?.(targetLocator.entityId) === true;
+    if (side === 'front') state.frontFetchPlatformLocatorId = isRgvNlPlatform ? targetLocator.entityId : null;
+    else state.backFetchPlatformLocatorId = isRgvNlPlatform ? targetLocator.entityId : null;
 
     this.getOrCreateStackerCargo(model.assetCode, side);
     const frontX = readIntegerField(snapshot.fields, 'front_x');
@@ -1186,7 +1249,13 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
         if (side === 'front') state.frontCargoPendingPlatformLocatorId = targetLocator.entityId;
         else state.backCargoPendingPlatformLocatorId = targetLocator.entityId;
       } else {
-        this.context.placeCargoIntoConveyorPlatform(targetLocator.entityId, cargoKey);
+        if (this.context.placeCargoIntoConveyorPlatform(targetLocator.entityId, cargoKey)) {
+          const forkOffsetNow = side === 'front' ? state.frontForkOffset : state.backForkOffset;
+          if (Math.abs(forkOffsetNow) > 1e-4) {
+            if (side === 'front') state.frontLastPlacedPlatformLocatorId = targetLocator.entityId;
+            else state.backLastPlacedPlatformLocatorId = targetLocator.entityId;
+          }
+        }
       }
     }
   }
@@ -1251,6 +1320,11 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
       // 交付成功不销毁，被拒（对方已有货等）保持原销毁路径
       const pendingLocatorId = side === 'front' ? state.frontCargoPendingPlatformLocatorId : state.backCargoPendingPlatformLocatorId;
       if (pendingLocatorId !== null && this.context.placeCargoIntoConveyorPlatform(pendingLocatorId, cargoKey)) {
+        const forkOffsetNow = side === 'front' ? state.frontForkOffset : state.backForkOffset;
+        if (Math.abs(forkOffsetNow) > 1e-4) {
+          if (side === 'front') state.frontLastPlacedPlatformLocatorId = pendingLocatorId;
+          else state.backLastPlacedPlatformLocatorId = pendingLocatorId;
+        }
         this.clearStackerForkCargoState(model, side);
         return;
       }
@@ -1451,7 +1525,9 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
     targetLocator: LocatorRuntimeEntry,
     targetPosition: Vector3 | null,
   ): Vector3 {
-    return targetPosition ?? this.getWarehouseLocatorSupportPosition(targetLocator);
+    return targetPosition
+      ?? this.context.resolveRgvNlPlatformDockSupportPosition?.(targetLocator.entityId, 0)
+      ?? this.getWarehouseLocatorSupportPosition(targetLocator);
   }
 
   /** 读取某侧货叉当前货物键（JSON.stringify([assetCode, side])），null 表示叉上无货。 */
@@ -1506,6 +1582,78 @@ export class StackerTelemetryDriver extends SpecializedKinematicDriverBase {
     }
     this.state.stackerCargoMeshes.delete(key);
     return cargo;
+  }
+
+  /** 强制完成锁定解除：mode==4 看 movement_z 归零，其余模式看放货 command 相位退出。 */
+  private updateStackerForcedPlaceDone(model: ModelRuntimeEntry, snapshot: StackerTelemetrySnapshot, side: StackerForkSide): void {
+    const state = model.stackerTelemetry;
+    const doneKey = side === 'front' ? 'frontForcedPlaceDone' : 'backForcedPlaceDone';
+    if (!state[doneKey]) return;
+    const mode = readIntegerField(snapshot.fields, 'mode');
+    const rawMovement = readIntegerField(snapshot.fields, side === 'front' ? 'front_movement_z' : 'back_movement_z');
+    const rawCommand = readIntegerField(snapshot.fields, side === 'front' ? 'front_command' : 'back_command');
+    const phaseEnded = mode === 4
+      ? (rawMovement === 0 || rawMovement === null)
+      : (rawCommand !== 3 && rawCommand !== 4);
+    if (phaseEnded) state[doneKey] = false;
+  }
+
+  /** 目标站台（如 rgv_nl 载货台）提前离开对接位时，立即结束对应堆垛机的放货动作并收回货叉；若有滞留货物则摘除返回给对方带走。 */
+  completePlatformDeliveryImmediately(locatorEntityId: string): { completed: boolean; cargo: StackerCargoRuntimeEntry | null } {
+    for (const { model } of this.host.collectModels()) {
+      if (!model.stackerCapable) continue;
+      const state = model.stackerTelemetry;
+      if (!state) continue;
+      for (const side of ['front', 'back'] as const) {
+        const isFront = side === 'front';
+        const cargoKey = isFront ? state.frontCargoKey : state.backCargoKey;
+        const pendingId = isFront ? state.frontCargoPendingPlatformLocatorId : state.backCargoPendingPlatformLocatorId;
+        const placeTargetId = (isFront ? state.frontCargoPlaceTarget : state.backCargoPlaceTarget)?.locator.entityId ?? null;
+        const lastPlacedId = isFront ? state.frontLastPlacedPlatformLocatorId : state.backLastPlacedPlatformLocatorId;
+        const forkOffset = isFront ? state.frontForkOffset : state.backForkOffset;
+        const hasPendingCargo = cargoKey !== null && (pendingId === locatorEntityId || placeTargetId === locatorEntityId);
+        const hasActiveFork = Math.abs(forkOffset) > 1e-4 && (
+          pendingId === locatorEntityId || placeTargetId === locatorEntityId || lastPlacedId === locatorEntityId
+        );
+        if (!hasPendingCargo && !hasActiveFork) continue;
+        const detachedCargo = hasPendingCargo && cargoKey ? this.detachClaimedCargoByKey(cargoKey) : null;
+        if (isFront) {
+          state.frontForkOffset = 0;
+          state.frontForkTargetOffset = 0;
+          state.frontClampPhase = 'done';
+          state.frontSignalAction = null;
+          state.frontSignalExtended = false;
+          state.frontLastMovementZ = 1;
+          state.frontLastPlacedPlatformLocatorId = null;
+          state.frontForcedPlaceDone = true;
+        } else {
+          state.backForkOffset = 0;
+          state.backForkTargetOffset = 0;
+          state.backClampPhase = 'done';
+          state.backSignalAction = null;
+          state.backSignalExtended = false;
+          state.backLastMovementZ = 1;
+          state.backLastPlacedPlatformLocatorId = null;
+          state.backForcedPlaceDone = true;
+        }
+        this.applyStackerNodeMotionOffsets(model);
+        return { completed: true, cargo: detachedCargo };
+      }
+    }
+    return { completed: false, cargo: null };
+  }
+
+  /** 判断是否有堆垛机正在从指定内置站台取货。 */
+  isFetchingFromPlatform(locatorEntityId: string): boolean {
+    for (const { model } of this.host.collectModels()) {
+      if (!model.stackerCapable) continue;
+      const state = model.stackerTelemetry;
+      if (!state) continue;
+      if (state.frontFetchPlatformLocatorId === locatorEntityId || state.backFetchPlatformLocatorId === locatorEntityId) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**

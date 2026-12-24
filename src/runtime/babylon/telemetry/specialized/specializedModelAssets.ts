@@ -356,6 +356,10 @@ export function createRgvNlTelemetryState(): RgvNlModelTelemetryState {
     cargoKey: null,
     currentTask: null,
     lastTask: null,
+    usesExplicitMotionProtocol: false,
+    lastSnapshotReceivedAt: 0,
+    stackerDockHold: false,
+    stackerDockHoldSnapshotAt: 0,
   };
 }
 
@@ -692,6 +696,12 @@ export function createStackerTelemetryState(root: TransformNode): StackerModelTe
     backCargoPlaceTarget: null,
     frontCargoPendingPlatformLocatorId: null,
     backCargoPendingPlatformLocatorId: null,
+    frontLastPlacedPlatformLocatorId: null,
+    backLastPlacedPlatformLocatorId: null,
+    frontForcedPlaceDone: false,
+    backForcedPlaceDone: false,
+    frontFetchPlatformLocatorId: null,
+    backFetchPlatformLocatorId: null,
     frontLastCommand: null,
     backLastCommand: null,
     frontClampPhase: 'idle',
@@ -747,6 +757,12 @@ export function resetStackerTelemetryState(model: ModelRuntimeEntry): void {
   model.stackerTelemetry.backCargoPlaceTarget = null;
   model.stackerTelemetry.frontCargoPendingPlatformLocatorId = null;
   model.stackerTelemetry.backCargoPendingPlatformLocatorId = null;
+  model.stackerTelemetry.frontLastPlacedPlatformLocatorId = null;
+  model.stackerTelemetry.backLastPlacedPlatformLocatorId = null;
+  model.stackerTelemetry.frontForcedPlaceDone = false;
+  model.stackerTelemetry.backForcedPlaceDone = false;
+  model.stackerTelemetry.frontFetchPlatformLocatorId = null;
+  model.stackerTelemetry.backFetchPlatformLocatorId = null;
   model.stackerTelemetry.frontLastCommand = null;
   model.stackerTelemetry.backLastCommand = null;
   model.stackerTelemetry.frontSignalAction = null;

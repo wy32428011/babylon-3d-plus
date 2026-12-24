@@ -594,6 +594,23 @@ export class SpecializedTelemetryRuntime implements SpecializedTelemetryDriverCo
     return Boolean(resolved && isRgvNlRuntimeModel(resolved.model));
   }
 
+  /** 解析 rgv_nl 内置站台在远端对接位（stackerOffset）的固定支撑点世界坐标。 */
+  resolveRgvNlPlatformDockSupportPosition(locatorEntityId: string, boxIndex = 0): Vector3 | null {
+    const resolved = this.host.resolveBuiltInSlotHost(locatorEntityId);
+    if (!resolved || !isRgvNlRuntimeModel(resolved.model)) return null;
+    return this.rgvNlDriver.resolveStackerDockSupportWorldPosition(resolved.model, resolved.locator, boxIndex);
+  }
+
+  /** 当 rgv_nl 载货台提前离开对接位时，立即结束对应堆垛机的放货动作并返回滞留货物（如有）。 */
+  completeStackerPlatformDelivery(locatorEntityId: string): { completed: boolean; cargo: GeneratedCargoRuntimeEntry | null } {
+    return this.stackerDriver.completePlatformDeliveryImmediately(locatorEntityId);
+  }
+
+  /** 判断是否有堆垛机正在从指定内置站台取货。 */
+  isStackerFetchingFromPlatform(locatorEntityId: string): boolean {
+    return this.stackerDriver.isFetchingFromPlatform(locatorEntityId);
+  }
+
   /** stacker 向 conveyor/rgv_nl 内置站台放货：按宿主类型交接；失败时货物放回原表。 */
   placeCargoIntoConveyorPlatform(locatorEntityId: string, cargoKey: string): boolean {
     const resolved = this.host.resolveBuiltInSlotHost(locatorEntityId);
