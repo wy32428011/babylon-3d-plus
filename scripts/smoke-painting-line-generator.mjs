@@ -456,7 +456,7 @@ try {
     if (!root || !pin || !label) return false;
     root.computeWorldMatrix(true);
     const matrix = root.getWorldMatrix().m;
-    const x = pin.position.x, y = pin.position.y + 0.5, z = pin.position.z;
+    const x = pin.position.x, y = pin.position.y + 1.5, z = pin.position.z;
     const expected = [
       matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12],
       matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13],

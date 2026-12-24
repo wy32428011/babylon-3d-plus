@@ -436,20 +436,33 @@ test('线体旋转、平移和缩放时控制点 label 保持对应世界位置'
     runtime.tick(resolveMap);
     const pin = scene.getMeshByName('map_ST17_paintingLineDevice');
     const label = scene.getMeshByName('map_ST17_paintingLineDeviceLabel');
+    const dc11Label = scene.getMeshByName('map_DC11_paintingLineDeviceLabel');
     assert.ok(pin);
     assert.ok(label);
+    assert.ok(dc11Label);
     assert.equal(pin.renderingGroupId, 0);
     assert.equal(label.renderingGroupId, 0);
+    const devices = analyzePaintingLineBusiness(mapMetadata.paintingLineMap).devices;
+    const st17 = devices.find(device => device.id === 'ST17');
+    const dc11 = devices.find(device => device.id === 'DC11');
+    assert.ok(st17 && dc11);
     const assertLabelPosition = () => {
       runtime.tick(resolveMap);
       scene.render();
       mapRoot.computeWorldMatrix(true);
+      const worldMatrix = mapRoot.getWorldMatrix();
       const expected = Vector3.TransformCoordinates(
-        new Vector3(pin.position.x, pin.position.y + 0.5, pin.position.z),
-        mapRoot.getWorldMatrix(),
+        new Vector3(st17.position.x, st17.position.y + 2.2, st17.position.z),
+        worldMatrix,
       );
       assert.ok(Vector3.Distance(label.absolutePosition, expected) < 0.0001,
-        `label=${label.absolutePosition.asArray()} expected=${expected.asArray()}`);
+        `停止器 label=${label.absolutePosition.asArray()} expected=${expected.asArray()}`);
+      assert.ok(Math.abs(pin.position.y - (st17.position.y + 0.7)) < 0.0001, '停止器圆球保持原高度');
+      const expectedDc = Vector3.TransformCoordinates(
+        new Vector3(dc11.position.x, dc11.position.y + 1.2, dc11.position.z),
+        worldMatrix,
+      );
+      assert.ok(Vector3.Distance(dc11Label.absolutePosition, expectedDc) < 0.0001, '道岔 label 保持原高度');
       assert.ok(Vector3.Distance(label.scaling, mapRoot.absoluteScaling) < 0.0001);
     };
     assertLabelPosition();

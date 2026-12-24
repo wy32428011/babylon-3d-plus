@@ -4,6 +4,8 @@ export type PlanarPoint = { x: number; z: number };
 export type PaintingLineTrackSample = { position: PlanarPoint; tangent: PlanarPoint };
 /** 涂装线线体 paintingLineMap 记录下层钢轨外底面（localY=0）；100mm C 型轨道内腔 [0.009, 0.091] 中心相对轨底抬升 0.05m，使 82mm 滚轮完整嵌入轨槽。 */
 export const PAINTING_LINE_MODEL_TRACK_WHEEL_CENTER_OFFSET_METERS = 0.05;
+/** 停止器文字立标中心相对线体业务节点的高度偏移（米），高于线体内部梁柱钢构。 */
+export const PAINTING_LINE_STOPPER_LABEL_HEIGHT_OFFSET_METERS = 2.2;
 export type PaintingLineTrack = {
   readonly lengthMeters: number;
   readonly closed: boolean;

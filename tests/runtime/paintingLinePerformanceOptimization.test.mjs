@@ -422,7 +422,7 @@ test('PaintingLineDeviceMarkerRuntime 静止帧零强算、材质冻结、取消
       markerRuntime.tick(resolveMap);
       assert.ok(mapRoot._childUpdateId > childUpdateIdBefore);
       const expected = Vector3.TransformCoordinates(
-        new Vector3(pin.position.x, pin.position.y + 0.5, pin.position.z),
+        new Vector3(pin.position.x, pin.position.y + 1.5, pin.position.z),
         mapRoot.getWorldMatrix(),
       );
       assert.ok(Vector3.Distance(label.position, expected) < 1e-4);
@@ -2112,12 +2112,12 @@ test('点击合批停止器广告牌文字标签（thinInstanceIndex=-1, faceId>
         camera.viewport.toGlobal(engine.getRenderWidth(), engine.getRenderHeight()),
       );
 
-      // 1) 点击 ST2 (x=20, y=0, z=0) 的广告牌文字标签 (y+1.2)
-      camera.position.set(20, 1.2, -5);
-      camera.setTarget(new Vector3(20, 1.2, 0));
+      // 1) 点击 ST2 (x=20, y=0, z=0) 的广告牌文字标签 (y+2.2)
+      camera.position.set(20, 2.2, -5);
+      camera.setTarget(new Vector3(20, 2.2, 0));
       scene.onBeforeRenderObservable.notifyObservers(scene);
       scene.render();
-      const st2LabelScreen = project(new Vector3(20, 1.2, 0));
+      const st2LabelScreen = project(new Vector3(20, 2.2, 0));
       const rawLabelPicks = scene.multiPick(st2LabelScreen.x, st2LabelScreen.y, mesh => mesh === labelMesh) ?? [];
       assert.equal(rawLabelPicks.length, 1);
       assert.equal(rawLabelPicks[0].thinInstanceIndex, -1, 'Babylon 非 thinInstance 标签网格应返回 thinInstanceIndex=-1');
@@ -2151,7 +2151,7 @@ test('点击合批停止器广告牌文字标签（thinInstanceIndex=-1, faceId>
       camera.setTarget(new Vector3(10, 1.0, 0));
       scene.onBeforeRenderObservable.notifyObservers(scene);
       scene.render();
-      const st1LabelScreen = project(new Vector3(10, 1.2, 0));
+      const st1LabelScreen = project(new Vector3(10, 2.2, 0));
       const st1LabelHit = selectionController.pickGeneratedUnitClickTargetAtCanvasPoint(
         st1LabelScreen.x,
         st1LabelScreen.y,
