@@ -7,7 +7,21 @@ import {
   shouldAutoOpenUpdateDialog,
   type AppUpdateState,
 } from '../electron/shared/appUpdate';
+import type {
+  EditorLicenseActivateResult,
+  EditorLicenseDeactivateResult,
+  EditorLicensePickFileResult,
+  EditorLicenseStatusSnapshot,
+} from '../electron/shared/editorLicense';
+import { EditorLicenseDialog } from './editor/license/EditorLicenseDialog';
+import {
+  extractLicenseErrorMessage,
+  resolveLicenseGateDecision,
+} from './editor/license/licenseUiUtils';
+import { BrandLogo } from './editor/ui/BrandLogo';
+import { IconLicenseShield } from './editor/ui/PrismIcons';
 import { confirmSceneLeave, isSceneLeaveApprovalCurrent } from './editor/project/sceneLeaveGuard';
+import { serializeScene } from './editor/project/SceneSerializer';
 import stackerMqttDemoSceneContent from '../examples/scenes/stacker-mqtt-demo.scene.json?raw';
 import virtualConveyorMqttDemoSceneContent from '../examples/scenes/virtual-conveyor-mqtt-demo.scene.json?raw';
 import { HomePage } from './editor/home/HomePage';
@@ -42,13 +56,20 @@ function readDemoSceneKey(): string | null {
 
 /** 应用根组件负责首页和编辑器工作台之间的启动状态切换。 */
 export default function App() {
+  const hasElectronLicenseApi = Boolean(window.editorApi?.getLicenseStatus);
   const [view, setView] = useState<AppView>(() => new URLSearchParams(window.location.search).get('tool') === 'parametric' ? 'parametric' : 'home');
   const viewRef = useRef(view);
   viewRef.current = view;
   const authoringDirtyRef = useRef(false);
   const demoSceneLoadedRef = useRef(false);
   const deepLinkOpeningRef = useRef(false);
+  const pendingDeepLinkRef = useRef<DataPlatformDeepLink | null>(null);
   const returningHomeRef = useRef(false);
+  const [licenseSnapshot, setLicenseSnapshot] = useState<EditorLicenseStatusSnapshot | null>(null);
+  const [licenseLoading, setLicenseLoading] = useState<boolean>(hasElectronLicenseApi);
+  const [licenseLoadError, setLicenseLoadError] = useState<string | null>(null);
+  const [hasAuthorizedOnce, setHasAuthorizedOnce] = useState<boolean>(false);
+  const [isLicenseManageDialogOpen, setLicenseManageDialogOpen] = useState<boolean>(false);
   const [appUpdateState, setAppUpdateState] = useState<AppUpdateState>(() =>
     createInitialAppUpdateState(import.meta.env.VITE_APP_VERSION || packageVersion, Boolean(window.editorApi?.checkForAppUpdate)),
   );
@@ -56,9 +77,130 @@ export default function App() {
   const [isInstallingUpdate, setInstallingUpdate] = useState(false);
   const autoOpenedUpdateKeyRef = useRef<string | null>(null);
 
+  const inActiveWorkSession = hasAuthorizedOnce && (view === 'editor' || view === 'parametric');
+  const licenseGate = resolveLicenseGateDecision({
+    hasElectronApi: hasElectronLicenseApi,
+    loading: licenseLoading,
+    snapshot: licenseSnapshot,
+    inActiveWorkSession,
+  });
+  const isLicensed = licenseGate.stage === 'authorized';
+  const isLicensedRef = useRef(isLicensed);
+  isLicensedRef.current = isLicensed;
+
+  const applyLicenseSnapshot = useCallback((nextSnapshot: EditorLicenseStatusSnapshot) => {
+    setLicenseSnapshot(nextSnapshot);
+    setLicenseLoading(false);
+    setLicenseLoadError(null);
+    if (nextSnapshot.licensed) {
+      setHasAuthorizedOnce(true);
+    } else {
+      setLicenseManageDialogOpen(false);
+    }
+  }, []);
+
+  const refreshLicenseStatus = useCallback(async (): Promise<void> => {
+    const getStatus = window.editorApi?.getLicenseStatus;
+    if (!getStatus) {
+      setLicenseLoading(false);
+      return;
+    }
+    try {
+      const snapshot = await getStatus();
+      applyLicenseSnapshot(snapshot);
+    } catch (error) {
+      setLicenseLoadError(extractLicenseErrorMessage(error, '读取本机离线授权状态失败，请重试。'));
+      setLicenseLoading(false);
+    }
+  }, [applyLicenseSnapshot]);
+
+  useEffect(() => {
+    if (!hasElectronLicenseApi) return undefined;
+    let active = true;
+    const unsubscribe = window.editorApi?.onLicenseStatusChanged?.((nextSnapshot) => {
+      if (!active) return;
+      applyLicenseSnapshot(nextSnapshot);
+    });
+    void window.editorApi.getLicenseStatus?.().then((initial) => {
+      if (!active || !initial) return;
+      applyLicenseSnapshot(initial);
+    }).catch((error: unknown) => {
+      if (!active) return;
+      setLicenseLoadError(extractLicenseErrorMessage(error, '读取本机离线授权状态失败，请重试。'));
+      setLicenseLoading(false);
+    });
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, [applyLicenseSnapshot, hasElectronLicenseApi]);
+
+  const handleActivateLicense = useCallback(async (
+    licenseKey: string,
+  ): Promise<EditorLicenseActivateResult> => {
+    const activate = window.editorApi?.activateLicense;
+    if (!activate) {
+      throw new Error('离线激活需要在 Electron 桌面应用中使用。');
+    }
+    return activate({ licenseKey });
+  }, []);
+
+  const handlePickLicenseFile = useCallback(async (): Promise<EditorLicensePickFileResult> => {
+    const pickFile = window.editorApi?.pickLicenseFileContent;
+    if (!pickFile) {
+      return {
+        canceled: true,
+        fileName: null,
+        content: null,
+        errorMessage: '读取授权文件需要在 Electron 桌面应用中使用。',
+      };
+    }
+    return pickFile();
+  }, []);
+
+  const handleActivateLicenseFromFileContent = useCallback(async (
+    fileName: string,
+    content: string,
+  ): Promise<EditorLicenseActivateResult> => {
+    const activateFromFile = window.editorApi?.activateLicenseFromFileContent;
+    if (activateFromFile) {
+      return activateFromFile({ fileName, content });
+    }
+    return handleActivateLicense(content);
+  }, [handleActivateLicense]);
+
+  const handleDeactivateLicense = useCallback(async (): Promise<EditorLicenseDeactivateResult> => {
+    const deactivate = window.editorApi?.deactivateLicense;
+    if (!deactivate) {
+      throw new Error('停用授权需要在 Electron 桌面应用中使用。');
+    }
+    return deactivate();
+  }, []);
+
+  /** 运行途中授权失效时，直接在渲染进程导出当前内存场景副本，避免受主进程业务 IPC 门禁阻塞导致丢稿。 */
+  const handleEmergencySaveScene = useCallback((): string | null => {
+    const currentScene = useEditorStore.getState().scene;
+    const serialized = serializeScene(currentScene, { includePreparedSkybox: false });
+    const safeName = (currentScene.name || 'scene')
+      .replace(/[\\/:*?"<>|]+/g, '_')
+      .trim() || 'scene';
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const fileName = `${safeName}-emergency-backup-${stamp}.scene.json`;
+    const blob = new Blob([serialized], { type: 'application/json;charset=utf-8' });
+    const objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = fileName;
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    return fileName;
+  }, []);
+
   const applyAppUpdateState = useCallback((nextState: AppUpdateState) => {
     setAppUpdateState(nextState);
-    if (shouldAutoOpenUpdateDialog(nextState)) {
+    if (isLicensedRef.current && shouldAutoOpenUpdateDialog(nextState)) {
       const key = `${nextState.stage}:${nextState.availableVersion ?? ''}`;
       if (autoOpenedUpdateKeyRef.current !== key) {
         autoOpenedUpdateKeyRef.current = key;
@@ -157,7 +299,7 @@ export default function App() {
   }, [isInstallingUpdate]);
 
   useEffect(() => {
-    if (demoSceneLoadedRef.current || viewRef.current === 'parametric') return;
+    if (!isLicensed || demoSceneLoadedRef.current || viewRef.current === 'parametric') return;
     demoSceneLoadedRef.current = true;
 
     const demoSceneKey = readDemoSceneKey();
@@ -171,51 +313,66 @@ export default function App() {
 
     const loaded = useEditorStore.getState().loadSceneFromContent(demoScene.content, demoScene.label);
     if (loaded) setView('editor');
+  }, [isLicensed]);
+
+  const openDataPlatformDeepLink = useCallback((deepLink: DataPlatformDeepLink) => {
+    if (viewRef.current === 'parametric' && authoringDirtyRef.current && !window.confirm('参数化工程有未保存修改，是否放弃并打开数据中台项目？')) return;
+    if (deepLinkOpeningRef.current) return;
+    deepLinkOpeningRef.current = true;
+    void (async () => {
+      try {
+        const publishContext = await window.editorApi.getDigitalTwinPublishContext?.().catch(() => null);
+        if (publishContext?.publishActive) {
+          window.alert('数字孪生发布正在进行，完成或取消发布后才能切换项目。');
+          return;
+        }
+        if (useEditorStore.getState().hasUnsavedChanges()) {
+          const confirmed = window.confirm('当前场景有未保存修改。切换数据中台项目会丢失这些修改，是否继续？');
+          if (!confirmed) return;
+        }
+
+        await window.editorApi.saveDataPlatformConfig({
+          baseUrl: deepLink.baseUrl,
+          ...(deepLink.webBaseUrl ? { webBaseUrl: deepLink.webBaseUrl } : {}),
+        });
+        const project = await window.editorApi.getDataPlatformProject({ projectId: deepLink.projectId });
+        const result = await window.editorApi.openDataPlatformProject({ projectId: project.id });
+        if (result.sceneFilePath) {
+          const loaded = await useEditorStore.getState().loadSceneFromFile(result.sceneFilePath, undefined, true);
+          if (!loaded) throw new Error('数据中台项目入口场景加载失败。');
+        } else {
+          useEditorStore.getState().newScene();
+        }
+        if (result.warning) useEditorStore.getState().pushLog(`数据中台项目提示：${result.warning}`);
+        if (result.conflictCopyPath) useEditorStore.getState().pushLog(`本地冲突副本：${result.conflictCopyPath}`);
+        setView('editor');
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        useEditorStore.getState().pushLog(`打开数据中台深链失败：${message}`);
+        window.alert(`打开数据中台项目失败：${message}`);
+      } finally {
+        deepLinkOpeningRef.current = false;
+      }
+    })();
   }, []);
 
   useEffect(() => {
     if (!window.editorApi?.onDataPlatformDeepLink) return undefined;
     return window.editorApi.onDataPlatformDeepLink((deepLink) => {
-      if (viewRef.current === 'parametric' && authoringDirtyRef.current && !window.confirm('参数化工程有未保存修改，是否放弃并打开数据中台项目？')) return;
-      if (deepLinkOpeningRef.current) return;
-      deepLinkOpeningRef.current = true;
-      void (async () => {
-        try {
-          const publishContext = await window.editorApi.getDigitalTwinPublishContext?.().catch(() => null);
-          if (publishContext?.publishActive) {
-            window.alert('数字孪生发布正在进行，完成或取消发布后才能切换项目。');
-            return;
-          }
-          if (useEditorStore.getState().hasUnsavedChanges()) {
-            const confirmed = window.confirm('当前场景有未保存修改。切换数据中台项目会丢失这些修改，是否继续？');
-            if (!confirmed) return;
-          }
-
-          await window.editorApi.saveDataPlatformConfig({
-            baseUrl: deepLink.baseUrl,
-            ...(deepLink.webBaseUrl ? { webBaseUrl: deepLink.webBaseUrl } : {}),
-          });
-          const project = await window.editorApi.getDataPlatformProject({ projectId: deepLink.projectId });
-          const result = await window.editorApi.openDataPlatformProject({ projectId: project.id });
-          if (result.sceneFilePath) {
-            const loaded = await useEditorStore.getState().loadSceneFromFile(result.sceneFilePath, undefined, true);
-            if (!loaded) throw new Error('数据中台项目入口场景加载失败。');
-          } else {
-            useEditorStore.getState().newScene();
-          }
-          if (result.warning) useEditorStore.getState().pushLog(`数据中台项目提示：${result.warning}`);
-          if (result.conflictCopyPath) useEditorStore.getState().pushLog(`本地冲突副本：${result.conflictCopyPath}`);
-          setView('editor');
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          useEditorStore.getState().pushLog(`打开数据中台深链失败：${message}`);
-          window.alert(`打开数据中台项目失败：${message}`);
-        } finally {
-          deepLinkOpeningRef.current = false;
-        }
-      })();
+      if (!isLicensedRef.current) {
+        pendingDeepLinkRef.current = deepLink;
+        return;
+      }
+      openDataPlatformDeepLink(deepLink);
     });
-  }, []);
+  }, [openDataPlatformDeepLink]);
+
+  useEffect(() => {
+    if (!isLicensed || !pendingDeepLinkRef.current) return;
+    const queued = pendingDeepLinkRef.current;
+    pendingDeepLinkRef.current = null;
+    openDataPlatformDeepLink(queued);
+  }, [isLicensed, openDataPlatformDeepLink]);
   /** 进入空白编辑器工作台，显式重置场景状态。 */
   function enterBlankEditor(): void {
     useEditorStore.getState().newScene();
@@ -306,6 +463,85 @@ export default function App() {
     });
   }, []);
 
+  const licenseDialog = (
+    <EditorLicenseDialog
+      open={licenseGate.showBlockingDialog || isLicenseManageDialogOpen}
+      blocking={licenseGate.showBlockingDialog}
+      status={licenseSnapshot}
+      statusError={licenseLoadError}
+      inWorkSession={licenseGate.preserveWorkspaceBehindGate}
+      hasUnsavedChanges={
+        licenseGate.preserveWorkspaceBehindGate
+          ? (view === 'parametric'
+            ? authoringDirtyRef.current
+            : useEditorStore.getState().hasUnsavedChanges())
+          : false
+      }
+      onClose={() => setLicenseManageDialogOpen(false)}
+      onRetryStatus={refreshLicenseStatus}
+      onActivate={handleActivateLicense}
+      onPickLicenseFile={window.editorApi?.pickLicenseFileContent ? handlePickLicenseFile : undefined}
+      onActivateFromFileContent={handleActivateLicenseFromFileContent}
+      onDeactivate={window.editorApi?.deactivateLicense ? handleDeactivateLicense : undefined}
+      onEmergencySave={
+        licenseGate.preserveWorkspaceBehindGate && view === 'editor'
+          ? handleEmergencySaveScene
+          : undefined
+      }
+      onStatusUpdated={applyLicenseSnapshot}
+    />
+  );
+
+  if (licenseGate.stage === 'unsupported-browser') {
+    return (
+      <main className="license-browser-notice" aria-label="商业授权运行环境提示">
+        <section className="license-browser-card">
+          <div className="license-boot-brand">
+            <BrandLogo className="license-boot-logo" surface="dark" />
+            <span className="license-boot-product">3D EDITOR</span>
+          </div>
+          <IconLicenseShield warning />
+          <h1>请在桌面客户端完成离线商业授权</h1>
+          <p>
+            当前处于普通浏览器预览环境，无法访问本机机器码与离线 Ed25519 数字签名校验服务。请启动 ZENDING 3D EDITOR 桌面应用完成授权激活。
+          </p>
+          <p className="license-browser-footnote">
+            注：已发布的数字孪生 Web Viewer 浏览端独立构建，不受桌面端商业授权限制。
+          </p>
+        </section>
+      </main>
+    );
+  }
+
+  if (licenseGate.stage === 'checking') {
+    return (
+      <main className="license-boot-shell" role="status" aria-live="polite" aria-label="正在校验离线授权">
+        <section className="license-boot-card">
+          <div className="license-boot-brand">
+            <BrandLogo className="license-boot-logo" surface="dark" />
+            <span className="license-boot-product">3D EDITOR</span>
+          </div>
+          <p className="license-boot-status">正在校验本机离线商业授权…</p>
+        </section>
+      </main>
+    );
+  }
+
+  if (licenseGate.stage === 'blocked-entry') {
+    return (
+      <main className="license-locked-stage" aria-label="编辑器离线授权门禁">
+        <div className="license-locked-watermark" aria-hidden="true">
+          <div className="license-boot-brand">
+            <BrandLogo className="license-boot-logo" surface="dark" />
+            <span className="license-boot-product">3D EDITOR</span>
+          </div>
+          <span>OFFLINE COMMERCIAL LICENSE REQUIRED</span>
+        </div>
+        {licenseDialog}
+      </main>
+    );
+  }
+
   const updateDialog = (
     <AppUpdateDialog
       open={isUpdateDialogOpen}
@@ -319,7 +555,7 @@ export default function App() {
   );
 
   if (view === 'parametric') {
-    return <>{updateDialog}<Suspense fallback={<main className="app-shell" role="status">正在打开参数化工作台…</main>}><ParametricWorkbench
+    return <>{updateDialog}{licenseDialog}<Suspense fallback={<main className="app-shell" role="status">正在打开参数化工作台…</main>}><ParametricWorkbench
       onDirtyChange={value => { authoringDirtyRef.current = value; }}
       onBackToHome={() => {
         authoringDirtyRef.current = false;
@@ -333,7 +569,7 @@ export default function App() {
 
   if (view === 'home') {
     return (
-      <><UnsavedSceneDialog />{updateDialog}<HomePage
+      <><UnsavedSceneDialog />{updateDialog}{licenseDialog}<HomePage
         onEnterParametricWorkbench={() => setView('parametric')}
         onEnterBlankEditor={enterBlankEditor}
         onEnterProjectEditor={enterEditorWithProject}
@@ -342,6 +578,8 @@ export default function App() {
         onOpenSceneDialog={handleOpenSceneDialog}
         appUpdateState={appUpdateState}
         onCheckForUpdate={handleOpenOrCheckUpdate}
+        licenseStatus={licenseSnapshot}
+        onOpenLicenseDialog={() => setLicenseManageDialogOpen(true)}
       /></>
     );
   }
@@ -350,10 +588,13 @@ export default function App() {
     <>
       <UnsavedSceneDialog />
       {updateDialog}
+      {licenseDialog}
       <EditorLayout
         onBackToHome={handleBackToHome}
         appUpdateState={appUpdateState}
         onCheckForUpdate={handleOpenOrCheckUpdate}
+        licenseStatus={licenseSnapshot}
+        onOpenLicenseDialog={() => setLicenseManageDialogOpen(true)}
       />
     </>
   );

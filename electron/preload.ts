@@ -73,6 +73,14 @@ import type {
   DataPlatformChartLibrarySnapshot,
   DataPlatformChartSyncProgress,
 } from './ipc/dataPlatformChartSync.js';
+import type {
+  EditorLicenseActivateFromFileRequest,
+  EditorLicenseActivateRequest,
+  EditorLicenseActivateResult,
+  EditorLicenseDeactivateResult,
+  EditorLicensePickFileResult,
+  EditorLicenseStatusSnapshot,
+} from './shared/editorLicense.js';
 
 /** sandbox preload 不能加载相对模块，因此实时优先 gate 必须在入口内联。 */
 function createRealtimeFirstProgressGate<T>(handler: (payload: T) => void) {
@@ -369,6 +377,25 @@ if (isTrustedPreloadPage()) contextBridge.exposeInMainWorld('editorApi', {
     const listener = (_event: IpcRendererEvent, payload: import('./shared/appUpdate.js').AppUpdateState) => handler(payload);
     ipcRenderer.on('app-update:state', listener);
     return () => ipcRenderer.removeListener('app-update:state', listener);
+  },
+  getLicenseStatus: (): Promise<EditorLicenseStatusSnapshot> =>
+    ipcRenderer.invoke('license:getStatus'),
+  activateLicense: (request: EditorLicenseActivateRequest): Promise<EditorLicenseActivateResult> =>
+    ipcRenderer.invoke('license:activate', request),
+  pickLicenseFileContent: (): Promise<EditorLicensePickFileResult> =>
+    ipcRenderer.invoke('license:pickFileContent'),
+  selectAndActivateLicenseFile: (): Promise<EditorLicenseActivateResult> =>
+    ipcRenderer.invoke('license:selectAndActivateFile'),
+  activateLicenseFromFileContent: (
+    request: EditorLicenseActivateFromFileRequest,
+  ): Promise<EditorLicenseActivateResult> =>
+    ipcRenderer.invoke('license:activateFromFileContent', request),
+  deactivateLicense: (): Promise<EditorLicenseDeactivateResult> =>
+    ipcRenderer.invoke('license:deactivate'),
+  onLicenseStatusChanged: (handler: (status: EditorLicenseStatusSnapshot) => void): (() => void) => {
+    const listener = (_event: IpcRendererEvent, payload: EditorLicenseStatusSnapshot) => handler(payload);
+    ipcRenderer.on('license:statusChanged', listener);
+    return () => ipcRenderer.removeListener('license:statusChanged', listener);
   },
   openNewEditorInstance: (): Promise<OpenNewEditorInstanceResult> => ipcRenderer.invoke('app:openNewEditorInstance'),
   getGpuProcessMemoryMetrics: (): Promise<import('./ipc/gpuProcessMemoryIpc.js').GpuProcessMemoryMetrics> =>

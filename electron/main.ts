@@ -15,7 +15,9 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { createAssetFileByteStream } from './shared/assetFileByteStream.js';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { editorIpc, isTrustedEditorUrl, trustEditorWindow } from './ipc/trustedEditorIpc.js';
+import { editorIpc, isTrustedEditorUrl, setEditorLicenseGuard, trustEditorWindow } from './ipc/trustedEditorIpc.js';
+import { initDefaultEditorLicenseService, type EditorLicenseService } from './license/editorLicenseService.js';
+import { registerLicenseIpc } from './ipc/licenseIpc.js';
 import { guardEditorWindowClose, registerWindowCloseIpc } from './windowCloseGuard.js';
 import { registerAssetIpc } from './ipc/assetIpc.js';
 import { registerPaintingLineMapIpc } from './ipc/paintingLineMapIpc.js';
@@ -63,6 +65,9 @@ const instanceMode = resolveEditorInstanceMode({
 let secondarySessionDataDir: string | null = null;
 let mainWindowReference: BrowserWindow | null = null;
 let mainWindowCloseGuard: ReturnType<typeof guardEditorWindowClose> | null = null;
+let editorLicenseService: EditorLicenseService | null = null;
+let disposeLicenseIpc: (() => void) | null = null;
+let disposeLicenseDeepLinkSubscription: (() => void) | null = null;
 let quitAfterWindowClose = false;
 const devServerUrl = !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined;
 const rendererEntryUrl = devServerUrl || pathToFileURL(path.join(__dirname, '../dist/index.html')).href;
@@ -84,7 +89,14 @@ if (instanceMode === 'quit-for-deep-link') {
   app.on('open-url', (event, url) => {
     event.preventDefault();
     const deepLink = parseDataPlatformDeepLink(url);
-    if (deepLink) dispatchDataPlatformDeepLink(deepLink);
+    if (deepLink) {
+      dispatchDataPlatformDeepLink(deepLink);
+      if (mainWindowReference && !mainWindowReference.isDestroyed()) {
+        if (mainWindowReference.isMinimized()) mainWindowReference.restore();
+        mainWindowReference.show();
+        mainWindowReference.focus();
+      }
+    }
   });
 } else {
   secondarySessionDataDir = path.join(
@@ -95,12 +107,30 @@ if (instanceMode === 'quit-for-deep-link') {
   app.setPath('sessionData', secondarySessionDataDir);
 }
 
+function isEditorLicensed(): boolean {
+  return editorLicenseService?.isLicensed() === true;
+}
+
+/** 仅在商业授权已生效且主窗口主框架就绪时向 renderer 派发暂存的数据中台深链。 */
+function flushPendingDataPlatformDeepLink(): void {
+  if (!pendingDataPlatformDeepLink || !isEditorLicensed()) return;
+  const window = mainWindowReference;
+  if (
+    !window ||
+    window.isDestroyed() ||
+    window.webContents.isDestroyed() ||
+    window.webContents.isLoadingMainFrame()
+  ) {
+    return;
+  }
+  const deepLink = pendingDataPlatformDeepLink;
+  pendingDataPlatformDeepLink = null;
+  window.webContents.send('data-platform:deepLinkOpen', deepLink);
+}
+
 function dispatchDataPlatformDeepLink(deepLink: DataPlatformDeepLink): void {
   pendingDataPlatformDeepLink = deepLink;
-  const window = mainWindowReference;
-  if (!window || window.isDestroyed() || window.webContents.isLoadingMainFrame()) return;
-  window.webContents.send('data-platform:deepLinkOpen', deepLink);
-  pendingDataPlatformDeepLink = null;
+  flushPendingDataPlatformDeepLink();
 }
 
 // 必须在 app ready 前请求高性能 GPU，并禁止 Chromium 静默退回 SwiftShader 等软件 3D rasterizer。
@@ -290,9 +320,7 @@ function createMainWindow(): void {
     if (instanceMode === 'primary') {
       scheduleStartupAppUpdateCheck();
     }
-    if (!pendingDataPlatformDeepLink || mainWindow.isDestroyed()) return;
-    mainWindow.webContents.send('data-platform:deepLinkOpen', pendingDataPlatformDeepLink);
-    pendingDataPlatformDeepLink = null;
+    flushPendingDataPlatformDeepLink();
   });
 
   void loadRenderer(mainWindow).catch((error: unknown) => {
@@ -302,9 +330,18 @@ function createMainWindow(): void {
   });
 }
 
-/** 注册受控本地模型资源协议，只允许读取资产索引授权过的文件。 */
+/** 注册受控本地模型资源协议，只允许在有效商业授权下读取资产索引授权过的文件。 */
 function registerEditorAssetProtocol(): void {
   protocol.handle('editor-asset', async (request) => {
+    if (!isEditorLicensed()) {
+      return new Response(
+        '[EDITOR_LICENSE_REQUIRED] 当前软件尚未激活有效离线商业授权，禁止读取本地资源。',
+        {
+          status: 403,
+          headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+        },
+      );
+    }
     let filePath: string;
     try { filePath = decodeAssetUrl(request.url); }
     catch { return new Response('资产 URL 格式不正确。', { status: 400 }); }
@@ -356,6 +393,28 @@ if (instanceMode !== 'quit-for-deep-link') app.whenReady().then(() => {
     protect: key => safeStorage.encryptString(key.toString('base64')),
     unprotect: encrypted => Buffer.from(safeStorage.decryptString(encrypted), 'base64'),
   } : undefined);
+  editorLicenseService = initDefaultEditorLicenseService({
+    userDataDir: app.getPath('userData'),
+    safeStorage,
+    installDir: app.isPackaged ? path.dirname(process.execPath) : null,
+  });
+  setEditorLicenseGuard(() => {
+    if (!editorLicenseService) {
+      throw new Error('[EDITOR_LICENSE_REQUIRED] 商业授权服务尚未初始化，请稍后重试。');
+    }
+    editorLicenseService.assertLicensed();
+  });
+  disposeLicenseIpc = registerLicenseIpc({
+    service: editorLicenseService,
+    getMainWindow: () => mainWindowReference,
+  });
+  disposeLicenseDeepLinkSubscription = editorLicenseService.subscribe((snapshot) => {
+    if (snapshot.licensed) {
+      queueMicrotask(() => {
+        flushPendingDataPlatformDeepLink();
+      });
+    }
+  });
   registerWindowCloseIpc();
   registerEditorAssetProtocol();
   registerAppInstanceIpc();
@@ -407,6 +466,10 @@ app.on('before-quit', (event) => {
   if (quitCleanupStarted) return;
   quitCleanupStarted = true;
 
+  disposeLicenseDeepLinkSubscription?.();
+  disposeLicenseDeepLinkSubscription = null;
+  disposeLicenseIpc?.();
+  disposeLicenseIpc = null;
   disposeAppUpdateIpc();
   disposeAllDeploymentExportTasks();
   disposeLightingBakeJobs();

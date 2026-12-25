@@ -1,0 +1,724 @@
+/* ============================================================================
+ * ZENDING 3D EDITOR · 商业离线授权门禁与管理弹框样式（深海钛岩工业风）
+ * ============================================================================ */
+
+.license-boot-shell,
+.license-locked-stage,
+.license-browser-notice {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  width: 100vw;
+  padding: 24px;
+  color: var(--prism-text-primary, #eef4fc);
+  background:
+    radial-gradient(circle at 18% 15%, rgb(56 189 248 / 14%), transparent 42%),
+    radial-gradient(circle at 84% 82%, rgb(167 139 250 / 12%), transparent 44%),
+    var(--prism-surface-base, #0d121b);
+  overflow: hidden;
+}
+
+.license-boot-card,
+.license-browser-card {
+  display: grid;
+  justify-items: center;
+  gap: 14px;
+  width: min(460px, 100%);
+  padding: 32px 30px;
+  border: 1px solid var(--prism-border-strong, rgb(148 179 219 / 30%));
+  border-radius: 14px;
+  background: linear-gradient(180deg, rgb(27 37 53 / 92%) 0%, rgb(19 27 40 / 96%) 100%);
+  box-shadow: 0 24px 64px rgb(0 0 0 / 56%);
+  text-align: center;
+}
+
+.license-boot-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.license-boot-logo {
+  height: 24px;
+  width: auto;
+  display: block;
+}
+
+.license-boot-product {
+  padding: 2px 7px;
+  border-radius: 4px;
+  color: #09121f;
+  background: linear-gradient(135deg, #38bdf8, #a78bfa);
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+
+.license-boot-status {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--prism-text-secondary, #98acc7);
+}
+
+.license-browser-card h1 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--prism-text-primary, #eef4fc);
+}
+
+.license-browser-card p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.7;
+  color: #c8d6e8;
+}
+
+.license-browser-footnote {
+  font-size: 12px !important;
+  color: var(--prism-text-muted, #6c819e) !important;
+}
+
+.license-locked-watermark {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  opacity: 0.28;
+  user-select: none;
+  pointer-events: none;
+}
+
+.license-locked-watermark span {
+  font-size: 12px;
+  letter-spacing: 0.14em;
+  color: var(--prism-text-secondary, #98acc7);
+}
+
+/* ----------------------------------------------------------------------------
+ * 主弹框容器（原生 dialog top-layer，支持门禁模式与管理模式）
+ * ---------------------------------------------------------------------------- */
+
+.editor-license-dialog {
+  width: min(580px, calc(100vw - 36px));
+  max-height: calc(100vh - 36px);
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--prism-border-strong, rgb(148 179 219 / 30%));
+  border-radius: 14px;
+  color: var(--prism-text-primary, #eef4fc);
+  background: linear-gradient(180deg, #1b2535 0%, #141c28 100%);
+  box-shadow:
+    0 28px 72px rgb(0 0 0 / 68%),
+    inset 0 1px 0 rgb(186 220 255 / 16%);
+  overflow: hidden;
+}
+
+.editor-license-dialog::backdrop {
+  background: rgb(6 10 18 / 72%);
+  backdrop-filter: blur(6px);
+}
+
+.editor-license-dialog-blocking::backdrop {
+  background:
+    radial-gradient(circle at 20% 15%, rgb(56 189 248 / 12%), transparent 45%),
+    rgb(6 10 18 / 82%);
+  backdrop-filter: blur(8px);
+}
+
+.editor-license-dialog-surface {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 38px);
+}
+
+.editor-license-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 20px 24px 16px;
+  border-bottom: 1px solid var(--prism-border-subtle, rgb(148 179 219 / 16%));
+  background: linear-gradient(180deg, rgb(31 44 64 / 72%) 0%, rgb(22 31 46 / 45%) 100%);
+}
+
+.editor-license-header-main {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.editor-license-brand-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.editor-license-brand-logo {
+  height: 18px;
+  width: auto;
+  display: block;
+}
+
+.editor-license-brand-tag {
+  padding: 1px 6px;
+  border-radius: 4px;
+  color: #09121f;
+  background: linear-gradient(135deg, #38bdf8, #a78bfa);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+
+.editor-license-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.editor-license-title-row h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: #f4f8ff;
+}
+
+.editor-license-close-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border: 1px solid var(--prism-border-subtle, rgb(148 179 219 / 18%));
+  border-radius: 6px;
+  color: #b7c8dd;
+  background: rgb(34 47 68 / 64%);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.editor-license-close-btn:hover:not(:disabled) {
+  border-color: rgb(148 179 219 / 45%);
+  color: #ffffff;
+  background: rgb(47 64 92 / 86%);
+}
+
+.editor-license-close-btn:focus-visible {
+  outline: 2px solid #72b4ff;
+  outline-offset: 2px;
+}
+
+/* 状态徽标 */
+.editor-license-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  border: 1px solid transparent;
+}
+
+.editor-license-badge-neutral {
+  color: #cde3fb;
+  background: rgb(56 189 248 / 14%);
+  border-color: rgb(56 189 248 / 38%);
+}
+
+.editor-license-badge-success {
+  color: #a7f3d0;
+  background: rgb(52 211 153 / 15%);
+  border-color: rgb(52 211 153 / 42%);
+}
+
+.editor-license-badge-warning {
+  color: #fde68a;
+  background: rgb(251 191 36 / 16%);
+  border-color: rgb(251 191 36 / 48%);
+}
+
+.editor-license-badge-danger {
+  color: #fecaca;
+  background: rgb(248 113 113 / 16%);
+  border-color: rgb(248 113 113 / 46%);
+}
+
+/* 滚动主体区 */
+.editor-license-body {
+  display: grid;
+  gap: 16px;
+  padding: 18px 24px 20px;
+  overflow-y: auto;
+}
+
+.editor-license-lead {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.65;
+  color: #c7d6e9;
+}
+
+/* 告警 / 通知横幅 */
+.editor-license-banner {
+  display: grid;
+  gap: 5px;
+  padding: 11px 14px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.editor-license-banner strong {
+  font-weight: 600;
+}
+
+.editor-license-banner p {
+  margin: 0;
+}
+
+.editor-license-banner-danger {
+  border-color: rgb(248 113 113 / 45%);
+  background: rgb(127 29 29 / 28%);
+  color: #ffd5d5;
+}
+
+.editor-license-banner-warning {
+  border-color: rgb(251 191 36 / 46%);
+  background: rgb(120 53 15 / 26%);
+  color: #fef3c7;
+}
+
+.editor-license-banner-success {
+  border-color: rgb(52 211 153 / 45%);
+  background: rgb(6 78 59 / 30%);
+  color: #d1fae5;
+}
+
+.editor-license-banner-info {
+  border-color: rgb(56 189 248 / 38%);
+  background: rgb(14 116 144 / 22%);
+  color: #d8f1ff;
+}
+
+.editor-license-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+/* 本机机器码卡片 */
+.editor-license-machine-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--prism-border-strong, rgb(148 179 219 / 26%));
+  border-radius: 9px;
+  background: var(--prism-surface-input, #0f1622);
+}
+
+.editor-license-machine-meta {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.editor-license-machine-label {
+  font-size: 11.5px;
+  color: var(--prism-text-secondary, #98acc7);
+}
+
+.editor-license-machine-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  color: #7dd3fc;
+  word-break: break-all;
+  user-select: all;
+}
+
+/* 激活码输入区 */
+.editor-license-form {
+  display: grid;
+  gap: 12px;
+}
+
+.editor-license-field-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.editor-license-field-header label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #e6f0fb;
+}
+
+.editor-license-field-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.editor-license-dropzone {
+  position: relative;
+  border-radius: 9px;
+  transition: box-shadow 150ms ease;
+}
+
+.editor-license-dropzone-active {
+  box-shadow: 0 0 0 2px #38bdf8, 0 0 18px rgb(56 189 248 / 28%);
+}
+
+.editor-license-textarea {
+  width: 100%;
+  min-height: 116px;
+  max-height: 220px;
+  padding: 11px 13px;
+  border: 1px solid var(--prism-border-strong, rgb(148 179 219 / 28%));
+  border-radius: 9px;
+  color: #eef5ff;
+  background: var(--prism-surface-input, #0f1622);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  resize: vertical;
+  word-break: break-all;
+  box-sizing: border-box;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.editor-license-textarea::placeholder {
+  font-family: inherit;
+  color: #6f84a2;
+}
+
+.editor-license-textarea:focus {
+  outline: none;
+  border-color: #38bdf8;
+  box-shadow: 0 0 0 2px rgb(56 189 248 / 24%);
+}
+
+.editor-license-dropzone-active .editor-license-textarea {
+  border-style: dashed;
+  border-color: #38bdf8;
+  background: rgb(14 40 62 / 46%);
+}
+
+.editor-license-field-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--prism-text-secondary, #98acc7);
+}
+
+.editor-license-inline-error {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: 7px;
+  border: 1px solid rgb(248 113 113 / 46%);
+  background: rgb(127 29 29 / 28%);
+  color: #ffc7c7;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.editor-license-inline-success {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: 7px;
+  border: 1px solid rgb(52 211 153 / 44%);
+  background: rgb(6 78 59 / 28%);
+  color: #a7f3d0;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+/* 已授权详情网格 */
+.editor-license-details-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+  margin: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--prism-border-subtle, rgb(148 179 219 / 18%));
+  border-radius: 10px;
+  background: rgb(15 22 34 / 72%);
+}
+
+.editor-license-detail-item {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.editor-license-detail-item-full {
+  grid-column: 1 / -1;
+}
+
+.editor-license-detail-item dt {
+  font-size: 11.5px;
+  color: var(--prism-text-secondary, #98acc7);
+}
+
+.editor-license-detail-item dd {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: #eef4fc;
+  word-break: break-word;
+}
+
+.editor-license-detail-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  font-size: 12.5px !important;
+}
+
+/* 折叠续期面板 */
+.editor-license-renew-section {
+  display: grid;
+  gap: 12px;
+  padding: 13px 15px;
+  border: 1px solid var(--prism-border-subtle, rgb(148 179 219 / 20%));
+  border-radius: 10px;
+  background: rgb(18 27 40 / 74%);
+}
+
+.editor-license-renew-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.editor-license-renew-toggle strong {
+  font-size: 13.5px;
+  color: #eef4fc;
+}
+
+.editor-license-renew-toggle span {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--prism-text-secondary, #98acc7);
+}
+
+/* 停用二次确认区 */
+.editor-license-deactivate-confirm {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid rgb(248 113 113 / 44%);
+  border-radius: 9px;
+  background: rgb(95 24 28 / 32%);
+}
+
+.editor-license-deactivate-confirm p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: #ffd6d6;
+}
+
+.editor-license-deactivate-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* 底部页脚与按钮 */
+.editor-license-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 13px 24px 16px;
+  border-top: 1px solid var(--prism-border-subtle, rgb(148 179 219 / 16%));
+  background: rgb(15 22 34 / 72%);
+}
+
+.editor-license-fingerprint {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--prism-text-muted, #6c819e);
+}
+
+.editor-license-fingerprint code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  font-size: 11.5px;
+  color: #93adc9;
+  word-break: break-all;
+}
+
+.editor-license-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px;
+  justify-content: flex-end;
+}
+
+.editor-license-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 6px 13px;
+  border: 1px solid rgb(148 179 219 / 28%);
+  border-radius: 6px;
+  color: #e4eefb;
+  background: #243247;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.editor-license-btn:hover:not(:disabled) {
+  border-color: rgb(56 189 248 / 58%);
+  color: #ffffff;
+  background: #2d405c;
+}
+
+.editor-license-btn:disabled {
+  opacity: 0.56;
+  cursor: not-allowed;
+}
+
+.editor-license-btn:focus-visible {
+  outline: 2px solid #72b4ff;
+  outline-offset: 2px;
+}
+
+.editor-license-btn-sm {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.editor-license-btn-primary {
+  border-color: #38bdf8;
+  color: #061320;
+  background: linear-gradient(135deg, #38bdf8, #2dd4bf);
+  font-weight: 700;
+}
+
+.editor-license-btn-primary:hover:not(:disabled) {
+  border-color: #7dd3fc;
+  color: #04101c;
+  background: linear-gradient(135deg, #56ccff, #42e0cb);
+}
+
+.editor-license-btn-copied {
+  border-color: rgb(52 211 153 / 55%);
+  color: #a7f3d0;
+  background: rgb(6 95 70 / 48%);
+}
+
+.editor-license-btn-warning {
+  border-color: rgb(251 191 36 / 52%);
+  color: #fef3c7;
+  background: rgb(146 64 14 / 45%);
+}
+
+.editor-license-btn-warning:hover:not(:disabled) {
+  border-color: #fbbf24;
+  color: #ffffff;
+  background: rgb(180 83 9 / 58%);
+}
+
+.editor-license-btn-danger-ghost {
+  border-color: rgb(248 113 113 / 36%);
+  color: #fca5a5;
+  background: rgb(127 29 29 / 20%);
+}
+
+.editor-license-btn-danger-ghost:hover:not(:disabled) {
+  border-color: rgb(248 113 113 / 65%);
+  color: #ffe2e2;
+  background: rgb(153 27 27 / 42%);
+}
+
+.editor-license-btn-danger {
+  border-color: #f87171;
+  color: #ffffff;
+  background: #b91c1c;
+}
+
+.editor-license-btn-danger:hover:not(:disabled) {
+  border-color: #fca5a5;
+  background: #dc2626;
+}
+
+/* ----------------------------------------------------------------------------
+ * 首页与工具栏「授权信息」临期琥珀色高亮按钮
+ * ---------------------------------------------------------------------------- */
+
+.home-actions button.home-license-button-warning {
+  border-color: rgb(251 191 36 / 62%);
+  color: #fde68a;
+  background: rgb(120 53 15 / 38%);
+}
+
+.home-actions button.home-license-button-warning:hover:not(:disabled) {
+  border-color: #fbbf24;
+  color: #ffffff;
+  background: rgb(180 83 9 / 55%);
+  box-shadow: 0 4px 14px rgb(251 191 36 / 22%);
+}
+
+.toolbar .toolbar-license-warning {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 9px;
+  border: 1px solid rgb(251 191 36 / 62%);
+  border-radius: 5px;
+  color: #fde68a;
+  background: rgb(120 53 15 / 42%);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.toolbar .toolbar-license-warning:hover:not(:disabled) {
+  border-color: #fbbf24;
+  color: #ffffff;
+  background: rgb(180 83 9 / 58%);
+}
+
+.toolbar .toolbar-license-warning svg {
+  width: 15px;
+  height: 15px;
+}
+
+@media (max-width: 560px) {
+  .editor-license-details-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .editor-license-machine-card {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}

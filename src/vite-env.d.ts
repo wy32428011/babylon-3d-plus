@@ -731,6 +731,13 @@ interface Window {
     downloadAppUpdate?: () => Promise<import('../electron/shared/appUpdate').AppUpdateState>;
     installAppUpdate?: () => Promise<boolean>;
     onAppUpdateState?: (handler: (state: import('../electron/shared/appUpdate').AppUpdateState) => void) => () => void;
+    getLicenseStatus?: () => Promise<import('../electron/shared/editorLicense').EditorLicenseStatusSnapshot>;
+    activateLicense?: (request: import('../electron/shared/editorLicense').EditorLicenseActivateRequest) => Promise<import('../electron/shared/editorLicense').EditorLicenseActivateResult>;
+    pickLicenseFileContent?: () => Promise<import('../electron/shared/editorLicense').EditorLicensePickFileResult>;
+    selectAndActivateLicenseFile?: () => Promise<import('../electron/shared/editorLicense').EditorLicenseActivateResult>;
+    activateLicenseFromFileContent?: (request: import('../electron/shared/editorLicense').EditorLicenseActivateFromFileRequest) => Promise<import('../electron/shared/editorLicense').EditorLicenseActivateResult>;
+    deactivateLicense?: () => Promise<import('../electron/shared/editorLicense').EditorLicenseDeactivateResult>;
+    onLicenseStatusChanged?: (handler: (status: import('../electron/shared/editorLicense').EditorLicenseStatusSnapshot) => void) => () => void;
     openNewEditorInstance?: () => Promise<import('../electron/types').OpenNewEditorInstanceResult>;
     getGpuProcessMemoryMetrics?: () => Promise<import('../electron/ipc/gpuProcessMemoryIpc').GpuProcessMemoryMetrics>;
     writeEntityClipboard?: (request: import('../electron/types').WriteEntityClipboardRequest) => Promise<import('../electron/types').WriteEntityClipboardResult>;

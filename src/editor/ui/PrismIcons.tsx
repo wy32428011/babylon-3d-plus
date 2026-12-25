@@ -265,6 +265,25 @@ export function IconAppUpdate() {
   );
 }
 
+export function IconLicenseShield({ warning = false }: { warning?: boolean }) {
+  const shieldColor = warning ? '#FBBF24' : '#38BDF8';
+  const keyColor = warning ? '#FDE68A' : '#34D399';
+  return (
+    <svg aria-hidden="true" className="prism-icon prism-motion-pop" fill="none" viewBox="0 0 24 24">
+      <path
+        d="M12 3.2 19 6.2v5.3c0 4.6-3 8.1-7 9.5-4-1.4-7-4.9-7-9.5V6.2l7-3Z"
+        fill={shieldColor}
+        fillOpacity="0.22"
+        stroke={shieldColor}
+        strokeLinejoin="round"
+        strokeWidth="1.8"
+      />
+      <circle cx="12" cy="10.4" fill={keyColor} r="1.9" />
+      <path d="M12 12.2v3.3" stroke={keyColor} strokeLinecap="round" strokeWidth="1.9" />
+    </svg>
+  );
+}
+
 /* ============================================================================
  * 2. 模型树 HierarchyPanel 彩色对象基因图标 & 显隐/锁定/工具微图标
  * ============================================================================ */

@@ -4382,7 +4382,7 @@
     },
     {
       "file": "scripts/test-groups.mjs",
-      "sha256": "c01858c949e8aba20e14c591ff040c18f5db7cd2f18f47a015c22243dd240556",
+      "sha256": "63dcb17de64d010164f11f17dcaaf6fc930653a98f532ab0c402acceb99ff864",
       "disposition": "tooling",
       "domain": null,
       "command": "node scripts/test-groups.mjs --check",

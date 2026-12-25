@@ -18,6 +18,7 @@ import { getFullscreenElement } from '../../shared/ui/elementFullscreen';
 import { useElementFullscreen } from '../../shared/ui/useElementFullscreen';
 import { getTruncatedLabelText } from '../../shared/ui/truncatedLabelTitle';
 import type { AppUpdateState } from '../../../electron/shared/appUpdate';
+import type { EditorLicenseStatusSnapshot } from '../../../electron/shared/editorLicense';
 import styles from './EditorLayout.module.css';
 
 const loadDeploymentExportDialog = () => import('../deployment/DeploymentExportDialog').then(module => ({ default: module.DeploymentExportDialog }));
@@ -63,9 +64,17 @@ type EditorLayoutProps = {
   onBackToHome: (beforeLeave?: () => Promise<void>) => Promise<void>;
   appUpdateState?: AppUpdateState;
   onCheckForUpdate?: () => void;
+  licenseStatus?: EditorLicenseStatusSnapshot | null;
+  onOpenLicenseDialog?: () => void;
 };
 
-export function EditorLayout({ onBackToHome, appUpdateState, onCheckForUpdate }: EditorLayoutProps) {
+export function EditorLayout({
+  onBackToHome,
+  appUpdateState,
+  onCheckForUpdate,
+  licenseStatus,
+  onOpenLicenseDialog,
+}: EditorLayoutProps) {
   const editorShellRef = useRef<HTMLDivElement>(null);
   const returningHomeRef = useRef(false);
   const [isCancellingLoading, setIsCancellingLoading] = useState(false);
@@ -155,6 +164,8 @@ export function EditorLayout({ onBackToHome, appUpdateState, onCheckForUpdate }:
         return;
       }
 
+      // 授权门禁或授权信息弹框打开时，严禁底层编辑器快捷键穿透执行。
+      if (document.querySelector('dialog.editor-license-dialog[open]')) return;
       // 管理器草稿不能被底层 Delete、变换或撤销快捷键穿透修改。
       if (document.querySelector('dialog.lighting-manager[open]')) return;
       // 人物预览有独立的漫游输入；模态窗口内不能操作底层场景或抢走 Esc。
@@ -438,6 +449,8 @@ export function EditorLayout({ onBackToHome, appUpdateState, onCheckForUpdate }:
         appUpdateStage={appUpdateState?.stage}
         appUpdateVersion={appUpdateState?.availableVersion ?? null}
         onCheckForUpdate={onCheckForUpdate}
+        licenseStatus={licenseStatus}
+        onOpenLicenseDialog={onOpenLicenseDialog}
         cadImportProgress={cadImportProgress}
         canDelete={!isRuntimePreview && canDelete}
         canUndo={!isRuntimePreview && canUndo}

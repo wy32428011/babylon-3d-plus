@@ -787,3 +787,17 @@ export type {
   WriteEntityClipboardRequest,
   WriteEntityClipboardResult,
 } from './shared/entityClipboardTransfer.js';
+export type {
+  EditorLicenseActivateFromFileRequest,
+  EditorLicenseActivateRequest,
+  EditorLicenseActivateResult,
+  EditorLicenseBindingMode,
+  EditorLicenseDeactivateResult,
+  EditorLicenseEdition,
+  EditorLicenseErrorCode,
+  EditorLicenseFormatCheckResult,
+  EditorLicensePickFileResult,
+  EditorLicenseSource,
+  EditorLicenseStatus,
+  EditorLicenseStatusSnapshot,
+} from './shared/editorLicense.js';

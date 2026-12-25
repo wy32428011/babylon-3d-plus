@@ -6,6 +6,7 @@ import {
   IconAppUpdate,
   IconCloudPublish,
   IconDataPlatform,
+  IconLicenseShield,
   IconLoadScene,
   IconNewWindow,
   IconParametricCube,
@@ -17,6 +18,8 @@ import { createProjectOpenSession } from './projectLoadingCancellation';
 import { beginHomeProjectOpenTrace, beginProjectOpenRequest, finishProjectOpenTrace, finishUnboundProjectOpenTrace } from '../loading/projectOpenTrace';
 import type { ProjectOpenTraceContext } from '../../../electron/shared/projectOpenTrace';
 import type { AppUpdateState } from '../../../electron/shared/appUpdate';
+import type { EditorLicenseStatusSnapshot } from '../../../electron/shared/editorLicense';
+import { getLicenseToolbarButtonMeta } from '../license/licenseUiUtils';
 
 type HomePageProps = {
   onEnterParametricWorkbench?: () => void;
@@ -27,6 +30,8 @@ type HomePageProps = {
   onOpenRecentScene: (filePath: string, isCurrent?: () => boolean, deferEnvironmentUntilSync?: boolean, openTrace?: ProjectOpenTraceContext) => Promise<boolean>;
   appUpdateState?: AppUpdateState;
   onCheckForUpdate?: () => void;
+  licenseStatus?: EditorLicenseStatusSnapshot | null;
+  onOpenLicenseDialog?: () => void;
 };
 
 type HomeStatus = {
@@ -133,6 +138,8 @@ export function HomePage({
   onOpenRecentScene,
   appUpdateState,
   onCheckForUpdate,
+  licenseStatus,
+  onOpenLicenseDialog,
 }: HomePageProps) {
   const [recentWorkspaces, setRecentWorkspaces] = useState<RecentWorkspacesResult>(EMPTY_RECENT_WORKSPACES);
   const [isLoadingRecent, setIsLoadingRecent] = useState(true);
@@ -612,6 +619,7 @@ export function HomePage({
           : `${activeProjectSearch ? '搜索 · ' : ''}${dataPlatformProjects.length} 项`;
   // 试打包（dist:win:test）用 VITE_APP_VERSION 覆盖首页显示版本，不改 package.json。
   const appVersion = import.meta.env.VITE_APP_VERSION || packageVersion;
+  const licenseMeta = getLicenseToolbarButtonMeta(licenseStatus);
 
   return (
     <main className="home-page" aria-label="编辑器首页">
@@ -654,6 +662,18 @@ export function HomePage({
                     : appUpdateState?.stage === 'checking'
                       ? '检查更新中...'
                       : '检查更新'}
+            </button>
+          ) : null}
+          {onOpenLicenseDialog ? (
+            <button
+              className={licenseMeta.expiringSoon ? 'home-license-button-warning' : undefined}
+              disabled={isOpeningDataPlatformProject}
+              onClick={onOpenLicenseDialog}
+              title={licenseMeta.title}
+              type="button"
+            >
+              <IconLicenseShield warning={licenseMeta.expiringSoon} />
+              {licenseMeta.label}
             </button>
           ) : null}
           <button disabled={isOpeningDataPlatformProject} onClick={onEnterBlankEditor} type="button"><IconPlusSpark />进入空白编辑器</button>
