@@ -184,6 +184,7 @@ export class PaintingLineTrafficGraph {
   private readonly departureRouteCache = new Map<string, PaintingLineTrafficRoute | null>();
   private readonly extendedDepartureRouteCache = new Map<string, PaintingLineResolvedDepartureRoute>();
   private readonly decodedPaths = new Map<string, readonly PaintingLineMapPoint[]>();
+  private readonly stopperBufferLengthCache = new Map<string, number | null>();
 
   constructor(declaration: PaintingLineMapDeclaration) {
     if (declaration.version !== 2) throw new Error('停止器调度需要 paintingLineMap v2 业务图。');
@@ -212,6 +213,37 @@ export class PaintingLineTrafficGraph {
   getNodePosition(nodeId: string): PaintingLineMapPoint | null {
     const position = this.controlPositions.get(nodeId);
     return position ? { ...position } : null;
+  }
+
+  /** 当前停止器向上游追溯至最近 ST/DC 节点的专属缓冲区间长度（米）；无进入段返回 null。 */
+  getStopperBufferLengthMeters(stopperId: string): number | null {
+    if (this.stopperBufferLengthCache.has(stopperId)) {
+      return this.stopperBufferLengthCache.get(stopperId) ?? null;
+    }
+    let length = 0;
+    let hasGeometry = false;
+    const ownJunction = this.junctions.get(stopperId);
+    if (ownJunction) {
+      length += segmentLength(ownJunction);
+      hasGeometry = true;
+    }
+    let currentNode = stopperId;
+    const visited = new Set<string>([stopperId]);
+    for (let step = 0; step < MAX_ROUTE_NODES; step += 1) {
+      const candidates = (this.incoming.get(currentNode) ?? [])
+        .filter(segment => !visited.has(segment.from))
+        .sort((left, right) => segmentLength(right) - segmentLength(left));
+      const segment = candidates[0];
+      if (!segment) break;
+      length += segmentLength(segment);
+      hasGeometry = true;
+      if (/^ST\d+$/.test(segment.from) || segment.from.startsWith('DC')) break;
+      visited.add(segment.from);
+      currentNode = segment.from;
+    }
+    const result = hasGeometry && Number.isFinite(length) && length > 0 ? length : null;
+    this.stopperBufferLengthCache.set(stopperId, result);
+    return result;
   }
 
   /** 登记跨提升机断口的逻辑连接（仅用于下游可达/所有权计算，不进入普通线体轨迹寻路）。 */
@@ -746,9 +778,11 @@ export class PaintingLineStopperTrafficController {
   private speedMetersPerSecond: number;
   private gapMeters: number;
   private vehicleEnvelopeMeters = 0;
+  private hasMeasuredOuterLength = false;
   private vehicleRestSpanMeters = 0;
   private measurements: PaintingLineRigMeasurements | null = null;
   private solvableEndCache = new WeakMap<PaintingLineTrafficRoute, number>();
+  private movedLastTick = new Set<string>();
   private readonly liftCoordinator: PaintingLineLiftTrafficCoordinator;
 
   constructor(
@@ -776,10 +810,40 @@ export class PaintingLineStopperTrafficController {
   getStates(): ReadonlyMap<string, NormalizedPaintingLineStopperState> { return this.states; }
   getIssues(): readonly string[] { return [...this.issues]; }
   getSpacingMeters(): number { return Math.max(0.2, this.vehicleEnvelopeMeters + this.gapMeters); }
+  getVehicleEnvelopeMeters(): number { return this.vehicleEnvelopeMeters; }
+  getMaxGapMeters(): number { return this.gapMeters; }
+  getMinSpacingMeters(): number {
+    return this.hasMeasuredOuterLength
+      ? Math.max(0.2, this.vehicleEnvelopeMeters)
+      : Math.max(0.2, this.vehicleEnvelopeMeters + Math.min(this.gapMeters, CROSS_STOPPER_CLEARANCE_METERS));
+  }
+  getQueueSpacingMeters(stopperId: string | null): number {
+    const maxSpacing = this.getSpacingMeters();
+    // 未提供实测外廓的旧纯控制器调用保留向上游延伸的既有间距语义。
+    if (!this.hasMeasuredOuterLength || !stopperId) return maxSpacing;
+    const minSpacing = this.getMinSpacingMeters();
+    const count = this.effectiveQueue(stopperId).length;
+    if (count <= 1) return maxSpacing;
+    const bufferLength = this.graph.getStopperBufferLengthMeters(stopperId);
+    if (bufferLength === null) return maxSpacing;
+    const fitSpacing = (bufferLength - this.vehicleEnvelopeMeters - STOPPER_END_MARGIN_METERS) / (count - 1);
+    return Math.min(maxSpacing, Math.max(minSpacing, fitSpacing));
+  }
+  getVehicleRestSpanMeters(): number { return this.vehicleRestSpanMeters; }
+  getSpeedMetersPerSecond(): number { return this.speedMetersPerSecond; }
+  getMovingTargetDistance(vehicle: PaintingLineTrafficVehicle): number {
+    return this.movingTargetDistance(vehicle);
+  }
+  isVehicleAdvancing(skidNo: string): boolean {
+    const vehicle = this.vehicles.get(skidNo);
+    return Boolean(vehicle && vehicle.state === 'moving' && this.movedLastTick.has(skidNo));
+  }
 
   updateOptions(options: { speedMetersPerSecond: number; gapMeters: number }): void {
+    const gapChanged = options.gapMeters !== this.gapMeters;
     this.speedMetersPerSecond = options.speedMetersPerSecond;
     this.gapMeters = options.gapMeters;
+    if (gapChanged) this.ensureQueuedRoutesLongEnough();
     this.liftCoordinator.updateKinematics({
       speedMetersPerSecond: options.speedMetersPerSecond,
       spacingMeters: this.getSpacingMeters(),
@@ -814,12 +878,23 @@ export class PaintingLineStopperTrafficController {
     return this.liftCoordinator.getCarriageStates();
   }
 
-  setVehicleEnvelope(pairLengthsMeters: readonly number[], baseLengthMeters: number): void {
+  setVehicleEnvelope(
+    pairLengthsMeters: readonly number[],
+    baseLengthMeters: number,
+    outerLengthMeters?: number,
+  ): void {
     const prevEnvelope = this.vehicleEnvelopeMeters;
     const prevRestSpan = this.vehicleRestSpanMeters;
-    const envelope = baseLengthMeters + Math.max(...pairLengthsMeters);
+    const wheelSpan = baseLengthMeters + Math.max(...pairLengthsMeters);
+    const hasOuter = typeof outerLengthMeters === 'number'
+      && Number.isFinite(outerLengthMeters)
+      && outerLengthMeters > 0;
+    const envelope = hasOuter ? Math.max(wheelSpan, outerLengthMeters) : wheelSpan;
     const restSpan = baseLengthMeters + (pairLengthsMeters[0] + pairLengthsMeters[1]) / 2;
-    if (Number.isFinite(envelope) && envelope > 0) this.vehicleEnvelopeMeters = envelope;
+    if (hasOuter) this.hasMeasuredOuterLength = true;
+    if (Number.isFinite(envelope) && envelope > this.vehicleEnvelopeMeters) {
+      this.vehicleEnvelopeMeters = envelope;
+    }
     if (Number.isFinite(restSpan) && restSpan > 0) this.vehicleRestSpanMeters = restSpan;
     if (pairLengthsMeters.length >= 2
       && Number.isFinite(pairLengthsMeters[0]) && pairLengthsMeters[0] > 0
@@ -938,7 +1013,8 @@ export class PaintingLineStopperTrafficController {
         if (this.owners.get(skidNo) !== state.assetCode) continue;
         if (this.vehicles.has(skidNo) || this.hooks.isVehicleKnown?.(skidNo)) continue;
         const queueIndex = this.effectiveQueue(state.assetCode).indexOf(skidNo);
-        const requiredRouteLength = (Math.max(0, queueIndex) + 1) * this.getSpacingMeters() + this.vehicleRestSpanMeters + 8;
+        const queueSpacing = this.getQueueSpacingMeters(state.assetCode);
+        const requiredRouteLength = (Math.max(0, queueIndex) + 1) * queueSpacing + this.vehicleRestSpanMeters + 8;
         const route = this.graph.createArrivalRoute(state.assetCode, requiredRouteLength)
           ?? (this.liftCoordinator.hasLinkForDownstreamStopper(state.assetCode)
             ? this.graph.createFlatArrivalRouteAtNode(
@@ -1010,6 +1086,8 @@ export class PaintingLineStopperTrafficController {
       return left.vehicle.skidNo.localeCompare(right.vehicle.skidNo, undefined, { numeric: true });
     });
 
+    const prevMoved = this.movedLastTick;
+    const nextMoved = deltaSeconds > 0 ? new Set<string>() : null;
     const positioned = new Set<PaintingLineTrafficVehicle>();
     for (const vehicle of this.vehicles.values()) {
       if (vehicle.positionInitialized) positioned.add(vehicle);
@@ -1017,36 +1095,67 @@ export class PaintingLineStopperTrafficController {
     const arrivals: PaintingLineTrafficVehicle[] = [];
     for (const entry of entries) {
       const { vehicle, target } = entry;
+      const wasInitialized = vehicle.positionInitialized;
+      const prevDistance = vehicle.distanceMeters;
       let candidate: number;
+      let blocker: PaintingLineTrafficVehicle | null = null;
       if (!vehicle.positionInitialized) {
         candidate = this.findSpawnDistance(vehicle, target, spacingContext, positioned);
       } else {
         const desired = Math.min(target, vehicle.distanceMeters + travel);
-        candidate = this.applySpacingConstraints(
+        const constrained = this.applySpacingConstraints(
           vehicle,
           Math.max(vehicle.distanceMeters, desired),
           spacingContext,
         );
+        candidate = constrained.distance;
+        blocker = constrained.blocker;
       }
       vehicle.distanceMeters = candidate;
       this.commitVehiclePose(spacingContext, vehicle, candidate);
       positioned.add(vehicle);
+      if (nextMoved && wasInitialized && candidate > prevDistance + 1e-5) {
+        nextMoved.add(vehicle.skidNo);
+      }
 
-      if (vehicle.state !== 'moving' || candidate + 1e-7 < this.movingTargetDistance(vehicle)) continue;
+      if (vehicle.state !== 'moving') continue;
+      const targetDistance = this.movingTargetDistance(vehicle);
       const destination = vehicle.route.destinationStopperId;
       const reported = destination !== null
         && this.owners.get(vehicle.skidNo) === destination
         && this.states.get(destination)?.occupiedSkidNos.includes(vehicle.skidNo) === true;
-      if (destination && reported) {
+      const reachedTarget = candidate + 1e-4 >= targetDistance;
+      let blockedByDestinationQueue = false;
+      if (
+        !reachedTarget
+        && destination
+        && reported
+        && blocker !== null
+        && blocker.state === 'queued'
+        && blocker.stopperId === destination
+        && !prevMoved.has(blocker.skidNo)
+        && candidate <= prevDistance + 1e-5
+      ) {
+        const destQueue = this.effectiveQueue(destination);
+        const blockerIndex = destQueue.indexOf(blocker.skidNo);
+        const vehicleIndex = destQueue.indexOf(vehicle.skidNo);
+        blockedByDestinationQueue = blockerIndex >= 0 && vehicleIndex > blockerIndex;
+      }
+      if (destination && reported && (reachedTarget || blockedByDestinationQueue)) {
         vehicle.state = 'queued';
         vehicle.stopperId = destination;
         vehicle.originStopperId = null;
+        nextMoved?.delete(vehicle.skidNo);
         this.ensureVehicleQueuedRouteLongEnough(vehicle);
-      } else if (candidate >= this.routeEndDistance(vehicle) - 1e-7) {
+      } else if (!reported && candidate >= this.routeEndDistance(vehicle) - 1e-4) {
         arrivals.push(vehicle);
       }
     }
-    for (const vehicle of arrivals) this.removeVehicle(vehicle);
+    for (const vehicle of arrivals) {
+      nextMoved?.delete(vehicle.skidNo);
+      this.removeVehicle(vehicle);
+    }
+    if (nextMoved) this.movedLastTick = nextMoved;
   }
 
   markPositionInitialized(vehicle: PaintingLineTrafficVehicle): void {
@@ -1055,6 +1164,9 @@ export class PaintingLineStopperTrafficController {
 
   setVehicleDistance(vehicle: PaintingLineTrafficVehicle, distanceMeters: number): void {
     if (this.vehicles.get(vehicle.skidNo) === vehicle && Number.isFinite(distanceMeters)) {
+      if (distanceMeters < vehicle.distanceMeters - 1e-6) {
+        this.movedLastTick.delete(vehicle.skidNo);
+      }
       vehicle.distanceMeters = distanceMeters;
     }
   }
@@ -1066,6 +1178,7 @@ export class PaintingLineStopperTrafficController {
     this.states.clear();
     this.owners.clear();
     this.staleReports.clear();
+    this.movedLastTick.clear();
     this.issues.clear();
   }
 
@@ -1169,7 +1282,8 @@ export class PaintingLineStopperTrafficController {
       const owner = this.owners.get(vehicle.skidNo);
       if (!owner || owner === vehicle.stopperId) continue;
       const queueIndex = this.effectiveQueue(owner).indexOf(vehicle.skidNo);
-      const requiredRouteLength = (Math.max(0, queueIndex) + 1) * this.getSpacingMeters() + this.vehicleRestSpanMeters + 8;
+      const queueSpacing = this.getQueueSpacingMeters(owner);
+      const requiredRouteLength = (Math.max(0, queueIndex) + 1) * queueSpacing + this.vehicleRestSpanMeters + 8;
       const route = this.graph.createArrivalRoute(owner, requiredRouteLength)
         ?? (this.liftCoordinator.hasLinkForDownstreamStopper(owner)
           ? this.graph.createFlatArrivalRouteAtNode(
@@ -1202,7 +1316,7 @@ export class PaintingLineStopperTrafficController {
     if (!stopperId) return;
     const queue = this.effectiveQueue(stopperId);
     const queueIndex = Math.max(0, queue.indexOf(vehicle.skidNo));
-    const spacing = this.getSpacingMeters();
+    const spacing = this.getQueueSpacingMeters(stopperId);
     const target = this.routeEndDistance(vehicle) - queueIndex * spacing;
     if (target >= STOPPER_END_MARGIN_METERS) return;
     const extended = this.graph.extendRouteUpstream(
@@ -1297,7 +1411,7 @@ export class PaintingLineStopperTrafficController {
     if (queueIndex === 0) return baseMin;
     return Math.max(
       baseMin,
-      (queueIndex + 1) * this.getSpacingMeters() + this.vehicleRestSpanMeters + 0.5,
+      (queueIndex + 1) * this.getQueueSpacingMeters(destination) + this.vehicleRestSpanMeters + 0.5,
     );
   }
 
@@ -1356,7 +1470,7 @@ export class PaintingLineStopperTrafficController {
     const index = Math.max(0, queue.indexOf(vehicle.skidNo));
     return Math.max(
       STOPPER_END_MARGIN_METERS,
-      this.routeEndDistance(vehicle) - index * this.getSpacingMeters(),
+      this.routeEndDistance(vehicle) - index * this.getQueueSpacingMeters(stopperId),
     );
   }
 
@@ -1516,32 +1630,41 @@ export class PaintingLineStopperTrafficController {
     other: PaintingLineTrafficVehicle,
     forSpawn: boolean,
   ): number {
-    const spacing = this.getSpacingMeters();
-    const base = forSpawn ? spacing * 0.9 : spacing;
-    if (vehicle.state === 'queued' && other.state === 'queued'
-      && vehicle.stopperId !== null && other.stopperId !== null
-      && vehicle.stopperId !== other.stopperId) {
-      return Math.min(base, Math.max(0.2, this.vehicleEnvelopeMeters + CROSS_STOPPER_CLEARANCE_METERS));
+    const minSpacing = this.getMinSpacingMeters();
+    const vStopper = vehicle.state === 'queued' ? vehicle.stopperId : vehicle.route.destinationStopperId;
+    const oStopper = other.state === 'queued' ? other.stopperId : other.route.destinationStopperId;
+    // 不同停止器归属（含前车正驶往其他停止器或驶离产线）仅保留物理防穿模最小间距，
+    // 防止后车补位被自身停止器的最大额外间距上限锁死。
+    if (vStopper !== oStopper && (vStopper !== null || oStopper !== null)) {
+      return minSpacing;
     }
-    return base;
+    const base = this.getQueueSpacingMeters(vStopper);
+    return forSpawn ? Math.max(minSpacing, base * 0.9) : base;
   }
 
   private applySpacingConstraints(
     vehicle: PaintingLineTrafficVehicle,
     requested: number,
     context: VehicleSpacingContext,
-  ): number {
+  ): { distance: number; blocker: PaintingLineTrafficVehicle | null } {
     let candidate = requested;
-    const spacing = this.getSpacingMeters();
+    let blocker: PaintingLineTrafficVehicle | null = null;
     for (const other of context.routeVehicles.get(vehicle.route.key) ?? []) {
       if (other === vehicle) continue;
       const otherPose = context.poses.get(other);
       if (!otherPose) continue;
       if (otherPose.distance > vehicle.distanceMeters + 1e-7) {
-        candidate = Math.min(candidate, otherPose.distance - spacing);
+        const pairSpacing = this.getRequiredSpacing(vehicle, other, false);
+        const limit = otherPose.distance - pairSpacing;
+        if (limit < candidate) {
+          candidate = limit;
+          blocker = other;
+        }
       }
     }
-    if (candidate <= vehicle.distanceMeters + 1e-7) return vehicle.distanceMeters;
+    if (candidate <= vehicle.distanceMeters + 1e-7) {
+      return { distance: vehicle.distanceMeters, blocker };
+    }
 
     const current = context.poses.get(vehicle)!;
     const candSample = this.sampleVehicleCenter(vehicle, candidate);
@@ -1615,21 +1738,26 @@ export class PaintingLineStopperTrafficController {
         ? requiredSpacing
         : candDist < physicalMin ? physicalMin : requiredSpacing;
       if (currDist < threshold) {
-        return vehicle.distanceMeters;
+        return { distance: vehicle.distanceMeters, blocker: other };
       }
       let low = vehicle.distanceMeters;
       let high = candidate;
-      for (let i = 0; i < 8; i += 1) {
+      for (let i = 0; i < 14; i += 1) {
         const mid = (low + high) * 0.5;
         const midCenter = this.sampleVehicleCenter(vehicle, mid).position;
         const midDist = Math.hypot(midCenter.x - otherPose.center.x, midCenter.z - otherPose.center.z);
         if (midDist >= threshold) low = mid;
         else high = mid;
       }
-      candidate = Math.min(candidate, low);
-      if (candidate <= vehicle.distanceMeters + 1e-7) return vehicle.distanceMeters;
+      if (low < candidate) {
+        candidate = low;
+        blocker = other;
+      }
+      if (candidate <= vehicle.distanceMeters + 1e-7) {
+        return { distance: vehicle.distanceMeters, blocker };
+      }
     }
-    return Math.max(vehicle.distanceMeters, candidate);
+    return { distance: Math.max(vehicle.distanceMeters, candidate), blocker };
   }
 
   private findSpawnDistance(

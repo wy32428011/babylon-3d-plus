@@ -1843,3 +1843,179 @@ test('长溢出队列在 setVehicleEnvelope 前 sync 时自动扩展上游路线
     }
   }
 });
+
+test('真实小车实测 outerLengthMeters 大于轮轴距，空间充裕时中心距等于外廓总长加额外间距', async t => {
+  const { PaintingLineRig } = await import(new URL(
+    'runtime/babylon/effects/painting-line/PaintingLineRig.ts',
+    SOURCE_ROOT,
+  ).href);
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const modelPath = resolveGlbPath(MATERIAL_MODEL_DIR, 'ZYF_EQ_TZXC_V2_优化.glb');
+  const root = new TransformNode('outer_measure_root', scene);
+  const imported = await SceneLoader.ImportMeshAsync(null, '', `data:model/gltf-binary;base64,${readGlbBase64(modelPath)}`, scene, null, '.glb');
+  imported.meshes[0].parent = root;
+  const rig = new PaintingLineRig(scene);
+  t.after(() => { rig.dispose(); scene.dispose(); engine.dispose(); });
+
+  const attached = rig.attach(root, carrierRig);
+  assert.equal(attached.state, 'ready', attached.message);
+  const m = rig.getMeasurements();
+  const wheelSpan = m.baseLengthMeters + Math.max(...m.pairLengthsMeters);
+  assert.ok(m.outerLengthMeters > wheelSpan + 0.4, `实测外廓(${m.outerLengthMeters})应大于轮轴距(${wheelSpan})`);
+  assert.ok(Math.abs(m.outerLengthMeters - 3.616) < 0.02, `实测外廓应约 3.616m，实际 ${m.outerLengthMeters}`);
+
+  const graph = new PaintingLineTrafficGraph(createDeclaration());
+  const ctrl = new PaintingLineStopperTrafficController(
+    graph,
+    { createVehicle: () => {}, disposeVehicle: () => {} },
+    { speedMetersPerSecond: 1, gapMeters: 0.5 },
+  );
+  ctrl.setVehicleEnvelope(m.pairLengthsMeters, m.baseLengthMeters, m.outerLengthMeters);
+  assert.ok(Math.abs(ctrl.getVehicleEnvelopeMeters() - m.outerLengthMeters) < 1e-6);
+  assert.ok(Math.abs(ctrl.getMinSpacingMeters() - m.outerLengthMeters) < 1e-6);
+  assert.ok(Math.abs(ctrl.getSpacingMeters() - (m.outerLengthMeters + 0.5)) < 1e-6);
+  assert.ok(Math.abs(ctrl.getQueueSpacingMeters('ST1') - (m.outerLengthMeters + 0.5)) < 1e-6);
+});
+
+test('小车额外间距作为最大上限：队列变密时自动缩小至最小贴合外廓', () => {
+  const seg = (id, from, to, pts) => ({
+    id, sourceNode: id, from, to, kind: 'segment',
+    geometry: { kind: 'line', path: pts.map(p => p.map(v => v.toFixed(9)).join(',')).join(';') },
+  });
+  const decl = {
+    version: 2,
+    kind: 'carry-track-business-graph',
+    parserVersion: 1,
+    sourceNode: 'EQ_04_CarryTrack',
+    sourceGlbFile: 'fixture.glb',
+    sourceGlbSha256: 'b'.repeat(64),
+    referenceLayer: 'lower',
+    coordinateSpace: 'normalized-model-meters',
+    segments: [
+      seg('ST0_ST1', 'ST0', 'ST1', [[0, 0, 0], [16, 0, 0]]),
+      seg('ST1_ST2', 'ST1', 'ST2', [[16, 0, 0], [32, 0, 0]]),
+    ],
+    tracks: [{ id: 'main', name: 'main', closed: false, segmentIds: ['ST0_ST1', 'ST1_ST2'] }],
+  };
+  const graph = new PaintingLineTrafficGraph(decl);
+  assert.ok(Math.abs(graph.getStopperBufferLengthMeters('ST1') - 16) < 1e-6);
+  const ctrl = new PaintingLineStopperTrafficController(
+    graph,
+    { createVehicle: () => {}, disposeVehicle: () => {} },
+    { speedMetersPerSecond: 1, gapMeters: 3.0 },
+  );
+  ctrl.setVehicleEnvelope([1.12, 1.12], 2.0, 3.616);
+
+  ctrl.sync([state('ST1', ['1', '2'])]);
+  assert.ok(Math.abs(ctrl.getQueueSpacingMeters('ST1') - 6.616) < 1e-3, '2 车时应保持完整上限 3.616+3.0=6.616m');
+
+  ctrl.sync([state('ST1', ['1', '2', '3'])]);
+  const s3 = ctrl.getQueueSpacingMeters('ST1');
+  const expected3 = (16 - 3.616 - 0.05) / 2;
+  assert.ok(Math.abs(s3 - expected3) < 1e-3, `3 车应自动缩至 ${expected3.toFixed(3)}m，实际 ${s3.toFixed(3)}m`);
+
+  ctrl.sync([state('ST1', ['1', '2', '3', '4'])]);
+  const s4 = ctrl.getQueueSpacingMeters('ST1');
+  const expected4 = (16 - 3.616 - 0.05) / 3;
+  assert.ok(Math.abs(s4 - expected4) < 1e-3, `4 车应自动缩至 ${expected4.toFixed(3)}m，实际 ${s4.toFixed(3)}m`);
+
+  ctrl.sync([state('ST1', ['1', '2', '3', '4', '5'])]);
+  assert.ok(Math.abs(ctrl.getQueueSpacingMeters('ST1') - 3.616) < 1e-3, '5 车触底钳制在实测外廓 3.616m 不穿模');
+});
+
+test('跨相邻短区间停止器（ST138 -> ST139 -> ST140）使用实测外廓与大上限时自动压缩不重叠', () => {
+  const graph = new PaintingLineTrafficGraph(paintingLineMap);
+  const ctrl = new PaintingLineStopperTrafficController(
+    graph,
+    { createVehicle: () => {}, disposeVehicle: () => {} },
+    { speedMetersPerSecond: 0.6, gapMeters: 2.0 },
+  );
+  ctrl.setVehicleEnvelope([1.12, 1.12], 2.0, 3.616);
+  const centerOf = v => v.route.track.sampleAtDistance(
+    Math.min(v.route.track.lengthMeters, v.distanceMeters + 1.56),
+  ).position;
+
+  ctrl.sync([
+    state('ST138', ['A']),
+    state('ST139', ['B']),
+    state('ST140', ['C']),
+  ]);
+  ctrl.tick(0.016);
+  for (const v of ctrl.getVehicles()) ctrl.markPositionInitialized(v);
+  for (let i = 0; i < 20; i += 1) ctrl.tick(0.1);
+
+  const a = centerOf(vehicle(ctrl, 'A'));
+  const b = centerOf(vehicle(ctrl, 'B'));
+  const c = centerOf(vehicle(ctrl, 'C'));
+  assert.ok(Math.hypot(a.x - b.x, a.z - b.z) >= 3.616 - 0.05, 'ST138 与 ST139 间距应不小于实测外廓');
+  assert.ok(Math.hypot(b.x - c.x, b.z - c.z) >= 3.616 - 0.05, 'ST139 与 ST140 间距应不小于实测外廓');
+});
+
+test('真实线体短区间与弯道汇合到站切回 queued 且后车跨停止器顺利补位', () => {
+  const graph = new PaintingLineTrafficGraph(paintingLineMap);
+  const centerOf = (ctrl, v) => v.route.track.sampleAtDistance(
+    Math.min(v.route.track.lengthMeters, v.distanceMeters + ctrl.getVehicleRestSpanMeters() * 0.5),
+  ).position;
+
+  // 下游已有前车排队且使用较大额外间距时，放行车辆到站必须切回 queued，且后车按最小外廓间距跟进补位
+  for (const [stA, stB] of [['ST1', 'ST2'], ['ST3', 'ST5'], ['ST6', 'ST7']]) {
+    const ctrl = new PaintingLineStopperTrafficController(
+      graph,
+      { createVehicle: () => {}, disposeVehicle: () => {} },
+      { speedMetersPerSecond: 1.5, gapMeters: 1.5 },
+    );
+    ctrl.setVehicleEnvelope([0.36, 0.36], 2.76, 3.616);
+    ctrl.sync([state(stA, ['C1', 'C2']), state(stB, ['C0'])]);
+    for (let i = 0; i < 3; i += 1) {
+      for (const v of ctrl.getVehicles()) ctrl.markPositionInitialized(v);
+      ctrl.tick(0.1);
+    }
+    const c1Init = centerOf(ctrl, vehicle(ctrl, 'C1'));
+    const c2Init = centerOf(ctrl, vehicle(ctrl, 'C2'));
+
+    ctrl.sync([state(stA, ['C2']), state(stB, ['C0', 'C1'])]);
+    for (let i = 0; i < 400; i += 1) ctrl.tick(0.1);
+
+    const c1 = vehicle(ctrl, 'C1');
+    const c2 = vehicle(ctrl, 'C2');
+    assert.equal(c1.state, 'queued', `${stA}->${stB} 有前车时 C1 到站后应切回 queued`);
+    assert.equal(c1.stopperId, stB, `${stA}->${stB} C1 所属停止器应更新为 ${stB}`);
+    assert.equal(ctrl.isVehicleAdvancing('C1'), false, `${stA}->${stB} C1 到站后不应继续判定为前进中`);
+
+    const c1Final = centerOf(ctrl, c1);
+    const c2Final = centerOf(ctrl, c2);
+    const c2Advance = Math.hypot(c2Final.x - c2Init.x, c2Final.z - c2Init.z);
+    const distC1C2 = Math.hypot(c1Final.x - c2Final.x, c1Final.z - c2Final.z);
+    const distC2ToSlot = Math.hypot(c1Init.x - c2Final.x, c1Init.z - c2Final.z);
+    assert.ok(
+      c2Advance > 0.2 && (distC2ToSlot < 0.08 || Math.abs(distC1C2 - 3.616) < 0.08),
+      `${stA}->${stB} C2 应补位至队首或紧贴前车外廓：advance=${c2Advance.toFixed(3)}, toSlot=${distC2ToSlot.toFixed(3)}, c1c2=${distC1C2.toFixed(3)}`,
+    );
+  }
+
+  // 下游为空时（ST6 -> ST7，gapMeters = 1.5），C1 驶出后 C2 应顺利补位到原队首位置
+  const ctrl = new PaintingLineStopperTrafficController(
+    graph,
+    { createVehicle: () => {}, disposeVehicle: () => {} },
+    { speedMetersPerSecond: 1.5, gapMeters: 1.5 },
+  );
+  ctrl.setVehicleEnvelope([0.36, 0.36], 2.76, 3.616);
+  ctrl.sync([state('ST6', ['C1', 'C2']), state('ST7', [])]);
+  for (let i = 0; i < 3; i += 1) {
+    for (const v of ctrl.getVehicles()) ctrl.markPositionInitialized(v);
+    ctrl.tick(0.1);
+  }
+  const c1Init = centerOf(ctrl, vehicle(ctrl, 'C1'));
+  ctrl.sync([state('ST6', ['C2']), state('ST7', ['C1'])]);
+  for (let i = 0; i < 400; i += 1) ctrl.tick(0.1);
+  const c1 = vehicle(ctrl, 'C1');
+  const c2 = vehicle(ctrl, 'C2');
+  const c2Final = centerOf(ctrl, c2);
+  assert.equal(c1.state, 'queued');
+  assert.equal(c1.stopperId, 'ST7');
+  assert.ok(
+    Math.hypot(c1Init.x - c2Final.x, c1Init.z - c2Final.z) < 0.05,
+    `ST6 下游为空时 C2 应补位到原队首位置，偏差=${Math.hypot(c1Init.x - c2Final.x, c1Init.z - c2Final.z).toFixed(4)}`,
+  );
+});

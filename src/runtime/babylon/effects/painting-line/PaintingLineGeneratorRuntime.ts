@@ -20,6 +20,7 @@ import {
   type CarrierDistances,
 } from './paintingLineKinematics';
 import { PaintingLineRig } from './PaintingLineRig';
+import { PaintingLineMotionArrowRenderer } from './PaintingLineMotionArrowRenderer';
 import {
   PAINTING_LINE_MODEL_TRACK_WHEEL_CENTER_OFFSET_METERS,
   createPaintingLinePolylineTrack,
@@ -80,6 +81,8 @@ export class PaintingLineGeneratorRuntime {
   private simulationRunId = 0;
   private traffic: PaintingLineTrafficRuntime | null = null;
   private trafficMapVersion = -1;
+  private readonly singleMotionArrows: PaintingLineMotionArrowRenderer;
+  private lastArrowDistance: number | null = null;
   private mapToOwnerMatrix = Matrix.Identity();
   private mapToOwnerScale = 1;
   private readonly stopperInteraction: PaintingLineStopperInteractionRuntime;
@@ -108,6 +111,7 @@ export class PaintingLineGeneratorRuntime {
     this.config = sanitizePaintingLineGeneratorConfig(component);
     this.track = createPaintingLineTrack(this.config.route);
     this.rig = new PaintingLineRig(scene);
+    this.singleMotionArrows = new PaintingLineMotionArrowRenderer(scene, ownerRoot, id);
     this.stopperInteraction = new PaintingLineStopperInteractionRuntime(scene, id);
     this.update(component);
   }
@@ -143,6 +147,7 @@ export class PaintingLineGeneratorRuntime {
     const routeSignature = JSON.stringify(next.route);
     if (routeSignature !== this.routeSignature) {
       this.disposeTraffic();
+      this.clearSingleMotionArrows();
       this.hasMapTransformCache = false;
       this.mapTrackIdCache = null;
       this.mapError = null;
@@ -179,7 +184,12 @@ export class PaintingLineGeneratorRuntime {
     }
     this.direction = next.drive.direction;
     this.config = next;
-    this.traffic?.update(next.drive, { skidTypeRules: next.skidTypeRules, cargoPaint: next.cargoPaint });
+    if (!next.motionArrows.enabled) this.clearSingleMotionArrows();
+    this.traffic?.update(next.drive, {
+      skidTypeRules: next.skidTypeRules,
+      cargoPaint: next.cargoPaint,
+      motionArrows: next.motionArrows,
+    });
     if (next.route.kind === 'model') this.refreshModelTrack();
     this.syncStopperInteraction();
     this.applyPathVisibility();
@@ -193,6 +203,7 @@ export class PaintingLineGeneratorRuntime {
       this.rig.detach();
       this.releaseTarget();
       this.disposeTraffic();
+      this.clearSingleMotionArrows();
     }
   }
 
@@ -203,6 +214,7 @@ export class PaintingLineGeneratorRuntime {
       this.rig.detach();
       this.releaseTarget();
       this.disposeTraffic();
+      this.clearSingleMotionArrows();
     }
   }
 
@@ -231,6 +243,7 @@ export class PaintingLineGeneratorRuntime {
       this.rig.detach();
       this.releaseTarget();
       this.disposeTraffic();
+      this.clearSingleMotionArrows();
       return;
     }
     if (this.config.route.kind === 'model') {
@@ -240,6 +253,7 @@ export class PaintingLineGeneratorRuntime {
         this.rig.detach();
         this.releaseTarget();
         this.disposeTraffic();
+        this.clearSingleMotionArrows();
         this.status = { ...this.mapError, distanceMeters: this.distanceMeters };
         this.publishSimulationDiagnostic();
         return;
@@ -248,6 +262,7 @@ export class PaintingLineGeneratorRuntime {
     if (this.config.drive.mode === 'stopper' && !simulating) {
       this.rig.detach();
       this.releaseTarget();
+      this.clearSingleMotionArrows();
       const trafficStatus = this.tickTraffic(deltaSeconds);
       this.status = { ...trafficStatus, distanceMeters: this.distanceMeters };
       this.publishSimulationDiagnostic();
@@ -256,6 +271,7 @@ export class PaintingLineGeneratorRuntime {
     if (!this.targetEntityId || !this.config) {
       this.rig.detach();
       this.releaseTarget();
+      this.clearSingleMotionArrows();
       this.status = { state: 'unbound', message: '请先在共享生成模板中拖入并绑定涂装线小车。', distanceMeters: this.distanceMeters };
       this.publishSimulationDiagnostic();
       return;
@@ -264,6 +280,7 @@ export class PaintingLineGeneratorRuntime {
     if (!target) {
       this.rig.detach();
       this.releaseTarget();
+      this.clearSingleMotionArrows();
       this.status = { state: 'waiting', message: '等待涂装线小车加载。', distanceMeters: this.distanceMeters };
       this.publishSimulationDiagnostic();
       return;
@@ -272,6 +289,7 @@ export class PaintingLineGeneratorRuntime {
     if (!declaration) {
       this.rig.detach();
       this.releaseTarget();
+      this.clearSingleMotionArrows();
       this.status = {
         state: 'error',
         message: '模型包 meta.json 缺少有效的 paintingLineRig 装配声明。',
@@ -334,6 +352,7 @@ export class PaintingLineGeneratorRuntime {
     const heightMeters = (this.track.heightMeters ?? this.config.route.heightMeters)
       + this.resolveModelWheelCenterOffsetOwnerY();
     this.rig.apply(this.track, result.solution.distances, heightMeters);
+    this.updateSingleMotionArrows(deltaSeconds, heightMeters);
     this.status = {
       state: !simulating && this.config.drive.mode === 'external' ? 'external' : 'ready',
       message: simulating
@@ -349,6 +368,7 @@ export class PaintingLineGeneratorRuntime {
   dispose(): void {
     this.stopperInteraction.dispose();
     this.disposeTraffic();
+    this.singleMotionArrows.dispose();
     this.rig.dispose();
     this.releaseTarget();
     this.disposePath();
@@ -375,13 +395,88 @@ export class PaintingLineGeneratorRuntime {
         this.carrierFactory,
         this.config.drive,
         this.config.defaultTarget,
-        { skidTypeRules: this.config.skidTypeRules, cargoPaint: this.config.cargoPaint },
+        {
+          skidTypeRules: this.config.skidTypeRules,
+          cargoPaint: this.config.cargoPaint,
+          motionArrows: this.config.motionArrows,
+        },
         this.liftDeps,
         PAINTING_LINE_MODEL_TRACK_WHEEL_CENTER_OFFSET_METERS * this.mapToOwnerScale,
+        this.mapToOwnerScale,
+        this.id,
       );
       this.trafficMapVersion = this.mapTransformVersion;
     }
     return this.traffic.tick(deltaSeconds);
+  }
+
+  private clearSingleMotionArrows(): void {
+    this.singleMotionArrows.clear();
+    this.lastArrowDistance = null;
+  }
+
+  private updateSingleMotionArrows(deltaSeconds: number, wheelCenterHeightMeters: number): void {
+    const config = this.config.motionArrows;
+    if (!config.enabled || config.opacity <= 0 || config.intensity <= 0 || !this.measurements) {
+      this.clearSingleMotionArrows();
+      return;
+    }
+    let deltaDistance = 0;
+    if (this.lastArrowDistance !== null) {
+      deltaDistance = this.distanceMeters - this.lastArrowDistance;
+      if (this.track.closed) {
+        const half = this.track.lengthMeters * 0.5;
+        if (deltaDistance > half) deltaDistance -= this.track.lengthMeters;
+        else if (deltaDistance < -half) deltaDistance += this.track.lengthMeters;
+      }
+    }
+    this.lastArrowDistance = this.distanceMeters;
+    const motionDirection: 1 | -1 | 0 = Math.abs(deltaDistance) > 1e-6
+      ? (deltaDistance > 0 ? 1 : -1)
+      : 0;
+
+    this.singleMotionArrows.beginFrame();
+    if (motionDirection !== 0 && !this.finished) {
+      const restSpan = this.measurements.baseLengthMeters
+        + (this.measurements.pairLengthsMeters[0] + this.measurements.pairLengthsMeters[1]) * 0.5;
+      const center = this.track.normalizeDistance(this.distanceMeters + restSpan * 0.5);
+      let start: number;
+      let end: number;
+      if (this.track.closed) {
+        const lookAhead = config.maxLengthMeters > 0
+          ? Math.min(this.track.lengthMeters, config.maxLengthMeters)
+          : Math.min(this.track.lengthMeters * 0.45, 12);
+        if (motionDirection === 1) {
+          start = center;
+          end = center + lookAhead;
+        } else {
+          start = center - lookAhead;
+          end = center;
+        }
+      } else if (motionDirection === 1) {
+        start = center;
+        end = config.maxLengthMeters > 0
+          ? Math.min(this.track.lengthMeters, center + config.maxLengthMeters)
+          : this.track.lengthMeters;
+      } else {
+        end = center;
+        start = config.maxLengthMeters > 0
+          ? Math.max(0, center - config.maxLengthMeters)
+          : 0;
+      }
+      const heightOffset = config.heightOffsetMeters
+        * (this.config.route.kind === 'model' ? this.mapToOwnerScale : 1);
+      this.singleMotionArrows.updateActive('single', {
+        routeKey: this.routeSignature,
+        track: this.track,
+        startDistanceMeters: start,
+        endDistanceMeters: end,
+        direction: motionDirection,
+        heightMeters: wheelCenterHeightMeters + heightOffset,
+        config,
+      });
+    }
+    this.singleMotionArrows.endFrame(config, deltaSeconds);
   }
 
   private disposeTraffic(): void {

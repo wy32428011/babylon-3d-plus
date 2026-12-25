@@ -75,6 +75,7 @@ import {
   type PaintingLineGeneratorConfig,
 } from '../model/paintingLineGenerator';
 import { PAINTING_LINE_MAX_CARGO_COLOR_RULES } from '../model/paintingLineCargoPaint';
+import { isConveyorSurfaceArrowStyle } from '../model/conveyorSurfaceArrows';
 import { sanitizeAutoPatrolComponent } from '../model/autoPatrolInspection';
 import { normalizeModelParameterConfig, restoreModelParameterValues } from '../model/modelParameters';
 import { SCENE_LENGTH_UNIT, normalizeModelLengthUnitInfo, type SceneLengthUnit } from '../model/sceneUnits';
@@ -1070,12 +1071,37 @@ function normalizePaintingLineGenerator(value: unknown): PaintingLineGeneratorCo
       }
     }
   }
+  const rawMotionArrows = config.motionArrows === undefined || config.motionArrows === null
+    ? undefined
+    : assertPlainObject(config.motionArrows);
+  if (rawMotionArrows) {
+    if (rawMotionArrows.enabled !== undefined && typeof rawMotionArrows.enabled !== 'boolean') {
+      throwUnsupportedSceneFileError();
+    }
+    if (rawMotionArrows.breathingEnabled !== undefined && typeof rawMotionArrows.breathingEnabled !== 'boolean') {
+      throwUnsupportedSceneFileError();
+    }
+    if (rawMotionArrows.style !== undefined && !isConveyorSurfaceArrowStyle(rawMotionArrows.style)) {
+      throwUnsupportedSceneFileError();
+    }
+    if (rawMotionArrows.color !== undefined && typeof rawMotionArrows.color !== 'string') {
+      throwUnsupportedSceneFileError();
+    }
+    const numericFields = [
+      'intensity', 'opacity', 'width', 'heightOffsetMeters', 'arrowLength',
+      'arrowWidth', 'spacing', 'speed', 'maxLengthMeters', 'breathingPeriod', 'breathingStrength',
+    ] as const;
+    for (const field of numericFields) {
+      if (rawMotionArrows[field] !== undefined) assertFiniteNumber(rawMotionArrows[field]);
+    }
+  }
   const normalized = sanitizePaintingLineGeneratorConfig({
     defaultTarget,
     skidTypeRules: config.skidTypeRules === undefined || config.skidTypeRules === null
       ? []
       : (config.skidTypeRules as PaintingLineGeneratorConfig['skidTypeRules']),
     cargoPaint: config.cargoPaint as PaintingLineGeneratorConfig['cargoPaint'],
+    motionArrows: rawMotionArrows as unknown as PaintingLineGeneratorConfig['motionArrows'],
     targetEntityId: config.targetEntityId ?? null,
     route: {
       kind: route.kind,

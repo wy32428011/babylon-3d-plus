@@ -1,5 +1,17 @@
 import { useEffect, useState, useSyncExternalStore, type DragEvent, type KeyboardEvent, type ReactElement } from 'react';
-import { decodeModelAssetDragPayload, MODEL_ASSET_DRAG_MIME_TYPE, type AssetEntry } from '../assets/AssetDatabase';
+import {
+  BUILT_IN_ASSET_DRAG_MIME_TYPE,
+  decodeModelAssetDragPayload,
+  MODEL_ASSET_DRAG_MIME_TYPE,
+  type AssetEntry,
+} from '../assets/AssetDatabase';
+import { readConveyorSurfaceArrowStyleDrop } from '../assets/conveyorSurfaceArrowDrag';
+import { isConveyorArrowEffectKind } from '../model/conveyorArrowEffect';
+import {
+  CONVEYOR_SURFACE_ARROW_STYLES,
+  isConveyorSurfaceArrowStyle,
+} from '../model/conveyorSurfaceArrows';
+import { getPoiEffectDefinition } from '../model/poiEffect';
 import {
   createDefaultPaintingLineGeneratorConfig,
   isPaintingLineCarrierEntity,
@@ -10,6 +22,7 @@ import {
   validatePaintingLineMapBinding,
   type PaintingLineCargoPaintConfig,
   type PaintingLineGeneratorConfig,
+  type PaintingLineMotionArrowsConfig,
   type PaintingLineRouteKind,
   type PaintingLineSkidTypeRule,
 } from '../model/paintingLineGenerator';
@@ -44,6 +57,8 @@ function hasCarrierModelPayload(event: DragEvent<HTMLElement>): boolean {
 
 export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
   const [activeDropZone, setActiveDropZone] = useState<string | null>(null);
+  const [arrowDragActive, setArrowDragActive] = useState(false);
+  const [arrowDropMessage, setArrowDropMessage] = useState('');
   const [keywordDraft, setKeywordDraft] = useState('');
   const selectedEntityId = useEditorStore(state => state.scene.selectedEntityId);
   const entities = useEditorStore(state => state.scene.entities);
@@ -91,6 +106,8 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
 
   useEffect(() => {
     setActiveDropZone(null);
+    setArrowDragActive(false);
+    setArrowDropMessage('');
     setKeywordDraft('');
     if (runtimeMode !== 'edit' || disabled) paintingLineSimulationSession.stop(generatorId);
     return () => { paintingLineSimulationSession.stop(generatorId); };
@@ -111,6 +128,19 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
   function updateCargoPaint(patch: Partial<PaintingLineCargoPaintConfig>, label: string): void {
     commit({ ...config, cargoPaint: { ...config.cargoPaint, ...patch } }, label);
   }
+
+  function updateMotionArrows(patch: Partial<PaintingLineMotionArrowsConfig>, label: string): void {
+    commit({ ...config, motionArrows: { ...config.motionArrows, ...patch } }, label);
+  }
+
+  const arrowConfig = config.motionArrows;
+  const arrowDisabled = disabled || !arrowConfig.enabled;
+  const fullStripArrowStyle = isConveyorArrowEffectKind(arrowConfig.style);
+  const repeatedArrowStyle = !fullStripArrowStyle || [
+    'conveyor-arrow-chevron',
+    'conveyor-arrow-segmented',
+    'conveyor-arrow-double',
+  ].includes(arrowConfig.style);
 
   function updateSkidTypeRules(rules: PaintingLineSkidTypeRule[], label: string): void {
     commit({ ...config, skidTypeRules: rules }, label);
@@ -571,6 +601,7 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
         <NumberField label="小车额外间距 (m)" value={config.drive.vehicleGapMeters}
           min={0} max={20} disabled={disabled}
           onChange={value => updateDrive({ vehicleGapMeters: value }, '更新涂装线小车额外间距')} />
+        <p className="muted">按小车实测外廓总长计算的最大净空上限；区间较短或队列较密时会自动缩小，最小贴合外廓且不穿模。</p>
         <p className="muted">停止器报文三个数组按下标一一对应：occupiedSkidNos（车号）、occupiedSkidWorkpieceTypes（小车类型）、occupiedSkidPaintColors（货物颜色）。</p>
       </>}
       <NumberField label="初始行程 (m)" value={config.drive.initialDistanceMeters} min={0} max={1000000} disabled={disabled}
@@ -593,6 +624,136 @@ export function PaintingLineGeneratorInspector({ component, disabled }: Props) {
         </select>
       </label>
       {config.drive.mode === 'external' && <p className="muted">正式运行等待外部设备写入累计行程；编辑态“模拟运行”仍使用上述本地速度，不会改写驱动方式。</p>}
+    </fieldset>
+
+    <fieldset className="transform-fieldset" data-testid="painting-line-motion-arrows">
+      <legend>行驶箭头特效</legend>
+      <label className="mqtt-config-dialog-checkbox">
+        <input
+          type="checkbox"
+          aria-label="启用行驶箭头"
+          disabled={disabled}
+          checked={arrowConfig.enabled}
+          onChange={event => updateMotionArrows({ enabled: event.target.checked }, '切换涂装线行驶箭头特效')}
+        />
+        启用行驶箭头
+      </label>
+      <p className="muted">小车接到行驶指令移动时沿剩余行驶路线显示流动箭头，同路线多车跟驰自动避让重叠，到站停驻或进入提升机后平滑淡出。</p>
+      {arrowConfig.enabled && <>
+        <div
+          data-testid="painting-line-motion-arrow-style-drop"
+          className={arrowDragActive
+            ? 'model-generator-target-slot model-generator-target-slot-active'
+            : 'model-generator-target-slot'}
+          aria-label="涂装线箭头样式拖放区"
+          onDragOver={event => {
+            event.preventDefault();
+            event.stopPropagation();
+            const accepted = !arrowDisabled
+              && event.dataTransfer.types.includes(BUILT_IN_ASSET_DRAG_MIME_TYPE)
+              && !event.dataTransfer.types.includes('Files');
+            event.dataTransfer.dropEffect = accepted ? 'copy' : 'none';
+            setArrowDragActive(accepted);
+          }}
+          onDragLeave={event => {
+            if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
+              setArrowDragActive(false);
+            }
+          }}
+          onDrop={event => {
+            event.preventDefault();
+            event.stopPropagation();
+            setArrowDragActive(false);
+            const style = readConveyorSurfaceArrowStyleDrop(event.dataTransfer, arrowDisabled);
+            if (style) {
+              updateMotionArrows({ style }, '更新涂装线行驶箭头样式');
+              setArrowDropMessage(`已应用${getPoiEffectDefinition(style).name}样式`);
+            } else if (!arrowDisabled) {
+              setArrowDropMessage('仅接受特效库中的箭头样式。');
+            }
+          }}
+        >
+          <span className="model-generator-target-text" style={{ gridColumn: '1 / -1' }}>
+            <strong>箭头样式：{getPoiEffectDefinition(arrowConfig.style).name}</strong>
+            <small>从特效库拖入箭头卡片切换样式，保留颜色、尺寸与高度设置</small>
+          </span>
+        </div>
+        <label className="inspector-row"><span>箭头样式</span>
+          <select
+            aria-label="涂装线行驶箭头样式"
+            disabled={arrowDisabled}
+            value={arrowConfig.style}
+            onChange={event => {
+              if (isConveyorSurfaceArrowStyle(event.target.value)) {
+                updateMotionArrows({ style: event.target.value }, '更新涂装线行驶箭头样式');
+              }
+            }}
+          >
+            {CONVEYOR_SURFACE_ARROW_STYLES.map(style => (
+              <option key={style} value={style}>{getPoiEffectDefinition(style).name}</option>
+            ))}
+          </select>
+        </label>
+        {arrowDropMessage && <p className="muted" role="status">{arrowDropMessage}</p>}
+        <details>
+          <summary>外观与动画</summary>
+          <label className="inspector-row"><span>箭头颜色</span>
+            <input
+              type="color"
+              aria-label="涂装线箭头颜色"
+              disabled={arrowDisabled}
+              value={arrowConfig.color}
+              onChange={event => updateMotionArrows({ color: event.target.value }, '更新涂装线箭头颜色')}
+            />
+          </label>
+          <NumberField label="发光强度" value={arrowConfig.intensity} min={0} max={10} disabled={arrowDisabled}
+            onChange={intensity => updateMotionArrows({ intensity }, '更新涂装线箭头发光强度')} />
+          <NumberField label="透明度" value={arrowConfig.opacity} min={0} max={1} disabled={arrowDisabled}
+            onChange={opacity => updateMotionArrows({ opacity }, '更新涂装线箭头透明度')} />
+          <NumberField label="条带宽度 (m)" value={arrowConfig.width} min={0.05} max={10} disabled={arrowDisabled}
+            onChange={width => updateMotionArrows({ width }, '更新涂装线箭头条带宽度')} />
+          <NumberField label="高度偏移 (m)" value={arrowConfig.heightOffsetMeters} min={-10} max={10} disabled={arrowDisabled}
+            onChange={heightOffsetMeters => updateMotionArrows({ heightOffsetMeters }, '更新涂装线箭头高度偏移')} />
+          <NumberField label="前瞻长度 (m，0自动)" value={arrowConfig.maxLengthMeters} min={0} max={1000} disabled={arrowDisabled}
+            onChange={maxLengthMeters => updateMotionArrows({ maxLengthMeters }, '更新涂装线箭头前瞻长度')} />
+          {!fullStripArrowStyle && <NumberField label="箭头长度 (m)" value={arrowConfig.arrowLength} min={0.02} max={100} disabled={arrowDisabled}
+            onChange={arrowLength => updateMotionArrows({ arrowLength }, '更新涂装线箭头长度')} />}
+          <NumberField label="箭头宽度 (m)" value={arrowConfig.arrowWidth} min={0.02} max={100} disabled={arrowDisabled}
+            onChange={arrowWidth => updateMotionArrows({ arrowWidth }, '更新涂装线箭头宽度')} />
+          {repeatedArrowStyle && <NumberField
+            label={fullStripArrowStyle ? '目标间距 (m)' : '中心间距 (m)'}
+            value={arrowConfig.spacing}
+            min={fullStripArrowStyle ? 0.04 : arrowConfig.arrowLength + 0.02}
+            max={10000}
+            disabled={arrowDisabled}
+            onChange={spacing => updateMotionArrows({ spacing }, '更新涂装线箭头间距')}
+          />}
+          <NumberField
+            label={fullStripArrowStyle ? '流动速度（倍率）' : '流动速度 (m/s)'}
+            value={arrowConfig.speed}
+            min={0}
+            max={100}
+            disabled={arrowDisabled}
+            onChange={speed => updateMotionArrows({ speed }, '更新涂装线箭头流动速度')}
+          />
+          <label className="mqtt-config-dialog-checkbox">
+            <input
+              type="checkbox"
+              aria-label="启用涂装线箭头呼吸效果"
+              disabled={arrowDisabled}
+              checked={arrowConfig.breathingEnabled}
+              onChange={event => updateMotionArrows({ breathingEnabled: event.target.checked }, '切换涂装线箭头呼吸效果')}
+            />
+            启用呼吸效果
+          </label>
+          <NumberField label="呼吸周期 (s)" value={arrowConfig.breathingPeriod} min={0.25} max={30}
+            disabled={arrowDisabled || !arrowConfig.breathingEnabled}
+            onChange={breathingPeriod => updateMotionArrows({ breathingPeriod }, '更新涂装线箭头呼吸周期')} />
+          <NumberField label="呼吸强度" value={arrowConfig.breathingStrength} min={0} max={1}
+            disabled={arrowDisabled || !arrowConfig.breathingEnabled}
+            onChange={breathingStrength => updateMotionArrows({ breathingStrength }, '更新涂装线箭头呼吸强度')} />
+        </details>
+      </>}
     </fieldset>
   </>;
 }

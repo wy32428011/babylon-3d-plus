@@ -117,6 +117,11 @@ export class PaintingLineRig {
       if (![...pairLengthsMeters, baseLengthMeters].every(value => Number.isFinite(value) && value > 0.000001)) {
         throw new Error('无法从 paintingLineRig 声明的静止几何测量有效轮距和 Base 长度。');
       }
+      const wheelCenterSpan = baseLengthMeters + Math.max(...pairLengthsMeters);
+      const outerLengthMeters = Math.max(
+        wheelCenterSpan,
+        measureCarrierOuterLengthX([base, ...rNodes, ...mNodes] as TransformNode[], frameInverse),
+      );
 
       this.root = root;
       this.frameInverseRelative = frameRelative.clone().invert();
@@ -126,7 +131,7 @@ export class PaintingLineRig {
       this.rNodes = rNodes as TransformNode[];
       this.wheelOffsets = wheelOffsets;
       this.mLocalPositions = mLocalPositions;
-      this.measurements = { pairLengthsMeters, baseLengthMeters };
+      this.measurements = { pairLengthsMeters, baseLengthMeters, outerLengthMeters };
       this.baseCenter = new TransformNode(`${root.name}_paintingLineBaseCenter`, this.scene);
       this.baseCenter.parent = frame;
       applyLocalMatrix(this.baseCenter, baseCenterRest);
@@ -285,4 +290,46 @@ function planarDistance(left: Vector3, right: Vector3): number {
 
 function midpoint(left: Vector3, right: Vector3): Vector3 {
   return left.add(right).scale(0.5);
+}
+
+/** 在静止装配坐标框内沿 +X 前进轴实测全部挂载网格的外廓总长。 */
+function measureCarrierOuterLengthX(
+  nodes: readonly TransformNode[],
+  frameInverse: Matrix,
+): number {
+  const seen = new Set<AbstractMesh>();
+  const toFrame = new Matrix();
+  const corner = new Vector3();
+  const transformed = new Vector3();
+  let minX = Infinity;
+  let maxX = -Infinity;
+
+  const visit = (mesh: AbstractMesh): void => {
+    if (seen.has(mesh) || mesh.isDisposed() || mesh.getTotalVertices() <= 0) return;
+    seen.add(mesh);
+    mesh.computeWorldMatrix(true);
+    mesh.getWorldMatrix().multiplyToRef(frameInverse, toFrame);
+    const { minimum, maximum } = mesh.getBoundingInfo().boundingBox;
+    for (let xi = 0; xi < 2; xi += 1) {
+      const x = xi === 0 ? minimum.x : maximum.x;
+      for (let yi = 0; yi < 2; yi += 1) {
+        const y = yi === 0 ? minimum.y : maximum.y;
+        for (let zi = 0; zi < 2; zi += 1) {
+          corner.set(x, y, zi === 0 ? minimum.z : maximum.z);
+          Vector3.TransformCoordinatesToRef(corner, toFrame, transformed);
+          if (!Number.isFinite(transformed.x)) continue;
+          if (transformed.x < minX) minX = transformed.x;
+          if (transformed.x > maxX) maxX = transformed.x;
+        }
+      }
+    }
+  };
+
+  for (const node of nodes) {
+    if (node instanceof AbstractMesh) visit(node);
+    for (const child of node.getChildMeshes(false)) {
+      if (child instanceof AbstractMesh) visit(child);
+    }
+  }
+  return Number.isFinite(minX) && Number.isFinite(maxX) && maxX > minX ? maxX - minX : 0;
 }

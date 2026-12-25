@@ -65,6 +65,7 @@ export function isManualRoamCollisionExcludedMesh(mesh: AbstractMesh): boolean {
     || metadata?.liftMotionArrow
     || metadata?.rgvMotionArrow
     || metadata?.stackerMotionArrow
+    || metadata?.paintingLineMotionArrow
     || metadata?.paintingLineDeviceId
     || metadata?.paintingLineSegmentId
     || metadata?.paintingLineRuntimeOverlay

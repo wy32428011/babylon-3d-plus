@@ -6,6 +6,11 @@ import {
   sanitizePaintingLineCargoPaint,
   type PaintingLineCargoPaintConfig,
 } from './paintingLineCargoPaint';
+import {
+  createDefaultPaintingLineMotionArrowsConfig,
+  sanitizePaintingLineMotionArrows,
+  type PaintingLineMotionArrowsConfig,
+} from './paintingLineMotionArrows';
 import { getPaintingLineRigDeclaration } from './paintingLineRig';
 import { isPaintingLineMapEntity } from './paintingLineMap';
 import type { SceneDocument } from './SceneDocument';
@@ -14,6 +19,10 @@ export type {
   PaintingLineCargoColorRule,
   PaintingLineCargoPaintConfig,
 } from './paintingLineCargoPaint';
+export {
+  createDefaultPaintingLineMotionArrowsConfig,
+  type PaintingLineMotionArrowsConfig,
+} from './paintingLineMotionArrows';
 
 export type PaintingLineRouteKind = 'straight' | 's-curve' | 'oval' | 'model';
 export type PaintingLineDriveMode = 'demo' | 'external' | 'stopper';
@@ -36,6 +45,8 @@ export type PaintingLineGeneratorConfig = {
   skidTypeRules: PaintingLineSkidTypeRule[];
   /** 停止器模式按 occupiedSkidPaintColors 给货物网格着色。 */
   cargoPaint: PaintingLineCargoPaintConfig;
+  /** 小车行驶时沿剩余路线显示的流动箭头特效配置。 */
+  motionArrows: PaintingLineMotionArrowsConfig;
   targetEntityId: string | null;
   route: {
     kind: PaintingLineRouteKind;
@@ -52,7 +63,7 @@ export type PaintingLineGeneratorConfig = {
     speedMetersPerSecond: number;
     direction: 1 | -1;
     playback: PaintingLinePlaybackMode;
-    /** 停止器模式下，相邻小车实测前后轮组外廓之间的额外间距。 */
+    /** 停止器模式下，基于实测车身外廓总长的最大额外净空上限（空间受限时自动缩小至最小外廓贴合）。 */
     vehicleGapMeters: number;
   };
   rigVersion: 1;
@@ -68,6 +79,7 @@ export function createDefaultPaintingLineGeneratorConfig(
     defaultTarget: null,
     skidTypeRules: [],
     cargoPaint: createDefaultPaintingLineCargoPaintConfig(),
+    motionArrows: createDefaultPaintingLineMotionArrowsConfig(),
     targetEntityId: null,
     route: {
       kind: routeKind,
@@ -109,6 +121,7 @@ export function sanitizePaintingLineGeneratorConfig(
     defaultTarget,
     skidTypeRules: sanitizePaintingLineSkidTypeRules(value?.skidTypeRules),
     cargoPaint: sanitizePaintingLineCargoPaint(value?.cargoPaint),
+    motionArrows: sanitizePaintingLineMotionArrows(value?.motionArrows),
     targetEntityId: typeof value?.targetEntityId === 'string' && value.targetEntityId.trim()
       ? value.targetEntityId
       : null,

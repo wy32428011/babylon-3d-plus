@@ -17,6 +17,10 @@ import {
   resolvePaintingLineCargoColor,
   type PaintingLineCargoPaintConfig,
 } from '../../../../editor/model/paintingLineCargoPaint';
+import {
+  createDefaultPaintingLineMotionArrowsConfig,
+  type PaintingLineMotionArrowsConfig,
+} from '../../../../editor/model/paintingLineMotionArrows';
 import type { ModelGeneratorModelTarget } from '../../../../editor/model/components';
 import type { PaintingLineRigDeclaration } from '../../../../editor/model/paintingLineRig';
 import {
@@ -58,6 +62,7 @@ import {
   PaintingLineTrafficGraph,
 } from './paintingLineStopperTraffic';
 import { PaintingLineRig } from './PaintingLineRig';
+import { PaintingLineMotionArrowRenderer } from './PaintingLineMotionArrowRenderer';
 import { PaintingLineCarrierBatchRenderer, type PaintingLineCarrierBatchEntry } from './PaintingLineCarrierBatchRenderer';
 import {
   applyPaintingLineOwnerTransform,
@@ -110,6 +115,7 @@ export type PaintingLineTrafficLiftDependencies = {
 export type PaintingLineTrafficAppearanceOptions = {
   skidTypeRules?: readonly PaintingLineSkidTypeRule[];
   cargoPaint?: PaintingLineCargoPaintConfig;
+  motionArrows?: PaintingLineMotionArrowsConfig;
 };
 
 export type PaintingLineTrafficRuntimeStatus = {
@@ -145,6 +151,9 @@ export class PaintingLineTrafficRuntime {
   private receivedStopperCount = 0;
   private skidTypeRules: readonly PaintingLineSkidTypeRule[];
   private cargoPaint: PaintingLineCargoPaintConfig;
+  private motionArrows: PaintingLineMotionArrowsConfig;
+  private readonly motionArrowRenderer: PaintingLineMotionArrowRenderer;
+  private readonly heightScale: number;
   private cargoKeywordsLower: string[] = [];
   private cargoKeywordsKey = '';
   private readonly tintedMaterials = new Map<string, Material>();
@@ -173,11 +182,15 @@ export class PaintingLineTrafficRuntime {
     appearance?: PaintingLineTrafficAppearanceOptions,
     liftDeps?: PaintingLineTrafficLiftDependencies | null,
     wheelCenterOffsetMeters = PAINTING_LINE_MODEL_TRACK_WHEEL_CENTER_OFFSET_METERS,
+    heightScale = 1,
+    generatorId = '',
   ) {
     this.liftDeps = liftDeps ?? null;
     this.wheelCenterOffsetMeters = Number.isFinite(wheelCenterOffsetMeters)
       ? wheelCenterOffsetMeters
       : PAINTING_LINE_MODEL_TRACK_WHEEL_CENTER_OFFSET_METERS;
+    this.heightScale = Number.isFinite(heightScale) && heightScale > 1e-6 ? heightScale : 1;
+    this.motionArrowRenderer = new PaintingLineMotionArrowRenderer(scene, ownerRoot, generatorId);
     this.batchRenderer = new PaintingLineCarrierBatchRenderer(scene);
     this.graph = new PaintingLineTrafficGraph(declaration);
     this.controller = new PaintingLineStopperTrafficController(
@@ -191,6 +204,7 @@ export class PaintingLineTrafficRuntime {
     );
     this.skidTypeRules = appearance?.skidTypeRules ?? [];
     this.cargoPaint = appearance?.cargoPaint ?? createDefaultPaintingLineCargoPaintConfig();
+    this.motionArrows = appearance?.motionArrows ?? createDefaultPaintingLineMotionArrowsConfig();
     this.updateCargoKeywords();
     const runtimes = PaintingLineTrafficRuntime.sceneRuntimes.get(scene) ?? new Set<PaintingLineTrafficRuntime>();
     runtimes.add(this);
@@ -219,6 +233,10 @@ export class PaintingLineTrafficRuntime {
     if (appearance?.cargoPaint) {
       this.cargoPaint = appearance.cargoPaint;
       this.updateCargoKeywords();
+    }
+    if (appearance?.motionArrows) {
+      this.motionArrows = appearance.motionArrows;
+      if (!appearance.motionArrows.enabled) this.motionArrowRenderer.clear();
     }
   }
 
@@ -258,6 +276,7 @@ export class PaintingLineTrafficRuntime {
       if (vehicle.positionInitialized) visualList.push(visual);
     }
     this.publishLiftDiagnostics(ownedLiftConfigs, carriageStates, liftAux);
+    this.updateMotionArrows(deltaSeconds);
     this.batchRenderer.sync(visualList);
     if (this.errors.size > 0) {
       return { state: 'error', message: [...this.errors.values()][0] };
@@ -274,7 +293,7 @@ export class PaintingLineTrafficRuntime {
     const liftSuffix = ownedLiftConfigs.length > 0 ? `；提升机 ${ownedLiftConfigs.length} 台（作业 ${activeLifts}）` : '';
     return {
       state: 'ready',
-      message: `停止器 MQTT：${vehicles.length} 辆小车，${moving} 辆行驶中，最小中心间距 ${this.controller.getSpacingMeters().toFixed(2)} m${liftSuffix}。`,
+      message: `停止器 MQTT：${vehicles.length} 辆小车，${moving} 辆行驶中，车身外廓 ${this.controller.getVehicleEnvelopeMeters().toFixed(2)} m，最大额外间距 ${this.controller.getMaxGapMeters().toFixed(2)} m${liftSuffix}。`,
     };
   }
 
@@ -296,6 +315,64 @@ export class PaintingLineTrafficRuntime {
     return this.controller.getVehicles().find(vehicle => vehicle.skidNo === skidNo)?.distanceMeters ?? null;
   }
 
+  private updateMotionArrows(deltaSeconds: number): void {
+    const config = this.motionArrows;
+    if (
+      !config.enabled
+      || config.opacity <= 0
+      || config.intensity <= 0
+      || this.controller.getSpeedMetersPerSecond() <= 0
+    ) {
+      this.motionArrowRenderer.clear();
+      return;
+    }
+    this.motionArrowRenderer.beginFrame();
+    const restSpan = this.controller.getVehicleRestSpanMeters();
+    const halfSpan = restSpan * 0.5;
+    const byRoute = new Map<string, PaintingLineTrafficVehicle[]>();
+    for (const vehicle of this.controller.getVehicles()) {
+      if (vehicle.state === 'lift' || !vehicle.positionInitialized) continue;
+      let group = byRoute.get(vehicle.route.key);
+      if (!group) {
+        group = [];
+        byRoute.set(vehicle.route.key, group);
+      }
+      group.push(vehicle);
+    }
+    for (const group of byRoute.values()) {
+      if (group.length > 1) group.sort((a, b) => a.distanceMeters - b.distanceMeters);
+      for (let i = 0; i < group.length; i += 1) {
+        const vehicle = group[i];
+        if (vehicle.state !== 'moving' || !this.controller.isVehicleAdvancing(vehicle.skidNo)) continue;
+        const track = vehicle.route.track;
+        const sStart = Math.max(0, Math.min(track.lengthMeters, vehicle.distanceMeters + halfSpan));
+        const targetLead = this.controller.getMovingTargetDistance(vehicle);
+        let sEnd = Math.min(track.lengthMeters, Math.max(sStart, targetLead + restSpan));
+        if (i + 1 < group.length) {
+          const nextCenter = Math.min(track.lengthMeters, group[i + 1].distanceMeters + halfSpan);
+          sEnd = Math.min(sEnd, nextCenter - 0.2);
+        }
+        if (config.maxLengthMeters > 0) {
+          sEnd = Math.min(sEnd, sStart + config.maxLengthMeters);
+        }
+        if (sEnd - sStart <= 0.05) continue;
+        const heightMeters = (track.heightMeters ?? 0)
+          + this.wheelCenterOffsetMeters
+          + config.heightOffsetMeters * this.heightScale;
+        this.motionArrowRenderer.updateActive(vehicle.skidNo, {
+          routeKey: vehicle.route.key,
+          track,
+          startDistanceMeters: sStart,
+          endDistanceMeters: sEnd,
+          direction: 1,
+          heightMeters,
+          config,
+        });
+      }
+    }
+    this.motionArrowRenderer.endFrame(config, deltaSeconds);
+  }
+
   dispose(): void {
     this.unsubscribeTelemetry();
     this.dirtyStopperSnapshots.clear();
@@ -303,6 +380,7 @@ export class PaintingLineTrafficRuntime {
     this.stopperReceivedAt.clear();
     for (const liftId of this.lastDiagnosticLiftIds) telemetryRuntimeDiagnosticsStore.delete(liftId);
     this.lastDiagnosticLiftIds.clear();
+    this.motionArrowRenderer.dispose();
     this.liftNodeAnimator.dispose();
     this.liftStraightTracks.clear();
     this.initialCarriageAxleOwnerY.clear();
@@ -827,7 +905,11 @@ export class PaintingLineTrafficRuntime {
     visual.appliedRoute = null;
     visual.appliedOwnerVersion = ownerVersion;
     visual.dirty = true;
-    this.controller.setVehicleEnvelope(measurements.pairLengthsMeters, measurements.baseLengthMeters);
+    this.controller.setVehicleEnvelope(
+      measurements.pairLengthsMeters,
+      measurements.baseLengthMeters,
+      measurements.outerLengthMeters,
+    );
   }
 
   private applyVehicle(vehicle: PaintingLineTrafficVehicle, visual: VehicleVisual, ownerVersion: number): void {

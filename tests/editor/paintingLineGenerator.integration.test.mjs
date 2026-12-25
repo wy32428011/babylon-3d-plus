@@ -477,6 +477,85 @@ test('车型规则与货物颜色配置支持清洗、撤销重做和保存重�
   assert.throws(() => deserializeScene(JSON.stringify(tampered)));
 });
 
+test('行驶箭头特效配置支持默认值、清洗、撤销重做、旧场景兼容与非法类型拒绝', () => {
+  const generatorId = addGenerator();
+  const initial = selectedComponent();
+  assert.equal(initial.motionArrows.enabled, true);
+  assert.equal(initial.motionArrows.style, 'moving-double-arrow');
+  assert.equal(initial.motionArrows.color, '#39d8ff');
+  assert.equal(initial.motionArrows.intensity, 1.4);
+  assert.equal(initial.motionArrows.opacity, 0.9);
+  assert.equal(initial.motionArrows.width, 0.65);
+  assert.equal(initial.motionArrows.heightOffsetMeters, 0.75);
+  assert.equal(initial.motionArrows.maxLengthMeters, 0);
+  assert.equal(initial.motionArrows.breathingEnabled, false);
+
+  const legacyRaw = JSON.parse(serializeScene(store.getState().scene));
+  delete legacyRaw.scene.entities[generatorId].components.paintingLineGenerator.motionArrows;
+  const legacyReopened = deserializeScene(JSON.stringify(legacyRaw));
+  assert.deepEqual(
+    legacyReopened.entities[generatorId].components.paintingLineGenerator.motionArrows,
+    initial.motionArrows,
+    '旧场景缺失 motionArrows 时应在内存补齐默认配置',
+  );
+
+  const next = structuredClone(initial);
+  next.motionArrows = {
+    ...next.motionArrows,
+    enabled: true,
+    style: 'flow-arrows',
+    color: '#F0A',
+    intensity: 2.5,
+    opacity: 0.75,
+    width: 0.8,
+    heightOffsetMeters: 0.5,
+    arrowLength: 0.6,
+    arrowWidth: 0.55,
+    spacing: 0.3,
+    speed: 2.0,
+    maxLengthMeters: 15,
+    breathingEnabled: true,
+    breathingPeriod: 2.2,
+    breathingStrength: 0.5,
+  };
+  store.getState().updateSelectedPaintingLineGenerator(next, '配置涂装线行驶箭头');
+  const updated = selectedComponent();
+  assert.equal(updated.motionArrows.style, 'flow-arrows');
+  assert.equal(updated.motionArrows.color, '#ff00aa');
+  assert.equal(updated.motionArrows.spacing, 0.62, '旧 4 款样式间距应不小于 arrowLength + 0.02');
+  assert.equal(updated.motionArrows.maxLengthMeters, 15);
+  assert.equal(updated.motionArrows.breathingEnabled, true);
+
+  const reopened = deserializeScene(serializeScene(store.getState().scene));
+  assert.deepEqual(
+    reopened.entities[generatorId].components.paintingLineGenerator.motionArrows,
+    updated.motionArrows,
+  );
+
+  store.getState().undo();
+  assert.equal(selectedComponent().motionArrows.style, 'moving-double-arrow');
+  store.getState().redo();
+  assert.equal(selectedComponent().motionArrows.style, 'flow-arrows');
+
+  const tamperedBase = JSON.parse(serializeScene(store.getState().scene));
+  const cases = [
+    { motionArrows: 'invalid' },
+    { motionArrows: { enabled: 'yes' } },
+    { motionArrows: { style: 'unknown-style' } },
+    { motionArrows: { color: 123 } },
+    { motionArrows: { intensity: 'bright' } },
+    { motionArrows: { breathingEnabled: 1 } },
+  ];
+  for (const patch of cases) {
+    const tampered = structuredClone(tamperedBase);
+    tampered.scene.entities[generatorId].components.paintingLineGenerator = {
+      ...tampered.scene.entities[generatorId].components.paintingLineGenerator,
+      ...patch,
+    };
+    assert.throws(() => deserializeScene(JSON.stringify(tampered)));
+  }
+});
+
 test('车型规则模板参与导入资产刷新与 Web 导出资源摘要统计', () => {
   const generatorId = addGenerator();
   store.getState().importPaintingLineCarrier(generatorId, carrierAsset, { x: 0, y: 0, z: 0 });

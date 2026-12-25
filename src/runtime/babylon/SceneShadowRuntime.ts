@@ -187,6 +187,7 @@ function isShadowSurface(mesh: AbstractMesh): boolean {
     && metadata?.rgvMotionArrow !== true
     && metadata?.stackerMotionArrow !== true
     && metadata?.liftMotionArrow !== true
+    && metadata?.paintingLineMotionArrow !== true
     && metadata?.paintingLineStopperBatch !== true
     && typeof metadata?.paintingLineDeviceId !== 'string'
     && typeof metadata?.paintingLineSegmentId !== 'string'

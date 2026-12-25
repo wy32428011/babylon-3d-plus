@@ -4,6 +4,10 @@
 
 ## 最近完成
 
+- 2026-12-25：升级涂装线产生器「小车额外间距」（`drive.vehicleGapMeters`，单位：米）为**实测全车身外廓基准 + 自适应最大净空上限**。① `PaintingLineRig.attach()` 在静止装配坐标框内沿 `+X` 前进轴实测全车身外廓总长 `outerLengthMeters`（如真实小车模型约 `3.616 m`，替代原仅按 `3.12 m` 轮轴中心距估算，消除约 `0.50 m` 隐性吃空误差）；② `PaintingLineTrafficGraph.getStopperBufferLengthMeters()` 计算停止器向上游追溯至最近 `ST`/`DC` 的专属缓冲长度，`PaintingLineStopperTrafficController.getQueueSpacingMeters()` 在空间充裕时保持 `outerLengthMeters + vehicleGapMeters`，区间较短或队列较密时自动压缩至 `[outerLengthMeters, outerLengthMeters + vehicleGapMeters]`（跨不同停止器紧邻排队同样自动压至最小外廓贴合不穿模）；③ 未传 `outerLengthMeters` 的纯控制器调用保留既有回退兼容；状态栏与 Inspector 面板说明同步更新，补充真实 GLB 外廓实测与自适应缩小单元测试。
+
+- 2026-12-25：新增涂装线小车行驶箭头特效（`paintingLineGenerator.motionArrows`，默认开启）。① 共享着色器抽离：将 `ARROW_STYLE_UNIFORMS`、`SURFACE_ARROW_VERTEX_SOURCE`、`SURFACE_ARROW_FRAGMENT_SOURCE` 从 `ConveyorSurfaceArrowRenderer.ts` 迁移到 `ConveyorArrowShaders.ts` 并原样再导出，堆垛机/RGV/升降机/输送线复用不变；② 配置与面板：新增 `paintingLineMotionArrows.ts` 配置模型与 `SceneSerializer` 严格校验（旧场景缺失字段内存补齐默认、不自动写盘），在 `PaintingLineGeneratorInspector` 新增「行驶箭头特效」分组，支持特效库箭头卡片拖放切换 10 款 SDF 样式及颜色、发光强度、透明度、宽度、高度偏移、前瞻长度、间距、速度与呼吸参数调节，完整支持撤销/重做；③ 曲线轨道渲染与调度：新增 `PaintingLineMotionArrowRenderer`（按路线缓存双侧条带几何、行驶中仅更新 shader uniform、支持开放裁剪与闭合环线跨接缝无缝回绕、停驻/离站 `120 ms` 淡出销毁），已接入 `PaintingLineTrafficRuntime`（仅 `moving` 状态显示、同路线多车跟驰自动裁切避免重叠）与 `PaintingLineGeneratorRuntime`（按实际位移方向显示，支持往返反向与闭合环线），并排除阴影与手动漫游碰撞；新增 `tests/runtime/paintingLineMotionArrows.test.mjs` 与编辑器序列化/撤销集成测试。
+
 - 2026-12-24：修复发布版涂装线停止器出现平行偏移副本及立标偶发不可见/懒加载失败不重试的问题。① `ModelAssetRuntimeController.normalizeModelContentOrigin` 改为仅平移 `model.contentRoot`，不再遍历平移 `model.root` 下的外来子节点，避免发布版大 GLB 下载完成前已挂载的停止器 `pinMesh`/`pickMesh` 被整组带偏而文字立标与聚焦包围盒仍在原位；② `PaintingLineStopperInteractionRuntime.syncLabels` 在 `mapRoot` 禁用态提前返回且不污染 `hasSyncedLabels` 与矩阵缓存，修复初始禁用后再启用时立标停留在世界原点被视锥剔除的问题；③ `loadPaintingLineRuntime` 与 `loadPaintingLineDeclarations` 在加载失败时清理 Promise 缓存并捕获调用侧拒绝，允许网络抖动后重试。
 
 - 2026-12-24：涂装线道岔（DC）文字立标同步抬升至控制点上方 2.2 m——编辑态 ST/DC 覆盖层中 ST 与 DC 立标统一使用 `PAINTING_LINE_DEVICE_LABEL_HEIGHT_OFFSET_METERS`（原常量 `PAINTING_LINE_STOPPER_LABEL_HEIGHT_OFFSET_METERS` 更名，值保持 2.2），运行态停止器交互立标同步引用该共享常量；圆球标记（+0.7 m）、引线及拾取/选择行为不变。

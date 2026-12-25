@@ -229,7 +229,7 @@ type PaintingLineGeneratorConfig = {
 - `initialDistanceMeters`：前导轮组参考点的初始弧长行程，保存的是初始值，不是每帧运行进度。
 - `speedMetersPerSecond`：演示模式速度，允许 0；0 表示静止。
 - `playback`：开放路线支持 `once` / `ping-pong`，闭合路线支持 `loop`；非法组合回退到该路线的安全默认值。
-- `vehicleGapMeters`：停止器模式下相邻小车实测四轮外廓之间的额外间距，默认 0.5 m；旧配置缺省时使用默认值，不改变演示和外部行程模式。
+- `vehicleGapMeters`：停止器模式下基于实测车身外廓总长的最大额外净空上限，默认 0.5 m；空间充裕时中心距等于 `outerLengthMeters + vehicleGapMeters`，区间较短或队列较密时自动缩小至最小外廓贴合（不穿模）。旧配置缺省时使用默认值，不改变演示和外部行程模式。
 - `rigVersion`：标识模型枢轴和偏置标定契约，便于以后兼容模型修订。
 
 `enabled=false` 时停止驱动并显示配置的错误或停用状态，但不删除路线资源和目标绑定。
@@ -678,6 +678,20 @@ v2 业务图改造后，编辑器配置、保存和复制回归继续通过；�
 - `tests/runtime/paintingLineLiftTraffic.test.mjs`（14 项，纳入 `npm run test:painting-line`）：覆盖 `lift_tz` 清洗与识别、欧拉变换矩阵对照、真实业务图自动匹配、薄实例剥离与序列化往返、场景 1 跨层切换（车型/颜色随下游更新且交接零跳变）、场景 2 地面装卸与多车排队/超时、辅助 `lift_tz` 调制不锁死、真实提升机 GLB 载货台/配重精确升降、真实小车 rig 四轮等高摆位、完整 `PaintingLineTrafficRuntime` 消费 `stopper_tz`+`lift_tz` 端到端转运与诊断、真实 257 段业务图 11 处断口同时接入后多提升机并发流转、显式 `lift_tz` 缺 U/D 自动匹配兜底、`InstancedMesh`（共享实例路径）+ 非均匀缩放 `scale.y=0.984` + 初始冻结矩阵下载货台先动且小车每帧位移与载货台真实世界位移误差 `<1e-3`、方案 B `dataDriven` 声明经 `createModelEntity` 自动绑定与无路径识别/手动 U/D 优先/序列化往返与旧实体补绑定边界。
 - `tests/editor/paintingLineGenerator.integration.test.mjs` 新增 2 项：`restoreSelectedTelemetryBindingDefault`/`updateSelectedTelemetryBinding` 撤销重做与保存重开，以及真实 `SceneRuntime` 下 `modelArrayInstance` 剥离为独立模型、禁用后可逆恢复。
 - 另对参考 `诺力五期-AGV.scene.json` 做了只读内存验收（不修改用户文件）：11 台提升机自动匹配 11/11 正确；全绑定、仅绑数组子实例、仅绑源宿主三种组合下完整 `SceneRuntime.beginTelemetryPreview` 均完成进车→升降→出车→交接回下游队列→待机全过程且载货台节点矩阵同步移动。真实 Chrome WebGL 下对同一共享容器实例化的多台提升机只驱动其中一台载货台，左右未驱动实例像素变化为 0、被驱动实例载货台区域像素显著变化且复位后像素差为 0（机械零件 GPU 渲染同步确认）。生产 MQTT 实机联调需在对应现场环境另行验收。
+
+## 18. 小车行驶箭头特效（motionArrows）
+
+> 实施日期：2026-12-25
+
+为提升涂装线小车行驶状态辨识度，在 `PaintingLineGeneratorConfig.motionArrows` 中新增可配置、默认开启的行驶箭头特效，复用堆垛机/RGV 的 10 款 SDF 发光流动箭头样式并结合 AGV 剩余路径消隐机制：
+
+- **共享着色器**：`ARROW_STYLE_UNIFORMS`、`SURFACE_ARROW_VERTEX_SOURCE`、`SURFACE_ARROW_FRAGMENT_SOURCE` 已抽离至 `src/runtime/babylon/effects/ConveyorArrowShaders.ts`，`ConveyorSurfaceArrowRenderer.ts` 原样再导出保持向后兼容。
+- **配置与序列化**：配置模型位于 `src/editor/model/paintingLineMotionArrows.ts`（开关、样式、颜色、发光强度、透明度、条带宽度、高度偏移、箭头长宽、间距、速度、前瞻长度 `maxLengthMeters`、呼吸效果），支持撤销/重做、特效库卡片拖放及 `SceneSerializer` 严格校验；旧场景缺失该字段时在内存补齐默认值，不主动写盘。
+- **渲染器（`PaintingLineMotionArrowRenderer`）**：按曲线轨道缓存双侧条带几何，行驶过程中仅更新 `visibleMinU`/`visibleMaxU`/`phase` 等 shader uniform，零顶点重建；支持开放路径裁剪与闭合环线跨接缝无缝回绕，两端带柔边；未激活条目在 `120 ms` 内线性淡出并销毁网格与材质；标记 `paintingLineMotionArrow: true`，禁用拾取、阴影与漫游碰撞。
+- **运行态语义**：
+  - 停止器多车模式：仅 `state === 'moving' && positionInitialized` 的小车显示箭头（排队与提升机内不显示），同路线多车跟随自动将后车终点裁切在前车后方 `0.2 m` 防止重叠；到站或离开运行态平滑淡出销毁。
+  - 演示 / 外部行程 / 编辑态模拟模式：根据本帧实际位移方向（含闭合环线解缠与往返反向）显示箭头，到端点、速度为 0 或外部无位移时 `120 ms` 淡出，退出运行态立即清理。
+- **验证入口**：`tests/runtime/paintingLineMotionArrows.test.mjs`（已纳入 `npm run test:painting-line`）与 `tests/editor/paintingLineGenerator.integration.test.mjs`。
 
 本轮实际执行的门禁与结果（本机 Node v26.13.0）：
 

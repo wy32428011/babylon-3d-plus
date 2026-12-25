@@ -12,126 +12,23 @@ import type { ModelRuntimeEntry } from '../SceneRuntime';
 import { getModelTransformNodes, getNodeMeshes, isFiniteVector3 } from '../runtimeNodeGeometry';
 import { readConveyorCargoTravelConfig } from '../telemetry/specialized/specializedModelAssets';
 
-import { CONVEYOR_ARROW_GLSL } from './ConveyorArrowShaders';
+import {
+  ARROW_STYLE_UNIFORMS,
+  SURFACE_ARROW_FRAGMENT_SOURCE as fragmentSource,
+  SURFACE_ARROW_VERTEX_SOURCE as vertexSource,
+} from './ConveyorArrowShaders';
 
 const EPSILON = 1e-8;
 /** 箭头覆盖尺寸上限（米），与实例配置长度/宽度的归一化上限一致，防止脚本输出异常值撑爆几何。 */
 const MAX_SURFACE_SIZE = 10000;
 const DEFAULT_SURFACE_PATTERN = /conveyor|roller|chain|rail|GT|输送|滚筒|链条|轨道/i;
-const ARROW_STYLE_UNIFORMS = {
-  'conveyor-direction': 0,
-  'moving-double-arrow': 1,
-  'pipeline-flow-arrows': 2,
-  'flow-arrows': 3,
-  'conveyor-arrow-single': 4,
-  'conveyor-arrow-chevron': 5,
-  'conveyor-arrow-segmented': 6,
-  'conveyor-arrow-ribbon': 7,
-  'conveyor-arrow-double': 8,
-  'conveyor-arrow-speed': 9,
-} as const;
-
-const vertexSource = `
-precision highp float;
-attribute vec3 position;
-attribute vec2 uv;
-uniform mat4 worldViewProjection;
-varying vec2 vUV;
-void main(void) {
-  vUV = uv;
-  gl_Position = worldViewProjection * vec4(position, 1.0);
-}`;
-
-const fragmentSource = `
-precision highp float;
-varying vec2 vUV;
-uniform vec3 arrowColor;
-uniform float opacity;
-uniform float stripLength;
-uniform float stripWidth;
-uniform float arrowLength;
-uniform float arrowWidth;
-uniform float spacing;
-uniform float phase;
-uniform float direction;
-uniform float arrowStyle;
-uniform float breathingFactor;
-${CONVEYOR_ARROW_GLSL}
-float segmentDistance(vec2 point, vec2 start, vec2 end) {
-  vec2 span = end - start;
-  float progress = clamp(dot(point - start, span) / max(dot(span, span), 0.000001), 0.0, 1.0);
-  return length(point - start - span * progress);
-}
-float singleChevronDistance(vec2 point) {
-  float arm = segmentDistance(point, vec2(-arrowLength * 0.5, arrowWidth * 0.5), vec2(arrowLength * 0.5, 0.0));
-  return arm - min(arrowLength, arrowWidth) * 0.065;
-}
-float doubleChevronDistance(vec2 point) {
-  float trailing = segmentDistance(point, vec2(-arrowLength * 0.5, arrowWidth * 0.5), vec2(arrowLength * 0.08, 0.0));
-  float leading = segmentDistance(point, vec2(-arrowLength * 0.08, arrowWidth * 0.5), vec2(arrowLength * 0.5, 0.0));
-  return min(trailing, leading) - min(arrowLength, arrowWidth) * 0.06;
-}
-float rectangleDistance(vec2 point, vec2 center, vec2 halfSize) {
-  vec2 delta = abs(point - center) - halfSize;
-  return length(max(delta, 0.0)) + min(max(delta.x, delta.y), 0.0);
-}
-float pipelineArrowDistance(vec2 point) {
-  // 对应旧管线箭头的长柄与实心三角头，不需要额外几何。
-  float headStart = arrowLength * 0.03;
-  float tip = arrowLength * 0.5;
-  vec2 base = vec2(headStart, arrowWidth * 0.5);
-  float triangle = min(segmentDistance(point, base, vec2(tip, 0.0)), segmentDistance(point, vec2(headStart, -arrowWidth * 0.5), base));
-  float headWidth = arrowWidth * 0.5 * (tip - point.x) / (tip - headStart);
-  bool insideHead = point.x >= headStart && point.x <= tip && point.y <= headWidth;
-  float head = insideHead ? -triangle : triangle;
-  float shaft = rectangleDistance(point, vec2(-arrowLength * 0.2, 0.0), vec2(arrowLength * 0.3, arrowWidth * 0.16));
-  return min(head, shaft);
-}
-float flowArrowDistance(vec2 point) {
-  // 沿用 SpatialEffects 六顶点宽带箭头的轮廓比例，保留尾部凹口，区别于细折线。
-  vec2 innerCenter = vec2(arrowLength * 0.10869565, 0.0);
-  vec2 outerCenter = vec2(arrowLength * 0.5, 0.0);
-  vec2 innerTail = vec2(-arrowLength * 0.5, arrowWidth * 0.5);
-  vec2 outerTail = vec2(-arrowLength * 0.19565217, arrowWidth * 0.5);
-  float edge = min(min(segmentDistance(point, innerCenter, innerTail), segmentDistance(point, outerCenter, outerTail)), segmentDistance(point, innerTail, outerTail));
-  float acrossFraction = point.y / arrowWidth;
-  float innerX = arrowLength * (0.10869565 - 1.2173913 * acrossFraction);
-  float outerX = arrowLength * (0.5 - 1.39130434 * acrossFraction);
-  bool inside = point.y <= arrowWidth * 0.5 && point.x >= innerX && point.x <= outerX;
-  return inside ? -edge : edge;
-}
-void main(void) {
-  if (arrowStyle > 3.5) {
-    vec2 uv = vec2(direction < 0.0 ? 1.0-vUV.x : vUV.x, 0.5+(vUV.y-0.5)*stripWidth/arrowWidth);
-    float style = arrowStyle-4.0;
-    bool repeated = (style > 0.5 && style < 2.5) || (style > 3.5 && style < 4.5);
-    float count = repeated ? clamp(floor(stripLength/spacing+0.5),1.0,32.0) : 5.0;
-    vec4 color = renderConveyorArrow(uv,vec2(stripLength,arrowWidth),style,count,phase,arrowColor,arrowColor,1.0,opacity*breathingFactor);
-    if (color.a < 0.001) discard;
-    gl_FragColor = color;
-    return;
-  }
-  // 在米空间中绘制重复箭头；同一方向符号同时控制朝向和相位移动。
-  float along = (vUV.x - 0.5) * stripLength;
-  float across = abs((vUV.y - 0.5) * stripWidth);
-  float x = mod(along * direction - phase + spacing * 0.5, spacing) - spacing * 0.5;
-  vec2 point = vec2(x, across);
-  float shapeDistance;
-  if (arrowStyle < 0.5) shapeDistance = singleChevronDistance(point);
-  else if (arrowStyle < 1.5) shapeDistance = doubleChevronDistance(point);
-  else if (arrowStyle < 2.5) shapeDistance = pipelineArrowDistance(point);
-  else shapeDistance = flowArrowDistance(point);
-  float softness = min(arrowLength, arrowWidth) * 0.025;
-  float core = 1.0 - smoothstep(0.0, softness, shapeDistance);
-  float halo = (1.0 - smoothstep(0.0, softness * 5.0, shapeDistance)) * 0.28;
-  // 呼吸主要调制透明度，少量调制亮度；零透明度与黑色仍严格为零。
-  float alpha = max(core, halo) * opacity * breathingFactor;
-  if (alpha < 0.001) discard;
-  gl_FragColor = vec4(arrowColor * (1.0 + core * 0.15) * mix(0.9, 1.0, breathingFactor), alpha);
-}`;
 
 // 设备运动箭头共用同一套样式和材质程序，挂点几何由各设备独立解析。
-export { vertexSource as SURFACE_ARROW_VERTEX_SOURCE, fragmentSource as SURFACE_ARROW_FRAGMENT_SOURCE, ARROW_STYLE_UNIFORMS };
+export {
+  vertexSource as SURFACE_ARROW_VERTEX_SOURCE,
+  fragmentSource as SURFACE_ARROW_FRAGMENT_SOURCE,
+  ARROW_STYLE_UNIFORMS,
+};
 
 type Bounds = { minimum: Vector3; maximum: Vector3 };
 type MeshBoundsCache = { mesh: AbstractMesh; matrix: Matrix | null; bounds: Bounds | null; transformed: Bounds | null };

@@ -27,6 +27,8 @@ export type PaintingLineRigDeclaration = {
 export type PaintingLineRigMeasurements = {
   pairLengthsMeters: [number, number];
   baseLengthMeters: number;
+  /** 静止装配坐标框内沿前进轴 (+X) 实测的全车身外廓总长（米）。 */
+  outerLengthMeters?: number;
 };
 
 type PaintingLineRigSource = {
