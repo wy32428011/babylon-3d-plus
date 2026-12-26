@@ -4359,7 +4359,7 @@
     },
     {
       "file": "scripts/test-entry-manifest.json",
-      "sha256": "0fdbe89d826bc20b4e105d5e01ab1ad8ee80c87c61348f40358ef3d1b5fab828",
+      "sha256": "962fe55522fc4dddc4d6c3f119a88eefe655ab1693a1a91e3d43d68186b289dd",
       "disposition": "metadata",
       "domain": null,
       "command": "npm run test:entries",
@@ -4382,7 +4382,7 @@
     },
     {
       "file": "scripts/test-groups.mjs",
-      "sha256": "c01858c949e8aba20e14c591ff040c18f5db7cd2f18f47a015c22243dd240556",
+      "sha256": "32db252d54ffe681f2f333e9970c35532e1a828309bf5ccc9b059da400449ccc",
       "disposition": "tooling",
       "domain": null,
       "command": "node scripts/test-groups.mjs --check",

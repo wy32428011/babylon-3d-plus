@@ -279,10 +279,10 @@ export class SceneSsaoRuntime {
       if (!ratioChanged) {
         this.applyProfileParameters(this.pipeline, nextProfile);
         this.pipelineProfile = nextProfile;
-        this.syncCamera();
+        const cameraChanged = this.syncActiveCamera();
         this.syncPipelineTextureSamples();
         this.reason = 'active';
-        return false;
+        return cameraChanged;
       }
     }
     this.disposePipeline();
@@ -427,27 +427,41 @@ export class SceneSsaoRuntime {
     this.reason = 'active';
     this.syncPipelineTextureSamples();
 
-    this.cameraObserver = this.scene.onBeforeRenderObservable.add(() => this.syncCamera());
+    this.cameraObserver = this.scene.onBeforeRenderObservable.add(() => {
+      const targetCamera = this.scene.activeCamera;
+      const hadForeignPostProcesses = Boolean(
+        targetCamera
+        && this.attachedCamera !== targetCamera
+        && Array.isArray((targetCamera as Camera & { _postProcesses?: unknown[] })._postProcesses)
+        && (targetCamera as Camera & { _postProcesses?: unknown[] })._postProcesses!.some(Boolean),
+      );
+      const cameraChanged = this.syncActiveCamera();
+      if (cameraChanged && hadForeignPostProcesses) {
+        this.onPipelineRecreated?.();
+      }
+    });
     const engine = this.scene.getEngine();
-    this.contextObserver = engine.onContextRestoredObservable.add(() => {
+    this.contextObserver ??= engine.onContextRestoredObservable.add(() => {
       if (this.disposed || this.requestedMode === 'off') return;
       const targetMode = this.requestedMode;
-      this.disposePipeline();
+      this.disposePipeline(true);
       if (isSsaoHardwareSupported(this.scene)) {
         this.createPipeline(targetMode, resolveEffectiveSsaoProfile(targetMode, this.qualityBudget));
       } else {
+        this.removeContextObserver();
         this.reason = 'unsupported-hardware';
       }
       this.onPipelineRecreated?.();
     });
   }
 
-  private syncCamera(): void {
-    if (!this.pipeline) return;
+  /** 立即将活跃 SSAO2 管线同步到当前 activeCamera；返回 true 表示发生了实际相机迁移。 */
+  syncActiveCamera(): boolean {
+    if (!this.pipeline) return false;
     const nextCamera = this.scene.activeCamera;
     if (this.attachedCamera === nextCamera) {
       this.syncPipelineTextureSamples();
-      return;
+      return false;
     }
     const manager = this.scene.postProcessRenderPipelineManager;
     if (this.attachedCamera) {
@@ -458,12 +472,18 @@ export class SceneSsaoRuntime {
       manager.attachCamerasToRenderPipeline(SSAO_PIPELINE_NAME, nextCamera);
     }
     this.syncPipelineTextureSamples();
+    return true;
   }
 
-  private disposePipeline(): void {
-    if (this.contextObserver) {
-      this.scene.getEngine().onContextRestoredObservable.remove(this.contextObserver);
-      this.contextObserver = null;
+  private removeContextObserver(): void {
+    if (!this.contextObserver) return;
+    this.scene.getEngine().onContextRestoredObservable.remove(this.contextObserver);
+    this.contextObserver = null;
+  }
+
+  private disposePipeline(keepContextObserver = false): void {
+    if (!keepContextObserver) {
+      this.removeContextObserver();
     }
     if (this.cameraObserver) {
       this.cameraObserver.remove();

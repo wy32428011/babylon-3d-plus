@@ -174,6 +174,8 @@ export type SceneShadowSettings = {
   ambientDarkening?: number;
   /** 阴影色调颜色（#rrggbb），省略表示中性纯黑阴影（#000000）。 */
   color?: string;
+  /** 可选原生接触硬化软影（PCSS），省略沿用原生 PCF。 */
+  softShadowMode?: 'pcss';
 };
 
 export const DEFAULT_SCENE_SHADOW_SETTINGS: SceneShadowSettings = {

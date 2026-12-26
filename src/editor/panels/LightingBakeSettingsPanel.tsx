@@ -2,11 +2,13 @@ import { useMemo } from 'react';
 import { getSceneLightingBakeSignatureCached, requiresSceneLightingBake } from '../../../electron/shared/sceneLightingBakeContract';
 import { getSceneAppearanceConfig, getSceneLightingConfig } from '../../../electron/shared/sceneLightingConfig';
 import {
+  applyRealisticLightingPreset,
   applyShadowDepthPercent,
   applyWarehouseLightingPreset,
   applyWarehouseQualityTier,
   detectWarehouseQualityTier,
   getShadowDepthPercent,
+  REALISTIC_LIGHTING_PRESETS,
   WAREHOUSE_LIGHTING_PRESETS,
   WAREHOUSE_QUALITY_TIERS,
 } from '../../../electron/shared/warehouseLightingPresets';
@@ -41,6 +43,8 @@ export function LightingBakeSettingsPanel({ readOnly = false }: { readOnly?: boo
 
   const { shadows, main } = lighting;
   const ssaoEnabled = appearance.ssaoMode === 'balanced' || appearance.ssaoMode === 'high';
+  const ssrEnabled = appearance.ssrMode === 'balanced' || appearance.ssrMode === 'high';
+  const pcssEnabled = shadows.softShadowMode === 'pcss';
   const groundOnly = shadows.managementMode === 'automatic' && shadows.receiverScope === 'ground-only';
   const excludeEnvironmentShell = shadows.managementMode === 'automatic' && shadows.excludeEnvironmentShellCasters === true;
   const skipCargoAndSmall = Boolean(shadows.skipGeneratedCargoCasters || (shadows.skipSmallCastersMeters ?? 0) > 0);
@@ -70,6 +74,30 @@ export function LightingBakeSettingsPanel({ readOnly = false }: { readOnly?: boo
               onClick={() => applyQuickLightingUpdate(
                 `应用氛围预设：${preset.name}`,
                 ({ lighting: currentLighting, appearance: currentAppearance }) => applyWarehouseLightingPreset(currentLighting, currentAppearance, preset.id),
+              )}
+            >
+              {preset.name}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="lighting-quick-section">
+        <div className="lighting-quick-header">
+          <span>照片级写实氛围</span>
+          <small className="lighting-quick-muted">IBL · PCSS · SSR</small>
+        </div>
+        <div className="lighting-quick-preset-grid">
+          {REALISTIC_LIGHTING_PRESETS.map(preset => (
+            <button
+              key={preset.id}
+              type="button"
+              title={preset.subtitle}
+              disabled={disabled}
+              className="lighting-quick-preset-btn"
+              onClick={() => applyQuickLightingUpdate(
+                `应用写实预设：${preset.name}`,
+                ({ lighting: currentLighting, appearance: currentAppearance }) => applyRealisticLightingPreset(currentLighting, currentAppearance, preset.id),
               )}
             >
               {preset.name}
@@ -145,6 +173,48 @@ export function LightingBakeSettingsPanel({ readOnly = false }: { readOnly?: boo
             }}
           />
           <span>接触暗影（SSAO）</span>
+        </label>
+
+        <label
+          className="lighting-quick-check"
+          title="在环氧地坪、金属与玻璃表面实时渲染屏幕空间倒影；流畅档或核显自动安全降级"
+        >
+          <input
+            type="checkbox"
+            checked={ssrEnabled}
+            disabled={disabled}
+            onChange={event => {
+              const checked = event.target.checked;
+              applyQuickLightingUpdate(checked ? '开启实时反射（SSR）' : '关闭实时反射（SSR）', ({ appearance: current }) => {
+                const next = { ...current };
+                if (checked) next.ssrMode = 'balanced';
+                else delete next.ssrMode;
+                return { appearance: next };
+              });
+            }}
+          />
+          <span>屏幕空间反射（SSR 倒影）</span>
+        </label>
+
+        <label
+          className="lighting-quick-check"
+          title="启用 Babylon 原生接触硬化软影（PCSS），近处接触锐利、远处柔和扩散"
+        >
+          <input
+            type="checkbox"
+            checked={pcssEnabled}
+            disabled={disabled || !shadows.enabled}
+            onChange={event => {
+              const checked = event.target.checked;
+              applyQuickLightingUpdate(checked ? '开启接触硬化软影（PCSS）' : '切回标准 PCF 阴影', ({ lighting: current }) => {
+                const nextShadows = { ...current.shadows };
+                if (checked) nextShadows.softShadowMode = 'pcss';
+                else delete nextShadows.softShadowMode;
+                return { lighting: { ...current, shadows: nextShadows } };
+              });
+            }}
+          />
+          <span>接触硬化软影（PCSS）</span>
         </label>
 
         <label

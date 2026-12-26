@@ -168,6 +168,9 @@ export const ScenePerformanceHud = memo(function ScenePerformanceHud({
                         ))}
                       </select>
                     </label>
+                    <p className="scene-performance-run-note">
+                      {LARGE_SCENE_PERFORMANCE_PRESETS[performanceProfile].description}
+                    </p>
                     {recommendPerformanceProfileForGpu(performanceSnapshot.gpuCapabilityProfile) === 'performance' && performanceProfile === 'fidelity' ? (
                       <p className="scene-performance-run-note">
                         检测到 T0 核显/保守档位，建议切换为流畅档。

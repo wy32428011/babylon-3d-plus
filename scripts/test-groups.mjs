@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 export const groups = {
-  core: ['test:lift-motion-arrows', 'test:digital-twin:unit', 'test:build-analysis', 'test:dev-asset-paths', 'test:typescript-build', 'test:expression', 'test:groups', 'test:warehouse-lighting', 'test:model-optimization-tiering', 'test:viewport-antialiasing', 'test:p0-optimization', 'test:p1-optimization', 'test:p2-optimization', 'test:slot-interaction'],
+  core: ['test:lift-motion-arrows', 'test:digital-twin:unit', 'test:build-analysis', 'test:dev-asset-paths', 'test:typescript-build', 'test:expression', 'test:groups', 'test:warehouse-lighting', 'test:model-optimization-tiering', 'test:viewport-antialiasing', 'test:p0-optimization', 'test:p1-optimization', 'test:p2-optimization', 'test:slot-interaction', 'test:realistic-fps'],
   integration: ['test:digital-twin:integration', 'test:lift-motion-arrows:integration', 'test:local-decoders:electron'],
   smoke: ['smoke:scene-capacity', 'smoke:lift-motion-arrows'],
 };

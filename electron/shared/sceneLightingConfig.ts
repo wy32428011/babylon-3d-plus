@@ -5,6 +5,9 @@ import { assertLightingLightmapVersion } from './sceneLightingTextureCodec.ts';
 
 export type BuiltinEnvironmentPresetId = 'sandbox' | 'warehouse-bright' | 'warehouse-dark';
 export type SceneSsaoMode = 'off' | 'balanced' | 'high';
+export type SceneSsrMode = 'off' | 'balanced' | 'high';
+export type SceneToneMappingType = 'aces' | 'pbr-neutral' | 'standard';
+export type SceneSoftShadowMode = 'pcf' | 'pcss';
 export type SceneLightingConfig = {
   version: 2 | 3;
   main: { source: 'managed' | 'scene'; enabled: boolean; color: string; azimuthDegrees: number; elevationDegrees: number; intensity: number };
@@ -32,7 +35,9 @@ export type SceneLightingConfig = {
     /** 阴影内同步压暗环境光/补光/反射的强度（0–1）；省略表示 0，保持旧场景纯方向光阴影行为。 */
     ambientDarkening?: number;
     /** 阴影色调颜色（#rrggbb）；省略表示中性纯黑阴影（#000000）。 */
-    color?: string };
+    color?: string;
+    /** 可选原生接触硬化软影（PCSS）；缺省沿用原生 PCF，硬件不支持时安全回退 PCF。 */
+    softShadowMode?: 'pcss' };
   bake: SceneLightingBakeSettings;
   policy?: SceneLightingPolicy;
   result?: SceneLightingBakeSnapshot | null;
@@ -51,6 +56,20 @@ export type SceneAppearanceConfig = {
   bloomMsaaEnabled?: boolean;
   /** 可选实时屏幕空间接触暗影（SSAO2）；缺省关闭，不影响旧场景。 */
   ssaoMode?: 'balanced' | 'high';
+  /** 可选实时屏幕空间反射（SSR）；缺省关闭，不影响旧场景。 */
+  ssrMode?: 'balanced' | 'high';
+  /** 可选色调映射算法；缺省保持原有 ACES，pbr-neutral 可准确还原工业材质色彩。 */
+  toneMappingType?: 'pbr-neutral' | 'standard';
+  /** 可选防色带抖动（零额外 RTT）；缺省关闭，开启后消除暗部与天空渐变条纹。 */
+  ditheringEnabled?: boolean;
+  /** 可选轻量后处理锐化强度（0–1）；缺省关闭，改善 FXAA 与半分辨率后处理清晰度。 */
+  sharpenAmount?: number;
+  /** 可选光学暗角权重（0–5，零额外 RTT）；缺省关闭，增强画面空间纵深感。 */
+  vignetteWeight?: number;
+  /** 可选全局色彩饱和度微调（-100 至 100，零额外 RTT）；缺省 0。 */
+  saturation?: number;
+  /** 可选泛光高亮提取阈值（0–2）；缺省 0.95。 */
+  bloomThreshold?: number;
   fogEnabled: boolean;
   fogColor: string;
   fogStart: number;
@@ -145,7 +164,7 @@ export function normalizeSceneLightingConfig(value: unknown): SceneLightingConfi
         ? { preset: object(raw.environment).preset as 'warehouse-bright' | 'warehouse-dark' } : {}),
     } } : {}),
     allowDayNightCycle: boolean(raw.allowDayNightCycle, true),
-    shadows: { ...without(shadows, ['managementMode', 'receiverScope', 'skipSmallCastersMeters', 'skipGeneratedCargoCasters', 'respectEntityShadowOverrides', 'excludeEnvironmentShellCasters', 'mobileBlobShadows', 'ambientDarkening', 'color']),
+    shadows: { ...without(shadows, ['managementMode', 'receiverScope', 'skipSmallCastersMeters', 'skipGeneratedCargoCasters', 'respectEntityShadowOverrides', 'excludeEnvironmentShellCasters', 'mobileBlobShadows', 'ambientDarkening', 'color', 'softShadowMode']),
       enabled: boolean(shadows.enabled, d.shadows.enabled),
       ...(shadows.managementMode === 'automatic' || shadows.managementMode === 'rules' ? { managementMode: shadows.managementMode } : {}),
       ...(shadows.receiverScope === 'ground-only' ? { receiverScope: 'ground-only' as const } : {}),
@@ -159,6 +178,7 @@ export function normalizeSceneLightingConfig(value: unknown): SceneLightingConfi
         ? { ambientDarkening: Math.min(1, Math.round(shadows.ambientDarkening * 10000) / 10000) } : {}),
       ...(typeof shadows.color === 'string' && /^#[a-f\d]{6}$/i.test(shadows.color) && shadows.color.toLowerCase() !== '#000000'
         ? { color: shadows.color.toLowerCase() } : {}),
+      ...(shadows.softShadowMode === 'pcss' ? { softShadowMode: 'pcss' as const } : {}),
       quality: shadows.quality === 'performance' || shadows.quality === 'quality' ? shadows.quality : 'balanced',
       darkness: finite(shadows.darkness, d.shadows.darkness, 0, .85), distanceMeters: finite(shadows.distanceMeters, d.shadows.distanceMeters, 0, 800),
       bias: finite(shadows.bias, d.shadows.bias, 0, .02), normalBias: finite(shadows.normalBias, d.shadows.normalBias, 0, .2) },
@@ -185,6 +205,24 @@ export function normalizeSceneAppearanceConfig(value: unknown): SceneAppearanceC
   else delete normalized.bloomMsaaEnabled;
   if (raw.ssaoMode === 'balanced' || raw.ssaoMode === 'high') normalized.ssaoMode = raw.ssaoMode;
   else delete normalized.ssaoMode;
+  if (raw.ssrMode === 'balanced' || raw.ssrMode === 'high') normalized.ssrMode = raw.ssrMode;
+  else delete normalized.ssrMode;
+  if (raw.toneMappingType === 'pbr-neutral' || raw.toneMappingType === 'standard') normalized.toneMappingType = raw.toneMappingType;
+  else delete normalized.toneMappingType;
+  if (raw.ditheringEnabled === true) normalized.ditheringEnabled = true;
+  else delete normalized.ditheringEnabled;
+  if (typeof raw.sharpenAmount === 'number' && Number.isFinite(raw.sharpenAmount) && raw.sharpenAmount > 0) {
+    normalized.sharpenAmount = Math.min(1, Math.round(raw.sharpenAmount * 1000) / 1000);
+  } else delete normalized.sharpenAmount;
+  if (typeof raw.vignetteWeight === 'number' && Number.isFinite(raw.vignetteWeight) && raw.vignetteWeight > 0) {
+    normalized.vignetteWeight = Math.min(5, Math.round(raw.vignetteWeight * 100) / 100);
+  } else delete normalized.vignetteWeight;
+  if (typeof raw.saturation === 'number' && Number.isFinite(raw.saturation) && Math.abs(raw.saturation) > 0.001) {
+    normalized.saturation = Math.max(-100, Math.min(100, Math.round(raw.saturation * 10) / 10));
+  } else delete normalized.saturation;
+  if (typeof raw.bloomThreshold === 'number' && Number.isFinite(raw.bloomThreshold) && Math.abs(raw.bloomThreshold - 0.95) > 0.001) {
+    normalized.bloomThreshold = Math.max(0, Math.min(2, Math.round(raw.bloomThreshold * 1000) / 1000));
+  } else delete normalized.bloomThreshold;
   return normalized;
 }
 

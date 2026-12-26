@@ -19,6 +19,13 @@ import {
   setSceneSsaoQualityBudget,
   type SceneSsaoQualityBudget,
 } from '../SceneSsaoRuntime';
+import {
+  SceneSsrRuntime,
+  getSceneSsrQualityBudget,
+  setSceneSsrQualityBudget,
+  type SceneSsrQualityBudget,
+} from '../SceneSsrRuntime';
+import type { LargeScenePerformanceProfileId } from '../largeScenePerformanceProfile';
 import { getSceneLightingBakeSignature, lightingContentHash, type SceneLightingBakeSnapshot, type LightingClassificationEntry } from '../../../../electron/shared/sceneLightingBakeContract';
 import { SceneAppearanceRuntime } from '../SceneAppearanceRuntime';
 import { SceneLightRigRuntime } from '../SceneLightRigRuntime';
@@ -394,6 +401,22 @@ export class EnvironmentAndSkyboxController {
   getSsaoQualityBudget(): Readonly<SceneSsaoQualityBudget> {
     return getSceneSsaoQualityBudget(this.context.scene);
   }
+  /** 配置当前场景 SSR 屏幕空间反射的核显/性能档自适应预算（默认关闭，不改旧场景配置）。 */
+  setSsrQualityBudget(budget: SceneSsrQualityBudget | null): boolean {
+    return setSceneSsrQualityBudget(this.context.scene, budget);
+  }
+  getSsrQualityBudget(): Readonly<SceneSsrQualityBudget> {
+    return getSceneSsrQualityBudget(this.context.scene);
+  }
+  getSsrState() {
+    return this.appearanceRuntime?.getSsrState() ?? null;
+  }
+  setAppearancePerformanceTier(tier: LargeScenePerformanceProfileId): void {
+    this.appearanceRuntime?.setPerformanceTier(tier);
+  }
+  setEnvironmentMaterialAnisotropyLevel(level: number): void {
+    this.environmentRuntime?.setMaterialAnisotropyLevel(level);
+  }
   getGeneratedCargoLightingFastPathMetrics() {
     return this.lightingRuntime.getGeneratedCargoFastPathMetrics();
   }
@@ -700,6 +723,11 @@ export class EnvironmentAndSkyboxController {
   /** 按原构造顺序连接此领域的资源与回调。 */
   initializeAppearanceRuntime(): void {
     this.appearanceRuntime = new SceneAppearanceRuntime(this.context.scene);
+    const ssrRuntime = new SceneSsrRuntime(
+      this.context.scene,
+      () => this.appearanceRuntime.handleUpstreamPipelineRecreated(),
+    );
+    this.appearanceRuntime.attachSsrRuntime(ssrRuntime);
   }
 
   /** 按原构造顺序连接此领域的资源与回调。 */

@@ -1068,9 +1068,19 @@ export function PlayerApp() {
               viewport.setBaseHardwareScalingLevel(minLevel);
             }
           }
-          runtime.setEnvironmentSelectionOctreeEnabled(activePerformancePreset.enableEnvironmentOctree);
-          runtime.setOcclusionCullingEnabled(activePerformancePreset.enableOcclusionCulling);
-          runtime.setViewportPriorityLoadingEnabled(activePerformancePreset.enableViewportPriorityLoading);
+          runtime.applyLargeScenePerformanceProfile(activePerformancePreset.id);
+          if (activePerformancePreset.fpsGovernorTargetFps !== null) {
+            viewport.setFpsGovernor({
+              targetFps: activePerformancePreset.fpsGovernorTargetFps,
+              maxScaleMultiplier: activePerformancePreset.fpsGovernorMaxScale,
+              motionScale: activePerformancePreset.adaptiveMotionScale,
+              baseShadowRefreshInterval: activePerformancePreset.dynamicShadowRefreshInterval,
+              maxShadowRefreshInterval: Math.max(activePerformancePreset.dynamicShadowRefreshInterval, 3),
+              onShadowRefreshIntervalChange: (interval) => {
+                runtimeRef.current?.setDynamicShadowRefreshInterval(interval);
+              },
+            });
+          }
         }
         const requestedSnapshotMode = readRequestedWebGpuSnapshotMode();
         if (requestedSnapshotMode !== 'off' && viewport.backend === 'webgpu') {
