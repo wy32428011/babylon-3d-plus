@@ -2,11 +2,9 @@ import { registerLightingMaterialExportBaseline } from './lightingGeometry';
 import { AssetContainer } from '@babylonjs/core/assetContainer.js';
 import { VertexBuffer } from '@babylonjs/core/Buffers/buffer.js';
 import { Material } from '@babylonjs/core/Materials/material.js';
-import { MultiMaterial } from '@babylonjs/core/Materials/multiMaterial.js';
 import { PBRMaterial } from '@babylonjs/core/Materials/PBR/pbrMaterial.js';
 import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial.js';
 import type { BaseTexture } from '@babylonjs/core/Materials/Textures/baseTexture.js';
-import { Texture } from '@babylonjs/core/Materials/Textures/texture.js';
 import { Color3 } from '@babylonjs/core/Maths/math.color.js';
 import { Matrix, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
 import { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh.js';
@@ -38,6 +36,12 @@ import {
   EnvironmentOcclusionCullingController,
   type EnvironmentOcclusionCullingMetrics,
 } from './EnvironmentOcclusionCullingController';
+import {
+  DEFAULT_REALISM_ANISOTROPIC_FILTERING_LEVEL,
+  applyMaterialRealismEnhancements,
+  isMaterialAnisotropicTextureEligible,
+  resolveMaterialAnisotropicFilteringLevel,
+} from './materialRealismEnhancer';
 import { withNewMaterialDirtyGuard } from './withNewMaterialDirtyGuard';
 import { countModelMeshTriangles } from './modelTriangleStatistics';
 import {
@@ -117,56 +121,19 @@ type PendingEnvironmentLoad = {
 };
 
 const ENVIRONMENT_ADJUSTMENT_BOUNDS_COLOR = '#37C9FF';
-export const ENVIRONMENT_TARGET_ANISOTROPIC_FILTERING_LEVEL = 16;
-
-const ANISOTROPIC_ELIGIBLE_SAMPLING_MODES = new Set<number>([
-  Texture.BILINEAR_SAMPLINGMODE,
-  Texture.TRILINEAR_SAMPLINGMODE,
-  Texture.LINEAR_LINEAR_MIPNEAREST,
-]);
+export const ENVIRONMENT_TARGET_ANISOTROPIC_FILTERING_LEVEL = DEFAULT_REALISM_ANISOTROPIC_FILTERING_LEVEL;
 
 /** 按硬件 maxAnisotropy 计算环境常规贴图的目标各向异性等级；不支持扩展时返回 null 保留原值。 */
 export function resolveEnvironmentAnisotropicFilteringLevel(
   maxAnisotropy: number,
   desired = ENVIRONMENT_TARGET_ANISOTROPIC_FILTERING_LEVEL,
 ): number | null {
-  if (!Number.isFinite(maxAnisotropy) || maxAnisotropy < 1) return null;
-  if (!Number.isFinite(desired) || desired < 1) return 1;
-  return Math.max(1, Math.min(Math.floor(desired), Math.floor(maxAnisotropy)));
+  return resolveMaterialAnisotropicFilteringLevel(maxAnisotropy, desired);
 }
 
 /** 仅允许常规 2D 且采用双线性/三线性过滤的贴图提升各向异性，排除立方体、3D、RTT 与 NEAREST 采样。 */
 export function isEnvironmentAnisotropicTextureEligible(texture: BaseTexture): boolean {
-  if (texture.isCube || texture.is3D || texture.isRenderTarget) return false;
-  const samplingMode = (texture as BaseTexture & { samplingMode?: unknown }).samplingMode;
-  if (typeof samplingMode === 'number' && !ANISOTROPIC_ELIGIBLE_SAMPLING_MODES.has(samplingMode)) {
-    return false;
-  }
-  return true;
-}
-
-function collectEnvironmentMaterials(materials: readonly Material[]): Material[] {
-  const collected = new Set<Material>();
-  for (const material of materials) {
-    collected.add(material);
-    if (material instanceof MultiMaterial) {
-      for (const subMaterial of material.subMaterials) {
-        if (subMaterial) collected.add(subMaterial);
-      }
-    }
-  }
-  return [...collected];
-}
-
-/** 收集材质自身非表面/全局共享的特殊纹理引用，避免误改 lightmap、IBL 反射或默认 BRDF LUT。 */
-function collectExcludedAnisotropicTextures(material: Material): Set<BaseTexture> {
-  const excluded = new Set<BaseTexture>();
-  const record = material as unknown as Record<string, unknown>;
-  for (const key of ['lightmapTexture', 'reflectionTexture', 'refractionTexture', 'environmentBRDFTexture']) {
-    const candidate = record[key];
-    if (candidate && typeof candidate === 'object') excluded.add(candidate as BaseTexture);
-  }
-  return excluded;
+  return isMaterialAnisotropicTextureEligible(texture);
 }
 
 /**
@@ -177,53 +144,13 @@ function collectExcludedAnisotropicTextures(material: Material): Set<BaseTexture
 export function applyEnvironmentMaterialAntiAliasing(
   materials: readonly Material[],
   maxAnisotropy: number,
+  desiredAnisotropy = ENVIRONMENT_TARGET_ANISOTROPIC_FILTERING_LEVEL,
+  allowDowngrade = false,
 ): void {
-  const targetAnisotropy = resolveEnvironmentAnisotropicFilteringLevel(maxAnisotropy);
-  const visitedTextures = new Set<BaseTexture>();
-  const collected = collectEnvironmentMaterials(materials);
-  const scene = collected[0]?.getScene?.() ?? null;
-  const dirtyFrozenMaterials: Material[] = [];
-
-  const applyAll = (): void => {
-    for (const material of collected) {
-      const wasFrozen = material.isFrozen;
-      let shaderDefinesChanged = false;
-
-      if (material instanceof PBRMaterial && material.enableSpecularAntiAliasing !== true) {
-        if (wasFrozen) material.unfreeze();
-        // Babylon SPECULARAA 仅在片元阶段按几何法线导数提升有效粗糙度，不改动 alphaTest/depthWrite 语义。
-        material.enableSpecularAntiAliasing = true;
-        shaderDefinesChanged = true;
-      }
-
-      if (targetAnisotropy !== null) {
-        const excluded = collectExcludedAnisotropicTextures(material);
-        for (const texture of material.getActiveTextures()) {
-          if (visitedTextures.has(texture) || excluded.has(texture)) continue;
-          visitedTextures.add(texture);
-          if (!isEnvironmentAnisotropicTextureEligible(texture)) continue;
-          if (texture.anisotropicFilteringLevel < targetAnisotropy) {
-            texture.anisotropicFilteringLevel = targetAnisotropy;
-          }
-        }
-      }
-
-      if (shaderDefinesChanged && wasFrozen) {
-        material.freeze();
-        dirtyFrozenMaterials.push(material);
-      }
-    }
-  };
-
-  if (scene && typeof scene._forceBlockMaterialDirtyMechanism === 'function') {
-    withNewMaterialDirtyGuard(scene, applyAll);
-  } else {
-    applyAll();
-  }
-  // markDirty 必须在退出 dirty guard 后执行，否则被屏蔽而不会刷新冻结材质。
-  for (const material of dirtyFrozenMaterials) {
-    material.markDirty(true);
-  }
+  applyMaterialRealismEnhancements(materials, maxAnisotropy, {
+    desiredAnisotropy,
+    allowDowngradeAnisotropy: allowDowngrade,
+  });
 }
 
 function vectorData(vector: Vector3) {
@@ -288,6 +215,7 @@ export class SceneEnvironmentRuntime {
   private readonly selectionOctree: EnvironmentSelectionOctreeController;
   private occlusionCullingEnabled = false;
   private readonly occlusionCulling: EnvironmentOcclusionCullingController;
+  private targetAnisotropyLevel = ENVIRONMENT_TARGET_ANISOTROPIC_FILTERING_LEVEL;
   private snapshot: EnvironmentRuntimeSnapshot = {
     phase: 'idle',
     requestId: null,
@@ -339,6 +267,23 @@ export class SceneEnvironmentRuntime {
 
   getOcclusionCullingMetrics(): Readonly<EnvironmentOcclusionCullingMetrics> {
     return this.occlusionCulling.getMetrics();
+  }
+
+  /** 按会话性能档调整当前及后续环境工作副本常规贴图的各向异性过滤上限。 */
+  setMaterialAnisotropyLevel(level: number): void {
+    const safeLevel = Number.isFinite(level)
+      ? Math.max(1, Math.min(16, Math.floor(level)))
+      : ENVIRONMENT_TARGET_ANISOTROPIC_FILTERING_LEVEL;
+    if (this.targetAnisotropyLevel === safeLevel) return;
+    this.targetAnisotropyLevel = safeLevel;
+    if (this.current && !this.current.disposed) {
+      applyEnvironmentMaterialAntiAliasing(
+        this.current.container.materials,
+        this.scene.getEngine().getCaps().maxAnisotropy,
+        this.targetAnisotropyLevel,
+        true,
+      );
+    }
   }
 
   getLightingSurfaces(): LightingEnvironmentSurface[] { return this.current?.shadowSurfaces ?? []; }
@@ -751,6 +696,7 @@ export class SceneEnvironmentRuntime {
       applyEnvironmentMaterialAntiAliasing(
         container.materials,
         this.scene.getEngine().getCaps().maxAnisotropy,
+        this.targetAnisotropyLevel,
       );
 
       return {

@@ -15,6 +15,10 @@ import { getMeshesWorldBottomCenter, getNodeMeshes } from '../runtimeNodeGeometr
 import { resolveRuntimeAssetUrl } from '../../assets/editorAssetUrl';
 import { AssetLoadScheduler } from '../AssetLoadScheduler';
 import {
+  DEFAULT_REALISM_ANISOTROPIC_FILTERING_LEVEL,
+  applyMaterialRealismEnhancements,
+} from '../materialRealismEnhancer';
+import {
   SceneShaderWarmup,
   type SceneMaterialsWarmupOptions,
   type SceneMaterialsWarmupResult,
@@ -85,6 +89,7 @@ export class ModelAssetRuntimeController {
   public readonly sharedModelAssetCache = new SharedModelAssetCache();
   public modelLoadSequence = 0;
   private viewportPriorityLoadingEnabled = false;
+  private targetAnisotropyLevel = DEFAULT_REALISM_ANISOTROPIC_FILTERING_LEVEL;
   private deferredSceneWarmupTimer: ReturnType<typeof setTimeout> | null = null;
   private updatesStopped = false;
   private disposed = false;
@@ -101,6 +106,37 @@ export class ModelAssetRuntimeController {
 
   public isViewportPriorityLoadingEnabled(): boolean {
     return this.viewportPriorityLoadingEnabled;
+  }
+
+  /** 设置新加载与已加载独占模型工作副本材质的各向异性过滤上限（随会话性能档动态调整）。 */
+  public setMaterialAnisotropyLevel(level: number): void {
+    const safeLevel = Number.isFinite(level) ? Math.max(1, Math.min(16, Math.floor(level))) : DEFAULT_REALISM_ANISOTROPIC_FILTERING_LEVEL;
+    if (this.targetAnisotropyLevel === safeLevel) return;
+    this.targetAnisotropyLevel = safeLevel;
+    const maxAnisotropy = this.context.scene.getEngine?.()?.getCaps?.()?.maxAnisotropy ?? 1;
+    const applyToOwnedModel = (model: ModelRuntimeEntry): void => {
+      if (model.assetHandle?.kind !== 'owned-container') return;
+      if (model.assetHandle.runtimeCapabilities?.materials === 'shared-readonly') return;
+      const materials = model.meshes
+        .map((mesh) => mesh.material)
+        .filter((mat): mat is NonNullable<typeof mat> => Boolean(mat));
+      if (materials.length > 0) {
+        applyMaterialRealismEnhancements(materials, maxAnisotropy, {
+          desiredAnisotropy: this.targetAnisotropyLevel,
+          allowDowngradeAnisotropy: true,
+        });
+      }
+    };
+    for (const model of this.models.values()) {
+      applyToOwnedModel(model);
+    }
+    for (const model of this.dependencies.outputs.spawnedDeviceModels.values()) {
+      applyToOwnedModel(model);
+    }
+  }
+
+  public getMaterialAnisotropyLevel(): number {
+    return this.targetAnisotropyLevel;
   }
 
   /** 显式开关场景级全变体异步着色器预热（默认关闭，不改变旧场景默认启动行为）。 */
@@ -425,6 +461,14 @@ export class ModelAssetRuntimeController {
         );
         try {
           this.assertUpdatesActive(loadSignal);
+          // 仅对当前工作副本独占材质启用 PBR 镜面抗锯齿与各向异性过滤；shared-readonly 材质严格跳过避免污染源模板。
+          if (acquired.runtimeCapabilities?.materials !== 'shared-readonly' && acquired.container.materials.length > 0) {
+            applyMaterialRealismEnhancements(
+              acquired.container.materials,
+              this.context.scene.getEngine?.()?.getCaps?.()?.maxAnisotropy ?? 1,
+              { desiredAnisotropy: this.targetAnisotropyLevel },
+            );
+          }
           acquired.container.addAllToScene();
           return { kind: 'owned-container', handle: { kind: 'owned-container', animationGroups: acquired.container.animationGroups,
             runtimeCapabilities: acquired.runtimeCapabilities, dispose: acquired.dispose },
@@ -473,6 +517,13 @@ export class ModelAssetRuntimeController {
       );
       try {
         this.assertUpdatesActive(loadSignal);
+        if (container.materials.length > 0) {
+          applyMaterialRealismEnhancements(
+            container.materials,
+            this.context.scene.getEngine?.()?.getCaps?.()?.maxAnisotropy ?? 1,
+            { desiredAnisotropy: this.targetAnisotropyLevel },
+          );
+        }
         container.addAllToScene();
         return {
           kind: 'owned-container',

@@ -83,6 +83,12 @@ export class SceneSkyboxRuntime {
   private readonly cameraObserver: Observer<Camera> | null;
   private backdropProjection: Matrix | null = null;
   private backdropProjectionApplied = false;
+  private lastBackdropCamera: Camera | null = null;
+  private lastBackdropMesh: Mesh | null = null;
+  private lastBackdropMode = -1;
+  private lastBackdropMinZ = NaN;
+  private lastBackdropMaxZ = NaN;
+  private lastBackdropOrthoExtent = NaN;
 
   constructor(private readonly scene: Scene,
     private readonly pushLog: (message: string) => void = () => undefined,
@@ -292,8 +298,27 @@ export class SceneSkyboxRuntime {
   private updateBackdropSize(active = this.active): void {
     const camera = this.scene.activeCamera;
     if (!active?.mesh || !camera) return;
-    const ortho = camera.mode === Camera.ORTHOGRAPHIC_CAMERA
-      ? Math.max(Math.abs(camera.orthoLeft ?? 0), Math.abs(camera.orthoRight ?? 0), Math.abs(camera.orthoTop ?? 0), Math.abs(camera.orthoBottom ?? 0)) * 4 : 0;
+    const isOrtho = camera.mode === Camera.ORTHOGRAPHIC_CAMERA;
+    const orthoExtent = isOrtho
+      ? Math.max(Math.abs(camera.orthoLeft ?? 0), Math.abs(camera.orthoRight ?? 0), Math.abs(camera.orthoTop ?? 0), Math.abs(camera.orthoBottom ?? 0))
+      : 0;
+    if (
+      this.lastBackdropCamera === camera
+      && this.lastBackdropMesh === active.mesh
+      && this.lastBackdropMode === camera.mode
+      && this.lastBackdropMinZ === camera.minZ
+      && this.lastBackdropMaxZ === camera.maxZ
+      && this.lastBackdropOrthoExtent === orthoExtent
+    ) {
+      return;
+    }
+    this.lastBackdropCamera = camera;
+    this.lastBackdropMesh = active.mesh;
+    this.lastBackdropMode = camera.mode;
+    this.lastBackdropMinZ = camera.minZ;
+    this.lastBackdropMaxZ = camera.maxZ;
+    this.lastBackdropOrthoExtent = orthoExtent;
+    const ortho = orthoExtent * 4;
     const size = Math.max(BACKDROP_SIZE, Number.isFinite(camera.maxZ) ? camera.maxZ * 4 : 0, camera.minZ * 16, ortho);
     const scale = size / BACKDROP_SIZE;
     if (active.mesh.scaling.x !== scale) active.mesh.scaling.setAll(scale);

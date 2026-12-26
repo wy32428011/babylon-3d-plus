@@ -89,7 +89,12 @@ import type {
 } from './environmentAssetContainerCache';
 import type { GpuProcessMemoryMetrics } from '../../../electron/ipc/gpuProcessMemoryIpc';
 import type { SceneMaterialsWarmupOptions, SceneMaterialsWarmupResult } from './SceneShaderWarmup';
-import type { SceneSsaoQualityBudget } from './SceneSsaoRuntime';
+import { resolveLowPowerGpuFromProfile, type SceneSsaoQualityBudget } from './SceneSsaoRuntime';
+import type { SceneSsrQualityBudget } from './SceneSsrRuntime';
+import {
+  resolveLargeScenePerformancePreset,
+  type LargeScenePerformanceProfileId,
+} from './largeScenePerformanceProfile';
 import type {
   SceneP2OptimizationMetrics,
   SceneP2OptimizationsBridge,
@@ -142,6 +147,7 @@ export class SceneRuntime {
   private frameGraphController: SceneFrameGraphController | null = null;
   private frameGraphLoadPromise: Promise<SceneFrameGraphController | null> | null = null;
   private staticDeviceDtxEnabled = false;
+  private activePerformanceProfile: LargeScenePerformanceProfileId = 'fidelity';
   private staticDeviceDtxController: StaticDeviceDataTextureBatchController | null = null;
   private staticDeviceDtxLoadPromise: Promise<StaticDeviceDataTextureBatchController | null> | null = null;
   private readonly vramBudgetLedger: VramBudgetLedger;
@@ -763,6 +769,10 @@ export class SceneRuntime {
       shaderWarmup: this.assets.shaderWarmup.getMetrics(),
       dynamicShadowRefreshInterval: this.environment.getDynamicShadowRefreshInterval(),
       ssaoQualityBudget: this.environment.getSsaoQualityBudget(),
+      ssrQualityBudget: this.environment.getSsrQualityBudget(),
+      ssrState: this.environment.getSsrState(),
+      materialAnisotropyLevel: this.assets.getMaterialAnisotropyLevel(),
+      performanceProfile: this.activePerformanceProfile,
       generatedCargoLightingFastPath: this.environment.getGeneratedCargoLightingFastPathMetrics(),
       vramBudget: this.vramBudgetLedger.getSnapshot(),
       environmentCache: this.environment.environmentAssetCache.getMetrics(),
@@ -1259,6 +1269,55 @@ export class SceneRuntime {
 
   getSsaoQualityBudget(): Readonly<SceneSsaoQualityBudget> {
     return this.environment.getSsaoQualityBudget();
+  }
+
+  /** 配置当前场景 SSR 核显/性能档自适应预算（默认关闭，不写 .scene.json）。 */
+  setSsrQualityBudget(budget: SceneSsrQualityBudget | null): boolean {
+    return this.environment.setSsrQualityBudget(budget);
+  }
+
+  getSsrQualityBudget(): Readonly<SceneSsrQualityBudget> {
+    return this.environment.getSsrQualityBudget();
+  }
+
+  /** 调整场景内环境与独占业务模型材质贴图的各向异性过滤上限（默认 16，不写 .scene.json）。 */
+  setMaterialAnisotropyLevel(level: number): void {
+    this.environment.setEnvironmentMaterialAnisotropyLevel(level);
+    this.assets.setMaterialAnisotropyLevel(level);
+  }
+
+  /**
+   * 一站式应用大场景会话性能档位（高保真 / 平衡 / 流畅）：
+   * 协调八叉树、硬件遮挡剔除、视锥优先加载、动态阴影分频、SSAO2/SSR 预算、Bloom 缩放、
+   * 贴图各向异性上限、BVH/GPU 拾取及多灯分簇光照；不修改持久化 .scene.json。
+   */
+  applyLargeScenePerformanceProfile(
+    profileId: LargeScenePerformanceProfileId,
+    options?: { lowPowerGpu?: boolean },
+  ): void {
+    if (this.document.disposed) return;
+    const preset = resolveLargeScenePerformancePreset(profileId);
+    this.activePerformanceProfile = preset.id;
+    const lowPowerGpu = options?.lowPowerGpu ?? resolveLowPowerGpuFromProfile(this.getGpuCapabilityProfile());
+    const qualityBudget = preset.id === 'fidelity' && !lowPowerGpu
+      ? null
+      : { performanceTier: preset.id, ...(lowPowerGpu ? { lowPowerGpu: true } : {}) };
+
+    this.setEnvironmentSelectionOctreeEnabled(preset.enableEnvironmentOctree);
+    this.setOcclusionCullingEnabled(preset.enableOcclusionCulling);
+    this.setViewportPriorityLoadingEnabled(preset.enableViewportPriorityLoading);
+    this.setDynamicShadowRefreshInterval(preset.dynamicShadowRefreshInterval);
+    this.setSsaoQualityBudget(qualityBudget);
+    this.setSsrQualityBudget(qualityBudget);
+    this.environment.setAppearancePerformanceTier(preset.id);
+    this.setMaterialAnisotropyLevel(preset.maxAnisotropyLevel);
+    this.setMeshBvhPickingEnabled(preset.enableMeshBvhPicking);
+    this.setHybridGpuPickingEnabled(preset.enableHybridGpuPicking);
+    void this.setClusteredLightingEnabled(preset.enableClusteredLighting).catch(() => undefined);
+  }
+
+  getActiveLargeScenePerformanceProfile(): LargeScenePerformanceProfileId {
+    return this.activePerformanceProfile;
   }
 
   getGeneratedCargoLightingFastPathMetrics() {

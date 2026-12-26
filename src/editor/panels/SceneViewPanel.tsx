@@ -472,9 +472,27 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
   const handleAdaptiveResolutionChange = useCallback((enabled: boolean) => {
     try {
       const preset = resolveLargeScenePerformancePreset(performanceProfileRef.current);
-      viewportRef.current?.setAdaptiveResolution(enabled, preset.adaptiveMotionScale);
+      const activeViewport = viewportRef.current;
+      if (!enabled) {
+        activeViewport?.setFpsGovernor(null);
+        activeViewport?.setAdaptiveResolution(false, preset.adaptiveMotionScale);
+      } else if (preset.fpsGovernorTargetFps !== null) {
+        activeViewport?.setFpsGovernor({
+          targetFps: preset.fpsGovernorTargetFps,
+          maxScaleMultiplier: preset.fpsGovernorMaxScale,
+          motionScale: preset.adaptiveMotionScale,
+          baseShadowRefreshInterval: preset.dynamicShadowRefreshInterval,
+          maxShadowRefreshInterval: Math.max(preset.dynamicShadowRefreshInterval, 3),
+          onShadowRefreshIntervalChange: (interval) => {
+            runtimeRef.current?.setDynamicShadowRefreshInterval(interval);
+          },
+        });
+      } else {
+        activeViewport?.setFpsGovernor(null);
+        activeViewport?.setAdaptiveResolution(true, preset.adaptiveMotionScale);
+      }
       setAdaptiveResolutionEnabled(enabled);
-      pushLog(enabled ? '已启用本次会话的运动降分辨率，静止后恢复。' : '已关闭本次会话的运动降分辨率。');
+      pushLog(enabled ? '已启用本次会话的运动降分辨率，静止后恢复。' : '已关闭本次会话的运动降分辨率与智能保帧。');
     } catch (error) {
       pushLog(`无法切换运动降分辨率：${getErrorMessage(error)}`);
     }
@@ -486,13 +504,30 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
       setPerformanceProfile(nextProfile);
       setAdaptiveResolutionEnabled(preset.adaptiveResolution);
       const activeViewport = viewportRef.current;
+      const activeRuntime = runtimeRef.current;
       if (activeViewport) {
+        // 先停止旧的分辨率调度器再更新基础 DPR，避免 setBaseHardwareScalingLevel 触发旧控制器重复销毁重建。
+        activeViewport.setFpsGovernor(null);
+        activeViewport.setAdaptiveResolution(false, preset.adaptiveMotionScale);
         syncEditorViewportRenderSize(activeViewport, window.devicePixelRatio, preset.maxRenderPixelRatio);
-        activeViewport.setAdaptiveResolution(preset.adaptiveResolution, preset.adaptiveMotionScale);
       }
-      runtimeRef.current?.setEnvironmentSelectionOctreeEnabled(preset.enableEnvironmentOctree);
-      runtimeRef.current?.setOcclusionCullingEnabled(preset.enableOcclusionCulling);
-      runtimeRef.current?.setViewportPriorityLoadingEnabled(preset.enableViewportPriorityLoading);
+      activeRuntime?.applyLargeScenePerformanceProfile(nextProfile);
+      if (activeViewport) {
+        if (preset.fpsGovernorTargetFps !== null) {
+          activeViewport.setFpsGovernor({
+            targetFps: preset.fpsGovernorTargetFps,
+            maxScaleMultiplier: preset.fpsGovernorMaxScale,
+            motionScale: preset.adaptiveMotionScale,
+            baseShadowRefreshInterval: preset.dynamicShadowRefreshInterval,
+            maxShadowRefreshInterval: Math.max(preset.dynamicShadowRefreshInterval, 3),
+            onShadowRefreshIntervalChange: (interval) => {
+              runtimeRef.current?.setDynamicShadowRefreshInterval(interval);
+            },
+          });
+        } else {
+          activeViewport.setAdaptiveResolution(preset.adaptiveResolution, preset.adaptiveMotionScale);
+        }
+      }
       pushLog(`已切换本次会话的大场景性能档位为「${preset.label}」。`);
     } catch (error) {
       pushLog(`无法切换大场景性能档位：${getErrorMessage(error)}`);
@@ -1065,9 +1100,19 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
       runtime.setPreparationClassificationGate(() => isScenePreparationActive() && useEditorStore.getState().runtimeMode === 'edit');
       runtime.setPreparationClassificationEnabled(true);
       const initialPreset = resolveLargeScenePerformancePreset(performanceProfileRef.current);
-      runtime.setEnvironmentSelectionOctreeEnabled(initialPreset.enableEnvironmentOctree);
-      runtime.setOcclusionCullingEnabled(initialPreset.enableOcclusionCulling);
-      runtime.setViewportPriorityLoadingEnabled(initialPreset.enableViewportPriorityLoading);
+      runtime.applyLargeScenePerformanceProfile(initialPreset.id);
+      if (initialPreset.fpsGovernorTargetFps !== null) {
+        viewport.setFpsGovernor({
+          targetFps: initialPreset.fpsGovernorTargetFps,
+          maxScaleMultiplier: initialPreset.fpsGovernorMaxScale,
+          motionScale: initialPreset.adaptiveMotionScale,
+          baseShadowRefreshInterval: initialPreset.dynamicShadowRefreshInterval,
+          maxShadowRefreshInterval: Math.max(initialPreset.dynamicShadowRefreshInterval, 3),
+          onShadowRefreshIntervalChange: (interval) => {
+            runtimeRef.current?.setDynamicShadowRefreshInterval(interval);
+          },
+        });
+      }
       const requestedSnapshotMode = readRequestedWebGpuSnapshotMode();
       if (requestedSnapshotMode !== 'off' && viewport.backend === 'webgpu') {
         runtime.setWebGpuSnapshotRenderingMode(requestedSnapshotMode);

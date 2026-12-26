@@ -58,6 +58,11 @@ import {
 import { createBackgroundFrameRequester } from './backgroundFrameRequester';
 import { AdaptiveResolutionController } from './AdaptiveResolutionController';
 import {
+  FrameRateGovernor,
+  type FrameRateGovernorOptions,
+  type FrameRateGovernorSnapshot,
+} from './FrameRateGovernor';
+import {
   resolveLargeScenePerformancePreset,
   type LargeScenePerformanceProfileId,
 } from './largeScenePerformanceProfile';
@@ -165,6 +170,9 @@ export type BabylonViewport = {
   setCameraProjection: (projection: CameraProjection) => void;
   setGridSettings: (settings: EditorGridSettings) => void;
   setAdaptiveResolution: (enabled: boolean, motionScale?: number) => void;
+  /** 显式启用或关闭闭环 FPS 目标调速器；开启时统一接管分辨率与动态阴影分频调度。 */
+  setFpsGovernor: (options: FrameRateGovernorOptions | null) => void;
+  getFpsGovernorState: () => Readonly<FrameRateGovernorSnapshot> | null;
   /** 宿主/DPR更新基础像素比，不覆盖本控制器临时运动等级。 */
   setBaseHardwareScalingLevel: (level: number) => void;
   getAdaptiveResolutionState: () => ReturnType<AdaptiveResolutionController['getSnapshot']> | null;
@@ -932,10 +940,13 @@ function createViewportResources(
   );
   let disposed = false;
   let adaptiveResolution: AdaptiveResolutionController | null = null;
+  let fpsGovernor: FrameRateGovernor | null = null;
+  let fpsGovernorOptions: FrameRateGovernorOptions | null = null;
   let currentAdaptiveMotionScale = resolveEffectiveAdaptiveMotionScale(options);
   let observedCamera: Camera | null = null;
   let cameraMotionObserver: Observer<Camera> | null = null;
   let cameraMoved = false;
+  let lastRenderTimestampMs: number | null = null;
   const clearAdaptiveCamera = (): void => {
     if (cameraMotionObserver) observedCamera?.onViewMatrixChangedObservable.remove(cameraMotionObserver);
     observedCamera = null; cameraMotionObserver = null; cameraMoved = false;
@@ -944,13 +955,18 @@ function createViewportResources(
     if (disposed) return;
     if (!enabled) {
       if (motionScale !== undefined) currentAdaptiveMotionScale = motionScale;
-      adaptiveResolution?.dispose(); adaptiveResolution = null; clearAdaptiveCamera(); return;
+      adaptiveResolution?.dispose(); adaptiveResolution = null;
+      if (!fpsGovernor) clearAdaptiveCamera();
+      return;
     }
     const nextMotionScale = motionScale ?? currentAdaptiveMotionScale;
     if (adaptiveResolution && Math.abs(currentAdaptiveMotionScale - nextMotionScale) > 0.001) {
-      adaptiveResolution.dispose(); adaptiveResolution = null; clearAdaptiveCamera();
+      adaptiveResolution.dispose(); adaptiveResolution = null;
+      if (!fpsGovernor) clearAdaptiveCamera();
     }
     currentAdaptiveMotionScale = nextMotionScale;
+    // FPS 闭环调速器处于激活状态时，由调速器统一拥有 hardwareScalingLevel，避免双方抢占让权。
+    if (fpsGovernor) return;
     if (!adaptiveResolution) {
       adaptiveResolution = new AdaptiveResolutionController(engine, {
         motionScale: currentAdaptiveMotionScale,
@@ -958,16 +974,45 @@ function createViewportResources(
       });
     }
   };
+  const setFpsGovernor = (governorOptions: FrameRateGovernorOptions | null): void => {
+    if (disposed) return;
+    fpsGovernor?.dispose();
+    fpsGovernor = null;
+    fpsGovernorOptions = governorOptions ? { ...governorOptions } : null;
+    if (!governorOptions) {
+      if (!adaptiveResolution) clearAdaptiveCamera();
+      return;
+    }
+    if (adaptiveResolution) {
+      adaptiveResolution.dispose();
+      adaptiveResolution = null;
+    }
+    fpsGovernor = new FrameRateGovernor(engine, {
+      ...governorOptions,
+      onError: error => {
+        governorOptions.onError?.(error);
+        options.onLog?.(`智能保帧调速已暂停：${getErrorMessage(error)}`);
+      },
+    });
+  };
   const setBaseHardwareScalingLevel = (level: number): void => {
     if (!Number.isFinite(level) || level <= 0) throw new RangeError('基础渲染缩放等级无效。');
     const state = adaptiveResolution?.getSnapshot();
+    const governorState = fpsGovernor?.getSnapshot();
     if (state && Math.abs(state.baselineLevel - level) <= .001) return;
-    const reenable = adaptiveResolution !== null;
-    if (reenable) setAdaptiveResolution(false);
+    if (governorState && Math.abs(governorState.baselineLevel - level) <= .001) return;
+    const reenableAdaptive = adaptiveResolution !== null;
+    const savedGovernorOptions = fpsGovernor ? fpsGovernorOptions : null;
+    if (reenableAdaptive) setAdaptiveResolution(false);
+    if (savedGovernorOptions) setFpsGovernor(null);
     // 保留Viewer原DPR桥接的1e-3容差，关闭自适应时也不引入无意义的resize。
     if (Math.abs(engine.getHardwareScalingLevel() - level) > .001) engine.setHardwareScalingLevel(level);
     // 明确的宿主基础配置变更开启新周期；同步观察者抢占时不重新接管。
-    if (reenable && engine.getHardwareScalingLevel() === level) setAdaptiveResolution(true, currentAdaptiveMotionScale);
+    if (savedGovernorOptions && Math.abs(engine.getHardwareScalingLevel() - level) <= .001) {
+      setFpsGovernor(savedGovernorOptions);
+    } else if (reenableAdaptive && engine.getHardwareScalingLevel() === level) {
+      setAdaptiveResolution(true, currentAdaptiveMotionScale);
+    }
   };
   setAdaptiveResolution(resolveEffectiveAdaptiveResolution(options), currentAdaptiveMotionScale);
   let contextLost = false;
@@ -1003,6 +1048,11 @@ function createViewportResources(
       adaptiveResolution.update({ enabled: false, moving: false, now: performance.now() });
       cameraMoved = false;
     }
+    if (fpsGovernor) {
+      fpsGovernor.onContextRestored();
+      cameraMoved = false;
+      lastRenderTimestampMs = null;
+    }
     contextLost = false;
     renderFailed = false;
     onRuntimeStatus?.({
@@ -1017,14 +1067,21 @@ function createViewportResources(
     if (!preparationFrameBudget.shouldRender(options.isScenePreparing?.() === true, performance.now())) return;
 
     try {
-      if (adaptiveResolution) {
+      const now = performance.now();
+      const frameDeltaMs = lastRenderTimestampMs !== null ? now - lastRenderTimestampMs : 0;
+      lastRenderTimestampMs = now;
+      if (fpsGovernor || adaptiveResolution) {
         const activeCamera = scene.activeCamera;
         if (activeCamera !== observedCamera) {
           clearAdaptiveCamera(); observedCamera = activeCamera; cameraMoved = true;
           cameraMotionObserver = activeCamera?.onViewMatrixChangedObservable.add(() => { cameraMoved = true; }) ?? null;
         }
-        // 只观察相机自然更新事件，不额外计算视图/世界矩阵；首个运动帧后开始降采样。
-        adaptiveResolution.update({ enabled: true, moving: cameraMoved, now: performance.now() });
+        if (fpsGovernor) {
+          fpsGovernor.update({ enabled: true, frameDeltaMs, cameraMoving: cameraMoved, now });
+        } else if (adaptiveResolution) {
+          // 只观察相机自然更新事件，不额外计算视图/世界矩阵；首个运动帧后开始降采样。
+          adaptiveResolution.update({ enabled: true, moving: cameraMoved, now });
+        }
         cameraMoved = false;
       }
       scene.render();
@@ -1101,11 +1158,14 @@ function createViewportResources(
     },
     setGridSettings: editorGround.setSettings,
     setAdaptiveResolution,
+    setFpsGovernor,
+    getFpsGovernorState: () => fpsGovernor?.getSnapshot() ?? null,
     setBaseHardwareScalingLevel,
     getAdaptiveResolutionState: () => adaptiveResolution?.getSnapshot() ?? null,
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      fpsGovernor?.dispose(); fpsGovernor = null; fpsGovernorOptions = null;
       adaptiveResolution?.dispose(); adaptiveResolution = null; clearAdaptiveCamera();
       flyControls.dispose();
       scene.onBeforeRenderObservable.remove(cameraPanScaleObserver);

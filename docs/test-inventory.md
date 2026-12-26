@@ -4,10 +4,10 @@
 
 ## 统计与证据边界
 
-- 候选文件总数：1062；测试/runner/smoke 候选：936；fixture/helper/治理工具：126。
-- npm 测试/smoke 入口：173；有静态入口的候选：770；无静态 npm 入口：166（已登记定向命令与条件）；未分类：0。
+- 候选文件总数：1063；测试/runner/smoke 候选：937；fixture/helper/治理工具：126。
+- npm 测试/smoke 入口：174；有静态入口的候选：771；无静态 npm 入口：166（已登记定向命令与条件）；未分类：0。
 - P4 逐文件复核原始 301 项，分类注册表保留源码摘要、用途、执行命令、前置与证据行；完整性/摘要/证据漂移即失败。登记表示已识别如何运行，不等于运行成功。新增无静态入口的候选必须补分类。
-- CI 静态可达候选：196。这些数字不是测试执行数、断言数或通过数，不能宣称全仓单测已覆盖。
+- CI 静态可达候选：197。这些数字不是测试执行数、断言数或通过数，不能宣称全仓单测已覆盖。
 - 范围为 tests/ 的全部文件及 scripts/ 中 含 test/smoke 分隔词或 run-*integration 命名的文件（排除清单生成器）；其他目录/自定义命名测试不在自动发现范围。
 - 解析 package.json 名称含 test/smoke 的入口（排除 test:inventory 工具）、npm run 递归、node/electron 的显式文件与 * / ** glob。构建/打包只记录前置，不运行。动态编译与 Electron runner 使用已核对的限定适配；其他动态调用保守标记待复核。
 - CI 只读取 workflow 单行 run；可达表示配置选中，不代表远端执行成功。平台为源码线索，未标 Windows 的文件也未证明跨平台。
@@ -840,6 +840,7 @@
 | tests/runtime/phase2ShadowCacheAudit.test.mjs | 包含文件/源码断言候选 | test:optimization-phase2 | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/phase2TextureTiering.test.mjs | 包含文件/源码断言候选 | test、test:ci、test:model-optimization-tiering | 未证明跨平台 | 该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/runtime/prismaticOpeningMath.test.ts | Node 测试候选；node-contract/opening | test:contracts、test:contracts:opening | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
+| tests/runtime/realisticEnvironmentAndFpsOptimization.test.ts | NullEngine；包含文件/源码断言候选 | test、test:ci、test:realistic-fps | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/runtime/referenceOpeningTimeline.test.ts | Node 测试候选；node-contract/opening | test:contracts、test:contracts:opening | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/runtime/referencePainterTimeline.test.mjs | Node 测试候选；node-contract/editor | test:contracts、test:contracts:editor | 未证明跨平台 | 包含模块 hook、全局状态或环境变量；禁止合并为共享测试进程；含全局状态/环境变量；保留独立进程；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/runtime/rgvMotionArrowRenderer.test.mjs | NullEngine；node-contract/motion | test:contracts、test:contracts:motion | 未证明跨平台 | NullEngine 仅验证 CPU/几何/状态契约，不证明 GPU 像素或 FPS；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |

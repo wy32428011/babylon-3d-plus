@@ -1,11 +1,37 @@
 import { refreshSceneLightingMaterialDrawCaches } from './refreshDetachedInstanceSourceMaterials.ts';
 import { SceneSsaoRuntime } from './SceneSsaoRuntime.ts';
+import { ColorCurves } from '@babylonjs/core/Materials/colorCurves.js';
 import { ImageProcessingConfiguration } from '@babylonjs/core/Materials/imageProcessingConfiguration.js';
 import { Color3 } from '@babylonjs/core/Maths/math.color.js';
 import { FxaaPostProcess } from '@babylonjs/core/PostProcesses/fxaaPostProcess.js';
 import { DefaultRenderingPipeline } from '@babylonjs/core/PostProcesses/RenderPipeline/Pipelines/defaultRenderingPipeline.js';
 import type { AbstractEngine, Camera, Observer, Scene } from '@babylonjs/core';
-import type { SceneAppearanceConfig } from '../../../electron/shared/sceneLightingConfig.ts';
+import type { SceneAppearanceConfig, SceneSsrMode } from '../../../electron/shared/sceneLightingConfig.ts';
+import type { LargeScenePerformanceProfileId } from './largeScenePerformanceProfile.ts';
+
+export type SceneSsrCollaborator = {
+  sync(mode: SceneSsrMode): boolean;
+  reattachAfterUpstream?(): boolean;
+  getState(): { readonly active: boolean; readonly requested: boolean; readonly mode: SceneSsrMode; readonly reason: string };
+  dispose(): void;
+};
+
+const DEFAULT_BLOOM_THRESHOLD = 0.95;
+
+/** 将配置中的色调映射枚举安全映射为 Babylon 原生常量，兼容仅含 ACES 模拟常量的轻量单测环境。 */
+export function resolveBabylonToneMappingType(type: SceneAppearanceConfig['toneMappingType']): number {
+  const cfg = ImageProcessingConfiguration as unknown as Record<string, number | undefined>;
+  if (type === 'pbr-neutral') return cfg.TONEMAPPING_KHR_PBR_NEUTRAL ?? 2;
+  if (type === 'standard') return cfg.TONEMAPPING_STANDARD ?? 0;
+  return cfg.TONEMAPPING_ACES ?? 1;
+}
+
+/** 按大场景性能档位选择 Bloom 离屏缩放比例；默认 fidelity 沿用 Babylon 0.5 标准分辨率。 */
+export function resolveBloomScaleForTier(tier: LargeScenePerformanceProfileId): number {
+  if (tier === 'performance') return 0.25;
+  if (tier === 'balanced') return 0.35;
+  return 0.5;
+}
 
 /** 只请求硬件可支持的档位；未知能力保持原1采样，不能把配置值冒充已分配的物理RTT。 */
 export function resolveBloomMsaaSamples(enabled: boolean, supportMSAA: boolean, maxSamples: number): 1 | 2 | 4 {
@@ -26,15 +52,51 @@ export class SceneAppearanceRuntime {
   private bloomMsaaContextObserver: Observer<AbstractEngine> | null = null;
   private bloomMsaaRequested = false;
   private bloomMsaaReason: 'inactive' | 'disabled' | 'configured' | 'unsupported-hardware' = 'inactive';
+  private performanceTier: LargeScenePerformanceProfileId = 'fidelity';
+  private ssrRuntime: SceneSsrCollaborator | null = null;
   private readonly ssaoRuntime: SceneSsaoRuntime;
-  constructor(private readonly scene: Scene) {
+  constructor(private readonly scene: Scene, ssrRuntime: SceneSsrCollaborator | null = null) {
+    this.ssrRuntime = ssrRuntime;
     this.ssaoRuntime = new SceneSsaoRuntime(scene, () => this.handleSsaoPipelineRecreated());
+  }
+
+  /** 由宿主注入可选 SSR 协作运行时，确保始终保持 SSAO2 -> SSR -> Bloom/Sharpen -> FXAA 顺序。 */
+  attachSsrRuntime(ssrRuntime: SceneSsrCollaborator | null): void {
+    this.ssrRuntime = ssrRuntime;
+  }
+
+  /** 按会话性能档调整 Bloom 缩放比例，不写入场景文件。 */
+  setPerformanceTier(tier: LargeScenePerformanceProfileId): void {
+    if (this.performanceTier === tier) return;
+    this.performanceTier = tier;
+    if (this.pipeline && 'bloomScale' in this.pipeline) {
+      this.pipeline.bloomScale = resolveBloomScaleForTier(tier);
+    }
+  }
+
+  getPerformanceTier(): LargeScenePerformanceProfileId {
+    return this.performanceTier;
   }
 
   private capture() {
     const image = this.scene.imageProcessingConfiguration;
-    return { background: this.scene.clearColor.clone(), applyByPostProcess: image.applyByPostProcess,
-      exposure: image.exposure, contrast: image.contrast, toneMappingEnabled: image.toneMappingEnabled, toneMappingType: image.toneMappingType };
+    return {
+      background: this.scene.clearColor.clone(),
+      applyByPostProcess: image.applyByPostProcess,
+      exposure: image.exposure,
+      contrast: image.contrast,
+      toneMappingEnabled: image.toneMappingEnabled,
+      toneMappingType: image.toneMappingType,
+      hasDithering: 'ditheringEnabled' in image,
+      ditheringEnabled: image.ditheringEnabled,
+      hasVignette: 'vignetteEnabled' in image,
+      vignetteEnabled: image.vignetteEnabled,
+      vignetteWeight: image.vignetteWeight,
+      hasColorCurves: 'colorCurvesEnabled' in image,
+      colorCurvesEnabled: image.colorCurvesEnabled,
+      colorCurves: image.colorCurves,
+      colorCurvesGlobalSaturation: image.colorCurves?.globalSaturation ?? 0,
+    };
   }
 
   sync(appearance: SceneAppearanceConfig): void {
@@ -45,26 +107,75 @@ export class SceneAppearanceRuntime {
     const image = this.scene.imageProcessingConfiguration;
     image.exposure = appearance.exposure; image.contrast = appearance.contrast;
     image.toneMappingEnabled = appearance.toneMappingEnabled;
-    image.toneMappingType = ImageProcessingConfiguration.TONEMAPPING_ACES;
+    image.toneMappingType = resolveBabylonToneMappingType(appearance.toneMappingType);
+    const ditheringRequested = appearance.ditheringEnabled === true;
+    if (ditheringRequested || this.baseline.hasDithering || 'ditheringEnabled' in image) {
+      image.ditheringEnabled = ditheringRequested;
+    }
+    const vignetteWeight = typeof appearance.vignetteWeight === 'number' && Number.isFinite(appearance.vignetteWeight) && appearance.vignetteWeight > 0
+      ? appearance.vignetteWeight : 0;
+    if (vignetteWeight > 0 || this.baseline.hasVignette || 'vignetteEnabled' in image) {
+      image.vignetteEnabled = vignetteWeight > 0;
+      if (vignetteWeight > 0) {
+        image.vignetteWeight = vignetteWeight;
+      } else if (this.baseline.hasVignette) {
+        image.vignetteWeight = this.baseline.vignetteWeight;
+      }
+    }
+    const saturation = typeof appearance.saturation === 'number' && Number.isFinite(appearance.saturation) && Math.abs(appearance.saturation) > 0.001
+      ? appearance.saturation : 0;
+    if (saturation !== 0) {
+      if (typeof ColorCurves === 'function') {
+        const curves = image.colorCurves ?? new ColorCurves();
+        curves.globalSaturation = saturation;
+        image.colorCurves = curves;
+        image.colorCurvesEnabled = true;
+      }
+    } else if (this.baseline.hasColorCurves || 'colorCurvesEnabled' in image) {
+      image.colorCurvesEnabled = false;
+      if (image.colorCurves) image.colorCurves.globalSaturation = 0;
+    }
+
     const ssaoRecreated = this.ssaoRuntime.sync(appearance.ssaoMode ?? 'off');
-    if (appearance.bloomEnabled) {
+    const ssrRecreated = this.ssrRuntime?.sync(appearance.ssrMode ?? 'off') ?? false;
+    const ssrReattached = ssaoRecreated && !ssrRecreated
+      ? (this.ssrRuntime?.reattachAfterUpstream?.() ?? false)
+      : false;
+    const upstreamRecreated = ssaoRecreated || ssrRecreated || ssrReattached;
+    const sharpenAmount = typeof appearance.sharpenAmount === 'number' && Number.isFinite(appearance.sharpenAmount) && appearance.sharpenAmount > 0
+      ? Math.min(1, appearance.sharpenAmount) : 0;
+    const needsPipeline = appearance.bloomEnabled || sharpenAmount > 0;
+
+    if (needsPipeline) {
       this.disposeSsaoFxaa();
       if (!this.pipeline) {
-        // 材质阶段已处理曝光和色调，泛光读取最终颜色，避免重复变换。
-        // 阈值 0.95 避免明亮背景与浅色地坪被误提取造成大面积纯白过曝，仅保留真实高亮泛光。
+        // 材质阶段已处理曝光和色调，泛光/锐化读取最终颜色，避免重复变换。
+        // 默认阈值 0.95 避免明亮背景与浅色地坪被误提取造成大面积纯白过曝，仅保留真实高亮泛光。
         this.pipeline = new DefaultRenderingPipeline('sceneAppearanceBloom', false, this.scene, []);
-        this.pipeline.bloomEnabled = true; this.pipeline.bloomThreshold = 0.95;
         this.pipeline.bloomKernel = 32; this.pipeline.fxaaEnabled = true;
         this.cameraObserver = this.scene.onBeforeRenderObservable.add(() => this.syncCamera());
-      } else if (ssaoRecreated) {
-        // SSAO2 重建后重挂 Bloom 并把相机观察者移至尾部，确保当前与后续换相机都保持 SSAO2 -> Bloom -> FXAA 顺序。
+      } else if (upstreamRecreated) {
+        // 上游 SSAO2/SSR 重建后重挂主后期管线并把相机观察者移至尾部，确保保持 SSAO2 -> SSR -> Bloom/Sharpen -> FXAA 顺序。
         this.reattachBloomAfterSsao();
       }
-      this.pipeline.bloomWeight = appearance.bloomWeight; this.syncCamera();
-      this.syncBloomMsaa(appearance.bloomMsaaEnabled === true);
+      this.pipeline.bloomEnabled = appearance.bloomEnabled;
+      this.pipeline.bloomThreshold = appearance.bloomThreshold ?? DEFAULT_BLOOM_THRESHOLD;
+      this.pipeline.bloomWeight = appearance.bloomWeight;
+      if ('bloomScale' in this.pipeline) {
+        this.pipeline.bloomScale = resolveBloomScaleForTier(this.performanceTier);
+      }
+      if ('sharpenEnabled' in this.pipeline) {
+        this.pipeline.sharpenEnabled = sharpenAmount > 0;
+        if (sharpenAmount > 0 && this.pipeline.sharpen) {
+          this.pipeline.sharpen.edgeAmount = sharpenAmount;
+          this.pipeline.sharpen.colorAmount = 1;
+        }
+      }
+      this.syncCamera();
+      this.syncBloomMsaa(appearance.bloomEnabled && appearance.bloomMsaaEnabled === true);
     } else {
       this.disposePipeline();
-      this.syncSsaoFxaa(ssaoRecreated);
+      this.syncSsaoFxaa(upstreamRecreated);
     }
     if (previousImage !== this.imageSignature()) refreshSceneLightingMaterialDrawCaches(this.scene);
   }
@@ -97,8 +208,12 @@ export class SceneAppearanceRuntime {
    * - 无后处理（SSAO 关且 Bloom 关）时零额外 RTT，直接走 WebGL 原生帧缓冲硬件 MSAA；
    * - Bloom 开启时由 DefaultRenderingPipeline 自带 fxaaEnabled=true 承接，不重复执行 FXAA。
    */
+  private hasActiveUpstreamPostProcess(): boolean {
+    return this.ssaoRuntime.getState().active || this.ssrRuntime?.getState().active === true;
+  }
+
   private syncSsaoFxaa(forceRecreate: boolean): void {
-    if (!this.ssaoRuntime.getState().active) {
+    if (!this.hasActiveUpstreamPostProcess()) {
       this.disposeSsaoFxaa();
       return;
     }
@@ -121,7 +236,7 @@ export class SceneAppearanceRuntime {
   }
 
   private syncSsaoFxaaCamera(): void {
-    if (!this.ssaoRuntime.getState().active || this.pipeline) {
+    if (!this.hasActiveUpstreamPostProcess() || this.pipeline) {
       this.disposeSsaoFxaa();
       return;
     }
@@ -146,9 +261,13 @@ export class SceneAppearanceRuntime {
 
   private reattachBloomAfterSsao(): void {
     if (!this.pipeline) return;
+    const nextCamera = this.scene.activeCamera;
     if (this.pipelineCamera) {
       this.pipeline.removeCamera(this.pipelineCamera);
-      this.pipeline.addCamera(this.pipelineCamera);
+    }
+    this.pipelineCamera = nextCamera;
+    if (nextCamera) {
+      this.pipeline.addCamera(nextCamera);
     }
     if (this.cameraObserver) {
       this.scene.onBeforeRenderObservable.remove(this.cameraObserver);
@@ -157,6 +276,15 @@ export class SceneAppearanceRuntime {
   }
 
   private handleSsaoPipelineRecreated(): void {
+    this.ssrRuntime?.reattachAfterUpstream?.();
+    this.handleUpstreamPipelineRecreated();
+  }
+
+  handleUpstreamPipelineRecreated(): void {
+    // 若 SSR 因懒加载完成或预算变更抢先附着到了新 activeCamera，先迁移 SSAO2 再把 SSR 排回 SSAO2 之后。
+    if (this.ssaoRuntime.syncActiveCamera()) {
+      this.ssrRuntime?.reattachAfterUpstream?.();
+    }
     if (this.pipeline) {
       this.reattachBloomAfterSsao();
       return;
@@ -186,6 +314,15 @@ export class SceneAppearanceRuntime {
     return this.ssaoRuntime.getState();
   }
 
+  getSsrState() {
+    return this.ssrRuntime?.getState() ?? Object.freeze({
+      requested: false,
+      active: false,
+      mode: 'off' as const,
+      reason: 'disabled',
+    });
+  }
+
   getSsaoTextureSamples(): number {
     return this.ssaoRuntime.getConfiguredTextureSamples();
   }
@@ -196,7 +333,18 @@ export class SceneAppearanceRuntime {
 
   private imageSignature(): string {
     const image = this.scene.imageProcessingConfiguration;
-    return JSON.stringify([image.exposure, image.contrast, image.toneMappingEnabled, image.toneMappingType, image.applyByPostProcess]);
+    return JSON.stringify([
+      image.exposure,
+      image.contrast,
+      image.toneMappingEnabled,
+      image.toneMappingType,
+      image.applyByPostProcess,
+      Boolean(image.ditheringEnabled),
+      Boolean(image.vignetteEnabled),
+      image.vignetteEnabled ? image.vignetteWeight : 0,
+      Boolean(image.colorCurvesEnabled),
+      image.colorCurvesEnabled ? (image.colorCurves?.globalSaturation ?? 0) : 0,
+    ]);
   }
 
   private syncCamera(): void {
@@ -222,6 +370,7 @@ export class SceneAppearanceRuntime {
   dispose(): void {
     const previousImage = this.imageSignature();
     this.disposeSsaoFxaa();
+    this.ssrRuntime?.dispose();
     this.ssaoRuntime.dispose();
     this.disposePipeline();
     const baseline = this.baseline;
@@ -230,6 +379,18 @@ export class SceneAppearanceRuntime {
     const image = this.scene.imageProcessingConfiguration;
     image.exposure = baseline.exposure; image.contrast = baseline.contrast;
     image.toneMappingEnabled = baseline.toneMappingEnabled; image.toneMappingType = baseline.toneMappingType;
+    if (baseline.hasDithering) image.ditheringEnabled = baseline.ditheringEnabled;
+    if (baseline.hasVignette) {
+      image.vignetteEnabled = baseline.vignetteEnabled;
+      image.vignetteWeight = baseline.vignetteWeight;
+    }
+    if (baseline.hasColorCurves) {
+      image.colorCurvesEnabled = baseline.colorCurvesEnabled;
+      image.colorCurves = baseline.colorCurves;
+      if (baseline.colorCurves) {
+        baseline.colorCurves.globalSaturation = baseline.colorCurvesGlobalSaturation;
+      }
+    }
     this.baseline = null;
     if (previousImage !== this.imageSignature()) refreshSceneLightingMaterialDrawCaches(this.scene);
   }

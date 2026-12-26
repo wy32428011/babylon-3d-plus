@@ -205,6 +205,11 @@ function engineSupportsCascadedShadows(scene: Scene): boolean {
   return engine._features?.supportCSM === true;
 }
 
+function engineSupportsContactHardeningShadows(scene: Scene): boolean {
+  const engine = scene.getEngine() as { _features?: { supportShadowSamplers?: boolean } };
+  return engine._features?.supportShadowSamplers === true;
+}
+
 /** 集中管理 Babylon 原生阴影、整图刷新调度、接收地面和补光压制。 */
 export class SceneShadowRuntime {
   private readonly scene: Scene;
@@ -220,7 +225,13 @@ export class SceneShadowRuntime {
   private readonly hybridMaterialLightLimits = new Map<PBRMaterial | StandardMaterial, number>();
   private hybridValidationErrors: string[] = [];
   private hybridValidationSignature = '';
-  private hybridLightingSignature = '';
+  private hybridSnapshotValid = false;
+  private hybridSnapshotHybridMode = false;
+  private hybridSnapshotActiveCount = 0;
+  private readonly hybridSnapshotLights: Light[] = [];
+  private readonly hybridSnapshotShadowMapIds: number[] = [];
+  private readonly hybridSnapshotGlowLengths: number[] = [];
+  private readonly hybridSnapshotGlowHashes: number[] = [];
   private hybridMaterialsDirty = true;
   private readonly hybridMaterialObservers = new Map<AbstractMesh, Observer<AbstractMesh>>();
   private readonly retiredHybridMetrics = {
@@ -520,10 +531,12 @@ export class SceneShadowRuntime {
     this.invalidateCachedShadow();
   }
 
-  /** 应用场景级阴影设置；只有质量档变化需要重建 GPU 阴影贴图。 */
+  /** 应用场景级阴影设置；只有质量档或软影算法变化需要重建 GPU 阴影贴图。 */
   applySettings(settings: SceneShadowSettings): void {
     if (this.disposed) return;
     const qualityChanged = settings.quality !== this.settings.quality;
+    const softShadowModeChanged = (settings.softShadowMode ?? 'pcf') !== (this.settings.softShadowMode ?? 'pcf');
+    const generatorRebuildRequired = qualityChanged || softShadowModeChanged;
     const enabledChanged = settings.enabled !== this.settings.enabled;
     const modeChanged = settings.mode !== this.settings.mode;
     const nextSettings = { ...DEFAULT_SHADOW_SETTINGS, ...settings };
@@ -581,7 +594,7 @@ export class SceneShadowRuntime {
 
     if (enabledChanged) {
       this.refreshPrimary();
-    } else if (qualityChanged && this.primaryLight) {
+    } else if (generatorRebuildRequired && this.primaryLight) {
       const light = this.primaryLight;
       this.disposePrimaryGenerator();
       this.bindPrimaryLight(light);
@@ -589,8 +602,8 @@ export class SceneShadowRuntime {
       this.refreshPrimary();
     }
 
-    if (qualityChanged) this.disposeLocalGenerators();
-    if (qualityChanged) this.disposeSecondaryDirectionals();
+    if (generatorRebuildRequired) this.disposeLocalGenerators();
+    if (generatorRebuildRequired) this.disposeSecondaryDirectionals();
     this.syncLocalGenerators();
     this.syncSecondaryDirectionals();
     this.applyGeneratorTuning();
@@ -663,6 +676,12 @@ export class SceneShadowRuntime {
     this.detachedInstanceSources.clear();
     this.renderSuppressedMeshes.clear();
     this.clearHybridMaterialObservers();
+    this.hybridSnapshotValid = false;
+    this.hybridSnapshotActiveCount = 0;
+    this.hybridSnapshotLights.length = 0;
+    this.hybridSnapshotShadowMapIds.length = 0;
+    this.hybridSnapshotGlowLengths.length = 0;
+    this.hybridSnapshotGlowHashes.length = 0;
   }
 
   /** 通知原生调度器内容可能变化；是否复用整图由静态集合和公共状态签名决定。 */
@@ -1052,11 +1071,10 @@ export class SceneShadowRuntime {
       generator.bias = this.resolveGeneratorBias(light);
       generator.normalBias = this.settings.normalBias;
       generator.darkness = this.settings.darkness;
-      // 立方阴影不能使用二维 PCF 比较采样，使用 Babylon 支持的 Poisson 过滤。
+      // 立方阴影不能使用二维 PCF/PCSS 比较采样，使用 Babylon 支持的 Poisson 过滤。
       if (light instanceof PointLight) generator.usePoissonSampling = true;
       else {
-        generator.usePercentageCloserFiltering = true;
-        generator.filteringQuality = quality.filteringQuality;
+        this.applyShadowFilterMode(generator, quality.filteringQuality);
       }
       this.configureShadowMapRefresh(generator);
       this.attachHybridCache(generator);
@@ -1135,8 +1153,7 @@ export class SceneShadowRuntime {
     generator.bias = this.settings.bias;
     generator.normalBias = this.settings.normalBias;
     generator.darkness = this.settings.darkness;
-    generator.usePercentageCloserFiltering = true;
-    generator.filteringQuality = quality.filteringQuality;
+    this.applyShadowFilterMode(generator, quality.filteringQuality);
     this.updateCascadeShadowDistance(generator);
     this.configureShadowMapRefresh(generator);
     this.attachHybridCache(generator);
@@ -1238,8 +1255,10 @@ export class SceneShadowRuntime {
     generator.bias = this.settings.bias;
     generator.normalBias = this.settings.normalBias;
     generator.darkness = this.settings.darkness;
-    generator.usePercentageCloserFiltering = true;
-    generator.filteringQuality = quality.filteringQuality;
+    if (this.settings.softShadowMode === 'pcss') {
+      generator.frustumEdgeFalloff = 0.15;
+    }
+    this.applyShadowFilterMode(generator, quality.filteringQuality);
     this.configureShadowMapRefresh(generator);
     this.attachHybridCache(generator);
     return generator;
@@ -1291,31 +1310,123 @@ export class SceneShadowRuntime {
     }
   }
 
-  /** hybrid 对全部方向灯生成阴影；旧模式继续保留单一主方向灯策略。 */
+  /** 使用 Babylon 原生软影过滤：开启 PCSS 且支持 WebGL2 时启用接触硬化软影，否则回退 PCF。 */
+  private applyShadowFilterMode(generator: ShadowGenerator, filteringQuality: number): void {
+    if (this.settings.softShadowMode === 'pcss' && engineSupportsContactHardeningShadows(this.scene)) {
+      generator.useContactHardeningShadow = true;
+      generator.contactHardeningLightSizeUVRatio = 0.05;
+      generator.filteringQuality = filteringQuality;
+      return;
+    }
+    generator.usePercentageCloserFiltering = true;
+    generator.filteringQuality = filteringQuality;
+  }
+
+  /** hybrid 对全部方向灯生成阴影；旧模式继续保留单一主方向灯策略。稳态帧零数组/集合堆分配。 */
   private syncSecondaryDirectionals(): void {
-    const desired = this.isHybrid() && this.settings.enabled
-      ? new Set([...this.entityDirectionals.values()].filter(light => light !== this.primaryLight
-        && !light.isDisposed() && light.isEnabled() && light.intensity > 0))
-      : new Set<DirectionalLight>();
+    if (this.entityDirectionals.size === 0 && this.secondaryDirectionalGenerators.size === 0) return;
+    const allowSecondary = this.isHybrid() && this.settings.enabled;
     let changed = false;
-    for (const [light, generator] of this.secondaryDirectionalGenerators) {
-      if (!desired.has(light)) {
-        this.disposeGenerator(generator);
-        this.secondaryDirectionalGenerators.delete(light);
+    if (this.secondaryDirectionalGenerators.size > 0) {
+      for (const [light, generator] of this.secondaryDirectionalGenerators) {
+        const stillValid = allowSecondary
+          && light !== this.primaryLight
+          && !light.isDisposed()
+          && light.isEnabled()
+          && light.intensity > 0
+          && this.isRegisteredEntityDirectional(light);
+        if (!stillValid) {
+          this.disposeGenerator(generator);
+          this.secondaryDirectionalGenerators.delete(light);
+          changed = true;
+        }
+      }
+    }
+    if (allowSecondary) {
+      for (const light of this.entityDirectionals.values()) {
+        if (
+          light === this.primaryLight
+          || light.isDisposed()
+          || !light.isEnabled()
+          || light.intensity <= 0
+          || this.secondaryDirectionalGenerators.has(light)
+        ) {
+          continue;
+        }
+        this.secondaryDirectionalGenerators.set(light, this.createBasicGenerator(light));
         changed = true;
       }
     }
-    for (const light of desired) {
-      if (this.secondaryDirectionalGenerators.has(light)) continue;
-      this.secondaryDirectionalGenerators.set(light, this.createBasicGenerator(light));
-      changed = true;
-    }
     if (changed) { this.syncSceneMeshes(true); this.refreshReceiverLightDefines(); }
+  }
+
+  private isRegisteredEntityDirectional(target: DirectionalLight): boolean {
+    for (const light of this.entityDirectionals.values()) {
+      if (light === target) return true;
+    }
+    return false;
   }
 
   private disposeSecondaryDirectionals(): void {
     for (const generator of this.secondaryDirectionalGenerators.values()) this.disposeGenerator(generator);
     this.secondaryDirectionalGenerators.clear();
+  }
+
+  /** 零分配逐灯结构化快照校验，彻底消除每帧 filter/map/join 引起的字符串与数组 GC 压力。 */
+  private syncHybridLightSnapshot(hybrid: boolean, sceneLights: readonly Light[]): boolean {
+    const activeCamera = this.scene.activeCamera;
+    let changed = !this.hybridSnapshotValid || this.hybridSnapshotHybridMode !== hybrid;
+    let activeIndex = 0;
+
+    for (let i = 0; i < sceneLights.length; i += 1) {
+      const light = sceneLights[i];
+      if (light.isDisposed() || !light.isEnabled() || light.intensity <= 0) continue;
+      const generator = light.getShadowGenerator(activeCamera) ?? light.getShadowGenerator();
+      const shadowMapId = generator?.getShadowMap()?.uniqueId ?? -1;
+      let glowLen = -1;
+      let glowHash = 0;
+      if (light.metadata?.glowStripLight === true) {
+        const included = light.includedOnlyMeshes;
+        glowLen = included?.length ?? 0;
+        // 32 位整型混合指纹：零字符串分配，同时精确捕获列表顺序与元素 uniqueId 变化
+        let hash = 2166136261;
+        for (let k = 0; k < glowLen; k += 1) {
+          const includedMesh = included[k];
+          if (!includedMesh) continue;
+          hash ^= includedMesh.uniqueId;
+          hash = Math.imul(hash, 16777619);
+        }
+        glowHash = hash | 0;
+      }
+
+      if (
+        !changed && (
+          activeIndex >= this.hybridSnapshotActiveCount
+          || this.hybridSnapshotLights[activeIndex] !== light
+          || this.hybridSnapshotShadowMapIds[activeIndex] !== shadowMapId
+          || this.hybridSnapshotGlowLengths[activeIndex] !== glowLen
+          || this.hybridSnapshotGlowHashes[activeIndex] !== glowHash
+        )
+      ) {
+        changed = true;
+      }
+
+      this.hybridSnapshotLights[activeIndex] = light;
+      this.hybridSnapshotShadowMapIds[activeIndex] = shadowMapId;
+      this.hybridSnapshotGlowLengths[activeIndex] = glowLen;
+      this.hybridSnapshotGlowHashes[activeIndex] = glowHash;
+      activeIndex += 1;
+    }
+
+    if (activeIndex !== this.hybridSnapshotActiveCount) changed = true;
+    this.hybridSnapshotActiveCount = activeIndex;
+    this.hybridSnapshotLights.length = activeIndex;
+    this.hybridSnapshotShadowMapIds.length = activeIndex;
+    this.hybridSnapshotGlowLengths.length = activeIndex;
+    this.hybridSnapshotGlowHashes.length = activeIndex;
+    this.hybridSnapshotHybridMode = hybrid;
+    this.hybridSnapshotValid = true;
+    return changed;
   }
 
   private updateHybridMaterialLights(): void {
@@ -1332,17 +1443,19 @@ export class SceneShadowRuntime {
       }
       if (!hasActiveGlowLight) {
         if (this.hybridMaterialLightLimits.size || this.hybridMaterialObservers.size) this.restoreHybridMaterialLights();
+        this.hybridSnapshotValid = false;
         return;
       }
     }
-    const lights = sceneLights.filter(light => !light.isDisposed() && light.isEnabled() && light.intensity > 0);
-    const signature = (hybrid ? 'hybrid:' : 'glow:') + lights.map(light => `${light.uniqueId}:${(light.getShadowGenerator(this.scene.activeCamera)
-      ?? light.getShadowGenerator())?.getShadowMap()?.uniqueId ?? ''}:${light.metadata?.glowStripLight === true
-        ? light.includedOnlyMeshes.map(mesh => mesh.uniqueId).join('.') : ''}`).join(',');
-    if (!this.hybridMaterialsDirty && signature === this.hybridLightingSignature) return;
+    const snapshotChanged = this.syncHybridLightSnapshot(hybrid, sceneLights);
+    if (!this.hybridMaterialsDirty && !snapshotChanged) return;
     this.hybridMaterialsDirty = false;
-    this.hybridLightingSignature = signature;
-    const count = hybrid ? lights.filter(light => light.metadata?.glowStripLight !== true).length : 0;
+    let count = 0;
+    if (hybrid) {
+      for (let i = 0; i < this.hybridSnapshotActiveCount; i += 1) {
+        if (this.hybridSnapshotLights[i].metadata?.glowStripLight !== true) count += 1;
+      }
+    }
     const samplerLimit = this.scene.getEngine().getCaps().maxTexturesImageUnits;
     const errors = new Set<string>();
     const materialTargets = new Map<PBRMaterial | StandardMaterial, number>();
@@ -1428,7 +1541,12 @@ export class SceneShadowRuntime {
     this.hybridMaterialLightLimits.clear();
     this.hybridValidationErrors = [];
     this.hybridValidationSignature = '';
-    this.hybridLightingSignature = '';
+    this.hybridSnapshotValid = false;
+    this.hybridSnapshotActiveCount = 0;
+    this.hybridSnapshotLights.length = 0;
+    this.hybridSnapshotShadowMapIds.length = 0;
+    this.hybridSnapshotGlowLengths.length = 0;
+    this.hybridSnapshotGlowHashes.length = 0;
     this.hybridMaterialsDirty = true;
     this.clearHybridMaterialObservers();
   }

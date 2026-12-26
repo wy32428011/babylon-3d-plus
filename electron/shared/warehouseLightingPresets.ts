@@ -13,6 +13,10 @@ export type WarehouseLightingPresetId =
   | 'warehouse-dark-screen'
   | 'warehouse-outdoor'
   | 'babylon-default';
+export type RealisticLightingPresetId =
+  | 'photorealistic-daylight'
+  | 'photorealistic-showroom'
+  | 'photorealistic-night';
 export type WarehouseQualityTier = 'performance' | 'standard' | 'high';
 
 export type WarehouseLightingPresetDefinition = {
@@ -32,6 +36,19 @@ export const WAREHOUSE_LIGHTING_PRESETS: readonly WarehouseLightingPresetDefinit
   Object.freeze({ id: 'warehouse-dark-screen', name: '科技暗黑大屏', subtitle: '深蓝底色 · 突出告警与轨迹' }),
   Object.freeze({ id: 'warehouse-outdoor', name: '室外物流园区', subtitle: '日光主投 · 远距级联阴影' }),
   Object.freeze({ id: 'babylon-default', name: 'Babylon 默认', subtitle: '官方默认环境光 · 还原初始光照与阴影' }),
+]);
+
+export type RealisticLightingPresetDefinition = {
+  readonly id: RealisticLightingPresetId;
+  readonly name: string;
+  readonly subtitle: string;
+};
+
+/** 独立于旧仓储四套预设的照片级写实工业预设：结合 PBR Neutral / ACES、IBL 层次、PCSS 软影、SSAO2 与 SSR 反射。 */
+export const REALISTIC_LIGHTING_PRESETS: readonly RealisticLightingPresetDefinition[] = Object.freeze([
+  Object.freeze({ id: 'photorealistic-daylight', name: '写实日光厂房', subtitle: 'PBR Neutral 真色彩 · PCSS 软影 · 高清 SSAO · 地坪 SSR 反射' }),
+  Object.freeze({ id: 'photorealistic-showroom', name: '照片级金属展厅', subtitle: '高动态棚拍 IBL · 高清 SSR 反射 · 锐化微暗角' }),
+  Object.freeze({ id: 'photorealistic-night', name: '写实工业夜景', subtitle: '电影级冷暖光比 · 柔和泛光 · 深度大气雾 · 倒影质感' }),
 ]);
 
 export const WAREHOUSE_QUALITY_TIERS: readonly WarehouseQualityTierDefinition[] = Object.freeze([
@@ -110,12 +127,20 @@ export function applyWarehouseLightingPreset(
     delete nextShadows.excludeEnvironmentShellCasters;
     delete nextShadows.mobileBlobShadows;
     delete nextShadows.color;
+    delete nextShadows.softShadowMode;
 
     const nextAppearance: SceneAppearanceConfig = {
       ...appearance,
       ...DEFAULT_SCENE_APPEARANCE_CONFIG,
     };
     delete nextAppearance.ssaoMode;
+    delete nextAppearance.ssrMode;
+    delete nextAppearance.toneMappingType;
+    delete nextAppearance.ditheringEnabled;
+    delete nextAppearance.sharpenAmount;
+    delete nextAppearance.vignetteWeight;
+    delete nextAppearance.saturation;
+    delete nextAppearance.bloomThreshold;
 
     return {
       lighting: normalizeSceneLightingConfig({
@@ -144,6 +169,16 @@ export function applyWarehouseLightingPreset(
   delete commonShadows.mobileBlobShadows;
   delete commonShadows.excludeEnvironmentShellCasters;
   delete commonShadows.color;
+  delete commonShadows.softShadowMode;
+
+  const cleanWarehouseAppearance: SceneAppearanceConfig = { ...appearance };
+  delete cleanWarehouseAppearance.ssrMode;
+  delete cleanWarehouseAppearance.toneMappingType;
+  delete cleanWarehouseAppearance.ditheringEnabled;
+  delete cleanWarehouseAppearance.sharpenAmount;
+  delete cleanWarehouseAppearance.vignetteWeight;
+  delete cleanWarehouseAppearance.saturation;
+  delete cleanWarehouseAppearance.bloomThreshold;
 
   if (presetId === 'warehouse-bright') {
     return {
@@ -157,7 +192,7 @@ export function applyWarehouseLightingPreset(
         bake: { ...lighting.bake, enabled: false },
       }),
       appearance: normalizeSceneAppearanceConfig({
-        ...appearance,
+        ...cleanWarehouseAppearance,
         backgroundColor: '#e3eaf1',
         skyboxVisible: false,
         exposure: 1.08,
@@ -183,7 +218,7 @@ export function applyWarehouseLightingPreset(
         bake: { ...lighting.bake, enabled: false },
       }),
       appearance: normalizeSceneAppearanceConfig({
-        ...appearance,
+        ...cleanWarehouseAppearance,
         backgroundColor: '#0c1624',
         skyboxVisible: false,
         exposure: 1.1,
@@ -211,7 +246,7 @@ export function applyWarehouseLightingPreset(
       bake: { ...lighting.bake, enabled: false },
     }),
     appearance: normalizeSceneAppearanceConfig({
-      ...appearance,
+      ...cleanWarehouseAppearance,
       backgroundColor: '#d9e6f2',
       skyboxVisible: true,
       exposure: 1.06,
@@ -221,6 +256,140 @@ export function applyWarehouseLightingPreset(
       bloomEnabled: false,
       ssaoMode: 'balanced',
       fogEnabled: false,
+    }),
+  };
+}
+
+/** 应用照片级写实工业氛围预设，保留既有分类规则、已保存烘焙资产和自定义扩展字段。 */
+export function applyRealisticLightingPreset(
+  currentLighting: SceneLightingConfig | undefined,
+  currentAppearance: SceneAppearanceConfig | undefined,
+  presetId: RealisticLightingPresetId,
+): { lighting: SceneLightingConfig; appearance: SceneAppearanceConfig } {
+  const lighting = normalizeSceneLightingConfig(currentLighting);
+  const appearance = normalizeSceneAppearanceConfig(currentAppearance);
+
+  const baseShadows: SceneLightingConfig['shadows'] = {
+    ...lighting.shadows,
+    enabled: true,
+    managementMode: 'automatic',
+    respectEntityShadowOverrides: true,
+    skipGeneratedCargoCasters: true,
+    skipSmallCastersMeters: 0.5,
+    quality: 'quality',
+    softShadowMode: 'pcss',
+    darkness: 0,
+    bias: 0.0005,
+    normalBias: 0.015,
+  };
+  delete baseShadows.receiverScope;
+  delete baseShadows.mobileBlobShadows;
+  delete baseShadows.color;
+
+  if (presetId === 'photorealistic-daylight') {
+    return {
+      lighting: normalizeSceneLightingConfig({
+        ...lighting,
+        main: { ...lighting.main, source: 'managed', enabled: true, color: '#fff6ea', azimuthDegrees: 318, elevationDegrees: 44, intensity: 3.2 },
+        fill: { ...lighting.fill, intensity: 0.24, color: '#d4e4f7', groundColor: '#3d3a36' },
+        environmentIntensity: 0.72,
+        environment: { ...lighting.environment, source: 'sandbox', preset: 'warehouse-bright', rotationDegrees: 22 },
+        shadows: { ...baseShadows, ambientDarkening: 0.48, distanceMeters: 160, excludeEnvironmentShellCasters: true },
+        bake: { ...lighting.bake, enabled: false },
+      }),
+      appearance: normalizeSceneAppearanceConfig({
+        ...appearance,
+        backgroundColor: '#d8e3ee',
+        skyboxVisible: true,
+        exposure: 1.06,
+        contrast: 1.08,
+        toneMappingEnabled: true,
+        toneMappingType: 'pbr-neutral',
+        ditheringEnabled: true,
+        sharpenAmount: 0.22,
+        vignetteWeight: 1.2,
+        saturation: 8,
+        glowIntensity: 0.45,
+        bloomEnabled: true,
+        bloomWeight: 0.12,
+        bloomThreshold: 1.05,
+        ssaoMode: 'high',
+        ssrMode: 'balanced',
+        fogEnabled: false,
+      }),
+    };
+  }
+
+  if (presetId === 'photorealistic-showroom') {
+    const showroomEnv: NonNullable<SceneLightingConfig['environment']> = {
+      ...lighting.environment,
+      source: 'sandbox',
+      rotationDegrees: GLB_STANDARD_ENVIRONMENT_ROTATION_DEGREES,
+    };
+    delete showroomEnv.preset;
+    return {
+      lighting: normalizeSceneLightingConfig({
+        ...lighting,
+        main: { ...lighting.main, source: 'managed', enabled: true, color: '#fff3e2', azimuthDegrees: 42, elevationDegrees: 48, intensity: 3.0 },
+        fill: { ...lighting.fill, intensity: 0.2, color: '#dce8f8', groundColor: '#2a2d33' },
+        environmentIntensity: 0.92,
+        environment: showroomEnv,
+        shadows: { ...baseShadows, ambientDarkening: 0.52, color: '#141c28', distanceMeters: 140, excludeEnvironmentShellCasters: true },
+        bake: { ...lighting.bake, enabled: false },
+      }),
+      appearance: normalizeSceneAppearanceConfig({
+        ...appearance,
+        backgroundColor: '#1b2029',
+        skyboxVisible: true,
+        exposure: 1.04,
+        contrast: 1.12,
+        toneMappingEnabled: true,
+        ditheringEnabled: true,
+        sharpenAmount: 0.28,
+        vignetteWeight: 1.6,
+        saturation: 6,
+        glowIntensity: 0.55,
+        bloomEnabled: true,
+        bloomWeight: 0.16,
+        bloomThreshold: 0.95,
+        ssaoMode: 'high',
+        ssrMode: 'high',
+        fogEnabled: false,
+      }),
+    };
+  }
+
+  return {
+    lighting: normalizeSceneLightingConfig({
+      ...lighting,
+      main: { ...lighting.main, source: 'managed', enabled: true, color: '#c4dcff', azimuthDegrees: 312, elevationDegrees: 46, intensity: 2.8 },
+      fill: { ...lighting.fill, intensity: 0.16, color: '#4d6f9e', groundColor: '#101826' },
+      environmentIntensity: 0.55,
+      environment: { ...lighting.environment, source: 'sandbox', preset: 'warehouse-dark', rotationDegrees: 15 },
+      shadows: { ...baseShadows, ambientDarkening: 0.54, color: '#070e1c', distanceMeters: 150, excludeEnvironmentShellCasters: true },
+      bake: { ...lighting.bake, enabled: false },
+    }),
+    appearance: normalizeSceneAppearanceConfig({
+      ...appearance,
+      backgroundColor: '#0a1220',
+      skyboxVisible: false,
+      exposure: 1.1,
+      contrast: 1.15,
+      toneMappingEnabled: true,
+      ditheringEnabled: true,
+      sharpenAmount: 0.2,
+      vignetteWeight: 1.8,
+      saturation: 10,
+      glowIntensity: 0.72,
+      bloomEnabled: true,
+      bloomWeight: 0.2,
+      bloomThreshold: 0.88,
+      ssaoMode: 'balanced',
+      ssrMode: 'balanced',
+      fogEnabled: true,
+      fogColor: '#0e1d33',
+      fogStart: 160,
+      fogEnd: 680,
     }),
   };
 }
@@ -248,7 +417,10 @@ export function applyWarehouseQualityTier(
     nextShadows.distanceMeters = 0;
     nextShadows.skipSmallCastersMeters = 0.8;
     nextShadows.mobileBlobShadows = true;
+    delete nextShadows.softShadowMode;
     delete nextAppearance.ssaoMode;
+    delete nextAppearance.ssrMode;
+    delete nextAppearance.sharpenAmount;
     nextAppearance.bloomEnabled = false;
   } else if (tier === 'standard') {
     nextShadows.quality = 'balanced';
@@ -256,7 +428,9 @@ export function applyWarehouseQualityTier(
     nextShadows.distanceMeters = 0;
     nextShadows.skipSmallCastersMeters = 0.8;
     delete nextShadows.mobileBlobShadows;
+    delete nextShadows.softShadowMode;
     nextAppearance.ssaoMode = 'balanced';
+    delete nextAppearance.ssrMode;
   } else {
     nextShadows.quality = 'quality';
     delete nextShadows.receiverScope;
@@ -287,7 +461,10 @@ export function detectWarehouseQualityTier(
     && shadows.distanceMeters === 0
     && shadows.skipSmallCastersMeters === 0.8
     && shadows.mobileBlobShadows === true
+    && !shadows.softShadowMode
     && !appearance.ssaoMode
+    && !appearance.ssrMode
+    && !(appearance.sharpenAmount && appearance.sharpenAmount > 0)
     && !appearance.bloomEnabled
   ) {
     return 'performance';
@@ -298,7 +475,9 @@ export function detectWarehouseQualityTier(
     && shadows.distanceMeters === 0
     && shadows.skipSmallCastersMeters === 0.8
     && !shadows.mobileBlobShadows
+    && !shadows.softShadowMode
     && appearance.ssaoMode === 'balanced'
+    && !appearance.ssrMode
   ) {
     return 'standard';
   }

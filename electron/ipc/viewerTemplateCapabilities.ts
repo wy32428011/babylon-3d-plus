@@ -116,8 +116,8 @@ export function createViewerTemplateCapabilities(
     },
     openingPackages: { runtimeApiVersion: 1, renderers: ['reference-huishan', 'timeline', 'prismatic-genesis'], isolatedPlayback: true },
     lightingCodecs: { configVersions: [2, 3], lightmapEncodings: ['rgbm', 'rgbm-gamma', 'rgbm-linear-mips-v1', 'rgbm-gamma-mips-v1'], mipRecipes: [LIGHTING_LIGHTMAP_MIP_RECIPE] },
-    shadowModes: ['automatic-v1', 'warehouse-shadow-filters-v1', 'shadow-appearance-v1'],
-    appearanceFeatures: ['ssao2-v1'],
+    shadowModes: ['automatic-v1', 'warehouse-shadow-filters-v1', 'shadow-appearance-v1', 'pcss-v1'],
+    appearanceFeatures: ['ssao2-v1', 'ssr-v1', 'realistic-post-v1'],
     builtinEnvironments: ['sandbox-default-v1', 'warehouse-bright-v1', 'warehouse-dark-v1'],
   });
 }
@@ -156,7 +156,17 @@ async function checkTemplate(
     (lighting?.shadows.ambientDarkening ?? 0) > 0
     || (lighting?.shadows.color && lighting.shadows.color !== '#000000'),
   );
+  const needsPcssShadows = lighting?.shadows.softShadowMode === 'pcss';
   const needsSsao = appearance?.ssaoMode === 'balanced' || appearance?.ssaoMode === 'high';
+  const needsSsr = appearance?.ssrMode === 'balanced' || appearance?.ssrMode === 'high';
+  const needsRealisticPost = Boolean(
+    appearance?.toneMappingType
+    || appearance?.ditheringEnabled === true
+    || (appearance?.sharpenAmount ?? 0) > 0
+    || (appearance?.vignetteWeight ?? 0) > 0
+    || (appearance?.saturation !== undefined && Math.abs(appearance.saturation) > 0.001)
+    || appearance?.bloomThreshold !== undefined,
+  );
   const builtinEnvPreset = lighting?.environment?.source === 'sandbox' ? lighting.environment.preset : undefined;
   const requiredBuiltinEnvId = builtinEnvPreset === 'warehouse-bright'
     ? 'warehouse-bright-v1'
@@ -173,7 +183,10 @@ async function checkTemplate(
     && !needsAutomaticShadows
     && !needsWarehouseShadowFilters
     && !needsShadowAppearance
+    && !needsPcssShadows
     && !needsSsao
+    && !needsSsr
+    && !needsRealisticPost
     && !requiredBuiltinEnvId
     && !needsSkybox
     && !needsSceneVersion
@@ -184,7 +197,7 @@ async function checkTemplate(
   const filesByPath = new Map(templateFiles.map(file => [file.destinationRelativePath, file]));
   const manifestFile = filesByPath.get(VIEWER_TEMPLATE_CAPABILITIES_PATH);
   if (!manifestFile && coreOnly) return;
-  if (!manifestFile) throw new Error(`Viewer 模板尚不支持当前${needsSkybox || needsSceneVersion || requiredBuiltinEnvId ? '场景版本或环境资源' : needsAutomaticShadows || needsWarehouseShadowFilters || needsShadowAppearance ? '全场景自动阴影' : needsSsao ? '实时接触暗影（SSAO2）' : needsLightingCodecs ? '光照配置或贴图编码' : '开场动画'}。${REBUILD_HINT}`);
+  if (!manifestFile) throw new Error(`Viewer 模板尚不支持当前${needsSkybox || needsSceneVersion || requiredBuiltinEnvId ? '场景版本或环境资源' : needsAutomaticShadows || needsWarehouseShadowFilters || needsShadowAppearance || needsPcssShadows ? '全场景自动阴影' : needsSsao || needsSsr || needsRealisticPost ? '实时接触暗影（SSAO2）与写实后处理' : needsLightingCodecs ? '光照配置或贴图编码' : '开场动画'}。${REBUILD_HINT}`);
   if (manifestFile.size <= 0 || manifestFile.size > MAX_MANIFEST_BYTES) throw invalidManifest();
   let manifest: ViewerTemplateCapabilities;
   try {
@@ -210,8 +223,17 @@ async function checkTemplate(
   if (needsShadowAppearance && !manifest.shadowModes?.includes('shadow-appearance-v1')) {
     throw new Error(`Viewer 模板不支持阴影颜色与环境压暗配置。${REBUILD_HINT}`);
   }
+  if (needsPcssShadows && !manifest.shadowModes?.includes('pcss-v1')) {
+    throw new Error(`Viewer 模板不支持接触硬化软影（PCSS）配置。${REBUILD_HINT}`);
+  }
   if (needsSsao && !manifest.appearanceFeatures?.includes('ssao2-v1')) {
     throw new Error(`Viewer 模板不支持实时接触暗影（SSAO2）。${REBUILD_HINT}`);
+  }
+  if (needsSsr && !manifest.appearanceFeatures?.includes('ssr-v1')) {
+    throw new Error(`Viewer 模板不支持实时屏幕空间反射（SSR）。${REBUILD_HINT}`);
+  }
+  if (needsRealisticPost && !manifest.appearanceFeatures?.includes('realistic-post-v1')) {
+    throw new Error(`Viewer 模板不支持写实色调映射与高级后期配置。${REBUILD_HINT}`);
   }
   if (requiredBuiltinEnvId && !manifest.builtinEnvironments?.includes(requiredBuiltinEnvId)) {
     throw new Error(`Viewer 模板不包含内置仓储环境贴图（${requiredBuiltinEnvId}）。${REBUILD_HINT}`);
