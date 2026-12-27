@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useDeploymentExport } from '../deployment/useDeploymentExport';
 import { useDigitalTwinPublish } from '../deployment/useDigitalTwinPublish';
 import { ConsolePanel } from '../panels/ConsolePanel';
@@ -19,12 +19,21 @@ import { useElementFullscreen } from '../../shared/ui/useElementFullscreen';
 import { getTruncatedLabelText } from '../../shared/ui/truncatedLabelTitle';
 import type { AppUpdateState } from '../../../electron/shared/appUpdate';
 import type { EditorLicenseStatusSnapshot } from '../../../electron/shared/editorLicense';
+import {
+  getAgentLicenseToolbarMeta,
+  resolveAgentEntryVisibility,
+  subscribeEditorAgentLicenseStatus,
+  useAgentLicenseLiteStore,
+} from '../agent/store/agentLicenseLiteStore';
+import { registerAgentHostDialogOpener } from '../agent/ViewportDiagnosticBridge';
 import styles from './EditorLayout.module.css';
 
 const loadDeploymentExportDialog = () => import('../deployment/DeploymentExportDialog').then(module => ({ default: module.DeploymentExportDialog }));
 const loadDigitalTwinPublishDialog = () => import('../deployment/DigitalTwinPublishDialog').then(module => ({ default: module.DigitalTwinPublishDialog }));
 const loadLightingBakeManager = () => import('../panels/LightingBakeManager').then(module => ({ default: module.LightingBakeManager }));
 const loadHistoryReplaySettings = () => import('../history/HistoryReplaySettingsDialog').then(module => ({ default: module.HistoryReplaySettingsDialog }));
+const loadEditorAgentLicenseDialog = () => import('../agent/ui/EditorAgentLicenseDialog').then(module => ({ default: module.EditorAgentLicenseDialog }));
+const LazyEditorAgentHost = lazy(() => import('../agent/ui/EditorAgentHost').then(module => ({ default: module.EditorAgentHost })));
 
 const TOOL_SHORTCUTS: Record<string, TransformTool> = {
   e: 'translate',
@@ -48,6 +57,7 @@ function hasVisibleEditorOverlay(): boolean {
     document.querySelector('.mqtt-config-dialog-backdrop')
     || document.querySelector('.fetch-config-dialog-backdrop')
     || document.querySelector('.console-dialog-backdrop')
+    || document.querySelector('[data-editor-agent-panel="true"]')
     || document.querySelector('[role="dialog"]'),
   );
 }
@@ -84,6 +94,34 @@ export function EditorLayout({
   const [isDeploymentExportDialogOpen, setDeploymentExportDialogOpen] = useState(false);
   const [isDigitalTwinPublishDialogOpen, setDigitalTwinPublishDialogOpen] = useState(false);
   const [isHistoryReplaySettingsOpen, setHistoryReplaySettingsOpen] = useState(false);
+  const agentLicenseStatus = useAgentLicenseLiteStore((state) => state.licenseStatus);
+  const agentLicenseDialogOpen = useAgentLicenseLiteStore((state) => state.licenseDialogOpen);
+  const agentDrawerOpen = useAgentLicenseLiteStore((state) => state.drawerOpen);
+  const setAgentLicenseDialogOpen = useAgentLicenseLiteStore((state) => state.setLicenseDialogOpen);
+  const agentLicenseMeta = getAgentLicenseToolbarMeta(agentLicenseStatus);
+  const agentVisibility = resolveAgentEntryVisibility(agentLicenseStatus, agentDrawerOpen);
+
+  useEffect(() => subscribeEditorAgentLicenseStatus(), []);
+  useEffect(
+    () =>
+      registerAgentHostDialogOpener((target) => {
+        switch (target) {
+          case 'digital-twin-publish':
+            setDigitalTwinPublishDialogOpen(true);
+            return true;
+          case 'deployment-export':
+            setDeploymentExportDialogOpen(true);
+            return true;
+          case 'lighting-manager':
+            useEditorStore.getState().openLightingManager({ tab: 'overview' });
+            return true;
+          case 'history-replay':
+            setHistoryReplaySettingsOpen(true);
+            return true;
+        }
+      }),
+    [],
+  );
   const sceneSessionId = useEditorStore(state => state.sceneSessionId);
   const lightingManagerOpen = useEditorStore(state => state.lightingManagerOpen);
   const [performanceHudVisible, setPerformanceHudVisible] = useState(true);
@@ -451,6 +489,8 @@ export function EditorLayout({
         onCheckForUpdate={onCheckForUpdate}
         licenseStatus={licenseStatus}
         onOpenLicenseDialog={onOpenLicenseDialog}
+        agentLicenseMeta={agentLicenseMeta}
+        onOpenAgentLicenseDialog={() => setAgentLicenseDialogOpen(true)}
         cadImportProgress={cadImportProgress}
         canDelete={!isRuntimePreview && canDelete}
         canUndo={!isRuntimePreview && canUndo}
@@ -484,6 +524,16 @@ export function EditorLayout({
         onClose={() => setHistoryReplaySettingsOpen(false)} />
       <LazyEditorDialog load={loadLightingBakeManager} title="光照与烘焙管理器" dialogProps={{}}
         open={lightingManagerOpen} onClose={() => useEditorStore.getState().closeLightingManager()} />
+      <LazyEditorDialog
+        load={loadEditorAgentLicenseDialog}
+        title="数字孪生智能体商业授权"
+        dialogProps={{
+          open: agentLicenseDialogOpen,
+          onClose: () => setAgentLicenseDialogOpen(false),
+        }}
+        open={agentLicenseDialogOpen}
+        onClose={() => setAgentLicenseDialogOpen(false)}
+      />
       <div className={styles.workspace}>
         <aside className={styles.leftColumn}>
           <HierarchyPanel readOnly={isRuntimePreview} />
@@ -502,7 +552,13 @@ export function EditorLayout({
         <aside className={styles.rightColumn} onMouseOverCapture={event => handleInspectorLabelMouseOver(event.target)}>
           <InspectorPanel readOnly={isRuntimePreview} />
         </aside>
+        <div id="editor-agent-dock-slot" className={styles.agentDockSlot} />
       </div>
+      {agentVisibility.licensed && !sceneFullscreen.isFullscreen ? (
+        <Suspense fallback={null}>
+          <LazyEditorAgentHost />
+        </Suspense>
+      ) : null}
       <ScenePreparationOverlay cancelling={isCancellingLoading} onCancel={() => void handleBackToHome(true)} />
     </div>
   );

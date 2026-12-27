@@ -18,6 +18,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { editorIpc, isTrustedEditorUrl, setEditorLicenseGuard, trustEditorWindow } from './ipc/trustedEditorIpc.js';
 import { initDefaultEditorLicenseService, type EditorLicenseService } from './license/editorLicenseService.js';
 import { registerLicenseIpc } from './ipc/licenseIpc.js';
+import { initDefaultAgentLicenseService } from './editor-agent/agentLicenseService.js';
+import { createEditorAgentRuntime, registerEditorAgentIpc } from './ipc/editorAgentIpc.js';
 import { guardEditorWindowClose, registerWindowCloseIpc } from './windowCloseGuard.js';
 import { registerAssetIpc } from './ipc/assetIpc.js';
 import { registerPaintingLineMapIpc } from './ipc/paintingLineMapIpc.js';
@@ -68,6 +70,7 @@ let mainWindowCloseGuard: ReturnType<typeof guardEditorWindowClose> | null = nul
 let editorLicenseService: EditorLicenseService | null = null;
 let disposeLicenseIpc: (() => void) | null = null;
 let disposeLicenseDeepLinkSubscription: (() => void) | null = null;
+let disposeEditorAgentIpc: (() => void) | null = null;
 let quitAfterWindowClose = false;
 const devServerUrl = !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined;
 const rendererEntryUrl = devServerUrl || pathToFileURL(path.join(__dirname, '../dist/index.html')).href;
@@ -408,6 +411,20 @@ if (instanceMode !== 'quit-for-deep-link') app.whenReady().then(() => {
     service: editorLicenseService,
     getMainWindow: () => mainWindowReference,
   });
+  const agentLicenseService = initDefaultAgentLicenseService({
+    userDataDir: app.getPath('userData'),
+    safeStorage,
+    installDir: app.isPackaged ? path.dirname(process.execPath) : null,
+  });
+  const editorAgentRuntime = createEditorAgentRuntime({
+    userDataDir: app.getPath('userData'),
+    safeStorage,
+    licenseService: agentLicenseService,
+  });
+  disposeEditorAgentIpc = registerEditorAgentIpc({
+    runtime: editorAgentRuntime,
+    getMainWindow: () => mainWindowReference,
+  });
   disposeLicenseDeepLinkSubscription = editorLicenseService.subscribe((snapshot) => {
     if (snapshot.licensed) {
       queueMicrotask(() => {
@@ -468,6 +485,8 @@ app.on('before-quit', (event) => {
 
   disposeLicenseDeepLinkSubscription?.();
   disposeLicenseDeepLinkSubscription = null;
+  disposeEditorAgentIpc?.();
+  disposeEditorAgentIpc = null;
   disposeLicenseIpc?.();
   disposeLicenseIpc = null;
   disposeAppUpdateIpc();

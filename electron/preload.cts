@@ -80,6 +80,32 @@ import type {
   EditorLicensePickFileResult,
   EditorLicenseStatusSnapshot,
 } from './shared/editorLicense.js';
+import type {
+  EditorAgentApi,
+  EditorAgentAppendExecutionResultRequest,
+  EditorAgentCancelChatStreamRequest,
+  EditorAgentCancelConfirmationRequest,
+  EditorAgentConsumeConfirmationRequest,
+  EditorAgentCreateSessionRequest,
+  EditorAgentDeleteSessionRequest,
+  EditorAgentGetSessionRequest,
+  EditorAgentIssueConfirmationRequest,
+  EditorAgentKnowledgeListDocsRequest,
+  EditorAgentKnowledgeSearchRequest,
+  EditorAgentLicenseActivateFromFileRequest,
+  EditorAgentLicenseActivateRequest,
+  EditorAgentLicenseStatusSnapshot,
+  EditorAgentModelConfigSaveRequest,
+  EditorAgentModelConfigTestRequest,
+  EditorAgentPrivateKnowledgeDocDeleteRequest,
+  EditorAgentPrivateKnowledgeDocSaveRequest,
+  EditorAgentRegisterRendererToolsRequest,
+  EditorAgentRendererToolInvokeRequest,
+  EditorAgentRendererToolInvokeResponse,
+  EditorAgentRunCopilotWorkflowRequest,
+  EditorAgentSendChatStreamRequest,
+  EditorAgentStreamEvent,
+} from './shared/editorAgent.js';
 
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 
@@ -398,6 +424,79 @@ if (isTrustedPreloadPage()) contextBridge.exposeInMainWorld('editorApi', {
     ipcRenderer.on('license:statusChanged', listener);
     return () => ipcRenderer.removeListener('license:statusChanged', listener);
   },
+  editorAgent: {
+    getLicenseStatus: () => ipcRenderer.invoke('editor-agent:license:getStatus'),
+    activateLicense: (request: EditorAgentLicenseActivateRequest) =>
+      ipcRenderer.invoke('editor-agent:license:activate', request),
+    pickLicenseFileContent: () => ipcRenderer.invoke('editor-agent:license:pickFileContent'),
+    selectAndActivateLicenseFile: () =>
+      ipcRenderer.invoke('editor-agent:license:selectAndActivateFile'),
+    activateLicenseFromFileContent: (request: EditorAgentLicenseActivateFromFileRequest) =>
+      ipcRenderer.invoke('editor-agent:license:activateFromFileContent', request),
+    deactivateLicense: () => ipcRenderer.invoke('editor-agent:license:deactivate'),
+    onLicenseStatusChanged: (
+      handler: (status: EditorAgentLicenseStatusSnapshot) => void,
+    ): (() => void) => {
+      const listener = (_event: IpcRendererEvent, payload: EditorAgentLicenseStatusSnapshot) =>
+        handler(payload);
+      ipcRenderer.on('editor-agent:license:statusChanged', listener);
+      return () => ipcRenderer.removeListener('editor-agent:license:statusChanged', listener);
+    },
+    getModelConfig: () => ipcRenderer.invoke('editor-agent:model:getConfig'),
+    saveModelConfig: (request: EditorAgentModelConfigSaveRequest) =>
+      ipcRenderer.invoke('editor-agent:model:saveConfig', request),
+    testModelConfig: (request?: EditorAgentModelConfigTestRequest) =>
+      ipcRenderer.invoke('editor-agent:model:testConfig', request),
+    searchKnowledge: (request: EditorAgentKnowledgeSearchRequest) =>
+      ipcRenderer.invoke('editor-agent:knowledge:search', request),
+    listKnowledgeDocs: (request?: EditorAgentKnowledgeListDocsRequest) =>
+      ipcRenderer.invoke('editor-agent:knowledge:listDocs', request),
+    saveKnowledgeDoc: (request: EditorAgentPrivateKnowledgeDocSaveRequest) =>
+      ipcRenderer.invoke('editor-agent:knowledge:saveDoc', request),
+    deleteKnowledgeDoc: (request: EditorAgentPrivateKnowledgeDocDeleteRequest) =>
+      ipcRenderer.invoke('editor-agent:knowledge:deleteDoc', request),
+    listSessions: () => ipcRenderer.invoke('editor-agent:session:list'),
+    getSession: (request: EditorAgentGetSessionRequest) =>
+      ipcRenderer.invoke('editor-agent:session:get', request),
+    createSession: (request?: EditorAgentCreateSessionRequest) =>
+      ipcRenderer.invoke('editor-agent:session:create', request),
+    deleteSession: (request: EditorAgentDeleteSessionRequest) =>
+      ipcRenderer.invoke('editor-agent:session:delete', request),
+    appendExecutionResult: (request: EditorAgentAppendExecutionResultRequest) =>
+      ipcRenderer.invoke('editor-agent:session:appendExecutionResult', request),
+    sendChatStream: (request: EditorAgentSendChatStreamRequest) =>
+      ipcRenderer.invoke('editor-agent:chat:sendStream', request),
+    cancelChatStream: (request: EditorAgentCancelChatStreamRequest) =>
+      ipcRenderer.invoke('editor-agent:chat:cancelStream', request),
+    runCopilotWorkflow: (request: EditorAgentRunCopilotWorkflowRequest) =>
+      ipcRenderer.invoke('editor-agent:copilot:runWorkflow', request),
+    onChatStreamEvent: (handler: (event: EditorAgentStreamEvent) => void): (() => void) => {
+      const listener = (_event: IpcRendererEvent, payload: EditorAgentStreamEvent) =>
+        handler(payload);
+      ipcRenderer.on('editor-agent:chat:streamEvent', listener);
+      return () => ipcRenderer.removeListener('editor-agent:chat:streamEvent', listener);
+    },
+    registerRendererTools: (request: EditorAgentRegisterRendererToolsRequest) =>
+      ipcRenderer.invoke('editor-agent:tools:registerRendererTools', request),
+    onRendererToolInvokeRequest: (
+      handler: (request: EditorAgentRendererToolInvokeRequest) => void,
+    ): (() => void) => {
+      const listener = (
+        _event: IpcRendererEvent,
+        payload: EditorAgentRendererToolInvokeRequest,
+      ) => handler(payload);
+      ipcRenderer.on('editor-agent:tools:invokeRequest', listener);
+      return () => ipcRenderer.removeListener('editor-agent:tools:invokeRequest', listener);
+    },
+    respondRendererToolInvoke: (response: EditorAgentRendererToolInvokeResponse) =>
+      ipcRenderer.invoke('editor-agent:tools:invokeResponse', response),
+    issueConfirmation: (request: EditorAgentIssueConfirmationRequest) =>
+      ipcRenderer.invoke('editor-agent:confirm:issue', request),
+    consumeConfirmation: (request: EditorAgentConsumeConfirmationRequest) =>
+      ipcRenderer.invoke('editor-agent:confirm:consume', request),
+    cancelConfirmation: (request: EditorAgentCancelConfirmationRequest) =>
+      ipcRenderer.invoke('editor-agent:confirm:cancel', request),
+  } satisfies EditorAgentApi,
   openNewEditorInstance: (): Promise<OpenNewEditorInstanceResult> => ipcRenderer.invoke('app:openNewEditorInstance'),
   getGpuProcessMemoryMetrics: (): Promise<import('./ipc/gpuProcessMemoryIpc.js').GpuProcessMemoryMetrics> =>
     ipcRenderer.invoke('system:get-gpu-process-memory'),

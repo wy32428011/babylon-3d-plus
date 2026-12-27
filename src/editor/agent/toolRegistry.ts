@@ -1,0 +1,1878 @@
+import type {
+  CadEnvPlanCardPayload,
+  CadSemanticRole,
+  EditorAgentApi,
+  EditorAgentCopilotWorkflowId,
+  EditorAgentIssueConfirmationRequest,
+  EditorAgentRendererToolInvokeRequest,
+  EditorAgentRendererToolInvokeResponse,
+  EditorAgentToolDefinition,
+  EditorAgentUiCard,
+} from '../../../electron/shared/editorAgent';
+import { createId } from '../../shared/ids';
+import type { AssetEntry } from '../assets/AssetDatabase';
+import type { DataPlatformChartAssetEntry } from '../assets/dataPlatformChartLibrary';
+import type { CadReferenceParseResult } from '../cad/cadReferenceCore';
+import type { CommandHistory } from '../commands/CommandHistory';
+import type { SceneDocument } from '../model/SceneDocument';
+import type { SceneModelEntranceEffect } from '../model/sceneModelEntrance';
+import type { SceneModelStatisticsSnapshot } from '../model/sceneModelStatistics';
+import { useEditorStore } from '../store/editorStore';
+import {
+  analyzeImportedCad,
+  applyCadEnvironmentPlan,
+  buildCadPlanConfirmationPreviewItems,
+  CAD_AGENT_TOOL_DEFINITIONS,
+  generateCadEnvironmentPlan,
+  loadCadParseResultsForScene,
+  type GenerateCadEnvironmentPlanOptions,
+} from './cad/index';
+import {
+  applyCinematicsAndPatrolPlan,
+  CINEMATICS_PATROL_TOOL_DEFINITIONS,
+  CINEMATICS_PATROL_TOOL_NAMES,
+  inspectCinematicsAndRoamState,
+  previewCinematicsAndPatrolPlan,
+} from './cinematics/cinematicsPatrolEngine';
+import {
+  applyModelOptimizationAction,
+  applySceneOptimizationAction,
+  applySpatialAnomalyFix,
+  auditModelOptimization,
+  auditSceneOptimization,
+  auditSpatialAnomalies,
+  MODEL_OPTIMIZATION_TOOL_DEFINITIONS,
+  MODEL_OPTIMIZATION_TOOL_NAMES,
+  previewModelOptimizationAction,
+  previewSceneOptimizationAction,
+  previewSpatialAnomalyFix,
+  SCENE_OPTIMIZATION_TOOL_DEFINITIONS,
+  SCENE_OPTIMIZATION_TOOL_NAMES,
+  SPATIAL_ANOMALY_TOOL_DEFINITIONS,
+  SPATIAL_ANOMALY_TOOL_NAMES,
+  type ModelOptimizationActionRequest,
+  type ModelOptimizationSafeActionKind,
+  type SceneOptimizationSafeActionKind,
+  type SceneOptimizationTuningRequest,
+  type SpatialAnomalyFixKind,
+} from './diagnostics/index';
+import {
+  applySmartLayoutAndArray,
+  inspectSpatialLayoutCandidates,
+  previewSmartLayoutAndArray,
+  SMART_LAYOUT_TOOL_DEFINITIONS,
+  SMART_LAYOUT_TOOL_NAMES,
+  type SmartLayoutOperationMode,
+  type SmartLayoutPlanRequest,
+} from './layout/smartLayoutEngine';
+import {
+  applyParametricAdjustments,
+  applyWorkbenchAuthoringPlan,
+  getRegisteredParametricWorkbenchSessionHook,
+  inspectParametricTargets,
+  inspectWorkbenchGlbStructure,
+  PARAMETRIC_ADJUSTMENT_TOOL_DEFINITIONS,
+  PARAMETRIC_ADJUSTMENT_TOOL_NAMES,
+  previewParametricAdjustments,
+  previewWorkbenchAuthoringPlan,
+  WORKBENCH_AUTHORING_TOOL_DEFINITIONS,
+  WORKBENCH_AUTHORING_TOOL_NAMES,
+  type ParametricAdjustmentRequestItem,
+  type ParametricWorkbenchSessionHook,
+} from './parametric/index';
+import {
+  applyBakeAndPublishFixes,
+  auditBakeAndPublishReadiness,
+  previewBakeAndPublishFixes,
+  PUBLISH_READINESS_TOOL_DEFINITIONS,
+  PUBLISH_READINESS_TOOL_NAMES,
+  type PublishReadinessFixKind,
+} from './publish/publishReadinessAuditor';
+import { getWindowEditorAgentApi } from './store/agentLicenseLiteStore';
+import {
+  registerConfirmedL2Precheck,
+  registerConfirmedL2ToolExecutor,
+  registerLocalFallbackWorkflowRunner,
+  type ConfirmedL2ExecutionOutcome,
+} from './store/editorAgentStore';
+import {
+  applyTwinWiringPlan,
+  auditTwinSimulationAndWiring,
+  previewTwinWiringPlan,
+  TWIN_WIRING_TOOL_DEFINITIONS,
+  TWIN_WIRING_TOOL_NAMES,
+} from './twin/twinWiringEngine';
+import { getSceneViewportDiagnosticBridge } from './ViewportDiagnosticBridge';
+import {
+  captureAndDiagnoseViewport,
+  VIEWPORT_VISION_TOOL_DEFINITIONS,
+  VIEWPORT_VISION_TOOL_NAMES,
+} from './vision/viewportVisionAdvisor';
+
+export interface EditorAgentHostSnapshot {
+  scene: SceneDocument;
+  sceneSessionId?: string;
+  history: CommandHistory;
+  hierarchySelectionIds: string[];
+  runtimeMode: 'edit' | 'preview';
+  projectAssets?: AssetEntry[];
+  syncedCharts?: DataPlatformChartAssetEntry[];
+  sceneModelStatistics?: SceneModelStatisticsSnapshot | null;
+}
+
+export interface EditorAgentHostAdapter {
+  getSnapshot: () => EditorAgentHostSnapshot;
+  commitSceneAndHistory: (input: {
+    scene: SceneDocument;
+    history: CommandHistory;
+    affectedEntityIds?: string[];
+    logMessage: string;
+  }) => void;
+  loadCadParseResults?: (
+    scene: SceneDocument,
+    cadEntityId?: string,
+  ) => Promise<Record<string, CadReferenceParseResult>>;
+  loadLibraryAssets?: () => Promise<AssetEntry[]>;
+  loadSyncedCharts?: () => Promise<DataPlatformChartAssetEntry[]>;
+  workbench?: ParametricWorkbenchSessionHook | null;
+}
+
+/** 默认宿主适配器：连接编辑器唯一权威 Zustand Store (useEditorStore)、CommandHistory 与本地离线资产/大屏缓存。 */
+export function createDefaultEditorAgentHostAdapter(): EditorAgentHostAdapter {
+  return {
+    getSnapshot: () => {
+      const state = useEditorStore.getState();
+      return {
+        scene: state.scene,
+        sceneSessionId: state.sceneSessionId,
+        history: state.history,
+        hierarchySelectionIds: state.hierarchySelectionIds,
+        runtimeMode: state.runtimeMode,
+        sceneModelStatistics: state.sceneModelStatistics,
+      };
+    },
+    commitSceneAndHistory: ({ scene, history, affectedEntityIds, logMessage }) => {
+      useEditorStore.setState((state) => {
+        const validSelected = (affectedEntityIds ?? []).filter((id) =>
+          Boolean(scene.entities[id]),
+        );
+        const nextSelection =
+          validSelected.length > 0
+            ? [validSelected[0]]
+            : state.hierarchySelectionIds.filter((id) => Boolean(scene.entities[id]));
+        const nextLogs = [
+          { id: createId('log_agent'), message: logMessage },
+          ...state.logs,
+        ].slice(0, 200);
+        return {
+          scene: {
+            ...scene,
+            selectedEntityId: nextSelection[0] ?? scene.selectedEntityId ?? null,
+          },
+          history,
+          hierarchySelectionIds: nextSelection,
+          logs: nextLogs,
+        };
+      });
+    },
+    loadCadParseResults: (scene, cadEntityId) =>
+      loadCadParseResultsForScene(scene, { cadEntityId }),
+    loadLibraryAssets: async () => {
+      if (typeof window === 'undefined' || !window.editorApi?.listProjectAssets) {
+        return [];
+      }
+      const res = await window.editorApi.listProjectAssets().catch(() => null);
+      return res?.assets ?? [];
+    },
+    loadSyncedCharts: async () => {
+      if (typeof window === 'undefined') return [];
+      const chartApi = (window.editorApi ?? {}) as {
+        listDataPlatformCharts?: () => Promise<{ charts?: DataPlatformChartAssetEntry[] } | null>;
+      };
+      if (!chartApi.listDataPlatformCharts) return [];
+      const res = await chartApi.listDataPlatformCharts().catch(() => null);
+      return res?.charts ?? [];
+    },
+  };
+}
+
+const MODEL_SAFE_ACTION_KINDS = new Set<ModelOptimizationSafeActionKind>([
+  'normalize_thin_instances',
+  'normalize_unit_scale',
+  'group_duplicate_models',
+  'clean_redundant_array_markers',
+]);
+
+const SCENE_SAFE_ACTION_KINDS = new Set<SceneOptimizationSafeActionKind>([
+  'cap_shadow_budget',
+  'disable_excess_scene_lights',
+  'enable_warehouse_shadow_filters',
+  'switch_to_warehouse_realtime_lighting',
+  'trim_postprocess_and_view_distance',
+  'pause_day_night_for_bake',
+  'downgrade_iframe_screens_to_texture',
+]);
+
+/** 汇总注册到 Electron 主进程 Orchestrator 的全部 8 大能力域渲染进程工具定义（含主进程工作流别名）。 */
+export const EDITOR_AGENT_RENDERER_TOOL_DEFINITIONS: readonly EditorAgentToolDefinition[] = (() => {
+  const base: EditorAgentToolDefinition[] = [
+    ...CAD_AGENT_TOOL_DEFINITIONS,
+    ...MODEL_OPTIMIZATION_TOOL_DEFINITIONS,
+    ...SCENE_OPTIMIZATION_TOOL_DEFINITIONS,
+    ...SPATIAL_ANOMALY_TOOL_DEFINITIONS,
+    ...PARAMETRIC_ADJUSTMENT_TOOL_DEFINITIONS,
+    ...WORKBENCH_AUTHORING_TOOL_DEFINITIONS,
+    ...SMART_LAYOUT_TOOL_DEFINITIONS,
+    ...TWIN_WIRING_TOOL_DEFINITIONS,
+    ...CINEMATICS_PATROL_TOOL_DEFINITIONS,
+    ...PUBLISH_READINESS_TOOL_DEFINITIONS,
+    ...VIEWPORT_VISION_TOOL_DEFINITIONS,
+  ];
+  const byName = new Map<string, EditorAgentToolDefinition>();
+  for (const item of base) {
+    byName.set(item.name, item);
+  }
+
+  const planCadDef = byName.get('plan_cad_environment');
+  if (planCadDef && !byName.has('generate_cad_environment_plan')) {
+    byName.set('generate_cad_environment_plan', {
+      ...planCadDef,
+      name: 'generate_cad_environment_plan',
+      domain: 'cad',
+    });
+  }
+
+  const modelDiagDef = byName.get(MODEL_OPTIMIZATION_TOOL_NAMES.diagnose);
+  if (modelDiagDef && !byName.has('audit_model_optimization')) {
+    byName.set('audit_model_optimization', {
+      ...modelDiagDef,
+      name: 'audit_model_optimization',
+      domain: 'optimization',
+    });
+  }
+
+  const sceneDiagDef = byName.get(SCENE_OPTIMIZATION_TOOL_NAMES.diagnose);
+  if (sceneDiagDef && !byName.has('audit_scene_optimization')) {
+    byName.set('audit_scene_optimization', {
+      ...sceneDiagDef,
+      name: 'audit_scene_optimization',
+      domain: 'optimization',
+    });
+  }
+
+  if (!byName.has('apply_safe_optimization_action')) {
+    byName.set('apply_safe_optimization_action', {
+      name: 'apply_safe_optimization_action',
+      title: '执行编辑器内安全优化动作',
+      description:
+        '在用户通过 confirmToken 二次确认后，通过 CommandHistory 执行编辑器内安全可逆优化动作（支持 Ctrl+Z 单步撤销）。',
+      riskTier: 'L2',
+      requiredFeatures: ['agent.optimize', 'agent.tools.write'],
+      executesIn: 'renderer',
+      domain: 'optimization',
+      parametersSchema: {
+        type: 'object',
+        properties: {
+          actionKind: { type: 'string' },
+          targetEntityIds: { type: 'array', items: { type: 'string' } },
+          folderName: { type: 'string' },
+          targetShadowQuality: { type: 'string', enum: ['performance', 'balanced'] },
+          maxActiveSceneLights: { type: 'number' },
+          targetViewDistanceMeters: { type: 'number' },
+          skipSmallCastersMeters: { type: 'number' },
+        },
+        required: ['actionKind'],
+      },
+    });
+  }
+
+  return [...byName.values()];
+})();
+
+function extractLayerOverrides(
+  raw: unknown,
+): Readonly<Record<string, CadSemanticRole>> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  return raw as Record<string, CadSemanticRole>;
+}
+
+function extractRoleModelAssetPaths(
+  raw: unknown,
+): Partial<Record<'rack_storage' | 'conveyor_path' | 'wall' | 'column', string>> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  return raw as Partial<Record<'rack_storage' | 'conveyor_path' | 'wall' | 'column', string>>;
+}
+
+function extractStringArray(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const items = raw.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+  return items.length > 0 ? items : undefined;
+}
+
+function normalizeParametricRequests(args: Record<string, unknown>): ParametricAdjustmentRequestItem[] {
+  const list = Array.isArray(args.requests)
+    ? args.requests
+    : Array.isArray(args.adjustments)
+      ? args.adjustments
+      : Array.isArray(args.changes)
+        ? args.changes
+        : [];
+  const normalized: ParametricAdjustmentRequestItem[] = [];
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const item = raw as Record<string, unknown>;
+    const parameterKey =
+      typeof item.parameterKey === 'string' ? item.parameterKey.trim() : '';
+    if (!parameterKey) continue;
+    const val = 'value' in item ? item.value : item.newValue;
+    normalized.push({
+      ...(typeof item.entityId === 'string' ? { entityId: item.entityId } : {}),
+      ...(typeof item.entityName === 'string' ? { entityName: item.entityName } : {}),
+      ...(typeof item.assetCode === 'string' ? { assetCode: item.assetCode } : {}),
+      ...(typeof item.deviceType === 'string' ? { deviceType: item.deviceType } : {}),
+      ...(item.targetScope === 'selected' ||
+      item.targetScope === 'all_matching' ||
+      item.targetScope === 'workbench'
+        ? { targetScope: item.targetScope }
+        : {}),
+      parameterKey,
+      value: val,
+    });
+  }
+  return normalized;
+}
+
+function resolveEffectiveWorkbench(
+  adapter: EditorAgentHostAdapter,
+): ParametricWorkbenchSessionHook | null {
+  return adapter.workbench ?? getRegisteredParametricWorkbenchSessionHook();
+}
+
+/**
+ * 供 CAD 2.0 预览卡片在用户调整图层语义映射、绑定本地资产库模型、修改层高/标高/门洞/AGV/光墙开关后，
+ * 原地无损重新生成最新 CAD 环境预览卡片。
+ */
+export async function recalculateCadEnvironmentPlanForCard(
+  options: GenerateCadEnvironmentPlanOptions & { planId?: string },
+  adapter: EditorAgentHostAdapter = createDefaultEditorAgentHostAdapter(),
+): Promise<CadEnvPlanCardPayload | null> {
+  const snapshot = adapter.getSnapshot();
+  const cadEntityId = options.cadEntityId ?? undefined;
+  const parseResultsByEntityId = adapter.loadCadParseResults
+    ? await adapter.loadCadParseResults(snapshot.scene, cadEntityId)
+    : {};
+  const analysis = analyzeImportedCad(snapshot.scene, {
+    cadEntityId,
+    parseResultsByEntityId,
+    layerRoleOverrides: options.layerRoleOverrides,
+  });
+  if (!analysis.primaryDrawing) return null;
+  const libraryAssets =
+    snapshot.projectAssets ??
+    (adapter.loadLibraryAssets ? await adapter.loadLibraryAssets() : undefined);
+  const { card } = generateCadEnvironmentPlan(analysis, {
+    ...options,
+    availableLibraryAssets: libraryAssets,
+    sceneForAssetMatching: snapshot.scene,
+  });
+  return card;
+}
+
+/**
+ * 响应主进程 Orchestrator 发起的 L0 / L1 渲染侧工具调用请求。
+ * L0/L1 工具保持 100% 纯只读/预览，绝不直接写入 SceneDocument！
+ */
+export async function invokeEditorAgentRendererTool(
+  request: EditorAgentRendererToolInvokeRequest,
+  adapter: EditorAgentHostAdapter = createDefaultEditorAgentHostAdapter(),
+): Promise<EditorAgentRendererToolInvokeResponse> {
+  const { invocationId, toolName } = request;
+  const args = request.args ?? {};
+  const snapshot = adapter.getSnapshot();
+  const { scene, sceneSessionId, hierarchySelectionIds, projectAssets, sceneModelStatistics } =
+    snapshot;
+  const selectedIds =
+    hierarchySelectionIds.length > 0
+      ? hierarchySelectionIds
+      : scene.selectedEntityId
+        ? [scene.selectedEntityId]
+        : [];
+  const workbench = resolveEffectiveWorkbench(adapter);
+  const liveTelemetry = getSceneViewportDiagnosticBridge()?.collectRuntimeTelemetry() ?? null;
+
+  try {
+    switch (toolName) {
+      case 'analyze_imported_cad': {
+        const cadEntityId =
+          typeof args.cadEntityId === 'string' && args.cadEntityId.trim()
+            ? args.cadEntityId.trim()
+            : undefined;
+        const parseResultsByEntityId = adapter.loadCadParseResults
+          ? await adapter.loadCadParseResults(scene, cadEntityId)
+          : {};
+        const report = analyzeImportedCad(scene, {
+          cadEntityId,
+          parseResultsByEntityId,
+          layerRoleOverrides: extractLayerOverrides(args.layerRoleOverrides),
+        });
+        if (!report.primaryDrawing) {
+          return {
+            invocationId,
+            ok: false,
+            summary:
+              report.warnings[0] ?? '当前场景尚未导入 CAD/DXF 参考图，请先从工具栏导入 CAD 图纸。',
+            data: report,
+            errorMessage: report.warnings[0] ?? '未找到 CAD 参考图实体。',
+          };
+        }
+        const d = report.primaryDrawing;
+        const summary = `已分析图纸「${d.drawingName}」（源单位 ${d.unitInfo.sourceUnitName} → m，×${d.unitInfo.unitScaleToMeters}）：米制跨度 ${d.effectiveBoundsMeters.size.x.toFixed(1)}m × ${d.effectiveBoundsMeters.size.z.toFixed(1)}m，共识别 ${d.layers.length} 个图层（墙体段 ${d.wallSegments.length}、立柱 ${d.columns.length}、货架库位 ${d.racks.length}、输送路径 ${d.conveyorPaths.length}、分区标注 ${d.zones.length}）。`;
+        return {
+          invocationId,
+          ok: true,
+          summary,
+          data: {
+            cadEntityId: d.cadEntityId,
+            drawingName: d.drawingName,
+            unitSummary: d.unitSummary,
+            boundsMeters: d.effectiveBoundsMeters,
+            counts: {
+              layers: d.layers.length,
+              walls: d.wallSegments.length,
+              columns: d.columns.length,
+              racks: d.racks.length,
+              conveyorPaths: d.conveyorPaths.length,
+              zones: d.zones.length,
+            },
+            layers: d.layers.map((l) => ({
+              layerName: l.layerName,
+              role: l.classification.role,
+              confidence: l.classification.confidence,
+              polylines: l.polylines.length,
+              instances: l.instances.length,
+            })),
+            warnings: report.warnings,
+          },
+        };
+      }
+
+      case 'generate_cad_environment_plan':
+      case 'plan_cad_environment': {
+        const cadEntityId =
+          typeof args.cadEntityId === 'string' && args.cadEntityId.trim()
+            ? args.cadEntityId.trim()
+            : undefined;
+        const parseResultsByEntityId = adapter.loadCadParseResults
+          ? await adapter.loadCadParseResults(scene, cadEntityId)
+          : {};
+        const layerRoleOverrides = extractLayerOverrides(args.layerRoleOverrides);
+        const analysis = analyzeImportedCad(scene, {
+          cadEntityId,
+          parseResultsByEntityId,
+          layerRoleOverrides,
+        });
+        if (!analysis.primaryDrawing) {
+          const msg =
+            analysis.warnings[0] ?? '当前场景尚未导入 CAD/DXF 参考图，请先从工具栏导入 .dxf 图纸。';
+          return {
+            invocationId,
+            ok: false,
+            summary: msg,
+            errorMessage: msg,
+          };
+        }
+        const libraryAssets =
+          projectAssets ??
+          (adapter.loadLibraryAssets ? await adapter.loadLibraryAssets() : undefined);
+        const planOptions: GenerateCadEnvironmentPlanOptions = {
+          cadEntityId,
+          ...(typeof args.wallHeightMeters === 'number'
+            ? { wallHeightMeters: args.wallHeightMeters }
+            : {}),
+          ...(typeof args.wallThicknessMeters === 'number'
+            ? { wallThicknessMeters: args.wallThicknessMeters }
+            : {}),
+          ...(typeof args.columnHeightMeters === 'number'
+            ? { columnHeightMeters: args.columnHeightMeters }
+            : {}),
+          ...(typeof args.generateFloor === 'boolean'
+            ? { generateFloor: args.generateFloor }
+            : {}),
+          ...(typeof args.floorColor === 'string' ? { floorColor: args.floorColor } : {}),
+          ...(typeof args.rackHeightMeters === 'number'
+            ? { rackHeightMeters: args.rackHeightMeters }
+            : {}),
+          ...(typeof args.rackLayers === 'number' ? { rackLayers: args.rackLayers } : {}),
+          ...(typeof args.conveyorElevationMeters === 'number'
+            ? { conveyorElevationMeters: args.conveyorElevationMeters }
+            : {}),
+          ...(typeof args.conveyorWidthMeters === 'number'
+            ? { conveyorWidthMeters: args.conveyorWidthMeters }
+            : {}),
+          ...(typeof args.elevationOffsetMeters === 'number'
+            ? { elevationOffsetMeters: args.elevationOffsetMeters }
+            : {}),
+          ...(typeof args.enableDoorCutouts === 'boolean'
+            ? { enableDoorCutouts: args.enableDoorCutouts }
+            : {}),
+          ...(typeof args.enableAgvSpawner === 'boolean'
+            ? { enableAgvSpawner: args.enableAgvSpawner }
+            : {}),
+          ...(typeof args.enableSecurityFences === 'boolean'
+            ? { enableSecurityFences: args.enableSecurityFences }
+            : {}),
+          layerRoleOverrides,
+          roleModelAssetPaths: extractRoleModelAssetPaths(args.roleModelAssetPaths),
+          availableLibraryAssets: libraryAssets,
+          sceneForAssetMatching: scene,
+        };
+
+        const { plan, card } = generateCadEnvironmentPlan(analysis, planOptions);
+        const pendingConfirmation: Omit<EditorAgentIssueConfirmationRequest, 'sessionId'> | null =
+          plan.counts.totalEntities > 0
+            ? {
+                sceneSessionId: sceneSessionId ?? null,
+                entityImpactCount: plan.counts.totalEntities,
+                toolName: 'apply_cad_environment_plan',
+                title: `确认搭建 CAD 三维环境：${plan.drawingName}`,
+                summary: `将在场景中新建分组「${plan.rootFolderName}」及 ${plan.counts.totalEntities} 个米制三维实体（未确认前不修改场景）。`,
+                requiredFeatures: ['agent.tools.write', 'agent.cad.build'],
+                frozenArgs: { plan },
+                previewItems: buildCadPlanConfirmationPreviewItems(plan),
+                undoHint:
+                  '执行后作为单条原子 Command 记入 CommandHistory，按 Ctrl+Z 可一键完整撤销全部新增环境对象。',
+              }
+            : null;
+
+        return {
+          invocationId,
+          ok: true,
+          summary: card.summary,
+          data: {
+            planId: plan.planId,
+            drawingName: plan.drawingName,
+            boundsMeters: plan.boundsMeters,
+            counts: plan.counts,
+            warnings: plan.warnings,
+          },
+          uiCards: [card],
+          pendingConfirmation,
+        };
+      }
+
+      case 'audit_model_optimization':
+      case MODEL_OPTIMIZATION_TOOL_NAMES.diagnose: {
+        const requestedScope =
+          args.scope === 'selected' || args.scope === 'scene'
+            ? args.scope
+            : selectedIds.length > 0
+              ? 'selected'
+              : 'scene';
+        const audit = auditModelOptimization({
+          scene,
+          scope: requestedScope,
+          selectedEntityIds: selectedIds,
+          entityIds: extractStringArray(args.entityIds),
+          runtimeTelemetry: liveTelemetry?.modelTelemetry ?? null,
+        });
+        return {
+          invocationId,
+          ok: true,
+          summary: audit.card.summary,
+          data: {
+            reportId: audit.card.reportId,
+            auditedModelCount: audit.card.auditedModelCount,
+            metrics: audit.card.metrics,
+            findingCount: audit.card.findings.length,
+            inEditorActionCount: audit.card.inEditorActions.length,
+          },
+          uiCards: [audit.card],
+        };
+      }
+
+      case MODEL_OPTIMIZATION_TOOL_NAMES.previewAction: {
+        const actionKind = args.actionKind as ModelOptimizationSafeActionKind;
+        const preview = previewModelOptimizationAction(scene, {
+          actionKind,
+          targetEntityIds: extractStringArray(args.targetEntityIds),
+          ...(typeof args.folderName === 'string' ? { folderName: args.folderName } : {}),
+        });
+        return {
+          invocationId,
+          ok: preview.valid,
+          summary: preview.summary,
+          data: preview,
+          pendingConfirmation: preview.valid
+            ? {
+                sceneSessionId: sceneSessionId ?? null,
+                entityImpactCount: preview.affectedEntityIds.length,
+                toolName: MODEL_OPTIMIZATION_TOOL_NAMES.applyAction,
+                title: preview.title,
+                summary: preview.summary,
+                requiredFeatures: ['agent.tools.write', 'agent.optimize'],
+                frozenArgs: { ...preview.frozenRequest },
+                previewItems: [
+                  { label: '目标模型数', value: `${preview.affectedEntityIds.length} 个` },
+                  ...(preview.estimatedDrawCallReduction > 0
+                    ? [
+                        {
+                          label: '预计减少绘制批次',
+                          value: `${preview.estimatedDrawCallReduction} DC`,
+                        },
+                      ]
+                    : []),
+                ],
+                undoHint: '执行后支持按 Ctrl+Z 单步无损撤销。',
+              }
+            : null,
+        };
+      }
+
+      case 'audit_scene_optimization':
+      case SCENE_OPTIMIZATION_TOOL_NAMES.diagnose: {
+        const totalTriangles =
+          sceneModelStatistics?.phase === 'ready'
+            ? sceneModelStatistics.modelTriangleCount +
+              sceneModelStatistics.environmentTriangleCount
+            : null;
+        const mergedSceneTelemetry = liveTelemetry?.sceneTelemetry
+          ? {
+              ...liveTelemetry.sceneTelemetry,
+              totalTriangles: liveTelemetry.sceneTelemetry.totalTriangles ?? totalTriangles,
+            }
+          : totalTriangles !== null
+            ? { totalTriangles }
+            : null;
+        const audit = auditSceneOptimization({
+          scene,
+          runtimeTelemetry: mergedSceneTelemetry,
+        });
+        return {
+          invocationId,
+          ok: true,
+          summary: audit.card.summary,
+          data: {
+            reportId: audit.card.reportId,
+            metrics: audit.card.metrics,
+            findingCount: audit.card.findings.length,
+            inEditorActionCount: audit.card.inEditorActions.length,
+          },
+          uiCards: [audit.card],
+        };
+      }
+
+      case SCENE_OPTIMIZATION_TOOL_NAMES.previewAction: {
+        const actionKind = args.actionKind as SceneOptimizationSafeActionKind;
+        const tuningReq: SceneOptimizationTuningRequest = {
+          actionKind,
+          ...(args.targetShadowQuality === 'performance' ||
+          args.targetShadowQuality === 'balanced'
+            ? { targetShadowQuality: args.targetShadowQuality }
+            : {}),
+          ...(typeof args.maxActiveSceneLights === 'number'
+            ? { maxActiveSceneLights: args.maxActiveSceneLights }
+            : {}),
+          ...(typeof args.targetViewDistanceMeters === 'number'
+            ? { targetViewDistanceMeters: args.targetViewDistanceMeters }
+            : {}),
+          ...(typeof args.skipSmallCastersMeters === 'number'
+            ? { skipSmallCastersMeters: args.skipSmallCastersMeters }
+            : {}),
+          targetEntityIds: extractStringArray(args.targetEntityIds),
+        };
+        const preview = previewSceneOptimizationAction(scene, tuningReq);
+        return {
+          invocationId,
+          ok: preview.valid,
+          summary: preview.summary,
+          data: preview,
+          pendingConfirmation: preview.valid
+            ? {
+                sceneSessionId: sceneSessionId ?? null,
+                entityImpactCount: Math.max(1, preview.fieldDiffs.length),
+                toolName: SCENE_OPTIMIZATION_TOOL_NAMES.applyAction,
+                title: preview.title,
+                summary: preview.summary,
+                requiredFeatures: ['agent.tools.write', 'agent.optimize'],
+                frozenArgs: { ...preview.frozenRequest },
+                previewItems: preview.fieldDiffs.slice(0, 5).map((diff) => ({
+                  label: diff.path,
+                  value: `${String(diff.before)} → ${String(diff.after)}`,
+                })),
+                undoHint: '仅修改合法持久化场景配置，按 Ctrl+Z 可一键回滚。',
+              }
+            : null,
+        };
+      }
+
+      case SPATIAL_ANOMALY_TOOL_NAMES.audit: {
+        const audited = auditSpatialAnomalies({
+          scene,
+          modelTelemetry: liveTelemetry?.modelTelemetry ?? null,
+          ...(typeof args.groundYMeters === 'number' ? { groundYMeters: args.groundYMeters } : {}),
+          ...(typeof args.aisleClearanceHalfWidthMeters === 'number'
+            ? { aisleClearanceHalfWidthMeters: args.aisleClearanceHalfWidthMeters }
+            : {}),
+        });
+        return {
+          invocationId,
+          ok: true,
+          summary: audited.card.summary,
+          data: audited.card.metrics,
+          uiCards: [audited.card],
+        };
+      }
+
+      case SPATIAL_ANOMALY_TOOL_NAMES.previewFix: {
+        const fixKind = (args.fixKind as SpatialAnomalyFixKind) ?? 'snap_and_dedupe_all';
+        const preview = previewSpatialAnomalyFix(
+          scene,
+          {
+            fixKind,
+            ...(typeof args.groundYMeters === 'number'
+              ? { groundYMeters: args.groundYMeters }
+              : {}),
+            targetEntityIds: extractStringArray(args.targetEntityIds),
+          },
+          liveTelemetry?.modelTelemetry ?? null,
+        );
+        return {
+          invocationId,
+          ok: preview.valid,
+          summary: preview.summary,
+          data: preview,
+          pendingConfirmation: preview.valid
+            ? {
+                sceneSessionId: sceneSessionId ?? null,
+                entityImpactCount: preview.affectedEntityIds.length,
+                toolName: SPATIAL_ANOMALY_TOOL_NAMES.applyFix,
+                title: preview.title,
+                summary: preview.summary,
+                requiredFeatures: ['agent.tools.write', 'agent.optimize'],
+                frozenArgs: { ...preview.frozenRequest },
+                previewItems: [
+                  { label: '涉及实体数', value: `${preview.affectedEntityIds.length} 个` },
+                  { label: '修复动作', value: preview.frozenRequest.fixKind },
+                ],
+                undoHint: '执行后按 Ctrl+Z 可一步无损撤销贴地与去重变更。',
+              }
+            : null,
+        };
+      }
+
+      case PARAMETRIC_ADJUSTMENT_TOOL_NAMES.inspect: {
+        const scope =
+          args.scope === 'selected' ||
+          args.scope === 'scene' ||
+          args.scope === 'workbench' ||
+          args.scope === 'all'
+            ? args.scope
+            : 'all';
+        const result = inspectParametricTargets({
+          scene,
+          scope,
+          selectedEntityIds: selectedIds,
+          entityIds: extractStringArray(args.entityIds),
+          query: typeof args.query === 'string' ? args.query : undefined,
+          workbench,
+        });
+        const targetNames = result.targets
+          .slice(0, 6)
+          .map((t) => `${t.entityName}(${t.parameters.length}项参数)`)
+          .join('、');
+        const summary =
+          result.totalTargets > 0
+            ? `共发现 ${result.totalTargets} 个参数化目标（合计 ${result.totalParameters} 项参数）：${targetNames}${result.totalTargets > 6 ? ' 等' : ''}。`
+            : '当前场景及工作台中暂未发现包含可调参数定义的模型实体或生成器。';
+        return {
+          invocationId,
+          ok: true,
+          summary,
+          data: result,
+        };
+      }
+
+      case PARAMETRIC_ADJUSTMENT_TOOL_NAMES.preview: {
+        const requests = normalizeParametricRequests(args);
+        const { card, frozenBatch } = previewParametricAdjustments({
+          scene,
+          requests,
+          selectedEntityIds: selectedIds,
+          workbench,
+        });
+        const validCount = card.changes.filter((c) => c.valid).length;
+        const pendingConfirmation: Omit<EditorAgentIssueConfirmationRequest, 'sessionId'> | null =
+          card.valid && frozenBatch && frozenBatch.mutations.length > 0
+            ? {
+                sceneSessionId:
+                  card.targetSystem === 'parametric_workbench' ? null : (sceneSessionId ?? null),
+                entityImpactCount: validCount,
+                toolName: PARAMETRIC_ADJUSTMENT_TOOL_NAMES.apply,
+                title: card.title || '确认应用模型参数化修改',
+                summary: `将原子更新 ${validCount} 项参数（严格保持场景米制单位 1.0 = 1m）。`,
+                requiredFeatures: ['agent.tools.write', 'agent.parametric'],
+                frozenArgs: { frozenBatch, targetSystem: card.targetSystem },
+                previewItems: card.changes
+                  .filter((c) => c.valid)
+                  .slice(0, 5)
+                  .map((c) => ({
+                    label: `${c.entityName} · ${c.parameterLabel}`,
+                    value: `${String(c.oldValue)} → ${String(c.newValue)}${c.unit ? ` ${c.unit}` : ''}`,
+                  })),
+                undoHint:
+                  '修改将通过单条原子 Command 写入 CommandHistory，按 Ctrl+Z 可一步撤销恢复原参数。',
+              }
+            : null;
+
+        return {
+          invocationId,
+          ok: card.valid,
+          summary: card.summary,
+          data: {
+            previewId: card.previewId,
+            valid: card.valid,
+            changeCount: card.changes.length,
+            warnings: card.warnings,
+          },
+          uiCards: [card],
+          pendingConfirmation,
+          ...(card.valid ? {} : { errorMessage: card.summary }),
+        };
+      }
+
+      case WORKBENCH_AUTHORING_TOOL_NAMES.inspectStructure: {
+        const inspected = inspectWorkbenchGlbStructure(workbench);
+        const summary = inspected.hasActiveProject
+          ? `已拆解参数化工作台工程「${inspected.projectName}」：共 ${inspected.meshNodeCount} 个几何网格节点，米制主跨度 ${inspected.overallSpanMeters.join(' × ')} m，识别出 ${inspected.partGroups.map((g) => `${g.roleLabel}(${g.nodeIds.length})`).join('、')}。`
+          : '当前未打开独立参数化工作台工程，请先进入参数化工作台并导入 GLB 模型。';
+        return {
+          invocationId,
+          ok: inspected.hasActiveProject,
+          summary,
+          data: inspected,
+          ...(inspected.hasActiveProject ? {} : { errorMessage: summary }),
+        };
+      }
+
+      case WORKBENCH_AUTHORING_TOOL_NAMES.previewPlan: {
+        const { card, frozenPlan } = previewWorkbenchAuthoringPlan({
+          workbench,
+          ...(typeof args.prompt === 'string' ? { prompt: args.prompt } : {}),
+          ...(typeof args.rollerPitchMeters === 'number'
+            ? { rollerPitchMeters: args.rollerPitchMeters }
+            : {}),
+          ...(typeof args.includeGuardrailToggle === 'boolean'
+            ? { includeGuardrailToggle: args.includeGuardrailToggle }
+            : {}),
+          ...(typeof args.includeColorParameter === 'boolean'
+            ? { includeColorParameter: args.includeColorParameter }
+            : {}),
+        });
+        const pendingConfirmation: Omit<EditorAgentIssueConfirmationRequest, 'sessionId'> | null =
+          card.valid && frozenPlan
+            ? {
+                sceneSessionId: null,
+                entityImpactCount: card.draftParameters.length + card.draftRules.length,
+                toolName: WORKBENCH_AUTHORING_TOOL_NAMES.applyPlan,
+                title: card.title,
+                summary: card.summary,
+                requiredFeatures: ['agent.tools.write', 'agent.parametric'],
+                frozenArgs: { frozenPlan },
+                previewItems: [
+                  { label: '目标工程', value: card.projectName },
+                  { label: '起草参数定义', value: `${card.draftParameters.length} 项` },
+                  { label: '起草几何规则', value: `${card.draftRules.length} 条` },
+                ],
+                undoHint: '在参数化工作台中按 Ctrl+Z 可一步撤销规则写入。',
+              }
+            : null;
+        return {
+          invocationId,
+          ok: card.valid,
+          summary: card.summary,
+          data: {
+            previewId: card.previewId,
+            valid: card.valid,
+            parameterCount: card.draftParameters.length,
+            ruleCount: card.draftRules.length,
+          },
+          uiCards: [card],
+          pendingConfirmation,
+          ...(card.valid ? {} : { errorMessage: card.summary }),
+        };
+      }
+
+      case SMART_LAYOUT_TOOL_NAMES.inspectCandidates: {
+        const inspected = inspectSpatialLayoutCandidates({
+          scene,
+          sourceEntityIds: extractStringArray(args.sourceEntityIds),
+          selectedEntityIds: selectedIds,
+          modelTelemetry: liveTelemetry?.modelTelemetry ?? null,
+        });
+        const summary =
+          inspected.candidateCount > 0
+            ? `已分析 ${inspected.candidateCount} 个空间候选实体：${inspected.candidates
+                .slice(0, 4)
+                .map(
+                  (c) =>
+                    `${c.name}(${c.sizeMeters.x}×${c.sizeMeters.z}m${c.assetCode ? ` [${c.assetCode}]` : ''})`,
+                )
+                .join('、')}。`
+            : '当前未选中可布局的实体，请在层级树或 3D 视口中选择源实体。';
+        return {
+          invocationId,
+          ok: true,
+          summary,
+          data: inspected,
+        };
+      }
+
+      case SMART_LAYOUT_TOOL_NAMES.previewPlan: {
+        const req: SmartLayoutPlanRequest = {
+          ...(args.operationMode === 'grid_array' ||
+          args.operationMode === 'conveyor_snap' ||
+          args.operationMode === 'orthogonal_align' ||
+          args.operationMode === 'group_organize'
+            ? { operationMode: args.operationMode as SmartLayoutOperationMode }
+            : {}),
+          sourceEntityIds: extractStringArray(args.sourceEntityIds),
+          selectedEntityIds: selectedIds,
+          ...(typeof args.columns === 'number' ? { columns: args.columns } : {}),
+          ...(typeof args.rows === 'number' ? { rows: args.rows } : {}),
+          ...(args.axisPrimary === 'x' ||
+          args.axisPrimary === '-x' ||
+          args.axisPrimary === 'z' ||
+          args.axisPrimary === '-z'
+            ? { axisPrimary: args.axisPrimary }
+            : {}),
+          ...(args.axisSecondary === 'x' ||
+          args.axisSecondary === '-x' ||
+          args.axisSecondary === 'z' ||
+          args.axisSecondary === '-z'
+            ? { axisSecondary: args.axisSecondary }
+            : {}),
+          ...(typeof args.gapPrimaryMeters === 'number'
+            ? { gapPrimaryMeters: args.gapPrimaryMeters }
+            : {}),
+          ...(typeof args.aisleGapSecondaryMeters === 'number'
+            ? { aisleGapSecondaryMeters: args.aisleGapSecondaryMeters }
+            : {}),
+          ...(typeof args.assetNumberRule === 'string'
+            ? { assetNumberRule: args.assetNumberRule }
+            : {}),
+          ...(typeof args.folderName === 'string' ? { folderName: args.folderName } : {}),
+          ...(typeof args.renamePrefix === 'string' ? { renamePrefix: args.renamePrefix } : {}),
+          ...(typeof args.promptHint === 'string' ? { promptHint: args.promptHint } : {}),
+        };
+        const { card, frozenPlan } = previewSmartLayoutAndArray({
+          scene,
+          request: req,
+          modelTelemetry: liveTelemetry?.modelTelemetry ?? null,
+        });
+        const pendingConfirmation: Omit<EditorAgentIssueConfirmationRequest, 'sessionId'> | null =
+          card.valid && frozenPlan
+            ? {
+                sceneSessionId: sceneSessionId ?? null,
+                entityImpactCount: card.metrics.createdCount + card.metrics.updatedCount,
+                toolName: SMART_LAYOUT_TOOL_NAMES.applyPlan,
+                title: card.title,
+                summary: card.summary,
+                requiredFeatures: ['agent.tools.write', 'agent.layout.array'],
+                frozenArgs: { frozenPlan },
+                previewItems: [
+                  { label: '新增阵列实体', value: `${card.metrics.createdCount} 个` },
+                  { label: '更新位姿/层级', value: `${card.metrics.updatedCount} 个` },
+                  ...(card.sampleAssetCodes.length > 0
+                    ? [{ label: '示例资产编码', value: card.sampleAssetCodes.slice(0, 4).join('、') }]
+                    : []),
+                ],
+                undoHint: '按 Ctrl+Z 可一键完整撤销本次矩阵阵列或空间对齐。',
+              }
+            : null;
+        return {
+          invocationId,
+          ok: card.valid,
+          summary: card.summary,
+          data: card.metrics,
+          uiCards: [card],
+          pendingConfirmation,
+          ...(card.valid ? {} : { errorMessage: card.summary }),
+        };
+      }
+
+      case TWIN_WIRING_TOOL_NAMES.audit: {
+        const syncedCharts =
+          snapshot.syncedCharts ??
+          (adapter.loadSyncedCharts ? await adapter.loadSyncedCharts() : []);
+        const report = auditTwinSimulationAndWiring({ scene, syncedCharts });
+        const summary = `产线仿真与装配体检完成：11 类专用设备 ${report.specializedDeviceCount} 台，空缺编码 ${report.emptyAssetCodeEntityIds.length} 项，重复编码 ${report.duplicateAssetCodes.length} 组，缺失复合子部件宿主 ${report.missingCompositePartHostIds.length} 台，巷道未配对设备 ${report.unpairedAisleDeviceIds.length} 台 / 货格 ${report.unpairedLocatorIds.length} 个，本地已同步中台大屏 ${report.syncedScreensAvailable.length} 张。`;
+        return {
+          invocationId,
+          ok: true,
+          summary,
+          data: report,
+        };
+      }
+
+      case TWIN_WIRING_TOOL_NAMES.preview: {
+        const [syncedCharts, libraryAssets] = await Promise.all([
+          snapshot.syncedCharts
+            ? Promise.resolve(snapshot.syncedCharts)
+            : adapter.loadSyncedCharts
+              ? adapter.loadSyncedCharts()
+              : Promise.resolve([]),
+          projectAssets
+            ? Promise.resolve(projectAssets)
+            : adapter.loadLibraryAssets
+              ? adapter.loadLibraryAssets()
+              : Promise.resolve([]),
+        ]);
+        const { card, frozenPlan } = previewTwinWiringPlan({
+          scene,
+          syncedCharts,
+          libraryAssets,
+          ...(typeof args.targetScreenId === 'string'
+            ? { targetScreenId: args.targetScreenId }
+            : {}),
+          ...(typeof args.enableConveyorArrows === 'boolean'
+            ? { enableConveyorArrows: args.enableConveyorArrows }
+            : {}),
+          ...(typeof args.enableAlarmManager === 'boolean'
+            ? { enableAlarmManager: args.enableAlarmManager }
+            : {}),
+          ...(typeof args.enableFloatingBoard === 'boolean'
+            ? { enableFloatingBoard: args.enableFloatingBoard }
+            : {}),
+          ...(typeof args.enableBuildingScanEffect === 'boolean'
+            ? { enableBuildingScanEffect: args.enableBuildingScanEffect }
+            : {}),
+          ...(typeof args.bindScreenClickEvents === 'boolean'
+            ? { bindScreenClickEvents: args.bindScreenClickEvents }
+            : {}),
+          ...(typeof args.promptHint === 'string' ? { promptHint: args.promptHint } : {}),
+        });
+        const totalImpact =
+          card.metrics.compositePartsAdded +
+          card.metrics.aislePairsMatched +
+          card.metrics.telemetryBindingsAdded +
+          card.metrics.screenClicksBound +
+          card.metrics.alarmAndEffectsAdded;
+        const pendingConfirmation: Omit<EditorAgentIssueConfirmationRequest, 'sessionId'> | null =
+          card.valid && frozenPlan
+            ? {
+                sceneSessionId: sceneSessionId ?? null,
+                entityImpactCount: Math.max(1, totalImpact),
+                toolName: TWIN_WIRING_TOOL_NAMES.apply,
+                title: card.title,
+                summary: card.summary,
+                requiredFeatures: ['agent.tools.write', 'agent.twin.wiring'],
+                frozenArgs: { frozenPlan },
+                previewItems: [
+                  {
+                    label: '复合子部件 / 巷道配对',
+                    value: `${card.metrics.compositePartsAdded} 部件 / ${card.metrics.aislePairsMatched} 项`,
+                  },
+                  {
+                    label: '遥测绑定 / 大屏交互',
+                    value: `${card.metrics.telemetryBindingsAdded} 台 / ${card.metrics.screenClicksBound} 屏`,
+                  },
+                  { label: '告警与跟随看板', value: `${card.metrics.alarmAndEffectsAdded} 项` },
+                ],
+                undoHint: '执行后按 Ctrl+Z 可单步完整撤销全部产线遥测与大屏交互装配。',
+              }
+            : null;
+        return {
+          invocationId,
+          ok: card.valid,
+          summary: card.summary,
+          data: card.metrics,
+          uiCards: [card],
+          pendingConfirmation,
+          ...(card.valid ? {} : { errorMessage: card.summary }),
+        };
+      }
+
+      case CINEMATICS_PATROL_TOOL_NAMES.inspect: {
+        const inspected = inspectCinematicsAndRoamState({
+          scene,
+          modelTelemetry: liveTelemetry?.modelTelemetry ?? null,
+        });
+        const roamProblem =
+          inspected.roamSpawn.status === 'colliding' || inspected.roamSpawn.status === 'floating';
+        const summary = `已盘点场景镜头与漫游状态：识别工段分区 ${inspected.detectedZones.length} 个，现有区域视角 ${inspected.existingRegionViewsCount} 个，自动巡检路线 ${inspected.existingPatrolRouteCount} 条，漫游出生点状态：${inspected.roamSpawn.exists ? (roamProblem ? '碰撞/悬空需脱困' : '正常安全') : '未配置'}。`;
+        return {
+          invocationId,
+          ok: true,
+          summary,
+          data: inspected,
+        };
+      }
+
+      case CINEMATICS_PATROL_TOOL_NAMES.preview: {
+        const { card, frozenPlan } = previewCinematicsAndPatrolPlan({
+          scene,
+          modelTelemetry: liveTelemetry?.modelTelemetry ?? null,
+          ...(typeof args.generateRegionViews === 'boolean'
+            ? { generateRegionViews: args.generateRegionViews }
+            : {}),
+          ...(typeof args.generateAutoPatrol === 'boolean'
+            ? { generateAutoPatrol: args.generateAutoPatrol }
+            : {}),
+          ...(typeof args.patrolSpeedMetersPerSecond === 'number'
+            ? { patrolSpeedMetersPerSecond: args.patrolSpeedMetersPerSecond }
+            : {}),
+          ...(typeof args.dwellSecondsPerStop === 'number'
+            ? { dwellSecondsPerStop: args.dwellSecondsPerStop }
+            : {}),
+          ...(typeof args.ensureSafeRoamSpawn === 'boolean'
+            ? { ensureSafeRoamSpawn: args.ensureSafeRoamSpawn }
+            : {}),
+          ...(typeof args.enableEntranceAnimation === 'boolean'
+            ? { enableEntranceAnimation: args.enableEntranceAnimation }
+            : {}),
+          ...(typeof args.entranceEffect === 'string'
+            ? { entranceEffect: args.entranceEffect as SceneModelEntranceEffect }
+            : {}),
+          ...(typeof args.enableOpeningAnimation === 'boolean'
+            ? { enableOpeningAnimation: args.enableOpeningAnimation }
+            : {}),
+          ...(typeof args.promptHint === 'string' ? { promptHint: args.promptHint } : {}),
+        });
+        const pendingConfirmation: Omit<EditorAgentIssueConfirmationRequest, 'sessionId'> | null =
+          card.valid && frozenPlan
+            ? {
+                sceneSessionId: sceneSessionId ?? null,
+                entityImpactCount:
+                  card.metrics.regionViewsCount +
+                  (card.metrics.patrolWaypointsCount > 0 ? 1 : 0) +
+                  1,
+                toolName: CINEMATICS_PATROL_TOOL_NAMES.apply,
+                title: card.title,
+                summary: card.summary,
+                requiredFeatures: ['agent.tools.write', 'agent.cinematics.patrol'],
+                frozenArgs: { frozenPlan },
+                previewItems: [
+                  { label: '黄金区域视角', value: `${card.metrics.regionViewsCount} 个` },
+                  {
+                    label: '自动巡检路线',
+                    value: `${card.metrics.patrolWaypointsCount} 站（约 ${card.metrics.estimatedPatrolDurationSec}s）`,
+                  },
+                  { label: '漫游出生点', value: card.metrics.roamSpawnStatus },
+                ],
+                undoHint: '按 Ctrl+Z 可一步撤销区域视角、自动巡检与漫游出生点变更。',
+              }
+            : null;
+        return {
+          invocationId,
+          ok: card.valid,
+          summary: card.summary,
+          data: card.metrics,
+          uiCards: [card],
+          pendingConfirmation,
+          ...(card.valid ? {} : { errorMessage: card.summary }),
+        };
+      }
+
+      case PUBLISH_READINESS_TOOL_NAMES.audit: {
+        const syncedCharts =
+          snapshot.syncedCharts ??
+          (adapter.loadSyncedCharts ? await adapter.loadSyncedCharts() : []);
+        const audited = auditBakeAndPublishReadiness({ scene, syncedCharts });
+        return {
+          invocationId,
+          ok: true,
+          summary: audited.card.summary,
+          data: {
+            readyToPublish: audited.card.readyToPublish,
+            metrics: audited.card.metrics,
+          },
+          uiCards: [audited.card],
+        };
+      }
+
+      case PUBLISH_READINESS_TOOL_NAMES.previewFixes: {
+        const fixKind = (args.fixKind as PublishReadinessFixKind) ?? 'fix_all_publish_blockers';
+        const preview = previewBakeAndPublishFixes(scene, { fixKind });
+        return {
+          invocationId,
+          ok: preview.valid,
+          summary: preview.summary,
+          data: preview,
+          pendingConfirmation: preview.valid
+            ? {
+                sceneSessionId: sceneSessionId ?? null,
+                entityImpactCount: preview.targetCount,
+                toolName: PUBLISH_READINESS_TOOL_NAMES.applyFixes,
+                title: preview.title,
+                summary: preview.summary,
+                requiredFeatures: ['agent.tools.write', 'agent.publish.audit'],
+                frozenArgs: { ...preview.frozenRequest },
+                previewItems: [
+                  { label: '待修复风险项', value: `${preview.targetCount} 项` },
+                  { label: '修复范围', value: preview.frozenRequest.fixKind },
+                ],
+                undoHint: '仅修复场景元数据与脱敏配置，绝不自动启动烘焙或代执行生产发布，按 Ctrl+Z 可一步撤销。',
+              }
+            : null,
+        };
+      }
+
+      case VIEWPORT_VISION_TOOL_NAMES.captureAndDiagnose: {
+        const diagnosed = await captureAndDiagnoseViewport({
+          scene,
+          selectedEntityIds: selectedIds,
+          combinedTelemetry: liveTelemetry,
+        });
+        return {
+          invocationId,
+          ok: true,
+          summary: diagnosed.card.summary,
+          data: {
+            reportId: diagnosed.card.reportId,
+            analysisSource: diagnosed.card.analysisSource,
+            findingCount: diagnosed.card.findings.length,
+          },
+          uiCards: [diagnosed.card],
+        };
+      }
+
+      default:
+        return {
+          invocationId,
+          ok: false,
+          summary: `渲染进程未注册名为 ${toolName} 的工具。`,
+          errorMessage: `未知渲染侧工具：${toolName}`,
+        };
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      invocationId,
+      ok: false,
+      summary: `执行工具 ${toolName} 失败：${message}`,
+      errorMessage: message,
+    };
+  }
+}
+
+/**
+ * 在消费主进程一次性 `confirmToken` 之前执行的无损宿主状态检查：
+ * 若处于运行预览只读态，或当前打开的场景已切换，直接提示用户而不作废确认单！
+ */
+export function precheckConfirmedEditorAgentL2Tool(
+  input: {
+    confirmationId: string;
+    toolName: string;
+    sceneSessionId?: string | null;
+  },
+  adapter: EditorAgentHostAdapter = createDefaultEditorAgentHostAdapter(),
+): { ok: true } | { ok: false; errorMessage: string } {
+  const snapshot = adapter.getSnapshot();
+  const isWorkbenchOnlyTool = input.toolName === WORKBENCH_AUTHORING_TOOL_NAMES.applyPlan;
+
+  if (!isWorkbenchOnlyTool && snapshot.runtimeMode === 'preview') {
+    return {
+      ok: false,
+      errorMessage:
+        '当前编辑器处于运行预览模式（只读），请先点击顶栏「停止」回到编辑态后再点击确认执行（确认单未作废）。',
+    };
+  }
+
+  if (
+    input.sceneSessionId &&
+    snapshot.sceneSessionId &&
+    input.sceneSessionId !== snapshot.sceneSessionId
+  ) {
+    return {
+      ok: false,
+      errorMessage:
+        '当前打开的场景已切换，为防止跨场景误写已拦截执行，请在新场景重新生成预览方案。',
+    };
+  }
+
+  return { ok: true };
+}
+
+/**
+ * 执行已通过主进程一次性 `confirmToken` 核销的 L2 受控写操作。
+ * 严格经由 `CommandHistory` 更新唯一权威源 `SceneDocument`（或工作台撤销栈），保障单步 `Ctrl+Z` / `Ctrl+Y` 撤销重做。
+ */
+export async function executeConfirmedEditorAgentL2Tool(
+  input: {
+    toolName: string;
+    frozenArgs: Record<string, unknown>;
+    confirmationId: string;
+  },
+  adapter: EditorAgentHostAdapter = createDefaultEditorAgentHostAdapter(),
+): Promise<ConfirmedL2ExecutionOutcome> {
+  const snapshot = adapter.getSnapshot();
+  const { toolName, frozenArgs, confirmationId } = input;
+  const workbench = resolveEffectiveWorkbench(adapter);
+
+  const isWorkbenchTarget =
+    toolName === WORKBENCH_AUTHORING_TOOL_NAMES.applyPlan ||
+    (toolName === PARAMETRIC_ADJUSTMENT_TOOL_NAMES.apply &&
+      frozenArgs.targetSystem === 'parametric_workbench');
+
+  if (!isWorkbenchTarget && snapshot.runtimeMode === 'preview') {
+    return {
+      ok: false,
+      title: '运行预览只读保护已拦截修改',
+      summary: '当前编辑器处于运行预览模式（只读），请先点击顶栏「停止」回到编辑态后再执行场景修改。',
+      undoAvailable: false,
+    };
+  }
+
+  if (
+    typeof frozenArgs.__sceneSessionId === 'string' &&
+    frozenArgs.__sceneSessionId &&
+    snapshot.sceneSessionId &&
+    frozenArgs.__sceneSessionId !== snapshot.sceneSessionId
+  ) {
+    return {
+      ok: false,
+      title: '场景会话已切换，已拦截跨场景写入',
+      summary: '该确认单签发于旧场景会话，当前场景已变更，请在新场景重新发起预览。',
+      undoAvailable: false,
+    };
+  }
+
+  if (toolName === 'apply_cad_environment_plan') {
+    let planCandidate: unknown = frozenArgs.plan ?? frozenArgs.frozenPlan ?? null;
+    if (!planCandidate) {
+      const cadEntityId =
+        typeof frozenArgs.cadEntityId === 'string' ? frozenArgs.cadEntityId : undefined;
+      const parseResultsByEntityId = adapter.loadCadParseResults
+        ? await adapter.loadCadParseResults(snapshot.scene, cadEntityId)
+        : {};
+      const analysis = analyzeImportedCad(snapshot.scene, {
+        cadEntityId,
+        parseResultsByEntityId,
+      });
+      const built = generateCadEnvironmentPlan(analysis, {
+        cadEntityId,
+        ...(typeof frozenArgs.wallHeightMeters === 'number'
+          ? { wallHeightMeters: frozenArgs.wallHeightMeters }
+          : {}),
+        ...(typeof frozenArgs.wallThicknessMeters === 'number'
+          ? { wallThicknessMeters: frozenArgs.wallThicknessMeters }
+          : {}),
+        ...(typeof frozenArgs.generateFloor === 'boolean'
+          ? { generateFloor: frozenArgs.generateFloor }
+          : {}),
+        availableLibraryAssets: snapshot.projectAssets,
+        sceneForAssetMatching: snapshot.scene,
+      });
+      planCandidate = built.plan;
+    }
+
+    const latest = adapter.getSnapshot();
+    const applied = applyCadEnvironmentPlan(latest.scene, latest.history, planCandidate as never, {
+      confirmationId,
+      toolName,
+    });
+    if (applied.executionCard.ok) {
+      adapter.commitSceneAndHistory({
+        scene: applied.scene,
+        history: applied.history,
+        affectedEntityIds: [applied.rootFolderId, ...applied.createdEntityIds],
+        logMessage: `[智能体 L2] ${applied.command.label}（共创建 ${applied.createdEntityIds.length} 个节点，可按 Ctrl+Z 撤销）`,
+      });
+    }
+    return {
+      ok: applied.executionCard.ok,
+      title: applied.executionCard.title,
+      summary: applied.executionCard.summary,
+      affectedEntityIds: applied.createdEntityIds,
+      metrics: applied.executionCard.metrics,
+      undoAvailable: applied.executionCard.undoAvailable,
+      undoHint: applied.executionCard.undoHint,
+    };
+  }
+
+  if (
+    toolName === MODEL_OPTIMIZATION_TOOL_NAMES.applyAction ||
+    (toolName === 'apply_safe_optimization_action' &&
+      MODEL_SAFE_ACTION_KINDS.has(frozenArgs.actionKind as ModelOptimizationSafeActionKind))
+  ) {
+    const req: ModelOptimizationActionRequest = {
+      actionKind: frozenArgs.actionKind as ModelOptimizationSafeActionKind,
+      targetEntityIds: extractStringArray(frozenArgs.targetEntityIds),
+      ...(typeof frozenArgs.folderName === 'string' ? { folderName: frozenArgs.folderName } : {}),
+    };
+    const applied = applyModelOptimizationAction(snapshot.scene, snapshot.history, req);
+    if (!applied.preview.valid) {
+      return {
+        ok: false,
+        title: applied.preview.title,
+        summary: applied.preview.summary,
+        undoAvailable: false,
+      };
+    }
+    adapter.commitSceneAndHistory({
+      scene: applied.scene,
+      history: applied.history,
+      affectedEntityIds: applied.preview.affectedEntityIds,
+      logMessage: `[智能体 L2] ${applied.preview.title}（更新 ${applied.preview.affectedEntityIds.length} 项，支持 Ctrl+Z 撤销）`,
+    });
+    return {
+      ok: true,
+      title: applied.preview.title,
+      summary: applied.preview.summary,
+      affectedEntityIds: applied.preview.affectedEntityIds,
+      metrics: [
+        { label: '变更模型数', value: `${applied.preview.affectedEntityIds.length}` },
+        ...(applied.preview.estimatedDrawCallReduction > 0
+          ? [{ label: '预计减少批次', value: `${applied.preview.estimatedDrawCallReduction} DC` }]
+          : []),
+      ],
+      undoAvailable: true,
+      undoHint: '已记入 CommandHistory，按 Ctrl+Z 可一步撤销模型优化变更。',
+    };
+  }
+
+  if (
+    toolName === SCENE_OPTIMIZATION_TOOL_NAMES.applyAction ||
+    (toolName === 'apply_safe_optimization_action' &&
+      SCENE_SAFE_ACTION_KINDS.has(frozenArgs.actionKind as SceneOptimizationSafeActionKind))
+  ) {
+    const req: SceneOptimizationTuningRequest = {
+      actionKind: frozenArgs.actionKind as SceneOptimizationSafeActionKind,
+      ...(frozenArgs.targetShadowQuality === 'performance' ||
+      frozenArgs.targetShadowQuality === 'balanced'
+        ? { targetShadowQuality: frozenArgs.targetShadowQuality }
+        : {}),
+      ...(typeof frozenArgs.maxActiveSceneLights === 'number'
+        ? { maxActiveSceneLights: frozenArgs.maxActiveSceneLights }
+        : {}),
+      ...(typeof frozenArgs.targetViewDistanceMeters === 'number'
+        ? { targetViewDistanceMeters: frozenArgs.targetViewDistanceMeters }
+        : {}),
+      ...(typeof frozenArgs.skipSmallCastersMeters === 'number'
+        ? { skipSmallCastersMeters: frozenArgs.skipSmallCastersMeters }
+        : {}),
+      targetEntityIds: extractStringArray(frozenArgs.targetEntityIds),
+    };
+    const applied = applySceneOptimizationAction(snapshot.scene, snapshot.history, req);
+    if (!applied.preview.valid) {
+      return {
+        ok: false,
+        title: applied.preview.title,
+        summary: applied.preview.summary,
+        undoAvailable: false,
+      };
+    }
+    adapter.commitSceneAndHistory({
+      scene: applied.scene,
+      history: applied.history,
+      affectedEntityIds: req.targetEntityIds ? [...req.targetEntityIds] : undefined,
+      logMessage: `[智能体 L2] ${applied.preview.title}（调整 ${applied.preview.fieldDiffs.length} 项配置，支持 Ctrl+Z 撤销）`,
+    });
+    return {
+      ok: true,
+      title: applied.preview.title,
+      summary: applied.preview.summary,
+      affectedEntityIds: req.targetEntityIds ? [...req.targetEntityIds] : [],
+      metrics: [{ label: '修改配置项', value: `${applied.preview.fieldDiffs.length} 项` }],
+      undoAvailable: true,
+      undoHint: '仅修改合法持久化场景设置，按 Ctrl+Z 可一步无损回滚。',
+    };
+  }
+
+  if (toolName === SPATIAL_ANOMALY_TOOL_NAMES.applyFix) {
+    const liveTelemetry = getSceneViewportDiagnosticBridge()?.collectRuntimeTelemetry() ?? null;
+    const applied = applySpatialAnomalyFix(
+      snapshot.scene,
+      snapshot.history,
+      {
+        fixKind: (frozenArgs.fixKind as SpatialAnomalyFixKind) ?? 'snap_and_dedupe_all',
+        ...(typeof frozenArgs.groundYMeters === 'number'
+          ? { groundYMeters: frozenArgs.groundYMeters }
+          : {}),
+        targetEntityIds: extractStringArray(frozenArgs.targetEntityIds),
+      },
+      liveTelemetry?.modelTelemetry ?? null,
+    );
+    if (!applied.ok) {
+      return {
+        ok: false,
+        title: applied.title,
+        summary: applied.summary,
+        undoAvailable: false,
+      };
+    }
+    adapter.commitSceneAndHistory({
+      scene: applied.scene,
+      history: applied.history,
+      affectedEntityIds: applied.affectedEntityIds,
+      logMessage: `[智能体 L2] ${applied.summary}`,
+    });
+    return {
+      ok: true,
+      title: applied.title,
+      summary: applied.summary,
+      affectedEntityIds: applied.affectedEntityIds,
+      metrics: [{ label: '已处理空间实体', value: `${applied.affectedEntityIds.length}` }],
+      undoAvailable: true,
+      undoHint: '按 Ctrl+Z 可单步撤销贴地与重叠幽灵清理。',
+    };
+  }
+
+  if (toolName === PARAMETRIC_ADJUSTMENT_TOOL_NAMES.apply) {
+    let frozenBatch: unknown =
+      frozenArgs.frozenBatch ?? frozenArgs.frozenAdjustments ?? null;
+    if (!frozenBatch) {
+      const requests = normalizeParametricRequests(frozenArgs);
+      if (requests.length > 0) {
+        const previewed = previewParametricAdjustments({
+          scene: snapshot.scene,
+          requests,
+          selectedEntityIds: snapshot.hierarchySelectionIds,
+          workbench,
+        });
+        frozenBatch = previewed.frozenBatch;
+      }
+    }
+    const applied = applyParametricAdjustments({
+      scene: snapshot.scene,
+      history: snapshot.history,
+      frozenBatch,
+      workbench,
+    });
+    if (!applied.ok) {
+      return {
+        ok: false,
+        title: '参数化调整未执行',
+        summary: applied.errorMessage ?? '参数化调整校验未通过。',
+        undoAvailable: false,
+      };
+    }
+    if (applied.history !== snapshot.history) {
+      adapter.commitSceneAndHistory({
+        scene: applied.scene,
+        history: applied.history,
+        affectedEntityIds: applied.affectedEntityIds,
+        logMessage: `[智能体 L2] 已应用 ${applied.appliedChangeCount} 项模型参数化调整（支持 Ctrl+Z 一步撤销）`,
+      });
+    }
+    return {
+      ok: true,
+      title: '已完成模型参数化调整',
+      summary: `已成功更新 ${applied.appliedChangeCount} 项参数（涉及 ${applied.affectedEntityIds.length} 个目标对象，符合米制契约）。`,
+      affectedEntityIds: applied.affectedEntityIds,
+      metrics: [
+        { label: '已更新参数项', value: `${applied.appliedChangeCount}` },
+        { label: '涉及目标对象', value: `${applied.affectedEntityIds.length}` },
+      ],
+      undoAvailable: applied.history !== snapshot.history || applied.workbenchUpdated,
+      undoHint: '参数变更已写入 CommandHistory，可按 Ctrl+Z 单步撤销、Ctrl+Y 重做。',
+    };
+  }
+
+  if (toolName === WORKBENCH_AUTHORING_TOOL_NAMES.applyPlan) {
+    const applied = applyWorkbenchAuthoringPlan({
+      frozenPlan: frozenArgs.frozenPlan ?? frozenArgs,
+      workbench,
+    });
+    return {
+      ok: applied.ok,
+      title: applied.title,
+      summary: applied.summary,
+      metrics: applied.ok
+        ? [
+            { label: '写入参数数', value: `${applied.appliedParameterCount}` },
+            { label: '写入几何规则数', value: `${applied.appliedRuleCount}` },
+          ]
+        : undefined,
+      undoAvailable: applied.ok,
+      undoHint: '在独立参数化工作台中按 Ctrl+Z 可一步撤销规则写入。',
+    };
+  }
+
+  if (toolName === SMART_LAYOUT_TOOL_NAMES.applyPlan) {
+    const applied = applySmartLayoutAndArray(
+      snapshot.scene,
+      snapshot.history,
+      frozenArgs.frozenPlan ?? frozenArgs,
+    );
+    if (!applied.ok) {
+      return {
+        ok: false,
+        title: applied.title,
+        summary: applied.summary,
+        undoAvailable: false,
+      };
+    }
+    adapter.commitSceneAndHistory({
+      scene: applied.scene,
+      history: applied.history,
+      affectedEntityIds: applied.affectedEntityIds,
+      logMessage: `[智能体 L2] ${applied.summary}`,
+    });
+    return {
+      ok: true,
+      title: applied.title,
+      summary: applied.summary,
+      affectedEntityIds: applied.affectedEntityIds,
+      metrics: [{ label: '涉及空间实体', value: `${applied.affectedEntityIds.length}` }],
+      undoAvailable: true,
+      undoHint: '已通过单条原子 Command 记入撤销栈，按 Ctrl+Z 可一键回滚。',
+    };
+  }
+
+  if (toolName === TWIN_WIRING_TOOL_NAMES.apply) {
+    const applied = applyTwinWiringPlan(
+      snapshot.scene,
+      snapshot.history,
+      frozenArgs.frozenPlan ?? frozenArgs,
+    );
+    if (!applied.ok) {
+      return {
+        ok: false,
+        title: applied.title,
+        summary: applied.summary,
+        undoAvailable: false,
+      };
+    }
+    adapter.commitSceneAndHistory({
+      scene: applied.scene,
+      history: applied.history,
+      affectedEntityIds: applied.affectedEntityIds,
+      logMessage: `[智能体 L2] ${applied.summary}`,
+    });
+    return {
+      ok: true,
+      title: applied.title,
+      summary: applied.summary,
+      affectedEntityIds: applied.affectedEntityIds,
+      metrics: [{ label: '已装配设备与组件', value: `${applied.affectedEntityIds.length}` }],
+      undoAvailable: true,
+      undoHint: '按 Ctrl+Z 可一步撤销全部产线遥测、巷道号与大屏特效装配。',
+    };
+  }
+
+  if (toolName === CINEMATICS_PATROL_TOOL_NAMES.apply) {
+    const applied = applyCinematicsAndPatrolPlan(
+      snapshot.scene,
+      snapshot.history,
+      frozenArgs.frozenPlan ?? frozenArgs,
+    );
+    if (!applied.ok) {
+      return {
+        ok: false,
+        title: applied.title,
+        summary: applied.summary,
+        undoAvailable: false,
+      };
+    }
+    adapter.commitSceneAndHistory({
+      scene: applied.scene,
+      history: applied.history,
+      affectedEntityIds: applied.affectedEntityIds,
+      logMessage: `[智能体 L2] ${applied.summary}`,
+    });
+    return {
+      ok: true,
+      title: applied.title,
+      summary: applied.summary,
+      affectedEntityIds: applied.affectedEntityIds,
+      metrics: [{ label: '已更新节点', value: `${applied.affectedEntityIds.length}` }],
+      undoAvailable: true,
+      undoHint: '按 Ctrl+Z 可一步撤销区域视角、自动巡检与安全漫游出生点变更。',
+    };
+  }
+
+  if (toolName === PUBLISH_READINESS_TOOL_NAMES.applyFixes) {
+    const applied = applyBakeAndPublishFixes(snapshot.scene, snapshot.history, {
+      fixKind: (frozenArgs.fixKind as PublishReadinessFixKind) ?? 'fix_all_publish_blockers',
+    });
+    if (!applied.ok) {
+      return {
+        ok: false,
+        title: applied.title,
+        summary: applied.summary,
+        undoAvailable: false,
+      };
+    }
+    adapter.commitSceneAndHistory({
+      scene: applied.scene,
+      history: applied.history,
+      affectedEntityIds: applied.affectedEntityIds,
+      logMessage: `[智能体 L2] ${applied.summary}`,
+    });
+    return {
+      ok: true,
+      title: applied.title,
+      summary: applied.summary,
+      affectedEntityIds: applied.affectedEntityIds,
+      metrics: [{ label: '已修复实体', value: `${applied.affectedEntityIds.length}` }],
+      undoAvailable: true,
+      undoHint: '按 Ctrl+Z 可单步撤销光照动静分类、编码去重与 URL 脱敏修改。',
+    };
+  }
+
+  return {
+    ok: false,
+    title: '未知受控写操作',
+    summary: `未找到名为 ${toolName} 的 L2 受控写操作执行器。`,
+    undoAvailable: false,
+  };
+}
+
+/** 本地确定性副驾驶工作流执行器（供离线回退与单元测试直接调用，覆盖全部 10 大工作流）。 */
+export async function runLocalFallbackCopilotWorkflow(
+  input: {
+    workflowId: EditorAgentCopilotWorkflowId;
+    params?: Record<string, unknown>;
+    sessionId: string;
+  },
+  adapter: EditorAgentHostAdapter = createDefaultEditorAgentHostAdapter(),
+): Promise<{
+  content: string;
+  uiCards: EditorAgentUiCard[];
+  pendingConfirmation?: Omit<EditorAgentIssueConfirmationRequest, 'sessionId'> | null;
+}> {
+  const invocationId = createId('local_wf');
+  const params = input.params ?? {};
+
+  const invoke = (toolName: string, args: Record<string, unknown> = params) =>
+    invokeEditorAgentRendererTool(
+      {
+        invocationId,
+        sessionId: input.sessionId,
+        toolName,
+        args,
+      },
+      adapter,
+    );
+
+  switch (input.workflowId) {
+    case 'cad_env_build': {
+      const res = await invoke('generate_cad_environment_plan');
+      return {
+        content: res.summary,
+        uiCards: res.uiCards ?? [],
+        pendingConfirmation: res.pendingConfirmation,
+      };
+    }
+    case 'model_optimize': {
+      const res = await invoke('audit_model_optimization');
+      return { content: res.summary, uiCards: res.uiCards ?? [] };
+    }
+    case 'scene_optimize': {
+      const res = await invoke('audit_scene_optimization');
+      return { content: res.summary, uiCards: res.uiCards ?? [] };
+    }
+    case 'spatial_anomaly_audit': {
+      const res = await invoke(SPATIAL_ANOMALY_TOOL_NAMES.audit);
+      return { content: res.summary, uiCards: res.uiCards ?? [] };
+    }
+    case 'parametric_adjust': {
+      const wb = resolveEffectiveWorkbench(adapter);
+      if (wb?.getProject()) {
+        const res = await invoke(WORKBENCH_AUTHORING_TOOL_NAMES.previewPlan);
+        return {
+          content: res.summary,
+          uiCards: res.uiCards ?? [],
+          pendingConfirmation: res.pendingConfirmation,
+        };
+      }
+      const hasRequests =
+        (Array.isArray(params.requests) && params.requests.length > 0) ||
+        (Array.isArray(params.adjustments) && params.adjustments.length > 0);
+      const res = await invoke(
+        hasRequests
+          ? PARAMETRIC_ADJUSTMENT_TOOL_NAMES.preview
+          : PARAMETRIC_ADJUSTMENT_TOOL_NAMES.inspect,
+      );
+      return {
+        content: res.summary,
+        uiCards: res.uiCards ?? [],
+        pendingConfirmation: res.pendingConfirmation,
+      };
+    }
+    case 'smart_layout_array': {
+      const res = await invoke(SMART_LAYOUT_TOOL_NAMES.previewPlan);
+      return {
+        content: res.summary,
+        uiCards: res.uiCards ?? [],
+        pendingConfirmation: res.pendingConfirmation,
+      };
+    }
+    case 'twin_wiring_setup': {
+      const res = await invoke(TWIN_WIRING_TOOL_NAMES.preview);
+      return {
+        content: res.summary,
+        uiCards: res.uiCards ?? [],
+        pendingConfirmation: res.pendingConfirmation,
+      };
+    }
+    case 'cinematics_patrol_plan': {
+      const res = await invoke(CINEMATICS_PATROL_TOOL_NAMES.preview);
+      return {
+        content: res.summary,
+        uiCards: res.uiCards ?? [],
+        pendingConfirmation: res.pendingConfirmation,
+      };
+    }
+    case 'publish_readiness_audit': {
+      const res = await invoke(PUBLISH_READINESS_TOOL_NAMES.audit);
+      return { content: res.summary, uiCards: res.uiCards ?? [] };
+    }
+    case 'viewport_vision_diagnose': {
+      const res = await invoke(VIEWPORT_VISION_TOOL_NAMES.captureAndDiagnose);
+      return { content: res.summary, uiCards: res.uiCards ?? [] };
+    }
+  }
+}
+
+/**
+ * 安装渲染侧智能体工具桥与 L2 执行器：
+ * - 向 Electron 主进程注册全部渲染侧领域工具定义；
+ * - 监听主进程发来的 `onRendererToolInvokeRequest` 并回传 `respondRendererToolInvoke`；
+ * - 向 `editorAgentStore` 绑定无损 L2 预检器、`confirmToken` 执行器与本地回退工作流。
+ */
+export function installEditorAgentRendererTools(options?: {
+  api?: EditorAgentApi | null;
+  adapter?: EditorAgentHostAdapter;
+}): () => void {
+  const api = options?.api ?? getWindowEditorAgentApi();
+  const adapter = options?.adapter ?? createDefaultEditorAgentHostAdapter();
+
+  registerConfirmedL2Precheck((payload) => precheckConfirmedEditorAgentL2Tool(payload, adapter));
+  registerConfirmedL2ToolExecutor((payload) =>
+    executeConfirmedEditorAgentL2Tool(payload, adapter),
+  );
+  registerLocalFallbackWorkflowRunner((payload) =>
+    runLocalFallbackCopilotWorkflow(payload, adapter),
+  );
+
+  let unsubInvoke: (() => void) | undefined;
+  if (api) {
+    void api
+      .registerRendererTools({
+        tools: [...EDITOR_AGENT_RENDERER_TOOL_DEFINITIONS],
+      })
+      .catch(() => false);
+
+    unsubInvoke = api.onRendererToolInvokeRequest((req) => {
+      void invokeEditorAgentRendererTool(req, adapter)
+        .then((res) => api.respondRendererToolInvoke(res))
+        .catch((error: unknown) =>
+          api.respondRendererToolInvoke({
+            invocationId: req.invocationId,
+            ok: false,
+            summary: error instanceof Error ? error.message : String(error),
+            errorMessage: error instanceof Error ? error.message : String(error),
+          }),
+        );
+    });
+  }
+
+  return () => {
+    unsubInvoke?.();
+    registerConfirmedL2Precheck(null);
+    registerConfirmedL2ToolExecutor(null);
+    registerLocalFallbackWorkflowRunner(null);
+  };
+}

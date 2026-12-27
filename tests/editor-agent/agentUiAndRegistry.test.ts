@@ -1,0 +1,860 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import test, { after } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { build } from 'vite';
+import type {
+  ActionConfirmationCardPayload,
+  EditorAgentApi,
+  EditorAgentLicenseStatus,
+  EditorAgentLicenseStatusSnapshot,
+  EditorAgentUiCard,
+} from '../../electron/shared/editorAgent.ts';
+import type { CadReferenceParseResult } from '../../src/editor/cad/cadReferenceCore.ts';
+
+const cacheBaseDir = path.join(process.cwd(), 'node_modules', '.cache');
+await mkdir(cacheBaseDir, { recursive: true });
+const temporaryDir = await mkdtemp(path.join(cacheBaseDir, 'agent-ui-registry-test-'));
+after(() => rm(temporaryDir, { recursive: true, force: true }));
+
+const ssrEntries = [
+  'src/editor/agent/store/agentLicenseLiteStore.ts',
+  'src/editor/agent/store/editorAgentStore.ts',
+  'src/editor/agent/ui/agentUiUtils.ts',
+  'src/editor/agent/ui/cards/EditorAgentCards.tsx',
+  'src/editor/agent/ui/EditorAgentHost.tsx',
+  'src/editor/agent/toolRegistry.ts',
+  'src/editor/model/SceneDocument.ts',
+  'src/editor/commands/CommandHistory.ts',
+];
+
+const helperEntryPath = path.join(temporaryDir, 'entry.tsx');
+await writeFile(
+  helperEntryPath,
+  ssrEntries
+    .map(
+      (entry, index) =>
+        `export * as mod${index} from ${JSON.stringify(path.resolve(entry).replace(/\\/g, '/'))};`,
+    )
+    .join('\n'),
+);
+
+await build({
+  root: process.cwd(),
+  configFile: false,
+  logLevel: 'error',
+  build: {
+    ssr: helperEntryPath,
+    outDir: path.join(temporaryDir, 'out'),
+    minify: false,
+    rollupOptions: { output: { entryFileNames: 'bundle.mjs' } },
+  },
+}).catch(async (error) => {
+  await rm(temporaryDir, { recursive: true, force: true });
+  throw error;
+});
+
+const bundle = (await import(
+  pathToFileURL(path.join(temporaryDir, 'out', 'bundle.mjs')).href
+)) as {
+  mod0: typeof import('../../src/editor/agent/store/agentLicenseLiteStore.ts');
+  mod1: typeof import('../../src/editor/agent/store/editorAgentStore.ts');
+  mod2: typeof import('../../src/editor/agent/ui/agentUiUtils.ts');
+  mod3: typeof import('../../src/editor/agent/ui/cards/EditorAgentCards.tsx');
+  mod4: typeof import('../../src/editor/agent/ui/EditorAgentHost.tsx');
+  mod5: typeof import('../../src/editor/agent/toolRegistry.ts');
+  mod6: typeof import('../../src/editor/model/SceneDocument.ts');
+  mod7: typeof import('../../src/editor/commands/CommandHistory.ts');
+};
+
+const {
+  mod0: liteStoreMod,
+  mod1: agentStoreMod,
+  mod2: uiUtilsMod,
+  mod3: cardsMod,
+  mod4: hostMod,
+  mod5: registryMod,
+  mod6: sceneDocMod,
+  mod7: historyMod,
+} = bundle;
+
+function makeLicenseSnapshot(
+  status: EditorAgentLicenseStatus,
+  overrides: Partial<EditorAgentLicenseStatusSnapshot> = {},
+): EditorAgentLicenseStatusSnapshot {
+  const licensed = status === 'ACTIVE' || status === 'EXPIRING_SOON';
+  return {
+    licensed,
+    status,
+    errorCode: licensed ? null : 'EDITOR_AGENT_LICENSE_REQUIRED',
+    message: licensed ? '智能体授权正常' : '智能体授权未激活',
+    machineCode: 'CDP-MC-V1-89ABCDEF01234567',
+    publicKeyFingerprint: 'sha256:0123456789abcdef',
+    publicKeySource: 'BUILTIN',
+    source: licensed ? 'LOCAL_STORE' : 'NONE',
+    licenseId: licensed ? 'lic_agent_001' : null,
+    productCode: licensed ? 'zending-3d-editor-agent' : null,
+    customerName: licensed ? '智鼎测试工厂' : null,
+    edition: licensed ? 'AGENT_PRO' : null,
+    features: licensed
+      ? [
+          'agent.chat',
+          'agent.tools.write',
+          'agent.cad.build',
+          'agent.optimize',
+          'agent.parametric',
+          'agent.knowledge',
+        ]
+      : [],
+    quotas: null,
+    machineBindingMode: licensed ? 'BOUND' : null,
+    boundMachineCode: licensed ? 'CDP-MC-V1-89ABCDEF01234567' : null,
+    boundMachineCodes: licensed ? ['CDP-MC-V1-89ABCDEF01234567'] : [],
+    issuedAt: '2026-01-01T00:00:00.000Z',
+    notBefore: '2026-01-01T00:00:00.000Z',
+    expiresAt: '2027-01-01T00:00:00.000Z',
+    remainingDays: status === 'EXPIRING_SOON' ? 12 : 365,
+    expiringSoon: status === 'EXPIRING_SOON',
+    remark: null,
+    activatedAt: licensed ? '2026-01-01T00:00:00.000Z' : null,
+    checkedAt: '2026-06-01T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+test('未授权全态彻底隐身与激活后免重启实时解锁悬浮球及对话面板', () => {
+  const inactiveStatuses: EditorAgentLicenseStatus[] = [
+    'UNLICENSED',
+    'EXPIRED',
+    'NOT_YET_VALID',
+    'MACHINE_MISMATCH',
+    'CLOCK_ROLLBACK',
+    'INVALID_SIGNATURE',
+  ];
+
+  const syncSsrSnapshot = () => {
+    Object.assign(
+      liteStoreMod.useAgentLicenseLiteStore.getInitialState(),
+      liteStoreMod.useAgentLicenseLiteStore.getState(),
+    );
+  };
+
+  for (const status of inactiveStatuses) {
+    const snap = makeLicenseSnapshot(status);
+    liteStoreMod.useAgentLicenseLiteStore.getState().setLicenseStatus(snap);
+    liteStoreMod.useAgentLicenseLiteStore.getState().setDrawerOpen(true);
+    syncSsrSnapshot();
+
+    const visibility = liteStoreMod.resolveAgentEntryVisibility(
+      liteStoreMod.useAgentLicenseLiteStore.getState().licenseStatus,
+      liteStoreMod.useAgentLicenseLiteStore.getState().drawerOpen,
+    );
+    assert.equal(visibility.licensed, false, `${status} 必须判定为未授权`);
+    assert.equal(visibility.showFloatingOrb, false);
+    assert.equal(visibility.showDrawer, false);
+    assert.equal(visibility.enableShortcut, false);
+    assert.equal(liteStoreMod.useAgentLicenseLiteStore.getState().drawerOpen, false);
+
+    const hostHtml = renderToStaticMarkup(React.createElement(hostMod.EditorAgentHost));
+    assert.equal(hostHtml, '', `${status} 状态下智能体宿主必须输出零 DOM`);
+  }
+
+  // 模拟用户在 EditorAgentLicenseDialog 中激活有效授权 -> 免重启立即挂载悬浮球
+  const activeSnap = makeLicenseSnapshot('ACTIVE');
+  liteStoreMod.useAgentLicenseLiteStore.getState().setLicenseStatus(activeSnap);
+  syncSsrSnapshot();
+  const orbHtml = renderToStaticMarkup(React.createElement(hostMod.EditorAgentHost));
+  assert.match(orbHtml, /data-editor-agent-orb="true"/);
+
+  // 点击悬浮球打开面板 -> 悬浮球礼让收起，渲染包含 4 大快捷工作流的对话抽屉
+  liteStoreMod.useAgentLicenseLiteStore.getState().setDrawerOpen(true);
+  syncSsrSnapshot();
+  const drawerHtml = renderToStaticMarkup(React.createElement(hostMod.EditorAgentHost));
+  assert.match(drawerHtml, /data-editor-agent-panel="true"/);
+  assert.match(drawerHtml, /data-workflow-id="cad_env_build"/);
+  assert.match(drawerHtml, /data-workflow-id="model_optimize"/);
+  assert.match(drawerHtml, /data-workflow-id="scene_optimize"/);
+  assert.match(drawerHtml, /data-workflow-id="parametric_adjust"/);
+
+  // 顶栏「智能体授权」按钮元数据：临期 <=30 天高亮提醒，停用后自动收起抽屉
+  const expiringMeta = liteStoreMod.getAgentLicenseToolbarMeta(
+    makeLicenseSnapshot('EXPIRING_SOON', { remainingDays: 9, expiringSoon: true }),
+  );
+  assert.equal(expiringMeta.licensed, true);
+  assert.equal(expiringMeta.expiringSoon, true);
+  assert.match(expiringMeta.label, /9/);
+
+  liteStoreMod.useAgentLicenseLiteStore
+    .getState()
+    .setLicenseStatus(makeLicenseSnapshot('UNLICENSED'));
+  assert.equal(liteStoreMod.useAgentLicenseLiteStore.getState().drawerOpen, false);
+});
+
+test('流式事件归约器与全部 6 类结构化 ui_card 卡片安全渲染（零虚假健康分）', () => {
+  let slice: import('../../src/editor/agent/store/editorAgentStore.ts').AgentStreamReductionSlice = {
+    activeSessionId: 'ses_1',
+    messages: [],
+    activeStreamId: null,
+    streaming: false,
+    runningStageLabel: null,
+    unreadCount: 0,
+    lastError: null,
+  };
+
+  slice = {
+    ...slice,
+    ...agentStoreMod.reduceAgentStreamEvent(
+      slice,
+      {
+        type: 'delta',
+        streamId: 'stm_1',
+        sessionId: 'ses_1',
+        messageId: 'msg_1',
+        delta: '正在为您分析 **CAD** 与 `SceneDocument`…',
+      },
+      false,
+    ),
+  };
+  assert.equal(slice.streaming, true);
+  assert.equal(slice.messages.length, 1);
+
+  slice = {
+    ...slice,
+    ...agentStoreMod.reduceAgentStreamEvent(
+      slice,
+      {
+        type: 'tool_call_start',
+        streamId: 'stm_1',
+        sessionId: 'ses_1',
+        messageId: 'msg_1',
+        callId: 'call_1',
+        toolName: 'generate_cad_environment_plan',
+        riskTier: 'L1',
+      },
+      false,
+    ),
+  };
+  assert.equal(slice.messages[0].toolCalls?.[0]?.status, 'running');
+
+  slice = {
+    ...slice,
+    ...agentStoreMod.reduceAgentStreamEvent(
+      slice,
+      {
+        type: 'tool_call_result',
+        streamId: 'stm_1',
+        sessionId: 'ses_1',
+        messageId: 'msg_1',
+        callId: 'call_1',
+        toolName: 'generate_cad_environment_plan',
+        ok: true,
+        summary: '已生成米制方案',
+      },
+      false,
+    ),
+  };
+  assert.equal(slice.messages[0].toolCalls?.[0]?.status, 'completed');
+
+  const sampleCards: EditorAgentUiCard[] = [
+    {
+      cardType: 'cad_env_plan',
+      planId: 'plan_01',
+      title: 'CAD 环境搭建方案：一号立体库',
+      summary: '源单位 mm -> m，预计创建 18 个实体',
+      drawingName: '一号立体库',
+      sourceUnitName: '毫米 (mm)',
+      unitScaleToMeters: 0.001,
+      boundsMeters: { width: 48, depth: 32, height: 8 },
+      options: { wallHeightMeters: 8, wallThicknessMeters: 0.24, generateFloor: true },
+      counts: {
+        floors: 1,
+        walls: 4,
+        columns: 6,
+        racks: 4,
+        conveyors: 2,
+        zones: 1,
+        totalEntities: 18,
+      },
+      items: [
+        {
+          id: 'it_1',
+          category: 'wall',
+          label: '外围墙体',
+          layerName: 'A-WALL',
+          count: 4,
+          dimensionsMeters: '48m × 8m × 0.24m',
+        },
+      ],
+      warnings: [],
+    },
+    {
+      cardType: 'model_optimization_report',
+      reportId: 'mrep_01',
+      title: '模型资源与实例化诊断',
+      summary: '共审计 12 个模型实体',
+      scope: 'scene',
+      auditedModelCount: 12,
+      metrics: {
+        totalTriangles: 240000,
+        duplicateAssetGroups: 2,
+        thinInstanceCandidates: 8,
+        unitScaleAnomalies: 1,
+        estimatedDrawCallReduction: 7,
+      },
+      findings: [
+        {
+          id: 'f_1',
+          severity: 'high',
+          category: 'instancing',
+          targetEntityIds: ['e_1'],
+          targetLabel: '重型货架_01',
+          detail: '重复静态资产可合批',
+          recommendation: '执行 ThinInstance 合批归一',
+          actionKind: 'in_editor_safe',
+        },
+      ],
+      inEditorActions: [],
+      pipelineRecommendations: ['建议对 4K 未压缩贴图转码 KTX2'],
+    },
+    {
+      cardType: 'scene_optimization_report',
+      reportId: 'srep_01',
+      title: '场景光影与批次审计',
+      summary: '动态光源 5 盏，投射阴影 3 盏',
+      metrics: {
+        totalEntities: 42,
+        modelEntities: 25,
+        dynamicLights: 5,
+        shadowCastingLights: 3,
+        totalShadowMapBudgetPx: 12582912,
+      },
+      findings: [],
+      hybridLightingGuidance: ['静态厂房结构建议由 Blender/Cycles 烘焙间接光'],
+      inEditorActions: [],
+    },
+    {
+      cardType: 'parametric_adjustment_preview',
+      previewId: 'pprev_01',
+      title: '参数化调整预览',
+      summary: '共 1 项米制参数变更',
+      targetSystem: 'scene_entity',
+      valid: true,
+      changes: [
+        {
+          entityId: 'rack_1',
+          entityName: '高位货架_A1',
+          parameterKey: 'height',
+          parameterLabel: '货架总高',
+          parameterType: 'number',
+          unit: 'm',
+          oldValue: 3.6,
+          newValue: 4.5,
+          convertedFromUnit: '4500mm',
+          valid: true,
+        },
+      ],
+      warnings: [],
+    },
+    {
+      cardType: 'action_confirmation',
+      confirmationId: 'cfm_01',
+      confirmToken: 'cdp_act_token_01',
+      toolName: 'apply_parametric_adjustments',
+      title: '确认修改高位货架参数',
+      summary: '将货架总高由 3.6m 调整为 4.5m',
+      riskTier: 'L2',
+      requiredFeatures: ['agent.tools.write', 'agent.parametric'],
+      previewItems: [{ label: '货架总高', value: '3.6 → 4.5 m' }],
+      undoHint: '按 Ctrl+Z 可一步完整撤销',
+      status: 'PENDING',
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 600_000).toISOString(),
+    },
+    {
+      cardType: 'execution_result',
+      executionId: 'exec_01',
+      confirmationId: 'cfm_01',
+      toolName: 'apply_parametric_adjustments',
+      title: '参数调整已生效',
+      ok: true,
+      summary: '已成功更新 1 项参数',
+      affectedEntityIds: ['rack_1'],
+      undoAvailable: true,
+      undoHint: '按 Ctrl+Z 可单步撤销',
+      executedAt: new Date().toISOString(),
+    },
+  ];
+
+  liteStoreMod.useAgentLicenseLiteStore.getState().setLicenseStatus(makeLicenseSnapshot('ACTIVE'));
+  for (const card of sampleCards) {
+    const html = renderToStaticMarkup(
+      React.createElement(cardsMod.EditorAgentCardRenderer, { card }),
+    );
+    assert.match(html, new RegExp(`data-agent-card="${card.cardType}"`));
+    assert.doesNotMatch(html, /健康分|health\s*score/i);
+  }
+});
+
+test('OpenAI 兼容模型网关校验：支持内网 http:// 与公网 https://，拦截跨源站凭据外泄', () => {
+  assert.equal(
+    uiUtilsMod.validateAgentModelConfigDraft({
+      enabled: true,
+      baseUrl: 'http://192.168.10.25:8000/v1',
+      modelName: 'Qwen2.5-72B-Instruct',
+      authType: 'NONE',
+      apiKeyDraft: '',
+    }),
+    null,
+  );
+
+  assert.equal(
+    uiUtilsMod.validateAgentModelConfigDraft({
+      enabled: true,
+      baseUrl: 'https://api.example.com/v1',
+      modelName: 'deepseek-chat',
+      authType: 'BEARER',
+      apiKeyDraft: '',
+      existingBaseUrl: 'https://api.example.com/v1',
+      hasExistingApiKey: true,
+    }),
+    null,
+  );
+
+  // 修改主机或端口但未重填 API Key 时必须拦截，防止把旧密钥发给第三方地址
+  const crossOriginErr = uiUtilsMod.validateAgentModelConfigDraft({
+    enabled: true,
+    baseUrl: 'http://evil-host.local:8000/v1',
+    modelName: 'deepseek-chat',
+    authType: 'BEARER',
+    apiKeyDraft: '',
+    existingBaseUrl: 'https://api.example.com/v1',
+    hasExistingApiKey: true,
+  });
+  assert.ok(crossOriginErr && crossOriginErr.includes('重新输入 API Key'));
+
+  // 禁止内嵌 user:pass@host
+  const embeddedCredErr = uiUtilsMod.validateAgentModelConfigDraft({
+    enabled: true,
+    baseUrl: 'http://admin:123456@192.168.1.2:8000/v1',
+    modelName: 'qwen',
+    authType: 'NONE',
+    apiKeyDraft: '',
+  });
+  assert.ok(embeddedCredErr !== null);
+});
+
+test('ToolRegistry 四大核心能力 L0/L1/L2 + 一次性 confirmToken 核销 + Ctrl+Z/Ctrl+Y 单步原子撤销重做', async () => {
+  // 构造包含 1 张 CAD 图纸 + 1 个参数化模型 + 超预算阴影灯光的测试场景
+  const baseScene = sceneDocMod.createEmptySceneDocument();
+  baseScene.name = '智能体集成验收场景';
+  baseScene.sceneSettings.shadows = {
+    ...baseScene.sceneSettings.shadows,
+    enabled: true,
+    quality: 'quality',
+  };
+  baseScene.sceneSettings.viewDistance = 15000;
+
+  const cadEntityId = 'entity_cad_workshop';
+  const rackEntityId = 'entity_param_rack';
+  baseScene.entityIds.push(cadEntityId, rackEntityId);
+  baseScene.entities[cadEntityId] = {
+    id: cadEntityId,
+    name: '车间平面图_1F',
+    isFolder: false,
+    visible: true,
+    locked: false,
+    parentId: null,
+    childrenIds: [],
+    components: {
+      transform: {
+        position: { x: 0, y: 0, z: 0 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+      },
+      cadReference: {
+        sourcePath: 'D:/drawings/workshop.dxf',
+        sourceUrl: 'editor-asset://local/workshop.dxf',
+        sourceUnitCode: 4,
+        sourceUnitName: '毫米 (mm)',
+        unitDetection: 'insunits',
+        unitScaleToMeters: 0.001,
+        polylineCount: 2,
+        pointCount: 9,
+        bounds: {
+          min: { x: 0, y: 0, z: 0 },
+          max: { x: 20, y: 0, z: 12 },
+          center: { x: 10, y: 0, z: 6 },
+          size: { x: 20, y: 0, z: 12 },
+        },
+        layerStats: [{ name: 'A-WALL', entityCount: 1, polylineCount: 1, pointCount: 5 }],
+        lineColor: '#38bdf8',
+        opacity: 0.9,
+      },
+    },
+  };
+
+  baseScene.entities[rackEntityId] = {
+    id: rackEntityId,
+    name: '参数化重型货架_01',
+    isFolder: false,
+    visible: true,
+    locked: false,
+    parentId: null,
+    childrenIds: [],
+    components: {
+      transform: {
+        position: { x: 4, y: 0, z: 4 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+      },
+      modelAsset: {
+        sourcePath: 'Assets/Models/rack/model.glb',
+        sourceUrl: 'editor-asset://local/Assets/Models/rack/model.glb',
+        assetCode: 'RACK-01',
+        lengthUnit: 'm',
+        unitScaleToMeters: 1,
+        parameterConfig: {
+          version: 1,
+          parameters: [
+            {
+              key: 'height',
+              label: '货架高度',
+              type: 'number',
+              defaultValue: 3.2,
+              min: 1,
+              max: 12,
+              step: 0.1,
+              unit: 'm',
+            },
+          ],
+        },
+        parameterValues: { height: 3.2 },
+      },
+    },
+  };
+
+  const mockCadParseResult: CadReferenceParseResult = {
+    sourceUnitCode: 4,
+    sourceUnitName: '毫米 (mm)',
+    unitDetection: 'insunits',
+    unitScaleToMeters: 0.001,
+    polylineCount: 1,
+    pointCount: 5,
+    budgetLimited: false,
+    bounds: {
+      min: { x: 0, y: 0, z: 0 },
+      max: { x: 20, y: 0, z: 12 },
+      center: { x: 10, y: 0, z: 6 },
+      size: { x: 20, y: 0, z: 12 },
+    },
+    layerStats: [{ name: 'A-WALL', entityCount: 1, polylineCount: 1, pointCount: 5 }],
+    layers: [
+      {
+        name: 'A-WALL',
+        positions: new Float32Array([0, 0, 0, 20, 0, 0, 20, 0, 12, 0, 0, 12, 0, 0, 0]),
+        polylinePointCounts: new Uint32Array([5]),
+        entityCount: 1,
+        polylineCount: 1,
+        pointCount: 5,
+      },
+    ],
+  };
+
+  let liveScene = structuredClone(baseScene);
+  let liveHistory = historyMod.createCommandHistory();
+  let liveRuntimeMode: 'edit' | 'preview' = 'edit';
+
+  const hostAdapter: import('../../src/editor/agent/toolRegistry.ts').EditorAgentHostAdapter = {
+    getSnapshot: () => ({
+      scene: liveScene,
+      history: liveHistory,
+      hierarchySelectionIds: [rackEntityId],
+      runtimeMode: liveRuntimeMode,
+    }),
+    commitSceneAndHistory: ({ scene, history }) => {
+      liveScene = scene;
+      liveHistory = history;
+    },
+    loadCadParseResults: async () => ({ [cadEntityId]: mockCadParseResult }),
+  };
+
+  // 模拟一次性 CAS confirmToken 账本（与主进程 AgentConfirmationService 契约完全一致）
+  const tokenVault = new Map<
+    string,
+    { toolName: string; frozenArgs: Record<string, unknown>; consumed: boolean }
+  >();
+  let tokenSeq = 0;
+
+  const mockApi = {
+    registerRendererTools: async () => true,
+    onRendererToolInvokeRequest: () => () => undefined,
+    respondRendererToolInvoke: async () => true,
+    issueConfirmation: async (req: {
+      toolName: string;
+      title: string;
+      summary: string;
+      requiredFeatures: import('../../electron/shared/editorAgent.ts').EditorAgentFeatureCode[];
+      frozenArgs: Record<string, unknown>;
+      previewItems?: Array<{ label: string; value: string }>;
+      undoHint?: string;
+    }) => {
+      const token = `cdp_act_test_${++tokenSeq}`;
+      const confirmationId = `cfm_test_${tokenSeq}`;
+      tokenVault.set(token, {
+        toolName: req.toolName,
+        frozenArgs: structuredClone(req.frozenArgs),
+        consumed: false,
+      });
+      const card: ActionConfirmationCardPayload = {
+        cardType: 'action_confirmation',
+        confirmationId,
+        confirmToken: token,
+        toolName: req.toolName,
+        title: req.title,
+        summary: req.summary,
+        riskTier: 'L2',
+        requiredFeatures: req.requiredFeatures,
+        previewItems: req.previewItems ?? [],
+        undoHint: req.undoHint ?? 'Ctrl+Z',
+        status: 'PENDING',
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+      };
+      return {
+        ok: true,
+        errorCode: null,
+        errorMessage: null,
+        confirmation: { ...card, sessionId: 'ses_test' },
+        card,
+      };
+    },
+    consumeConfirmation: async ({ confirmToken }: { confirmToken: string }) => {
+      const entry = tokenVault.get(confirmToken);
+      if (!entry || entry.consumed) {
+        return {
+          ok: false,
+          errorCode: 'CONFIRM_TOKEN_ALREADY_CONSUMED',
+          errorMessage: '确认单已使用或不存在',
+          confirmation: null,
+          frozenArgs: null,
+        };
+      }
+      entry.consumed = true;
+      return {
+        ok: true,
+        errorCode: null,
+        errorMessage: null,
+        confirmation: null,
+        frozenArgs: entry.frozenArgs,
+      };
+    },
+    cancelConfirmation: async () => ({ ok: true, confirmation: null }),
+    appendExecutionResult: async () => null,
+  } as unknown as EditorAgentApi;
+
+  const cleanupRegistry = registryMod.installEditorAgentRendererTools({
+    api: mockApi,
+    adapter: hostAdapter,
+  });
+
+  try {
+    // 1) CAD L1 方案预览：零场景突变 + 产出 cad_env_plan + pendingConfirmation
+    const initialEntityCount = liveScene.entityIds.length;
+    const cadPlanRes = await registryMod.invokeEditorAgentRendererTool(
+      {
+        invocationId: 'inv_cad_1',
+        sessionId: 'ses_test',
+        toolName: 'generate_cad_environment_plan',
+        args: { wallHeightMeters: 7.5, generateFloor: true },
+      },
+      hostAdapter,
+    );
+    assert.equal(cadPlanRes.ok, true);
+    assert.equal(liveScene.entityIds.length, initialEntityCount, 'L1 方案生成严禁提前修改场景');
+    assert.equal(cadPlanRes.uiCards?.[0]?.cardType, 'cad_env_plan');
+    assert.ok(cadPlanRes.pendingConfirmation);
+
+    // 签发并消费一次性 confirmToken 执行 CAD 搭建 (L2)
+    const cadConfirmCard = await agentStoreMod.useEditorAgentStore
+      .getState()
+      .issueCardConfirmation(cadPlanRes.pendingConfirmation!, mockApi);
+    assert.ok(cadConfirmCard);
+
+    // 验证运行预览只读保护先拦截写入
+    liveRuntimeMode = 'preview';
+    const blockedInPreview = await registryMod.executeConfirmedEditorAgentL2Tool(
+      {
+        toolName: 'apply_cad_environment_plan',
+        frozenArgs: cadPlanRes.pendingConfirmation!.frozenArgs,
+        confirmationId: 'cfm_preview_guard',
+      },
+      hostAdapter,
+    );
+    assert.equal(blockedInPreview.ok, false);
+    assert.equal(liveScene.entityIds.length, initialEntityCount);
+    liveRuntimeMode = 'edit';
+
+    const cadExecCard = await agentStoreMod.useEditorAgentStore
+      .getState()
+      .confirmAndExecute(cadConfirmCard!, mockApi);
+    assert.ok(cadExecCard && cadExecCard.ok);
+    assert.equal(cadExecCard.undoAvailable, true);
+    assert.ok(liveScene.entityIds.length > initialEntityCount, '确认后场景应写入新建 CAD 三维实体');
+    assert.equal(liveHistory.undoStack.length, 1);
+
+    // 重放同一个一次性 confirmToken 必须失败（防重放）
+    const replayConsume = await mockApi.consumeConfirmation({
+      confirmToken: cadConfirmCard!.confirmToken,
+    });
+    assert.equal(replayConsume.ok, false);
+
+    // 单步 Ctrl+Z 原子撤销，必须 100% 恢复到搭建前实体数量；Ctrl+Y 重做恢复一致实体集！
+    const builtEntityIdsSnapshot = [...liveScene.entityIds];
+    const undoneCad = historyMod.undoCommand(liveScene, liveHistory);
+    liveScene = undoneCad.scene;
+    liveHistory = undoneCad.history;
+    assert.equal(liveScene.entityIds.length, initialEntityCount);
+
+    const redoneCad = historyMod.redoCommand(liveScene, liveHistory);
+    liveScene = redoneCad.scene;
+    liveHistory = redoneCad.history;
+    assert.deepEqual(liveScene.entityIds, builtEntityIdsSnapshot);
+
+    // 2) 模型优化与场景优化 L0 审计（无虚假健康分）
+    const modelOptRes = await registryMod.invokeEditorAgentRendererTool(
+      {
+        invocationId: 'inv_mopt_1',
+        sessionId: 'ses_test',
+        toolName: 'audit_model_optimization',
+        args: { scope: 'scene' },
+      },
+      hostAdapter,
+    );
+    assert.equal(modelOptRes.ok, true);
+    assert.equal(modelOptRes.uiCards?.[0]?.cardType, 'model_optimization_report');
+
+    const sceneOptRes = await registryMod.invokeEditorAgentRendererTool(
+      {
+        invocationId: 'inv_sopt_1',
+        sessionId: 'ses_test',
+        toolName: 'audit_scene_optimization',
+        args: {},
+      },
+      hostAdapter,
+    );
+    assert.equal(sceneOptRes.ok, true);
+    const sceneOptCard = sceneOptRes.uiCards?.[0];
+    assert.equal(sceneOptCard?.cardType, 'scene_optimization_report');
+
+    // 3) 参数化调整：4500mm 自动换算为 4.5m -> confirmToken 核销应用 -> Ctrl+Z 单步撤销恢复 3.2m
+    const paramPreviewRes = await registryMod.invokeEditorAgentRendererTool(
+      {
+        invocationId: 'inv_param_1',
+        sessionId: 'ses_test',
+        toolName: 'preview_parametric_adjustments',
+        args: {
+          adjustments: [
+            {
+              entityId: rackEntityId,
+              parameterKey: 'height',
+              value: '4500mm',
+            },
+          ],
+        },
+      },
+      hostAdapter,
+    );
+    assert.equal(paramPreviewRes.ok, true);
+    const paramCard = paramPreviewRes.uiCards?.[0];
+    assert.equal(paramCard?.cardType, 'parametric_adjustment_preview');
+    assert.equal(
+      liveScene.entities[rackEntityId].components.modelAsset?.parameterValues?.height,
+      3.2,
+      'L1 参数预览绝不修改原场景',
+    );
+
+    const paramConfirm = await agentStoreMod.useEditorAgentStore
+      .getState()
+      .issueCardConfirmation(paramPreviewRes.pendingConfirmation!, mockApi);
+    assert.ok(paramConfirm);
+
+    const paramExec = await agentStoreMod.useEditorAgentStore
+      .getState()
+      .confirmAndExecute(paramConfirm!, mockApi);
+    assert.ok(paramExec && paramExec.ok);
+    assert.equal(
+      liveScene.entities[rackEntityId].components.modelAsset?.parameterValues?.height,
+      4.5,
+      'L2 确认后货架高度应准确更新为换算后的 4.5 米',
+    );
+
+    const undoneParam = historyMod.undoCommand(liveScene, liveHistory);
+    liveScene = undoneParam.scene;
+    liveHistory = undoneParam.history;
+    assert.equal(
+      liveScene.entities[rackEntityId].components.modelAsset?.parameterValues?.height,
+      3.2,
+      'Ctrl+Z 单步撤销后应恢复原高度 3.2 米',
+    );
+  } finally {
+    cleanupRegistry();
+  }
+});
+
+async function listSourceFiles(dir: string): Promise<string[]> {
+  const entries = await readdir(dir, { withFileTypes: true });
+  const files: string[] = [];
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...(await listSourceFiles(full)));
+    } else if (/\.(ts|tsx)$/.test(entry.name)) {
+      files.push(full);
+    }
+  }
+  return files;
+}
+
+test('首屏懒加载边界、Viewer 零污染与渲染进程零 Node API / Babylon 根导入静态门禁', async () => {
+  const editorLayoutSrc = await readFile(
+    path.resolve('src/editor/layout/EditorLayout.tsx'),
+    'utf8',
+  );
+  // EditorLayout 首屏只允许同步引用超轻量 agentLicenseLiteStore，重型组件和引擎必须走动态 import()
+  assert.match(editorLayoutSrc, /import\('\.\.\/agent\/ui\/EditorAgentLicenseDialog'\)/);
+  assert.match(editorLayoutSrc, /import\('\.\.\/agent\/ui\/EditorAgentHost'\)/);
+  assert.doesNotMatch(editorLayoutSrc, /from\s+['"]\.\.\/agent\/toolRegistry/);
+  assert.doesNotMatch(editorLayoutSrc, /from\s+['"]\.\.\/agent\/cad/);
+  assert.doesNotMatch(editorLayoutSrc, /from\s+['"]\.\.\/agent\/diagnostics/);
+  assert.doesNotMatch(editorLayoutSrc, /from\s+['"]\.\.\/agent\/parametric/);
+
+  // Viewer (src/player/**) 严禁引入任何智能体模块
+  const playerFiles = await listSourceFiles(path.resolve('src/player'));
+  for (const file of playerFiles) {
+    const content = await readFile(file, 'utf8');
+    assert.doesNotMatch(
+      content,
+      /editor\/agent|editorAgent/,
+      `Viewer 文件 ${file} 不得导入任何编辑器智能体代码`,
+    );
+  }
+
+  // src/editor/agent/** 严禁导入任何 Node API 或从 @babylonjs/core 根路径导入运行时值
+  const agentFiles = await listSourceFiles(path.resolve('src/editor/agent'));
+  for (const file of agentFiles) {
+    const content = await readFile(file, 'utf8');
+    assert.doesNotMatch(
+      content,
+      /from\s+['"]node:|from\s+['"](?:fs|path|crypto|child_process|os)['"]/,
+      `渲染进程文件 ${file} 严禁使用 Node API`,
+    );
+    assert.doesNotMatch(
+      content,
+      /import\s+(?!type\b)[^;]*from\s+['"]@babylonjs\/(?:core|loaders)['"]/,
+      `文件 ${file} 严禁从 @babylonjs/core 或 @babylonjs/loaders 根路径导入运行时值`,
+    );
+  }
+});

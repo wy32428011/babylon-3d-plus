@@ -1,0 +1,531 @@
+import type { CadReferenceAnnotation } from '../../cad/cadReferenceAnnotations.ts';
+import type {
+  CadReferenceGeometryLayer,
+  CadReferenceParseResult,
+} from '../../cad/cadReferenceCore.ts';
+import {
+  createLegacyCadReferenceUnitInfo,
+  resolveDxfUnitInfo,
+} from '../../cad/cadUnits.ts';
+import type { CadReferenceBounds, CadReferenceLayerStat } from '../../model/components.ts';
+
+interface DxfPair {
+  code: number;
+  value: string;
+}
+
+interface RawPoint2D {
+  x: number;
+  y: number;
+}
+
+interface RawBlockDef {
+  name: string;
+  baseX: number;
+  baseY: number;
+  polylines: RawPoint2D[][];
+}
+
+interface RawInsertUse {
+  layerName: string;
+  blockName: string;
+  transforms: Array<readonly [number, number, number, number, number, number]>;
+}
+
+const CIRCLE_SEGMENTS = 24;
+const GRID_Y_OFFSET_METERS = 0.01;
+
+function tokenizeDxfPairs(content: string): DxfPair[] {
+  const lines = content.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const pairs: DxfPair[] = [];
+  for (let i = 0; i + 1 < lines.length; i += 2) {
+    const code = Number.parseInt(lines[i].trim(), 10);
+    if (!Number.isFinite(code)) continue;
+    pairs.push({ code, value: lines[i + 1] });
+  }
+  return pairs;
+}
+
+function readNum(pairs: readonly DxfPair[], code: number, fallback = Number.NaN): number {
+  const found = pairs.find((p) => p.code === code);
+  if (!found) return fallback;
+  const num = Number(found.value.trim());
+  return Number.isFinite(num) ? num : fallback;
+}
+
+function readLayer(pairs: readonly DxfPair[]): string {
+  const raw = pairs.find((p) => p.code === 8)?.value.trim();
+  return raw || '0';
+}
+
+function sampleArcPoints(
+  cx: number,
+  cy: number,
+  radius: number,
+  startDeg: number,
+  endDeg: number,
+): RawPoint2D[] {
+  if (!(radius > 0)) return [];
+  const startRad = (startDeg * Math.PI) / 180;
+  let endRad = (endDeg * Math.PI) / 180;
+  while (endRad <= startRad) endRad += Math.PI * 2;
+  const span = endRad - startRad;
+  const steps = Math.max(6, Math.ceil((span / (Math.PI * 2)) * CIRCLE_SEGMENTS));
+  const pts: RawPoint2D[] = [];
+  for (let i = 0; i <= steps; i += 1) {
+    const angle = startRad + (span * i) / steps;
+    pts.push({
+      x: cx + Math.cos(angle) * radius,
+      y: cy + Math.sin(angle) * radius,
+    });
+  }
+  return pts;
+}
+
+function extractEntityPolyline(
+  entityType: string,
+  pairs: readonly DxfPair[],
+  baseX = 0,
+  baseY = 0,
+): RawPoint2D[] | null {
+  if (entityType === 'LINE') {
+    const x1 = readNum(pairs, 10);
+    const y1 = readNum(pairs, 20);
+    const x2 = readNum(pairs, 11);
+    const y2 = readNum(pairs, 21);
+    if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) {
+      return null;
+    }
+    return [
+      { x: x1 - baseX, y: y1 - baseY },
+      { x: x2 - baseX, y: y2 - baseY },
+    ];
+  }
+
+  if (entityType === 'CIRCLE') {
+    const cx = readNum(pairs, 10);
+    const cy = readNum(pairs, 20);
+    const r = readNum(pairs, 40);
+    if (!Number.isFinite(cx) || !Number.isFinite(cy) || !(r > 0)) return null;
+    return sampleArcPoints(cx - baseX, cy - baseY, r, 0, 360);
+  }
+
+  if (entityType === 'ARC') {
+    const cx = readNum(pairs, 10);
+    const cy = readNum(pairs, 20);
+    const r = readNum(pairs, 40);
+    const startDeg = readNum(pairs, 50, 0);
+    const endDeg = readNum(pairs, 51, 360);
+    if (!Number.isFinite(cx) || !Number.isFinite(cy) || !(r > 0)) return null;
+    return sampleArcPoints(cx - baseX, cy - baseY, r, startDeg, endDeg);
+  }
+
+  if (entityType === 'LWPOLYLINE') {
+    const flags = Math.trunc(readNum(pairs, 70, 0));
+    const closed = (flags & 1) !== 0;
+    const pts: RawPoint2D[] = [];
+    let pendingX: number | null = null;
+    for (const pair of pairs) {
+      if (pair.code === 10) {
+        pendingX = Number(pair.value.trim());
+      } else if (pair.code === 20 && pendingX !== null) {
+        const y = Number(pair.value.trim());
+        if (Number.isFinite(pendingX) && Number.isFinite(y)) {
+          pts.push({ x: pendingX - baseX, y: y - baseY });
+        }
+        pendingX = null;
+      }
+    }
+    if (pts.length < 2) return null;
+    if (closed) pts.push({ ...pts[0] });
+    return pts;
+  }
+
+  return null;
+}
+
+/**
+ * 纯标准 TypeScript 轻量 DXF 解析器（零第三方依赖、零 Node API、支持 `--experimental-strip-types`）。
+ * 支持直接从原始 DXF 文本解析 `$INSUNITS`/`$MEASUREMENT` 米制单位、根图层几何、块 `INSERT` 矩形阵列与 `TEXT`/`MTEXT` 标注。
+ */
+export function parseRawDxfForCadAgent(
+  dxfContent: string,
+  options: { unitScaleToMeters?: number } = {},
+): CadReferenceParseResult {
+  const pairs = tokenizeDxfPairs(dxfContent);
+  const headerVars: Record<string, number> = {};
+  const blocks = new Map<string, RawBlockDef>();
+  const rootLayers = new Map<string, RawPoint2D[][]>();
+  const insertUses: RawInsertUse[] = [];
+  const rawAnnotations: Array<{
+    text: string;
+    layerName: string;
+    x: number;
+    y: number;
+    height: number;
+    rotationRadians: number;
+  }> = [];
+
+  let cursor = 0;
+  let currentSection = '';
+
+  while (cursor < pairs.length) {
+    const pair = pairs[cursor];
+    if (pair.code === 0 && pair.value.trim() === 'SECTION') {
+      const next = pairs[cursor + 1];
+      currentSection = next?.code === 2 ? next.value.trim().toUpperCase() : '';
+      cursor += 2;
+      continue;
+    }
+    if (pair.code === 0 && pair.value.trim() === 'ENDSEC') {
+      currentSection = '';
+      cursor += 1;
+      continue;
+    }
+
+    if (currentSection === 'HEADER') {
+      if (pair.code === 9) {
+        const varName = pair.value.trim();
+        const valPair = pairs[cursor + 1];
+        if (valPair && valPair.code !== 9 && valPair.code !== 0) {
+          const parsed = Number(valPair.value.trim());
+          if (Number.isFinite(parsed)) {
+            headerVars[varName] = parsed;
+          }
+          cursor += 2;
+          continue;
+        }
+      }
+      cursor += 1;
+      continue;
+    }
+
+    if (currentSection === 'BLOCKS' && pair.code === 0 && pair.value.trim() === 'BLOCK') {
+      cursor += 1;
+      const blockHeaderPairs: DxfPair[] = [];
+      while (cursor < pairs.length && pairs[cursor].code !== 0) {
+        blockHeaderPairs.push(pairs[cursor]);
+        cursor += 1;
+      }
+      const blockName =
+        blockHeaderPairs.find((p) => p.code === 2)?.value.trim() ||
+        blockHeaderPairs.find((p) => p.code === 3)?.value.trim() ||
+        '';
+      const baseX = readNum(blockHeaderPairs, 10, 0);
+      const baseY = readNum(blockHeaderPairs, 20, 0);
+      const blockPolys: RawPoint2D[][] = [];
+
+      while (cursor < pairs.length) {
+        const entHead = pairs[cursor];
+        if (entHead.code === 0 && entHead.value.trim() === 'ENDBLK') {
+          cursor += 1;
+          while (cursor < pairs.length && pairs[cursor].code !== 0) cursor += 1;
+          break;
+        }
+        if (entHead.code === 0) {
+          const entType = entHead.value.trim().toUpperCase();
+          cursor += 1;
+          const entPairs: DxfPair[] = [];
+          while (cursor < pairs.length && pairs[cursor].code !== 0) {
+            entPairs.push(pairs[cursor]);
+            cursor += 1;
+          }
+          const poly = extractEntityPolyline(entType, entPairs, baseX, baseY);
+          if (poly) blockPolys.push(poly);
+        } else {
+          cursor += 1;
+        }
+      }
+
+      if (blockName && blockPolys.length > 0) {
+        blocks.set(blockName, { name: blockName, baseX, baseY, polylines: blockPolys });
+      }
+      continue;
+    }
+
+    if (currentSection === 'ENTITIES' && pair.code === 0) {
+      const entType = pair.value.trim().toUpperCase();
+      cursor += 1;
+      const entPairs: DxfPair[] = [];
+      while (cursor < pairs.length && pairs[cursor].code !== 0) {
+        entPairs.push(pairs[cursor]);
+        cursor += 1;
+      }
+      const layerName = readLayer(entPairs);
+
+      if (entType === 'POLYLINE') {
+        const flags = Math.trunc(readNum(entPairs, 70, 0));
+        const closed = (flags & 1) !== 0;
+        const pts: RawPoint2D[] = [];
+        while (cursor < pairs.length) {
+          const sub = pairs[cursor];
+          if (sub.code === 0 && sub.value.trim().toUpperCase() === 'SEQEND') {
+            cursor += 1;
+            while (cursor < pairs.length && pairs[cursor].code !== 0) cursor += 1;
+            break;
+          }
+          if (sub.code === 0 && sub.value.trim().toUpperCase() === 'VERTEX') {
+            cursor += 1;
+            const vPairs: DxfPair[] = [];
+            while (cursor < pairs.length && pairs[cursor].code !== 0) {
+              vPairs.push(pairs[cursor]);
+              cursor += 1;
+            }
+            const vx = readNum(vPairs, 10);
+            const vy = readNum(vPairs, 20);
+            if (Number.isFinite(vx) && Number.isFinite(vy)) pts.push({ x: vx, y: vy });
+          } else {
+            break;
+          }
+        }
+        if (pts.length >= 2) {
+          if (closed) pts.push({ ...pts[0] });
+          const list = rootLayers.get(layerName) ?? [];
+          list.push(pts);
+          rootLayers.set(layerName, list);
+        }
+        continue;
+      }
+
+      if (entType === 'INSERT') {
+        const blockName = entPairs.find((p) => p.code === 2)?.value.trim() || '';
+        const ix = readNum(entPairs, 10, 0);
+        const iy = readNum(entPairs, 20, 0);
+        const sx = readNum(entPairs, 41, 1);
+        const sy = readNum(entPairs, 42, 1);
+        const rotDeg = readNum(entPairs, 50, 0);
+        const colCount = Math.max(1, Math.min(2048, Math.trunc(readNum(entPairs, 70, 1))));
+        const rowCount = Math.max(1, Math.min(2048, Math.trunc(readNum(entPairs, 71, 1))));
+        const colSpacing = readNum(entPairs, 44, 0);
+        const rowSpacing = readNum(entPairs, 45, 0);
+
+        const rad = (rotDeg * Math.PI) / 180;
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+        const transforms: Array<readonly [number, number, number, number, number, number]> = [];
+        for (let r = 0; r < rowCount; r += 1) {
+          for (let c = 0; c < colCount; c += 1) {
+            const dx = cos * colSpacing * c - sin * rowSpacing * r;
+            const dy = sin * colSpacing * c + cos * rowSpacing * r;
+            transforms.push([cos * sx, sin * sx, -sin * sy, cos * sy, ix + dx, iy + dy]);
+          }
+        }
+        insertUses.push({ layerName, blockName, transforms });
+        continue;
+      }
+
+      if (entType === 'TEXT' || entType === 'MTEXT') {
+        const tx = readNum(entPairs, 10);
+        const ty = readNum(entPairs, 20);
+        const height = readNum(entPairs, 40, 250);
+        const rotDeg = readNum(entPairs, 50, 0);
+        const textParts = entPairs
+          .filter((p) => p.code === 1 || (entType === 'MTEXT' && p.code === 3))
+          .map((p) => p.value);
+        const cleanText = textParts
+          .join('')
+          .replace(/\\P/g, '\n')
+          .replace(/\{|\}/g, '')
+          .trim();
+        if (cleanText && Number.isFinite(tx) && Number.isFinite(ty)) {
+          rawAnnotations.push({
+            text: cleanText,
+            layerName,
+            x: tx,
+            y: ty,
+            height: height > 0 ? height : 250,
+            rotationRadians: entType === 'MTEXT' ? rotDeg : (rotDeg * Math.PI) / 180,
+          });
+        }
+        continue;
+      }
+
+      const poly = extractEntityPolyline(entType, entPairs);
+      if (poly) {
+        const list = rootLayers.get(layerName) ?? [];
+        list.push(poly);
+        rootLayers.set(layerName, list);
+      }
+      continue;
+    }
+
+    cursor += 1;
+  }
+
+  const detectedUnit = resolveDxfUnitInfo(headerVars);
+  const unitInfo =
+    options.unitScaleToMeters === undefined ||
+    options.unitScaleToMeters === detectedUnit.unitScaleToMeters
+      ? detectedUnit
+      : createLegacyCadReferenceUnitInfo(options.unitScaleToMeters);
+  const scale = unitInfo.unitScaleToMeters;
+
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+
+  const includePt = (x: number, y: number) => {
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  };
+
+  for (const polys of rootLayers.values()) {
+    for (const poly of polys) {
+      for (const pt of poly) includePt(pt.x, pt.y);
+    }
+  }
+  for (const use of insertUses) {
+    const blk = blocks.get(use.blockName);
+    if (!blk) continue;
+    for (const t of use.transforms) {
+      for (const poly of blk.polylines) {
+        for (const pt of poly) {
+          includePt(t[0] * pt.x + t[2] * pt.y + t[4], t[1] * pt.x + t[3] * pt.y + t[5]);
+        }
+      }
+    }
+  }
+  for (const ann of rawAnnotations) {
+    includePt(ann.x, ann.y);
+  }
+
+  if (!Number.isFinite(minX)) {
+    throw new Error('DXF 文件中未检测到可识别的二维几何图元或标注。');
+  }
+
+  const centerX = (minX + maxX) / 2;
+  const centerY = (minY + maxY) / 2;
+  const halfSizeX = ((maxX - minX) * scale) / 2;
+  const halfSizeZ = ((maxY - minY) * scale) / 2;
+
+  const bounds: CadReferenceBounds = {
+    min: { x: -halfSizeX, y: GRID_Y_OFFSET_METERS, z: -halfSizeZ },
+    max: { x: halfSizeX, y: GRID_Y_OFFSET_METERS, z: halfSizeZ },
+    size: { x: halfSizeX * 2, y: 0, z: halfSizeZ * 2 },
+    center: { x: 0, y: GRID_Y_OFFSET_METERS, z: 0 },
+  };
+
+  const layers: CadReferenceGeometryLayer[] = [];
+  for (const [layerName, polys] of rootLayers) {
+    const totalPts = polys.reduce((sum, p) => sum + p.length, 0);
+    const positions = new Float32Array(totalPts * 3);
+    const counts = new Uint32Array(polys.length);
+    let offset = 0;
+    polys.forEach((poly, idx) => {
+      counts[idx] = poly.length;
+      for (const pt of poly) {
+        positions[offset * 3] = (pt.x - centerX) * scale;
+        positions[offset * 3 + 1] = GRID_Y_OFFSET_METERS;
+        positions[offset * 3 + 2] = (pt.y - centerY) * scale;
+        offset += 1;
+      }
+    });
+    layers.push({
+      name: layerName,
+      positions,
+      polylinePointCounts: counts,
+      entityCount: polys.length,
+      polylineCount: polys.length,
+      pointCount: totalPts,
+    });
+  }
+
+  for (const use of insertUses) {
+    const blk = blocks.get(use.blockName);
+    if (!blk) continue;
+    const protoPts = blk.polylines.reduce((sum, p) => sum + p.length, 0);
+    const positions = new Float32Array(protoPts * 3);
+    const counts = new Uint32Array(blk.polylines.length);
+    let offset = 0;
+    blk.polylines.forEach((poly, idx) => {
+      counts[idx] = poly.length;
+      for (const pt of poly) {
+        positions[offset * 3] = pt.x * scale;
+        positions[offset * 3 + 1] = 0;
+        positions[offset * 3 + 2] = pt.y * scale;
+        offset += 1;
+      }
+    });
+    const instanceCount = use.transforms.length;
+    const instanceMatrices = new Float32Array(instanceCount * 16);
+    use.transforms.forEach((t, idx) => {
+      instanceMatrices.set(
+        [
+          t[0],
+          0,
+          t[1],
+          0,
+          0,
+          1,
+          0,
+          0,
+          t[2],
+          0,
+          t[3],
+          0,
+          (t[4] - centerX) * scale,
+          GRID_Y_OFFSET_METERS,
+          (t[5] - centerY) * scale,
+          1,
+        ],
+        idx * 16,
+      );
+    });
+    layers.push({
+      name: use.layerName,
+      positions,
+      polylinePointCounts: counts,
+      instanceMatrices,
+      instanceCount,
+      entityCount: blk.polylines.length * instanceCount,
+      polylineCount: blk.polylines.length * instanceCount,
+      pointCount: protoPts * instanceCount,
+    });
+  }
+
+  const statsMap = new Map<string, CadReferenceLayerStat>();
+  let totalPolylines = 0;
+  let totalPoints = 0;
+  for (const layer of layers) {
+    totalPolylines += layer.polylineCount;
+    totalPoints += layer.pointCount;
+    const stat = statsMap.get(layer.name) ?? {
+      name: layer.name,
+      entityCount: 0,
+      polylineCount: 0,
+      pointCount: 0,
+    };
+    stat.entityCount += layer.entityCount;
+    stat.polylineCount += layer.polylineCount;
+    stat.pointCount += layer.pointCount;
+    statsMap.set(layer.name, stat);
+  }
+
+  const annotations: CadReferenceAnnotation[] = rawAnnotations.map((ann) => ({
+    text: ann.text,
+    layerName: ann.layerName,
+    x: (ann.x - centerX) * scale,
+    y: (ann.y - centerY) * scale,
+    height: ann.height * scale,
+    rotationRadians: ann.rotationRadians,
+    horizontalAlignment: 'left',
+    verticalAlignment: 'baseline',
+  }));
+
+  return {
+    sourceUnitCode: unitInfo.sourceUnitCode,
+    sourceUnitName: unitInfo.sourceUnitName,
+    unitDetection: unitInfo.unitDetection,
+    unitScaleToMeters: scale,
+    layerStats: [...statsMap.values()],
+    bounds,
+    polylineCount: totalPolylines,
+    pointCount: totalPoints,
+    layers,
+    budgetLimited: false,
+    ...(annotations.length > 0 ? { annotations } : {}),
+  };
+}

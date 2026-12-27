@@ -1,0 +1,743 @@
+import type {
+  EditorAgentFeatureCode,
+  EditorAgentToolDefinition,
+  OptimizationSafeActionDescriptor,
+  PublishReadinessCheckItem,
+  PublishReadinessReportCardPayload,
+} from '../../../../electron/shared/editorAgent.ts';
+import { normalizeEntityLightingSettings } from '../../../../electron/shared/sceneLightingBakeContract.ts';
+import { normalizeSceneLightingConfig } from '../../../../electron/shared/sceneLightingConfig.ts';
+import type { DataPlatformChartAssetEntry } from '../../assets/dataPlatformChartLibrary';
+import type { Command } from '../../commands/Command';
+import {
+  executeCommand,
+  type CommandHistory,
+  type CommandResult,
+} from '../../commands/CommandHistory';
+import { createSceneUndoRecorder } from '../../commands/scenePatch';
+import type { Entity } from '../../model/Entity';
+import { isEntityEffectivelyLocked } from '../../model/entityHierarchy';
+import { getSceneSkyboxSettings, type SceneDocument } from '../../model/SceneDocument';
+import {
+  hasModelDataDrivenMotionKey,
+  isSpecializedTelemetryDeviceType,
+  normalizeTelemetryDeviceType,
+} from '../../model/telemetryBinding';
+
+export const PUBLISH_READINESS_TOOL_NAMES = {
+  audit: 'audit_bake_and_publish_readiness',
+  previewFixes: 'preview_bake_and_publish_fixes',
+  applyFixes: 'apply_bake_and_publish_fixes',
+} as const;
+
+export type PublishReadinessFixKind =
+  | 'fix_lighting_mobility'
+  | 'fix_asset_codes'
+  | 'strip_url_credentials'
+  | 'fix_all_publish_blockers';
+
+export interface PublishReadinessFixRequest {
+  fixKind: PublishReadinessFixKind;
+}
+
+const POSITIVE_LONG_ID_REGEX = /^[1-9]\d{0,63}$/;
+
+function isEntityMotionDriven(entity: Entity): boolean {
+  if (entity.components.deviceSpawner || entity.components.paintingLineGenerator) return true;
+  const ma = entity.components.modelAsset;
+  if (ma) {
+    if (hasModelDataDrivenMotionKey(ma.dataDrivenConfig)) return true;
+    const dev =
+      ma.dataDrivenConfig?.device.devType ?? normalizeTelemetryDeviceType(ma.deviceType);
+    if (isSpecializedTelemetryDeviceType(dev)) return true;
+  }
+  const tb = entity.components.telemetryBinding;
+  if (tb?.enabled && isSpecializedTelemetryDeviceType(tb.deviceType)) return true;
+  return false;
+}
+
+function hasEmbeddedUrlCredentials(rawUrl: string | undefined): boolean {
+  if (!rawUrl || !rawUrl.trim()) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return Boolean(parsed.username || parsed.password);
+  } catch {
+    return /:\/\/[^/\s:@]+:[^/\s@]+@/.test(rawUrl);
+  }
+}
+
+function stripUrlCredentialsSafe(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.toString();
+  } catch {
+    return rawUrl.replace(/:\/\/[^/\s@]+@/, '://');
+  }
+}
+
+function hasUnsafeRelativePath(rawPath: string | undefined): boolean {
+  if (!rawPath || !rawPath.trim()) return true;
+  return rawPath
+    .replace(/\\/g, '/')
+    .split('/')
+    .some((seg) => seg === '..');
+}
+
+/**
+ * L0 混合光照烘焙预检与数字孪生发布/导出上线守门员：
+ * 集中扫描 Blender 烘焙动静错标、空缺/重复 assetCode、断链资产、中台雪花 ID 引用、URL 明文凭据与时光回溯兼容性。
+ */
+export function auditBakeAndPublishReadiness(options: {
+  scene: SceneDocument;
+  syncedCharts?: readonly DataPlatformChartAssetEntry[];
+}): {
+  card: PublishReadinessReportCardPayload;
+  dynamicMisclassifiedAsStaticIds: string[];
+  staticStructureMisclassifiedAsDynamicIds: string[];
+  emptyOrDuplicateAssetCodeIds: string[];
+  credentialLeakTargets: string[];
+} {
+  const { scene, syncedCharts = [] } = options;
+  const lighting = normalizeSceneLightingConfig(scene.sceneSettings?.lighting);
+  const checks: PublishReadinessCheckItem[] = [];
+
+  const dynamicMisclassifiedAsStaticIds: string[] = [];
+  const staticStructureMisclassifiedAsDynamicIds: string[] = [];
+  const emptyAssetCodeIds: string[] = [];
+  const codeOwners = new Map<string, string[]>();
+  const brokenResourceEntityIds: string[] = [];
+  const invalidPlatformRefIds: string[] = [];
+  const credentialLeakTargets: string[] = [];
+
+  const syncedScreenIds = new Set(syncedCharts.map((c) => String(c.screenId).trim()));
+
+  for (const id of scene.entityIds) {
+    const ent = scene.entities[id];
+    if (!ent || ent.isFolder) continue;
+
+    // 1. 动静光照分类排雷
+    const mobility = ent.components.lighting?.mobility;
+    const motionDriven = isEntityMotionDriven(ent);
+    if (motionDriven && mobility === 'static') {
+      dynamicMisclassifiedAsStaticIds.push(id);
+    } else if (
+      !motionDriven &&
+      mobility === 'dynamic' &&
+      ent.components.meshRenderer &&
+      /墙|地面|地坪|立柱|wall|floor|column/i.test(ent.name)
+    ) {
+      staticStructureMisclassifiedAsDynamicIds.push(id);
+    }
+
+    // 2. assetCode / locator.assetId 唯一性与非空核查
+    if (ent.components.modelAsset) {
+      const code = ent.components.modelAsset.assetCode.trim();
+      if (!code || /\s/.test(code)) {
+        emptyAssetCodeIds.push(id);
+      } else {
+        codeOwners.set(code, [...(codeOwners.get(code) ?? []), id]);
+      }
+
+      if (
+        !ent.components.modelAsset.sourceUrl.trim() ||
+        hasUnsafeRelativePath(ent.components.modelAsset.sourcePath)
+      ) {
+        brokenResourceEntityIds.push(id);
+      }
+
+      if (ent.components.modelAsset.inspection) {
+        const verId = ent.components.modelAsset.inspection.model.versionId;
+        if (!POSITIVE_LONG_ID_REGEX.test(verId)) {
+          invalidPlatformRefIds.push(id);
+        }
+      }
+    }
+
+    if (ent.components.locator) {
+      const code = ent.components.locator.assetId.trim();
+      if (!code || /\s/.test(code)) {
+        emptyAssetCodeIds.push(id);
+      } else {
+        codeOwners.set(code, [...(codeOwners.get(code) ?? []), id]);
+      }
+    }
+
+    // 3. 中台大屏雪花 ID 精度与离线索引核查
+    if (ent.components.dataPlatformScreen) {
+      const { projectId, screenId } = ent.components.dataPlatformScreen;
+      if (!POSITIVE_LONG_ID_REGEX.test(projectId) || !POSITIVE_LONG_ID_REGEX.test(screenId)) {
+        invalidPlatformRefIds.push(id);
+      }
+    }
+    if (ent.components.clickEventBinding) {
+      for (const evt of ent.components.clickEventBinding.events) {
+        if (evt.chart?.screenId && !POSITIVE_LONG_ID_REGEX.test(evt.chart.screenId)) {
+          invalidPlatformRefIds.push(id);
+        } else if (
+          evt.chart?.screenId &&
+          syncedScreenIds.size > 0 &&
+          !syncedScreenIds.has(evt.chart.screenId)
+        ) {
+          invalidPlatformRefIds.push(id);
+        }
+      }
+    }
+
+    // 4. 实体级外部 URL 凭据泄露检查
+    if (hasEmbeddedUrlCredentials(ent.components.alarmManager?.contentUrl)) {
+      credentialLeakTargets.push(`entity:${id}:alarmManager.contentUrl`);
+    }
+    if (hasEmbeddedUrlCredentials(ent.components.chartMarker?.videoUrl)) {
+      credentialLeakTargets.push(`entity:${id}:chartMarker.videoUrl`);
+    }
+  }
+
+  if (hasEmbeddedUrlCredentials(scene.fetchConfig?.url)) {
+    credentialLeakTargets.push('scene:fetchConfig.url');
+  }
+  if (hasEmbeddedUrlCredentials(scene.mqttConfig?.address)) {
+    credentialLeakTargets.push('scene:mqttConfig.address');
+  }
+
+  const duplicateIds: string[] = [];
+  const duplicateCodeNames: string[] = [];
+  for (const [code, owners] of codeOwners.entries()) {
+    if (owners.length > 1) {
+      duplicateCodeNames.push(code);
+      duplicateIds.push(...owners.slice(1));
+    }
+  }
+  const emptyOrDuplicateAssetCodeIds = [...new Set([...emptyAssetCodeIds, ...duplicateIds])];
+  const misclassifiedCount =
+    dynamicMisclassifiedAsStaticIds.length + staticStructureMisclassifiedAsDynamicIds.length;
+
+  // 组装 6 大域结构化检查项
+  const skybox = getSceneSkyboxSettings(scene);
+  const bakeDayNightConflict =
+    lighting.bake.enabled &&
+    lighting.allowDayNightCycle &&
+    Object.values(scene.entities).some(
+      (e) => e.visible && e.components.poiEffect?.enabled && e.components.poiEffect.effectKind === 'day-night',
+    );
+  const bakeSkyboxMissingSource =
+    lighting.bake.enabled &&
+    skybox?.sourceAvailable === false &&
+    lighting.environment?.source !== 'sandbox';
+
+  if (dynamicMisclassifiedAsStaticIds.length > 0 || bakeSkyboxMissingSource) {
+    checks.push({
+      id: 'chk_hybrid_bake_blocker',
+      domain: 'hybrid_bake',
+      status: 'blocker',
+      title: 'Blender 混合烘焙动静错标或缺失 HDR 源图',
+      detail: [
+        dynamicMisclassifiedAsStaticIds.length > 0
+          ? `${dynamicMisclassifiedAsStaticIds.length} 台运动遥测设备被误标为 static（离线烘焙后将在地面留下永久残影）`
+          : '',
+        bakeSkyboxMissingSource
+          ? '当前为 DIST 运行态天空盒（sourceAvailable=false，无原始 HDR/EXR），触发 Cycles 烘焙将失败'
+          : '',
+      ]
+        .filter(Boolean)
+        .join('；'),
+      entityIds: dynamicMisclassifiedAsStaticIds,
+    });
+  } else if (staticStructureMisclassifiedAsDynamicIds.length > 0 || bakeDayNightConflict) {
+    checks.push({
+      id: 'chk_hybrid_bake_warn',
+      domain: 'hybrid_bake',
+      status: 'warn',
+      title: '混合光照烘焙分类与昼夜稳定性提醒',
+      detail: [
+        staticStructureMisclassifiedAsDynamicIds.length > 0
+          ? `${staticStructureMisclassifiedAsDynamicIds.length} 个静态墙体/地坪被标为 dynamic，将漏失静态 GI 间接光接收`
+          : '',
+        bakeDayNightConflict
+          ? '开启了离线烘焙且同时允许昼夜循环特效，烘焙前建议关闭 allowDayNightCycle'
+          : '',
+      ]
+        .filter(Boolean)
+        .join('；'),
+      entityIds: staticStructureMisclassifiedAsDynamicIds,
+    });
+  } else {
+    checks.push({
+      id: 'chk_hybrid_bake_ok',
+      domain: 'hybrid_bake',
+      status: 'pass',
+      title: '混合光照动静分类与烘焙输入正常',
+      detail: '所有动态遥测设备与静态围护结构的光照分类边界清晰，无烘焙黑影错标。',
+    });
+  }
+
+  if (emptyOrDuplicateAssetCodeIds.length > 0) {
+    checks.push({
+      id: 'chk_asset_codes',
+      domain: 'asset_code',
+      status: 'blocker',
+      title: '存在空缺或重复冲突的资产编码 (assetCode)',
+      detail: `发现空缺/含空白编码 ${emptyAssetCodeIds.length} 个，重复编码 ${duplicateCodeNames.length} 组（${duplicateCodeNames.slice(0, 4).join('、')}），发布后将引发 MQTT 驱动串台。`,
+      entityIds: emptyOrDuplicateAssetCodeIds,
+    });
+  } else {
+    checks.push({
+      id: 'chk_asset_codes_ok',
+      domain: 'asset_code',
+      status: 'pass',
+      title: '全场资产编码非空且 100% 唯一',
+      detail: `已核验 ${codeOwners.size} 个模型与库位资产编码，无重号与空白异常。`,
+    });
+  }
+
+  if (brokenResourceEntityIds.length > 0) {
+    checks.push({
+      id: 'chk_resource_links',
+      domain: 'resource_link',
+      status: 'blocker',
+      title: '检测到本地模型资源断链或越界相对路径',
+      detail: `共 ${brokenResourceEntityIds.length} 个实体的 sourceUrl 为空或包含非法 ".." 路径段，打包导出将失败。`,
+      entityIds: brokenResourceEntityIds,
+    });
+  } else {
+    checks.push({
+      id: 'chk_resource_links_ok',
+      domain: 'resource_link',
+      status: 'pass',
+      title: '场景模型与环境资源路径完整',
+      detail: '全部实体资源引用均符合受控本地资产协议。',
+    });
+  }
+
+  if (invalidPlatformRefIds.length > 0) {
+    checks.push({
+      id: 'chk_dp_refs',
+      domain: 'data_platform_ref',
+      status: 'warn',
+      title: '部分数据中台大屏或爆炸图版本引用待核对',
+      detail: `有 ${invalidPlatformRefIds.length} 处大屏/爆炸图引用的雪花 ID 格式异常或不在当前已同步大屏列表中。`,
+      entityIds: invalidPlatformRefIds,
+    });
+  } else {
+    checks.push({
+      id: 'chk_dp_refs_ok',
+      domain: 'data_platform_ref',
+      status: 'pass',
+      title: '数据中台大屏与爆炸图雪花 Long ID 校验通过',
+      detail: '所有中台关联资源 ID 均保持完整十进制字符串精度。',
+    });
+  }
+
+  if (credentialLeakTargets.length > 0) {
+    checks.push({
+      id: 'chk_url_creds',
+      domain: 'security_url',
+      status: 'blocker',
+      title: '外部接口/视频 URL 内嵌明文账号密码风险',
+      detail: `在 ${credentialLeakTargets.length} 处 URL（${credentialLeakTargets.slice(0, 3).join('、')}）中检测到 user:password@ 明文凭据，发布到 Web Viewer 将导致凭据泄露。`,
+    });
+  } else {
+    checks.push({
+      id: 'chk_url_creds_ok',
+      domain: 'security_url',
+      status: 'pass',
+      title: '发布配置 URL 零内嵌明文凭据',
+      detail: 'Fetch / MQTT / 告警与流媒体地址均未内嵌敏感 URL 账号密码。',
+    });
+  }
+
+  const hr = scene.sceneSettings?.historyReplay;
+  if (hr && (hr as Record<string, unknown>).enabled === true && codeOwners.size === 0) {
+    checks.push({
+      id: 'chk_history_replay_warn',
+      domain: 'history_replay',
+      status: 'warn',
+      title: '已开启时光回溯声明但场景暂无具名遥测资产',
+      detail: '时光回溯 v2 依赖稳定的设备 assetCode 索引关键帧，请先摆放并编号业务设备。',
+    });
+  } else {
+    checks.push({
+      id: 'chk_history_replay_ok',
+      domain: 'history_replay',
+      status: 'pass',
+      title: '时光回溯 v2 (historyReplay) 兼容就绪',
+      detail: '无凭据回溯声明与设备编号契约兼容。',
+    });
+  }
+
+  const writeFeatures: EditorAgentFeatureCode[] = ['agent.publish.audit', 'agent.tools.write'];
+  const inEditorActions: OptimizationSafeActionDescriptor[] = [];
+
+  if (misclassifiedCount > 0) {
+    inEditorActions.push({
+      actionId: 'pub_fix_mobility',
+      title: '一键修正动静态光照分类 (lighting.mobility)',
+      summary: `将 ${dynamicMisclassifiedAsStaticIds.length} 台运动设备恢复为 dynamic，将 ${staticStructureMisclassifiedAsDynamicIds.length} 个静态墙地恢复为 static（支持 Ctrl+Z 撤销）。`,
+      toolName: PUBLISH_READINESS_TOOL_NAMES.applyFixes,
+      requiredFeatures: writeFeatures,
+      args: { fixKind: 'fix_lighting_mobility' },
+      targetCount: misclassifiedCount,
+    });
+  }
+
+  if (emptyOrDuplicateAssetCodeIds.length > 0) {
+    inEditorActions.push({
+      actionId: 'pub_fix_asset_codes',
+      title: '一键补齐并去重冲突资产编码',
+      summary: `为 ${emptyOrDuplicateAssetCodeIds.length} 个空缺或重号实体自动分配全场唯一资产编号（支持 Ctrl+Z 撤销）。`,
+      toolName: PUBLISH_READINESS_TOOL_NAMES.applyFixes,
+      requiredFeatures: writeFeatures,
+      args: { fixKind: 'fix_asset_codes' },
+      targetCount: emptyOrDuplicateAssetCodeIds.length,
+    });
+  }
+
+  if (credentialLeakTargets.length > 0) {
+    inEditorActions.push({
+      actionId: 'pub_strip_url_creds',
+      title: '一键剥离 URL 内嵌明文账号密码',
+      summary: `安全清除 ${credentialLeakTargets.length} 处 URL 中的 user:password@ 明文段（支持 Ctrl+Z 撤销）。`,
+      toolName: PUBLISH_READINESS_TOOL_NAMES.applyFixes,
+      requiredFeatures: writeFeatures,
+      args: { fixKind: 'strip_url_credentials' },
+      targetCount: credentialLeakTargets.length,
+    });
+  }
+
+  const blockerCount = checks.filter((c) => c.status === 'blocker').length;
+  const warningCount = checks.filter((c) => c.status === 'warn').length;
+  const passedCount = checks.filter((c) => c.status === 'pass').length;
+  const readyToPublish = blockerCount === 0;
+
+  const card: PublishReadinessReportCardPayload = {
+    cardType: 'publish_readiness_report',
+    reportId: `pub_audit_${Date.now().toString(36)}`,
+    title: '混合光照烘焙预检与发布/导出上线守门报告',
+    summary: readyToPublish
+      ? `上线守门检查通过（${passedCount} 项绿灯，${warningCount} 项提示，0 阻断项），可安全打开「数字孪生发布」或「部署工程导出」向导。`
+      : `检出 ${blockerCount} 项上线阻断风险与 ${warningCount} 项警告，建议先执行下方一键合规修复后再发布或导出离线包。`,
+    readyToPublish,
+    metrics: {
+      blockerCount,
+      warningCount,
+      passedCount,
+      misclassifiedMobilityCount: misclassifiedCount,
+      duplicateOrEmptyAssetCodes: emptyOrDuplicateAssetCodeIds.length,
+      brokenResourceLinks: brokenResourceEntityIds.length,
+    },
+    checks,
+    inEditorActions,
+  };
+
+  return {
+    card,
+    dynamicMisclassifiedAsStaticIds,
+    staticStructureMisclassifiedAsDynamicIds,
+    emptyOrDuplicateAssetCodeIds,
+    credentialLeakTargets,
+  };
+}
+
+/** L1 预览烘焙与发布前合规修复动作。 */
+export function previewBakeAndPublishFixes(
+  scene: SceneDocument,
+  request: PublishReadinessFixRequest,
+): {
+  valid: boolean;
+  title: string;
+  summary: string;
+  targetCount: number;
+  frozenRequest: PublishReadinessFixRequest;
+} {
+  const audited = auditBakeAndPublishReadiness({ scene });
+  const fixMobility =
+    request.fixKind === 'fix_lighting_mobility' ||
+    request.fixKind === 'fix_all_publish_blockers';
+  const fixCodes =
+    request.fixKind === 'fix_asset_codes' ||
+    request.fixKind === 'fix_all_publish_blockers';
+  const fixCreds =
+    request.fixKind === 'strip_url_credentials' ||
+    request.fixKind === 'fix_all_publish_blockers';
+
+  const count =
+    (fixMobility
+      ? audited.dynamicMisclassifiedAsStaticIds.length +
+        audited.staticStructureMisclassifiedAsDynamicIds.length
+      : 0) +
+    (fixCodes ? audited.emptyOrDuplicateAssetCodeIds.length : 0) +
+    (fixCreds ? audited.credentialLeakTargets.length : 0);
+
+  if (count === 0) {
+    return {
+      valid: false,
+      title: '当前无待修复的烘焙或发布阻断项',
+      summary: '所选范围内所有检查项均已合规，无需修改场景。',
+      targetCount: 0,
+      frozenRequest: request,
+    };
+  }
+
+  return {
+    valid: true,
+    title: '烘焙与发布上线合规修复预览',
+    summary: `将单步修复 ${count} 项烘焙分类、资产编码或 URL 凭据风险（绝不自动启动 Blender 或代执行生产覆盖发布，支持 Ctrl+Z 撤销）。`,
+    targetCount: count,
+    frozenRequest: request,
+  };
+}
+
+/** L2 经 CommandHistory 单步可撤销应用烘焙动静分类、资产编码与 URL 脱敏修复。 */
+export function applyBakeAndPublishFixes(
+  scene: SceneDocument,
+  history: CommandHistory,
+  request: PublishReadinessFixRequest,
+): CommandResult & {
+  ok: boolean;
+  title: string;
+  summary: string;
+  affectedEntityIds: string[];
+} {
+  const audited = auditBakeAndPublishReadiness({ scene });
+  const fixMobility =
+    request.fixKind === 'fix_lighting_mobility' ||
+    request.fixKind === 'fix_all_publish_blockers';
+  const fixCodes =
+    request.fixKind === 'fix_asset_codes' ||
+    request.fixKind === 'fix_all_publish_blockers';
+  const fixCreds =
+    request.fixKind === 'strip_url_credentials' ||
+    request.fixKind === 'fix_all_publish_blockers';
+
+  const recorder = createSceneUndoRecorder();
+  const affected: string[] = [];
+  let changedCount = 0;
+
+  const command: Command = {
+    label: `智能体发布前合规修复（${request.fixKind}）`,
+    execute: (current: SceneDocument): SceneDocument => {
+      const nextEntities: Record<string, Entity> = { ...current.entities };
+      let nextFetch = current.fetchConfig;
+      let nextMqtt = current.mqttConfig;
+
+      if (fixMobility) {
+        for (const id of audited.dynamicMisclassifiedAsStaticIds) {
+          const ent = nextEntities[id];
+          if (!ent || isEntityEffectivelyLocked(nextEntities, ent)) continue;
+          nextEntities[id] = {
+            ...ent,
+            components: {
+              ...ent.components,
+              lighting: {
+                ...normalizeEntityLightingSettings(ent.components.lighting),
+                mobility: 'dynamic',
+              },
+            },
+          };
+          affected.push(id);
+          changedCount += 1;
+        }
+        for (const id of audited.staticStructureMisclassifiedAsDynamicIds) {
+          const ent = nextEntities[id];
+          if (!ent || isEntityEffectivelyLocked(nextEntities, ent)) continue;
+          nextEntities[id] = {
+            ...ent,
+            components: {
+              ...ent.components,
+              lighting: {
+                ...normalizeEntityLightingSettings(ent.components.lighting),
+                mobility: 'static',
+              },
+            },
+          };
+          affected.push(id);
+          changedCount += 1;
+        }
+      }
+
+      if (fixCodes) {
+        const occupied = new Set<string>();
+        for (const ent of Object.values(nextEntities)) {
+          const c =
+            ent.components.modelAsset?.assetCode?.trim() ||
+            ent.components.locator?.assetId?.trim();
+          if (c && !/\s/.test(c)) occupied.add(c);
+        }
+        const alloc = (base: string): string => {
+          const clean = base.replace(/\s+/g, '_').toUpperCase() || 'ASSET';
+          let idx = 1;
+          while (occupied.has(`${clean}_${String(idx).padStart(3, '0')}`)) idx += 1;
+          const res = `${clean}_${String(idx).padStart(3, '0')}`;
+          occupied.add(res);
+          return res;
+        };
+
+        for (const id of audited.emptyOrDuplicateAssetCodeIds) {
+          const ent = nextEntities[id];
+          if (!ent || isEntityEffectivelyLocked(nextEntities, ent)) continue;
+          if (ent.components.modelAsset) {
+            const nextCode = alloc(ent.components.modelAsset.assetCode || 'DEV');
+            nextEntities[id] = {
+              ...ent,
+              components: {
+                ...ent.components,
+                modelAsset: { ...ent.components.modelAsset, assetCode: nextCode },
+              },
+            };
+            affected.push(id);
+            changedCount += 1;
+          } else if (ent.components.locator) {
+            const nextCode = alloc(ent.components.locator.assetId || 'LOC');
+            nextEntities[id] = {
+              ...ent,
+              components: {
+                ...ent.components,
+                locator: { ...ent.components.locator, assetId: nextCode },
+              },
+            };
+            affected.push(id);
+            changedCount += 1;
+          }
+        }
+      }
+
+      if (fixCreds) {
+        if (hasEmbeddedUrlCredentials(nextFetch?.url)) {
+          nextFetch = { ...nextFetch, url: stripUrlCredentialsSafe(nextFetch.url) };
+          changedCount += 1;
+        }
+        if (hasEmbeddedUrlCredentials(nextMqtt?.address)) {
+          nextMqtt = { ...nextMqtt, address: stripUrlCredentialsSafe(nextMqtt.address) };
+          changedCount += 1;
+        }
+        for (const ent of Object.values(nextEntities)) {
+          if (hasEmbeddedUrlCredentials(ent.components.alarmManager?.contentUrl)) {
+            nextEntities[ent.id] = {
+              ...ent,
+              components: {
+                ...ent.components,
+                alarmManager: {
+                  ...ent.components.alarmManager!,
+                  contentUrl: stripUrlCredentialsSafe(ent.components.alarmManager!.contentUrl),
+                },
+              },
+            };
+            affected.push(ent.id);
+            changedCount += 1;
+          }
+          if (hasEmbeddedUrlCredentials(ent.components.chartMarker?.videoUrl)) {
+            nextEntities[ent.id] = {
+              ...ent,
+              components: {
+                ...ent.components,
+                chartMarker: {
+                  ...ent.components.chartMarker!,
+                  videoUrl: stripUrlCredentialsSafe(ent.components.chartMarker!.videoUrl!),
+                },
+              },
+            };
+            affected.push(ent.id);
+            changedCount += 1;
+          }
+        }
+      }
+
+      const nextScene: SceneDocument = {
+        ...current,
+        entities: nextEntities,
+        fetchConfig: nextFetch,
+        mqttConfig: nextMqtt,
+      };
+      recorder.capture(current, nextScene);
+      return nextScene;
+    },
+    undo: (current: SceneDocument): SceneDocument => recorder.undo(current),
+  };
+
+  const prevHistory = history;
+  const res = executeCommand(scene, history, command);
+  if (changedCount === 0) {
+    return {
+      scene,
+      history: prevHistory,
+      ok: false,
+      title: '无待执行的修复项',
+      summary: '未检测到可修改的未锁定问题项。',
+      affectedEntityIds: [],
+    };
+  }
+
+  return {
+    ...res,
+    ok: true,
+    title: '已完成烘焙预检与发布上线合规修复',
+    summary: `已原子修复 ${changedCount} 项光照分类、唯一资产编码或 URL 脱敏配置（按 Ctrl+Z 可一步撤销）。`,
+    affectedEntityIds: [...new Set(affected)],
+  };
+}
+
+export const PUBLISH_READINESS_TOOL_DEFINITIONS: readonly EditorAgentToolDefinition[] = [
+  {
+    name: PUBLISH_READINESS_TOOL_NAMES.audit,
+    title: '混合光照烘焙预检与发布/导出上线守门员检查',
+    description:
+      '一站式扫描 Blender 混合烘焙动静错标（动态设备误标 static）、昼夜循环与天空盒源图冲突、空缺/重复 assetCode、断链资源、中台雪花 ID 引用、URL 内嵌明文凭据与时光回溯 v2 兼容性，输出 publish_readiness_report 卡片。',
+    riskTier: 'L0',
+    requiredFeatures: ['agent.publish.audit'],
+    executesIn: 'renderer',
+    domain: 'publish',
+    parametersSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    name: PUBLISH_READINESS_TOOL_NAMES.previewFixes,
+    title: '预览烘焙分类、资产编码去重与 URL 凭据脱敏修复方案',
+    description: '预览发布上线前安全合规修复方案并生成一次性 L2 确认单。',
+    riskTier: 'L1',
+    requiredFeatures: ['agent.publish.audit'],
+    executesIn: 'renderer',
+    domain: 'publish',
+    parametersSchema: {
+      type: 'object',
+      properties: {
+        fixKind: {
+          type: 'string',
+          enum: [
+            'fix_lighting_mobility',
+            'fix_asset_codes',
+            'strip_url_credentials',
+            'fix_all_publish_blockers',
+          ],
+        },
+      },
+      required: ['fixKind'],
+    },
+  },
+  {
+    name: PUBLISH_READINESS_TOOL_NAMES.applyFixes,
+    title: '执行烘焙与发布上线前合规修复（需人工二次确认）',
+    description: '消费 confirmToken 后经 CommandHistory 单步可撤销修复光照动静分类、重复编码与 URL 脱敏。',
+    riskTier: 'L2',
+    requiredFeatures: ['agent.tools.write', 'agent.publish.audit'],
+    executesIn: 'renderer',
+    domain: 'publish',
+    parametersSchema: {
+      type: 'object',
+      properties: {
+        fixKind: {
+          type: 'string',
+          enum: [
+            'fix_lighting_mobility',
+            'fix_asset_codes',
+            'strip_url_credentials',
+            'fix_all_publish_blockers',
+          ],
+        },
+      },
+      required: ['fixKind'],
+    },
+  },
+];

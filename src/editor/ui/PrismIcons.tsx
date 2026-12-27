@@ -284,6 +284,31 @@ export function IconLicenseShield({ warning = false }: { warning?: boolean }) {
   );
 }
 
+export function IconAgentSpark({
+  active = false,
+  warning = false,
+}: {
+  active?: boolean;
+  warning?: boolean;
+}) {
+  const primary = warning ? '#FBBF24' : active ? '#38BDF8' : '#A78BFA';
+  const accent = warning ? '#FDE68A' : active ? '#34D399' : '#7DD3FC';
+  return (
+    <svg aria-hidden="true" className="prism-icon prism-motion-pop" fill="none" viewBox="0 0 24 24">
+      <path
+        d="m12 2.8 2.4 6.1 6.1 2.4-6.1 2.4-2.4 6.1-2.4-6.1-6.1-2.4 6.1-2.4L12 2.8Z"
+        fill={primary}
+        fillOpacity={active ? '0.36' : '0.2'}
+        stroke={primary}
+        strokeLinejoin="round"
+        strokeWidth="1.8"
+      />
+      <circle cx="18.4" cy="5.6" fill={accent} r="1.5" />
+      <circle cx="5.8" cy="18.2" fill={accent} r="1.2" />
+    </svg>
+  );
+}
+
 /* ============================================================================
  * 2. 模型树 HierarchyPanel 彩色对象基因图标 & 显隐/锁定/工具微图标
  * ============================================================================ */

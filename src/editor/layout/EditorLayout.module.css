@@ -25,7 +25,8 @@
 
 .editorShellFullscreen .leftColumn,
 .editorShellFullscreen .rightColumn,
-.editorShellFullscreen .bottomWorkspace {
+.editorShellFullscreen .bottomWorkspace,
+.editorShellFullscreen .agentDockSlot {
   display: none;
 }
 
@@ -40,6 +41,24 @@
   min-height: 0;
   border-top: 1px solid var(--prism-border-subtle, rgb(148 179 219 / 16%));
   border-bottom: 1px solid var(--prism-border-subtle, rgb(148 179 219 / 16%));
+}
+
+.workspace:has(.agentDockSlot:not(:empty)) {
+  grid-template-columns:
+    clamp(180px, 20vw, 250px)
+    minmax(320px, 1fr)
+    clamp(220px, 24vw, 300px)
+    clamp(350px, 28vw, 430px);
+}
+
+.agentDockSlot {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.agentDockSlot:empty {
+  display: none;
 }
 
 .leftColumn,

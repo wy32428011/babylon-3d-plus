@@ -1,4 +1,5 @@
 import { prepareSkyboxEnvironment } from '../assets/skyboxPreparationService.ts';
+import { registerSceneViewportDiagnosticBridge } from '../agent/ViewportDiagnosticBridge';
 import { skyboxRuntimeStatus } from '../loading/skyboxRuntimeStatus';
 import { createScenePerformanceReportHandlers } from './scene-view/scenePerformanceReports';
 import { getSceneProjectOpenContext, getSceneProjectOpenRecorder, finishProjectOpenTrace } from '../loading/projectOpenTrace';
@@ -1522,6 +1523,164 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
     }
 
     runtime.registerHostSceneObservers();
+    const unregisterAgentViewportBridge = registerSceneViewportDiagnosticBridge({
+      collectRuntimeTelemetry: () => {
+        const curViewport = viewportRef.current;
+        const curRuntime = runtimeRef.current;
+        if (!curViewport || !curRuntime) return null;
+        const perfSnap = performanceHudStore.getSnapshot().performanceSnapshot;
+        const storeState = useEditorStore.getState();
+        const curScene = storeState.scene;
+        const workloadByEntity = new Map(
+          (perfSnap?.gpuWorkloadsBySource ?? []).map((w) => [w.sourceEntityId, w]),
+        );
+
+        const sharedTextures = curViewport.scene.textures
+          .slice(0, 64)
+          .map((tex) => {
+            const sz = tex.getSize();
+            const url = (tex as { url?: string }).url ?? tex.name ?? '';
+            return {
+              name: tex.name,
+              url,
+              width: sz.width || 0,
+              height: sz.height || 0,
+              isKtx2: /\.ktx2(\?|$)/i.test(url),
+            };
+          })
+          .filter((t) => t.width > 0 && t.height > 0);
+
+        const entityTelemetry: Record<
+          string,
+          import('../agent/diagnostics/modelOptimizationAdvisor').ModelEntityRuntimeTelemetry
+        > = {};
+
+        for (const entityId of curScene.entityIds) {
+          const ent = curScene.entities[entityId];
+          if (!ent || ent.isFolder) continue;
+          const wb = curRuntime.getEntitiesWorldBounds([entityId]);
+          const wl = workloadByEntity.get(entityId);
+          if (!wb && !wl) continue;
+          entityTelemetry[entityId] = {
+            ...(wl
+              ? {
+                  vertexCount: wl.estimatedVertexInvocations,
+                  triangleCount: wl.estimatedTriangleInvocations,
+                  subMeshCount: wl.meshCount,
+                }
+              : {}),
+            ...(wb && wb.geometryReady
+              ? {
+                  worldBounds: {
+                    min: {
+                      x: wb.center.x - wb.sizeMeters.x / 2,
+                      y: wb.center.y - wb.sizeMeters.y / 2,
+                      z: wb.center.z - wb.sizeMeters.z / 2,
+                    },
+                    max: {
+                      x: wb.center.x + wb.sizeMeters.x / 2,
+                      y: wb.center.y + wb.sizeMeters.y / 2,
+                      z: wb.center.z + wb.sizeMeters.z / 2,
+                    },
+                    size: { ...wb.sizeMeters },
+                    center: { ...wb.center },
+                  },
+                }
+              : {}),
+            ...(ent.components.modelAsset && sharedTextures.length > 0
+              ? { textures: sharedTextures.slice(0, 8) }
+              : {}),
+          };
+        }
+
+        const totalTriFallback =
+          storeState.sceneModelStatistics?.phase === 'ready'
+            ? storeState.sceneModelStatistics.modelTriangleCount +
+              storeState.sceneModelStatistics.environmentTriangleCount
+            : null;
+
+        return {
+          sceneTelemetry: {
+            fps: perfSnap?.fps ?? null,
+            drawCalls: perfSnap?.drawCalls ?? null,
+            gpuFrameTimeMs: perfSnap?.gpuFrameTimeMs ?? null,
+            activeMeshes: perfSnap?.activeMeshes ?? curViewport.scene.getActiveMeshes().length,
+            totalMeshes: perfSnap?.totalMeshes ?? curViewport.scene.meshes.length,
+            totalVertices: perfSnap?.totalVertices ?? null,
+            totalTriangles:
+              perfSnap?.estimatedActiveTriangleInvocations ?? totalTriFallback,
+          },
+          modelTelemetry: {
+            entities: entityTelemetry,
+          },
+        };
+      },
+      captureViewportScreenshot: async (opts) => {
+        const curViewport = viewportRef.current;
+        if (!curViewport) return null;
+        const maxEdge = Math.min(1024, Math.max(256, opts?.maxEdgePx ?? 1024));
+        const cw = Math.max(1, curViewport.canvas.width || curViewport.canvas.clientWidth || 800);
+        const ch = Math.max(1, curViewport.canvas.height || curViewport.canvas.clientHeight || 450);
+        const ratio = Math.min(1, maxEdge / Math.max(cw, ch));
+        const width = Math.max(64, Math.round(cw * ratio));
+        const height = Math.max(64, Math.round(ch * ratio));
+        try {
+          const { CreateScreenshotUsingRenderTargetAsync } = await import(
+            '@babylonjs/core/Misc/screenshotTools.js'
+          );
+          const dataUrl = await CreateScreenshotUsingRenderTargetAsync(
+            curViewport.engine,
+            curViewport.camera,
+            { width, height },
+            'image/webp',
+            opts?.quality ?? 0.82,
+          );
+          return {
+            dataUrl,
+            width,
+            height,
+            capturedAt: new Date().toISOString(),
+          };
+        } catch {
+          try {
+            const fallbackUrl = curViewport.canvas.toDataURL('image/webp', opts?.quality ?? 0.82);
+            return {
+              dataUrl: fallbackUrl,
+              width,
+              height,
+              capturedAt: new Date().toISOString(),
+            };
+          } catch {
+            return null;
+          }
+        }
+      },
+      startPatrolPreview: (routeEntityId) => {
+        const store = useEditorStore.getState();
+        const candidateId =
+          (routeEntityId && store.scene.entities[routeEntityId]?.components.autoPatrol
+            ? routeEntityId
+            : store.scene.entityIds.find((id) =>
+                Boolean(store.scene.entities[id]?.components.autoPatrol),
+              )) ?? null;
+        if (!candidateId) return false;
+        const ent = store.scene.entities[candidateId];
+        const firstWp = ent?.components.autoPatrol?.waypoints[0];
+        store.selectEntity(candidateId);
+        if (store.runtimeMode === 'preview') {
+          const started = autoPatrolPlaybackRef.current?.start(candidateId);
+          return Boolean(started?.ok);
+        }
+        if (firstWp && viewportRef.current && ent) {
+          viewportRef.current.applyCameraPose(
+            getAutoPatrolWaypointWorldPose(firstWp, ent.components.transform),
+            { animate: true },
+          );
+          return true;
+        }
+        return false;
+      },
+    });
     const initializedPerformanceMonitor = performanceMonitor;
     const canvas = canvasRef.current;
     // Project 内容会改变中列 auto 行高；元素自身尺寸变化不会触发 window.resize。
@@ -1551,6 +1710,7 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
         preservedViewportViewRef.current = null;
         console.warn('释放 Scene View 时相机视图不可保存。', error);
       }
+      unregisterAgentViewportBridge();
       skyboxStatus.dispose();
       syncViewportRenderSize = null;
       unsubscribeDevicePixelRatio();

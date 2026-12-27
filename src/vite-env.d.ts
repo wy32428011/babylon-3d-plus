@@ -738,6 +738,7 @@ interface Window {
     activateLicenseFromFileContent?: (request: import('../electron/shared/editorLicense').EditorLicenseActivateFromFileRequest) => Promise<import('../electron/shared/editorLicense').EditorLicenseActivateResult>;
     deactivateLicense?: () => Promise<import('../electron/shared/editorLicense').EditorLicenseDeactivateResult>;
     onLicenseStatusChanged?: (handler: (status: import('../electron/shared/editorLicense').EditorLicenseStatusSnapshot) => void) => () => void;
+    editorAgent?: import('../electron/shared/editorAgent').EditorAgentApi;
     openNewEditorInstance?: () => Promise<import('../electron/types').OpenNewEditorInstanceResult>;
     getGpuProcessMemoryMetrics?: () => Promise<import('../electron/ipc/gpuProcessMemoryIpc').GpuProcessMemoryMetrics>;
     writeEntityClipboard?: (request: import('../electron/types').WriteEntityClipboardRequest) => Promise<import('../electron/types').WriteEntityClipboardResult>;
