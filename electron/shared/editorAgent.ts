@@ -198,51 +198,119 @@ export class EditorAgentLicenseError extends Error {
   }
 }
 
-export type EditorAgentModelAuthType = 'NONE' | 'BEARER';
+export type EditorAgentModelAuthType = 'NONE' | 'BEARER' | 'API_KEY_HEADER';
 
-export interface EditorAgentModelConfigSnapshot {
-  enabled: boolean;
+export type EditorAgentModelProviderType =
+  | 'OPENAI_COMPATIBLE'
+  | 'OLLAMA_NATIVE'
+  | 'AZURE_OPENAI'
+  | 'ANTHROPIC_COMPATIBLE';
+
+export type EditorAgentModelProfileSaveAction = 'upsert' | 'set_default' | 'delete';
+
+export interface EditorAgentModelProfileSnapshot {
+  id: string;
+  configCode: string;
   providerName: string;
+  providerType: EditorAgentModelProviderType;
   baseUrl: string;
   modelName: string;
   authType: EditorAgentModelAuthType;
+  apiKeyHeaderName: string;
+  hasApiKey: boolean;
+  apiKeyMasked: string | null;
+  isDefault: boolean;
+  enabled: boolean;
+  fallbackProfileId: string | null;
+  supportsToolCalling: boolean;
+  supportsStreaming: boolean;
+  supportsReasoning: boolean;
+  enableEmbeddings: boolean;
+  embeddingModelName: string;
+  visionModelName: string;
+  maxContextTokens: number;
+  maxTokens: number;
+  temperature: number;
+  connectTimeoutMs: number;
+  firstTokenTimeoutMs: number;
+  idleTimeoutMs: number;
+  timeoutMs: number;
+  enableBuiltinKnowledge: boolean;
+  updatedAt: string | null;
+}
+
+export interface EditorAgentModelConfigSnapshot {
+  activeProfileId?: string | null;
+  configCode?: string;
+  enabled: boolean;
+  providerName: string;
+  providerType?: EditorAgentModelProviderType;
+  baseUrl: string;
+  modelName: string;
+  authType: EditorAgentModelAuthType;
+  apiKeyHeaderName?: string;
   hasApiKey: boolean;
   apiKeyMasked: string | null;
   temperature: number;
+  maxContextTokens?: number;
   maxTokens: number;
+  connectTimeoutMs?: number;
+  firstTokenTimeoutMs?: number;
+  idleTimeoutMs?: number;
   timeoutMs: number;
+  supportsToolCalling?: boolean;
+  supportsStreaming?: boolean;
+  supportsReasoning?: boolean;
   enableBuiltinKnowledge: boolean;
   visionModelName?: string;
   enableEmbeddings?: boolean;
   embeddingModelName?: string;
+  fallbackProfileId?: string | null;
   fallbackEnabled?: boolean;
   fallbackBaseUrl?: string;
   fallbackModelName?: string;
   fallbackAuthType?: EditorAgentModelAuthType;
+  fallbackApiKeyHeaderName?: string;
   hasFallbackApiKey?: boolean;
   fallbackApiKeyMasked?: string | null;
+  profiles?: EditorAgentModelProfileSnapshot[];
   updatedAt: string | null;
 }
 
 export interface EditorAgentModelConfigSaveRequest {
-  enabled: boolean;
+  action?: EditorAgentModelProfileSaveAction;
+  profileId?: string;
+  configCode?: string;
+  isDefault?: boolean;
+  enabled?: boolean;
   providerName?: string;
-  baseUrl: string;
-  modelName: string;
-  authType: EditorAgentModelAuthType;
+  providerType?: EditorAgentModelProviderType;
+  baseUrl?: string;
+  modelName?: string;
+  authType?: EditorAgentModelAuthType;
+  apiKeyHeaderName?: string;
   apiKey?: string | null;
   clearApiKey?: boolean;
   temperature?: number;
+  maxContextTokens?: number;
   maxTokens?: number;
+  connectTimeoutMs?: number;
+  firstTokenTimeoutMs?: number;
+  idleTimeoutMs?: number;
   timeoutMs?: number;
+  supportsToolCalling?: boolean;
+  supportsStreaming?: boolean;
+  supportsReasoning?: boolean;
   enableBuiltinKnowledge?: boolean;
   visionModelName?: string;
   enableEmbeddings?: boolean;
   embeddingModelName?: string;
+  fallbackProfileId?: string | null;
   fallbackEnabled?: boolean;
   fallbackBaseUrl?: string;
   fallbackModelName?: string;
   fallbackAuthType?: EditorAgentModelAuthType;
+  fallbackApiKeyHeaderName?: string;
   fallbackApiKey?: string | null;
   clearFallbackApiKey?: boolean;
 }
@@ -255,11 +323,17 @@ export interface EditorAgentModelConfigSaveResult {
 }
 
 export interface EditorAgentModelConfigTestRequest {
+  profileId?: string;
+  providerType?: EditorAgentModelProviderType;
   baseUrl?: string;
   modelName?: string;
   authType?: EditorAgentModelAuthType;
+  apiKeyHeaderName?: string;
   apiKey?: string | null;
+  connectTimeoutMs?: number;
+  firstTokenTimeoutMs?: number;
   timeoutMs?: number;
+  discoverModels?: boolean;
 }
 
 export interface EditorAgentModelConfigTestResult {
@@ -267,6 +341,10 @@ export interface EditorAgentModelConfigTestResult {
   latencyMs: number;
   statusCode: number | null;
   modelReplyPreview: string | null;
+  modelEcho?: string | null;
+  endpointUrl?: string | null;
+  authHeaderSummary?: string | null;
+  availableModels?: string[];
   errorCode: string | null;
   errorMessage: string | null;
 }

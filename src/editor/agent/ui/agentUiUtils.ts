@@ -13,6 +13,7 @@ import {
   type EditorAgentLicenseStatus,
   type EditorAgentLicenseStatusSnapshot,
   type EditorAgentModelAuthType,
+  type EditorAgentModelProviderType,
   type EditorAgentSceneContextSummary,
 } from '../../../../electron/shared/editorAgent';
 import type { SceneDocument } from '../../model/SceneDocument';
@@ -395,32 +396,119 @@ export function normalizeModelGatewayOrigin(rawUrl: string): string | null {
 
 export interface AgentModelDraftValidationInput {
   enabled: boolean;
+  configCode?: string;
+  providerType?: EditorAgentModelProviderType;
   baseUrl: string;
   modelName: string;
   authType: EditorAgentModelAuthType;
+  apiKeyHeaderName?: string;
   apiKeyDraft: string;
   clearApiKey?: boolean;
   existingBaseUrl?: string;
   hasExistingApiKey?: boolean;
+  existingApiKeyMasked?: string | null;
+  enableEmbeddings?: boolean;
+  embeddingModelName?: string;
   forTestOnly?: boolean;
+  discoverModelsOnly?: boolean;
 }
 
-/** 校验 OpenAI 兼容模型网关配置草稿（支持内网 http:// 与公网 https://）。 */
+const FRONTEND_HEADER_TOKEN_PATTERN = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/;
+const FRONTEND_CONFIG_CODE_PATTERN = /^[a-zA-Z0-9._-]{2,64}$/;
+
+/**
+ * 清洗前端草稿中的 API Key：
+ * 自动剥离首尾空白、外层成对引号以及 BEARER 模式下误粘贴的重复 `Bearer ` 前缀。
+ */
+export function sanitizeAgentModelApiKeyDraft(
+  rawApiKey: string,
+  authType: EditorAgentModelAuthType,
+): string {
+  let cleaned = rawApiKey.trim().replace(/[\r\n\t]+/g, '');
+  if (
+    cleaned.length > 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'")))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  if (authType === 'BEARER') {
+    while (/^bearer\s+/i.test(cleaned)) {
+      cleaned = cleaned.replace(/^bearer\s+/i, '').trim();
+    }
+  }
+  return cleaned;
+}
+
+/** 检测输入草稿是否包含连续星号脱敏掩码（如从数据中台列表复制了 `sk-****1234`）。 */
+export function containsMaskedApiKeyPlaceholder(rawApiKey: string): boolean {
+  return /\*{4,}/.test(rawApiKey.trim());
+}
+
+/** 对齐数据中台 needsLanPlainHttpAuthNotice：局域网明文 http:// 携带凭据时展示温和安全提示（绝不阻断保存）。 */
+export function needsLanPlainHttpAuthNotice(
+  baseUrl: string,
+  authType: EditorAgentModelAuthType,
+): boolean {
+  const origin = normalizeModelGatewayOrigin(baseUrl);
+  return Boolean(origin && origin.startsWith('http://') && authType !== 'NONE');
+}
+
+export function parseModelGatewayProtocolTag(baseUrl: string): 'https' | 'http' | 'invalid' {
+  const origin = normalizeModelGatewayOrigin(baseUrl);
+  if (!origin) return 'invalid';
+  return origin.startsWith('https://') ? 'https' : 'http';
+}
+
+/** 校验大模型网关配置草稿（对齐数据中台：支持内网 http:// 与公网 https://、三种认证方式及跨源站防泄露）。 */
 export function validateAgentModelConfigDraft(
   input: AgentModelDraftValidationInput,
 ): string | null {
-  if (!input.forTestOnly && !input.enabled && !input.baseUrl.trim() && !input.modelName.trim()) {
+  if (
+    !input.forTestOnly &&
+    !input.discoverModelsOnly &&
+    !input.enabled &&
+    !input.baseUrl.trim() &&
+    !input.modelName.trim()
+  ) {
     return null;
+  }
+  if (
+    !input.forTestOnly &&
+    !input.discoverModelsOnly &&
+    input.configCode !== undefined &&
+    input.configCode.trim().length > 0 &&
+    !FRONTEND_CONFIG_CODE_PATTERN.test(input.configCode.trim())
+  ) {
+    return '配置编码需为 2~64 位字母、数字、点、下划线或短横线。';
   }
   const origin = normalizeModelGatewayOrigin(input.baseUrl);
   if (!origin) {
     return '网关 Base URL 须为合法的 http://（内网）或 https://（公网）地址，且不能内嵌账号密码。';
   }
-  if (!input.modelName.trim()) {
-    return '请填写模型标识（例如 Qwen2.5-72B-Instruct、deepseek-chat 或 gpt-4o）。';
+  if (!input.discoverModelsOnly && !input.modelName.trim()) {
+    return '请填写模型标识（例如 ZDZN、Qwen2.5-72B-Instruct、deepseek-chat 或 gpt-4o）。';
   }
-  if (input.authType === 'BEARER') {
-    const hasNewKey = input.apiKeyDraft.trim().length > 0;
+  if (input.authType === 'API_KEY_HEADER' && input.apiKeyHeaderName?.trim()) {
+    const headerTrimmed = input.apiKeyHeaderName.trim();
+    if (!FRONTEND_HEADER_TOKEN_PATTERN.test(headerTrimmed)) {
+      return '自定义 API Key 请求头名称仅允许字母、数字与短横线（例如 api-key 或 X-API-Key）。';
+    }
+  }
+  if (input.authType !== 'NONE') {
+    const trimmedDraft = input.apiKeyDraft.trim();
+    const isUnchangedMask = Boolean(
+      trimmedDraft &&
+        input.existingApiKeyMasked &&
+        trimmedDraft === input.existingApiKeyMasked.trim(),
+    );
+    const cleanedDraft = isUnchangedMask
+      ? ''
+      : sanitizeAgentModelApiKeyDraft(trimmedDraft, input.authType);
+    if (cleanedDraft && containsMaskedApiKeyPlaceholder(cleanedDraft)) {
+      return '检测到输入的 API Key 包含“****”脱敏掩码。数据中台列表仅展示脱敏掩码而非真实密钥，请填入完整的原始 API Key（若内网模型免鉴权请切换为 NONE）。';
+    }
+    const hasNewKey = cleanedDraft.length > 0;
     const existingOrigin = input.existingBaseUrl
       ? normalizeModelGatewayOrigin(input.existingBaseUrl)
       : null;
@@ -429,8 +517,17 @@ export function validateAgentModelConfigDraft(
       return '修改网关协议、主机或端口后，为防止已存凭据发往其他地址，请重新输入 API Key。';
     }
     if (!hasNewKey && (!input.hasExistingApiKey || input.clearApiKey)) {
-      return 'Bearer 认证模式下请输入有效的 API Key（若内网模型免鉴权请切换为无认证 NONE）。';
+      return `${input.authType === 'API_KEY_HEADER' ? 'API_KEY_HEADER' : 'Bearer'} 认证模式下请输入有效的 API Key（若内网模型免鉴权请切换为无认证 NONE）。`;
     }
+  }
+  if (
+    !input.forTestOnly &&
+    !input.discoverModelsOnly &&
+    input.enableEmbeddings &&
+    !(input.embeddingModelName ?? '').trim() &&
+    !input.modelName.trim()
+  ) {
+    return '开启 Embedding 向量检索时请填写 Embedding 模型标识（如 bge-m3）。';
   }
   return null;
 }
@@ -530,15 +627,40 @@ export function isAgentFeatureEnabled(
   return hasEditorAgentFeature(snapshot, feature);
 }
 
+export const EDITOR_AGENT_MODEL_PROVIDER_OPTIONS: ReadonlyArray<{
+  value: EditorAgentModelProviderType;
+  label: string;
+}> = [
+  {
+    value: 'OPENAI_COMPATIBLE',
+    label: 'OpenAI 兼容网关（vLLM / Ollama / SGLang / FastAPI / DeepSeek / Qwen）',
+  },
+  { value: 'OLLAMA_NATIVE', label: 'Ollama 原生协议（/api/chat）' },
+  { value: 'AZURE_OPENAI', label: 'Azure OpenAI' },
+  { value: 'ANTHROPIC_COMPATIBLE', label: 'Anthropic 兼容网关（/v1/messages）' },
+];
+
+export const EDITOR_AGENT_MODEL_AUTH_OPTIONS: ReadonlyArray<{
+  value: EditorAgentModelAuthType;
+  label: string;
+}> = [
+  { value: 'NONE', label: 'NONE（内网免密网关）' },
+  { value: 'BEARER', label: 'BEARER（Authorization: Bearer Token）' },
+  { value: 'API_KEY_HEADER', label: 'API_KEY_HEADER（自定义 API Key 头，默认 api-key）' },
+];
+
 export interface EditorAgentModelGatewayPreset {
   id: string;
   shortLabel: string;
+  configCode: string;
   providerName: string;
+  providerType: EditorAgentModelProviderType;
   baseUrl: string;
   defaultModelName: string;
   defaultVisionModelName?: string;
   defaultEmbeddingModelName?: string;
   authType: EditorAgentModelAuthType;
+  apiKeyHeaderName?: string;
   description: string;
 }
 
@@ -546,7 +668,9 @@ export const EDITOR_AGENT_MODEL_GATEWAY_PRESETS: ReadonlyArray<EditorAgentModelG
   {
     id: 'ollama_local',
     shortLabel: '本地 Ollama (免密)',
+    configCode: 'local-ollama',
     providerName: '本机 Ollama 网关',
+    providerType: 'OPENAI_COMPATIBLE',
     baseUrl: 'http://127.0.0.1:11434/v1',
     defaultModelName: 'qwen2.5:14b',
     defaultVisionModelName: 'qwen2.5vl:7b',
@@ -556,19 +680,23 @@ export const EDITOR_AGENT_MODEL_GATEWAY_PRESETS: ReadonlyArray<EditorAgentModelG
   },
   {
     id: 'intranet_vllm',
-    shortLabel: '企业内网 vLLM / SGLang',
+    shortLabel: '企业内网 vLLM / FastAPI',
+    configCode: 'lan-vllm-gateway',
     providerName: '企业内网推理网关',
+    providerType: 'OPENAI_COMPATIBLE',
     baseUrl: 'http://192.168.1.50:8000/v1',
     defaultModelName: 'Qwen2.5-72B-Instruct',
     defaultVisionModelName: 'Qwen2.5-VL-72B-Instruct',
     defaultEmbeddingModelName: 'bge-m3',
     authType: 'NONE',
-    description: '连接局域网私有化部署的 vLLM / SGLang / Xinference 服务（可按需切换 Bearer 密钥）',
+    description: '连接局域网私有化部署的 vLLM / FastAPI / SGLang 服务（按实际网关选择 NONE / BEARER / API_KEY_HEADER）',
   },
   {
     id: 'deepseek',
     shortLabel: 'DeepSeek 官方',
+    configCode: 'deepseek-official',
     providerName: 'DeepSeek 官方网关',
+    providerType: 'OPENAI_COMPATIBLE',
     baseUrl: 'https://api.deepseek.com/v1',
     defaultModelName: 'deepseek-chat',
     authType: 'BEARER',
@@ -577,7 +705,9 @@ export const EDITOR_AGENT_MODEL_GATEWAY_PRESETS: ReadonlyArray<EditorAgentModelG
   {
     id: 'dashscope_qwen',
     shortLabel: '阿里云百炼 (Qwen)',
+    configCode: 'dashscope-qwen',
     providerName: '阿里云百炼 DashScope',
+    providerType: 'OPENAI_COMPATIBLE',
     baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     defaultModelName: 'qwen-plus',
     defaultVisionModelName: 'qwen-vl-max',
@@ -588,7 +718,9 @@ export const EDITOR_AGENT_MODEL_GATEWAY_PRESETS: ReadonlyArray<EditorAgentModelG
   {
     id: 'siliconflow',
     shortLabel: '硅基流动 SiliconFlow',
+    configCode: 'siliconflow-cloud',
     providerName: 'SiliconFlow 网关',
+    providerType: 'OPENAI_COMPATIBLE',
     baseUrl: 'https://api.siliconflow.cn/v1',
     defaultModelName: 'Qwen/Qwen2.5-72B-Instruct',
     defaultVisionModelName: 'Qwen/Qwen2.5-VL-72B-Instruct',
@@ -599,7 +731,9 @@ export const EDITOR_AGENT_MODEL_GATEWAY_PRESETS: ReadonlyArray<EditorAgentModelG
   {
     id: 'openai_official',
     shortLabel: 'OpenAI / 通用兼容',
+    configCode: 'openai-compatible',
     providerName: 'OpenAI 兼容网关',
+    providerType: 'OPENAI_COMPATIBLE',
     baseUrl: 'https://api.openai.com/v1',
     defaultModelName: 'gpt-4o',
     defaultVisionModelName: 'gpt-4o',
@@ -628,28 +762,33 @@ export function matchModelGatewayPresetId(rawBaseUrl: string): string {
 
 export interface ModelGatewayDraftPatch {
   enabled: boolean;
+  configCode: string;
   providerName: string;
+  providerType: EditorAgentModelProviderType;
   baseUrl: string;
   modelName: string;
   authType: EditorAgentModelAuthType;
+  apiKeyHeaderName: string;
   visionModelName?: string;
   embeddingModelName?: string;
 }
 
 /**
  * 点击选择网关预设时生成新的表单草稿值：
- * - 自动填入标准 providerName、baseUrl、authType 并开启 enabled；
- * - 若当前 modelName 为空，或恰好等于其他预设的默认模型名，则平滑切换为新预设推荐的模型名；若用户手填过自定义模型名也可在预设切换时更新为匹配该网关的默认模型。
+ * 自动填入标准 configCode、providerName、providerType、baseUrl、authType 并开启 enabled。
  */
 export function buildDraftFromModelGatewayPreset(
   preset: EditorAgentModelGatewayPreset,
 ): ModelGatewayDraftPatch {
   return {
     enabled: true,
+    configCode: preset.configCode,
     providerName: preset.providerName,
+    providerType: preset.providerType,
     baseUrl: preset.baseUrl,
     modelName: preset.defaultModelName,
     authType: preset.authType,
+    apiKeyHeaderName: preset.apiKeyHeaderName ?? 'api-key',
     visionModelName: preset.defaultVisionModelName ?? '',
     embeddingModelName: preset.defaultEmbeddingModelName ?? '',
   };

@@ -23,6 +23,7 @@ import type { AgentLicenseService } from './agentLicenseService.ts';
 import {
   assertSafeModelEndpointUrl,
   buildEmbeddingsUrl,
+  buildModelGatewayAuthHeaders,
   type AgentModelConfigStore,
 } from './agentModelConfigStore.ts';
 import {
@@ -736,7 +737,9 @@ export class AgentKnowledgeBase {
   private async computeEmbeddingsSafe(inputs: string[]): Promise<number[][] | null> {
     if (!this.modelConfigStore || inputs.length === 0) return null;
     const { snapshot, apiKey } = this.modelConfigStore.resolveRuntimeCredentials();
-    if (!snapshot.enableEmbeddings || !snapshot.baseUrl || !snapshot.embeddingModelName) {
+    const effectiveModelName =
+      snapshot.embeddingModelName?.trim() || snapshot.modelName?.trim() || '';
+    if (!snapshot.enableEmbeddings || !snapshot.baseUrl || !effectiveModelName) {
       return null;
     }
 
@@ -747,12 +750,16 @@ export class AgentKnowledgeBase {
         dnsLookup: this.dnsLookup,
       });
 
+      const { headers: authHeaders } = buildModelGatewayAuthHeaders({
+        authType: snapshot.authType,
+        apiKey,
+        apiKeyHeaderName: snapshot.apiKeyHeaderName,
+        providerType: snapshot.providerType,
+      });
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
+        ...authHeaders,
       };
-      if (snapshot.authType === 'BEARER' && apiKey) {
-        headers.Authorization = `Bearer ${apiKey}`;
-      }
 
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), EMBEDDING_TIMEOUT_MS);
@@ -764,7 +771,7 @@ export class AgentKnowledgeBase {
           redirect: 'error',
           signal: controller.signal,
           body: JSON.stringify({
-            model: snapshot.embeddingModelName,
+            model: effectiveModelName,
             input: inputs.slice(0, 64),
           }),
         });

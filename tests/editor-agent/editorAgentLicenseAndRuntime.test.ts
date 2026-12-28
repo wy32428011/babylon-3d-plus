@@ -18,7 +18,11 @@ import {
 import {
   AgentModelConfigStore,
   assertSafeModelEndpointUrl,
+  buildChatCompletionsUrl,
+  buildModelGatewayAuthHeaders,
+  buildModelsDiscoveryUrl,
   inspectModelEndpointIpSafety,
+  sanitizeRawApiKeyInput,
   validateModelBaseUrlSync,
 } from '../../electron/editor-agent/agentModelConfigStore.ts';
 import { AgentOrchestratorService } from '../../electron/editor-agent/agentOrchestratorService.ts';
@@ -453,6 +457,197 @@ test('模型配置 API Key AES-256-GCM 静态加密与云元数据 IP（含 IPv4
       dnsLookup: async () => ['10.88.1.15'],
     }),
   );
+});
+
+test('对齐数据中台模型配置：API_KEY_HEADER / Bearer 前缀自愈 / 掩码防呆 / max_tokens 重试 / 模型发现与多网关台账', async (t) => {
+  const tempDir = createTempDir(t);
+  const capturedRequests: Array<{
+    url: string;
+    method: string;
+    headers: Record<string, string>;
+    body: string;
+  }> = [];
+  let probeAttempt = 0;
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const method = init?.method ?? 'GET';
+    const rawHeaders = (init?.headers ?? {}) as Record<string, string>;
+    const body = typeof init?.body === 'string' ? init.body : '';
+    capturedRequests.push({ url, method, headers: { ...rawHeaders }, body });
+
+    if (url.endsWith('/v1/models')) {
+      if (rawHeaders['api-key'] !== 'zdzn-real-key-8888') {
+        return new Response('{"error":"Unauthorized sk-leak-99999999"}', { status: 401 });
+      }
+      return new Response(
+        JSON.stringify({ object: 'list', data: [{ id: 'ZDZN' }, { id: 'Qwen2.5-72B' }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+
+    probeAttempt += 1;
+    if (probeAttempt === 1 && body.includes('"max_tokens":16')) {
+      return new Response(
+        '{"error":{"message":"Unsupported parameter: max_tokens is not supported, use max_completion_tokens"}}',
+        { status: 400 },
+      );
+    }
+    if (
+      rawHeaders.Authorization === 'Bearer sk-zdzn-bearer-7777' ||
+      rawHeaders['api-key'] === 'zdzn-real-key-8888'
+    ) {
+      return new Response(
+        JSON.stringify({
+          id: 'cmpl_zdzn_1',
+          model: 'ZDZN',
+          choices: [{ message: { role: 'assistant', content: 'OK' } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response('{"error":"Unauthorized"}', { status: 401 });
+  };
+
+  const store = new AgentModelConfigStore({
+    userDataDir: tempDir,
+    safeStorage: null,
+    fetchImpl: mockFetch,
+    dnsLookup: async () => ['192.168.60.172'],
+  });
+
+  // 1. URL 自动补齐 /v1（对齐数据中台 resolveChatCompletionsUrl）与 Bearer 重复前缀清洗
+  assert.equal(
+    buildChatCompletionsUrl('http://192.168.60.172:9090'),
+    'http://192.168.60.172:9090/v1/chat/completions',
+  );
+  assert.equal(
+    buildModelsDiscoveryUrl('http://192.168.60.172:9090/v1/'),
+    'http://192.168.60.172:9090/v1/models',
+  );
+  assert.equal(
+    sanitizeRawApiKeyInput('  "Bearer Bearer sk-zdzn-bearer-7777" \n', 'BEARER'),
+    'sk-zdzn-bearer-7777',
+  );
+  const headerBuilt = buildModelGatewayAuthHeaders({
+    authType: 'API_KEY_HEADER',
+    apiKey: 'zdzn-real-key-8888',
+    apiKeyHeaderName: 'api-key',
+  });
+  assert.equal(headerBuilt.headers['api-key'], 'zdzn-real-key-8888');
+  assert.equal(headerBuilt.authHeaderSummary.includes('8888'), true);
+  assert.equal(headerBuilt.authHeaderSummary.includes('real-key'), false);
+
+  // 2. 拦截误将“sk-****1234”脱敏掩码粘贴为新密钥（根治抄写数据中台掩码导致 401）
+  const maskedAttempt = await store.testConnection({
+    baseUrl: 'http://192.168.60.172:9090/v1',
+    modelName: 'ZDZN',
+    authType: 'BEARER',
+    apiKey: 'sk-****1234',
+  });
+  assert.equal(maskedAttempt.ok, false);
+  assert.equal(maskedAttempt.errorCode, 'AGENT_MODEL_API_KEY_MASKED');
+
+  // 3. Bearer 前缀自愈 + max_tokens 400 自动无参重试
+  const bearerProbe = await store.testConnection({
+    baseUrl: 'http://192.168.60.172:9090',
+    modelName: 'ZDZN',
+    authType: 'BEARER',
+    apiKey: 'Bearer sk-zdzn-bearer-7777',
+  });
+  assert.equal(bearerProbe.ok, true);
+  assert.equal(bearerProbe.modelEcho, 'ZDZN');
+  assert.equal(bearerProbe.endpointUrl, 'http://192.168.60.172:9090/v1/chat/completions');
+  assert.equal(capturedRequests.length, 2, '首次 max_tokens 400 后应自动无 max_tokens 重试');
+  assert.equal(capturedRequests[1].headers.Authorization, 'Bearer sk-zdzn-bearer-7777');
+  assert.equal(capturedRequests[1].body.includes('max_tokens'), false);
+
+  // 4. API_KEY_HEADER 鉴权与 /v1/models 模型列表在线拉取 + 401 诊断脱敏
+  const fail401 = await store.testConnection({
+    baseUrl: 'http://192.168.60.172:9090/v1',
+    authType: 'API_KEY_HEADER',
+    apiKeyHeaderName: 'api-key',
+    apiKey: 'wrong-secret-key',
+    discoverModels: true,
+  });
+  assert.equal(fail401.ok, false);
+  assert.equal(fail401.statusCode, 401);
+  assert.match(fail401.errorMessage ?? '', /API_KEY_HEADER/);
+  assert.equal((fail401.errorMessage ?? '').includes('wrong-secret-key'), false);
+  assert.equal((fail401.errorMessage ?? '').includes('sk-leak-99999999'), false);
+
+  const discovered = await store.testConnection({
+    baseUrl: 'http://192.168.60.172:9090/v1',
+    authType: 'API_KEY_HEADER',
+    apiKeyHeaderName: 'api-key',
+    apiKey: 'zdzn-real-key-8888',
+    discoverModels: true,
+  });
+  assert.equal(discovered.ok, true);
+  assert.deepEqual(discovered.availableModels, ['ZDZN', 'Qwen2.5-72B']);
+
+  // 5. 多网关台账保存、切换默认、备选容灾关联、跨源站防凭据外泄与删除
+  const prof1 = store.saveConfig({
+    profileId: '__new__',
+    configCode: 'lan-zdzn',
+    providerName: '内网 ZDZN 网关',
+    providerType: 'OPENAI_COMPATIBLE',
+    baseUrl: 'http://192.168.60.172:9090/v1',
+    modelName: 'ZDZN',
+    authType: 'API_KEY_HEADER',
+    apiKeyHeaderName: 'api-key',
+    apiKey: 'zdzn-real-key-8888',
+    isDefault: true,
+    enabled: true,
+  });
+  assert.equal(prof1.ok, true);
+  assert.equal(prof1.config.profiles?.length, 1);
+  const prof1Id = prof1.config.profiles![0].id;
+
+  // 编辑态跨源站且留空密钥测试 -> 主进程必须拒绝复用原加密密钥
+  const exfilAttempt = await store.testConnection({
+    profileId: prof1Id,
+    baseUrl: 'http://192.168.60.199:9090/v1',
+    modelName: 'ZDZN',
+    authType: 'API_KEY_HEADER',
+    apiKey: '',
+  });
+  assert.equal(exfilAttempt.ok, false);
+  assert.equal(exfilAttempt.errorCode, 'AGENT_MODEL_ORIGIN_CHANGED_KEY_REQUIRED');
+
+  const prof2 = store.saveConfig({
+    profileId: '__new__',
+    configCode: 'local-ollama-backup',
+    providerName: '本机 Ollama 备选',
+    providerType: 'OLLAMA_NATIVE',
+    baseUrl: 'http://127.0.0.1:11434',
+    modelName: 'qwen2.5:14b',
+    authType: 'NONE',
+    isDefault: false,
+    enabled: true,
+  });
+  assert.equal(prof2.ok, true);
+  assert.equal(prof2.config.profiles?.length, 2);
+  const prof2Id = prof2.config.profiles!.find((p) => p.configCode === 'local-ollama-backup')!.id;
+
+  // 将主网关关联备选容灾模型 prof2Id
+  const linked = store.saveConfig({
+    profileId: prof1Id,
+    fallbackProfileId: prof2Id,
+  });
+  assert.equal(linked.ok, true);
+  assert.equal(store.resolveRuntimeCredentials().fallbackProfile?.id, prof2Id);
+
+  // 切换 prof2 为默认再删除 prof2 -> 自动将剩余已启用的 prof1 恢复为默认
+  const switched = store.saveConfig({ action: 'set_default', profileId: prof2Id });
+  assert.equal(switched.ok, true);
+  assert.equal(switched.config.activeProfileId, prof2Id);
+
+  const deleted = store.saveConfig({ action: 'delete', profileId: prof2Id });
+  assert.equal(deleted.ok, true);
+  assert.equal(deleted.config.profiles?.length, 1);
+  assert.equal(deleted.config.activeProfileId, prof1Id);
+  assert.equal(deleted.config.fallbackProfileId, null);
 });
 
 test('编排服务：本地确定性快捷工作流 + OpenAI 兼容 SSE 流式 Tool Calling 双引擎闭环', async (t) => {

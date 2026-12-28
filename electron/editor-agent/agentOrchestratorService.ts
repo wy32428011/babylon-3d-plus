@@ -18,6 +18,7 @@ import {
   type EditorAgentFeatureCode,
   type EditorAgentKnowledgeCitation,
   type EditorAgentModelAuthType,
+  type EditorAgentModelProviderType,
   type EditorAgentRendererToolInvokeRequest,
   type EditorAgentRendererToolInvokeResponse,
   type EditorAgentRunCopilotWorkflowRequest,
@@ -38,6 +39,7 @@ import type { AgentLicenseService } from './agentLicenseService.ts';
 import {
   assertSafeModelEndpointUrl,
   buildChatCompletionsUrl,
+  buildModelGatewayAuthHeaders,
   type AgentModelConfigStore,
 } from './agentModelConfigStore.ts';
 
@@ -71,8 +73,13 @@ interface OpenAiToolCallAccumulator {
 interface ResolvedGatewayEndpoint {
   endpoint: string;
   modelName: string;
+  providerType: EditorAgentModelProviderType;
   authType: EditorAgentModelAuthType;
+  apiKeyHeaderName?: string;
   apiKey: string | null;
+  supportsToolCalling: boolean;
+  supportsStreaming: boolean;
+  supportsReasoning: boolean;
   temperature: number;
   maxTokens: number;
   timeoutMs: number;
@@ -1176,7 +1183,7 @@ export class AgentOrchestratorService {
   private resolveGatewayCandidates(
     preferVisionModel: boolean,
   ): ResolvedGatewayEndpoint[] {
-    const { snapshot, apiKey, fallbackApiKey } =
+    const { snapshot, apiKey, fallbackApiKey, fallbackProfile } =
       this.modelConfigStore.resolveRuntimeCredentials();
     const candidates: ResolvedGatewayEndpoint[] = [];
 
@@ -1185,11 +1192,17 @@ export class AgentOrchestratorService {
         preferVisionModel && snapshot.visionModelName?.trim()
           ? snapshot.visionModelName.trim()
           : snapshot.modelName;
+      const primaryProvider = snapshot.providerType ?? 'OPENAI_COMPATIBLE';
       candidates.push({
-        endpoint: buildChatCompletionsUrl(snapshot.baseUrl),
+        endpoint: buildChatCompletionsUrl(snapshot.baseUrl, primaryProvider),
         modelName: targetModel,
+        providerType: primaryProvider,
         authType: snapshot.authType,
+        apiKeyHeaderName: snapshot.apiKeyHeaderName,
         apiKey,
+        supportsToolCalling: snapshot.supportsToolCalling !== false,
+        supportsStreaming: snapshot.supportsStreaming !== false,
+        supportsReasoning: snapshot.supportsReasoning !== false,
         temperature: snapshot.temperature,
         maxTokens: snapshot.maxTokens,
         timeoutMs: snapshot.timeoutMs,
@@ -1197,16 +1210,37 @@ export class AgentOrchestratorService {
       });
     }
 
-    if (
+    if (fallbackProfile && fallbackProfile.enabled && fallbackProfile.baseUrl && fallbackProfile.modelName) {
+      candidates.push({
+        endpoint: buildChatCompletionsUrl(fallbackProfile.baseUrl, fallbackProfile.providerType),
+        modelName: fallbackProfile.modelName,
+        providerType: fallbackProfile.providerType,
+        authType: fallbackProfile.authType,
+        apiKeyHeaderName: fallbackProfile.apiKeyHeaderName,
+        apiKey: fallbackApiKey,
+        supportsToolCalling: fallbackProfile.supportsToolCalling !== false,
+        supportsStreaming: fallbackProfile.supportsStreaming !== false,
+        supportsReasoning: fallbackProfile.supportsReasoning !== false,
+        temperature: fallbackProfile.temperature,
+        maxTokens: fallbackProfile.maxTokens,
+        timeoutMs: fallbackProfile.timeoutMs,
+        isFallback: true,
+      });
+    } else if (
       snapshot.fallbackEnabled &&
       snapshot.fallbackBaseUrl?.trim() &&
       snapshot.fallbackModelName?.trim()
     ) {
       candidates.push({
-        endpoint: buildChatCompletionsUrl(snapshot.fallbackBaseUrl),
+        endpoint: buildChatCompletionsUrl(snapshot.fallbackBaseUrl, 'OPENAI_COMPATIBLE'),
         modelName: snapshot.fallbackModelName.trim(),
+        providerType: 'OPENAI_COMPATIBLE',
         authType: snapshot.fallbackAuthType ?? 'NONE',
+        apiKeyHeaderName: snapshot.fallbackApiKeyHeaderName,
         apiKey: fallbackApiKey,
+        supportsToolCalling: true,
+        supportsStreaming: true,
+        supportsReasoning: true,
         temperature: snapshot.temperature,
         maxTokens: snapshot.maxTokens,
         timeoutMs: snapshot.timeoutMs,
@@ -2070,13 +2104,24 @@ export class AgentOrchestratorService {
     assistantRoundText: string;
     toolCalls: OpenAiToolCallAccumulator[];
   }> {
+    const useStreaming =
+      params.gateway.supportsStreaming &&
+      params.gateway.providerType !== 'ANTHROPIC_COMPATIBLE' &&
+      !(
+        params.gateway.providerType === 'OLLAMA_NATIVE' &&
+        params.gateway.endpoint.endsWith('/api/chat')
+      );
+    const { headers: authHeaders } = buildModelGatewayAuthHeaders({
+      authType: params.gateway.authType,
+      apiKey: params.gateway.apiKey,
+      apiKeyHeaderName: params.gateway.apiKeyHeaderName,
+      providerType: params.gateway.providerType,
+    });
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      Accept: 'text/event-stream, application/json',
+      Accept: useStreaming ? 'text/event-stream, application/json' : 'application/json',
+      ...authHeaders,
     };
-    if (params.gateway.authType === 'BEARER' && params.gateway.apiKey) {
-      headers.Authorization = `Bearer ${params.gateway.apiKey}`;
-    }
 
     const timeoutController = new AbortController();
     const onParentAbort = () => timeoutController.abort();
@@ -2084,19 +2129,62 @@ export class AgentOrchestratorService {
     const timer = setTimeout(() => timeoutController.abort(), params.gateway.timeoutMs);
 
     try {
+      const effectiveTools =
+        params.gateway.supportsToolCalling && params.openAiTools?.length
+          ? params.openAiTools
+          : undefined;
+      let requestPayload: Record<string, unknown>;
+      if (params.gateway.providerType === 'ANTHROPIC_COMPATIBLE') {
+        const systemParts = params.messages
+          .filter((m) => m.role === 'system' && typeof m.content === 'string')
+          .map((m) => String(m.content));
+        const nonSystemMessages = params.messages
+          .filter((m) => m.role !== 'system')
+          .map((m) => ({
+            role: m.role === 'assistant' ? 'assistant' : 'user',
+            content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? ''),
+          }));
+        requestPayload = {
+          model: params.gateway.modelName,
+          max_tokens: params.gateway.maxTokens,
+          temperature: params.gateway.temperature,
+          ...(systemParts.length > 0 ? { system: systemParts.join('\n\n') } : {}),
+          messages:
+            nonSystemMessages.length > 0
+              ? nonSystemMessages
+              : [{ role: 'user', content: '请开始诊断' }],
+        };
+      } else if (
+        params.gateway.providerType === 'OLLAMA_NATIVE' &&
+        params.gateway.endpoint.endsWith('/api/chat')
+      ) {
+        requestPayload = {
+          model: params.gateway.modelName,
+          stream: false,
+          options: {
+            temperature: params.gateway.temperature,
+            num_predict: params.gateway.maxTokens,
+          },
+          messages: params.messages,
+          ...(effectiveTools ? { tools: effectiveTools } : {}),
+        };
+      } else {
+        requestPayload = {
+          model: params.gateway.modelName,
+          stream: useStreaming,
+          temperature: params.gateway.temperature,
+          max_tokens: params.gateway.maxTokens,
+          messages: params.messages,
+          ...(effectiveTools ? { tools: effectiveTools } : {}),
+        };
+      }
+
       const response = await this.fetchImpl(params.gateway.endpoint, {
         method: 'POST',
         headers,
         redirect: 'error',
         signal: timeoutController.signal,
-        body: JSON.stringify({
-          model: params.gateway.modelName,
-          stream: true,
-          temperature: params.gateway.temperature,
-          max_tokens: params.gateway.maxTokens,
-          messages: params.messages,
-          ...(params.openAiTools ? { tools: params.openAiTools } : {}),
-        }),
+        body: JSON.stringify(requestPayload),
       });
 
       if (!response.ok) {
@@ -2105,12 +2193,22 @@ export class AgentOrchestratorService {
       }
 
       const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
-      if (!contentType.includes('text/event-stream') || !response.body) {
+      if (!useStreaming || !contentType.includes('text/event-stream') || !response.body) {
         const rawJson = JSON.parse(await response.text()) as {
+          content?: Array<{ type?: string; text?: string }>;
+          message?: {
+            content?: string | null;
+            thinking?: string | null;
+            tool_calls?: Array<{
+              id?: string;
+              function?: { name?: string; arguments?: string | Record<string, unknown> };
+            }>;
+          };
           choices?: Array<{
             message?: {
               content?: string | null;
               reasoning_content?: string | null;
+              reasoning?: string | null;
               tool_calls?: Array<{
                 id?: string;
                 function?: { name?: string; arguments?: string };
@@ -2118,9 +2216,23 @@ export class AgentOrchestratorService {
             };
           }>;
         };
+        const anthropicText = Array.isArray(rawJson.content)
+          ? rawJson.content
+              .filter((c) => typeof c?.text === 'string')
+              .map((c) => c.text!)
+              .join('')
+          : '';
         const msg = rawJson.choices?.[0]?.message;
         const reasoning =
-          typeof msg?.reasoning_content === 'string' ? msg.reasoning_content : '';
+          params.gateway.supportsReasoning
+            ? typeof msg?.reasoning_content === 'string' && msg.reasoning_content
+              ? msg.reasoning_content
+              : typeof msg?.reasoning === 'string' && msg.reasoning
+                ? msg.reasoning
+                : typeof rawJson.message?.thinking === 'string'
+                  ? rawJson.message.thinking
+                  : ''
+            : '';
         if (reasoning) {
           this.appendReasoningDelta(
             params.streamId,
@@ -2129,16 +2241,27 @@ export class AgentOrchestratorService {
             reasoning,
           );
         }
-        const text = typeof msg?.content === 'string' ? msg.content : '';
+        const text =
+          typeof msg?.content === 'string'
+            ? msg.content
+            : typeof rawJson.message?.content === 'string'
+              ? rawJson.message.content
+              : anthropicText;
         if (text) {
           this.appendDelta(params.streamId, params.session, params.assistantMessage, text);
         }
-        const toolCalls: OpenAiToolCallAccumulator[] = (msg?.tool_calls ?? [])
+        const rawToolCalls = msg?.tool_calls ?? rawJson.message?.tool_calls ?? [];
+        const toolCalls: OpenAiToolCallAccumulator[] = rawToolCalls
           .filter((tc) => typeof tc?.function?.name === 'string')
           .map((tc) => ({
             id: tc.id || `tc_${randomUUID()}`,
             name: tc.function!.name!,
-            argumentsText: tc.function?.arguments ?? '{}',
+            argumentsText:
+              typeof tc.function?.arguments === 'string'
+                ? tc.function.arguments
+                : tc.function?.arguments
+                  ? JSON.stringify(tc.function.arguments)
+                  : '{}',
           }));
         return { assistantRoundText: text, toolCalls };
       }
@@ -2167,6 +2290,7 @@ export class AgentOrchestratorService {
               delta?: {
                 content?: string | null;
                 reasoning_content?: string | null;
+                reasoning?: string | null;
                 tool_calls?: Array<{
                   index?: number;
                   id?: string;
@@ -2183,15 +2307,18 @@ export class AgentOrchestratorService {
 
           const delta = chunk.choices?.[0]?.delta;
           if (!delta) continue;
-          if (
-            typeof delta.reasoning_content === 'string' &&
-            delta.reasoning_content.length > 0
-          ) {
+          const reasoningDelta =
+            typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0
+              ? delta.reasoning_content
+              : typeof delta.reasoning === 'string' && delta.reasoning.length > 0
+                ? delta.reasoning
+                : '';
+          if (params.gateway.supportsReasoning && reasoningDelta) {
             this.appendReasoningDelta(
               params.streamId,
               params.session,
               params.assistantMessage,
-              delta.reasoning_content,
+              reasoningDelta,
             );
           }
           if (typeof delta.content === 'string' && delta.content.length > 0) {

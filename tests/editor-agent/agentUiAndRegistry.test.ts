@@ -444,6 +444,31 @@ test('OpenAI 兼容模型网关校验：支持内网 http:// 与公网 https://�
     apiKeyDraft: '',
   });
   assert.ok(embeddedCredErr !== null);
+
+  // 支持数据中台同款 API_KEY_HEADER (api-key) 认证模式与 Bearer 重复前缀清洗、拦截 **** 脱敏掩码
+  assert.equal(
+    uiUtilsMod.sanitizeAgentModelApiKeyDraft(' "Bearer sk-real-token-123" ', 'BEARER'),
+    'sk-real-token-123',
+  );
+  assert.equal(
+    uiUtilsMod.validateAgentModelConfigDraft({
+      enabled: true,
+      baseUrl: 'http://192.168.60.172:9090/v1',
+      modelName: 'ZDZN',
+      authType: 'API_KEY_HEADER',
+      apiKeyHeaderName: 'api-key',
+      apiKeyDraft: 'zdzn-header-secret',
+    }),
+    null,
+  );
+  const maskedPasteErr = uiUtilsMod.validateAgentModelConfigDraft({
+    enabled: true,
+    baseUrl: 'http://192.168.60.172:9090/v1',
+    modelName: 'ZDZN',
+    authType: 'BEARER',
+    apiKeyDraft: 'sk-****9999',
+  });
+  assert.ok(maskedPasteErr && maskedPasteErr.includes('脱敏掩码'));
 });
 
 test('ToolRegistry 四大核心能力 L0/L1/L2 + 一次性 confirmToken 核销 + Ctrl+Z/Ctrl+Y 单步原子撤销重做', async () => {
@@ -997,5 +1022,7 @@ test('大模型网关配置选择防重置回归：打开周期守卫阻止异�
   assert.match(hostWithModelDialog, /data-model-preset-select="true"/);
   assert.match(hostWithModelDialog, /data-model-preset-id="ollama_local"/);
   assert.match(hostWithModelDialog, /data-model-preset-id="deepseek"/);
+  assert.match(hostWithModelDialog, /API_KEY_HEADER/);
+  assert.match(hostWithModelDialog, /从网关获取模型/);
   agentStoreMod.useEditorAgentStore.getState().setModelConfigDialogOpen(false);
 });
