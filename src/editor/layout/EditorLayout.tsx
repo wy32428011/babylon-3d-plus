@@ -58,7 +58,8 @@ function hasVisibleEditorOverlay(): boolean {
     || document.querySelector('.fetch-config-dialog-backdrop')
     || document.querySelector('.console-dialog-backdrop')
     || document.querySelector('[data-editor-agent-panel="true"]')
-    || document.querySelector('[role="dialog"]'),
+    || document.querySelector('[role="dialog"]')
+    || document.querySelector('dialog[open]'),
   );
 }
 
@@ -209,6 +210,8 @@ export function EditorLayout({
       // 人物预览有独立的漫游输入；模态窗口内不能操作底层场景或抢走 Esc。
       if (document.querySelector('dialog.manual-roam-avatar-preview[open]')) return;
       if (document.querySelector('dialog[data-editor-lazy-dialog][open]')) return;
+      // 任何原生模态 <dialog open>（如 CAD 框选模型选择弹窗）打开时，阻止底层场景快捷键穿透。
+      if (document.querySelector('dialog[open]')) return;
       const key = event.key.toLowerCase();
       // F11 走场景全屏，而不是浏览器默认的整页全屏。
       if (key === 'f11') {

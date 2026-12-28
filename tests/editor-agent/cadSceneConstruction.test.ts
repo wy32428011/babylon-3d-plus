@@ -1616,3 +1616,330 @@ test('Babylon NullEngine 3D 视口 CAD 框选覆盖层（CadRegionSelectionRunti
     engine.dispose();
   }
 });
+
+test('CAD 框选后指定模型放入场景：preferredAssetPath 全局绑定、单组覆盖优先、3D 占位模式、空白框选区中心兜底定位与单步可撤销', () => {
+  const { scene, drawing } = createCadSceneWithDrawing();
+  const libraryAssets = createLibraryAssetFixtures();
+  const rackAsset = libraryAssets.find((a) => a.deviceType === 'rack')!;
+  const stackerAsset = libraryAssets.find((a) => a.deviceType === 'stacker')!;
+  const conveyorAsset = libraryAssets.find((a) => a.deviceType === 'conveyor')!;
+  assert.ok(rackAsset && stackerAsset && conveyorAsset);
+
+  const regionA = {
+    cadEntityId: drawing.cadEntityId,
+    drawingName: drawing.drawingName,
+    minX: -13,
+    maxX: -1,
+    minZ: -2,
+    maxZ: 7,
+    groundYMeters: 0,
+    widthMeters: 12,
+    depthMeters: 9,
+    centerX: -7,
+    centerZ: 2.5,
+    label: '立库西半区',
+  };
+
+  // 1. 有设备框选区 + 用户明确指定 conveyorAsset + 朝向偏置 90°
+  const autoPreview = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing,
+    availableLibraryAssets: libraryAssets,
+    regionBounds: regionA,
+  });
+  const preferredPreview = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing,
+    availableLibraryAssets: libraryAssets,
+    regionBounds: regionA,
+    preferredPlacementMode: 'model_asset',
+    preferredAssetPath: conveyorAsset.path,
+    preferredRotationOffsetDeg: 90,
+  });
+  assert.ok(preferredPreview.frozenPlan);
+  assert.notEqual(
+    preferredPreview.card.planId,
+    autoPreview.card.planId,
+    '指定不同模型应产出独立 planId',
+  );
+  assert.equal(preferredPreview.frozenPlan.placements.length, 3);
+  assert.equal(
+    preferredPreview.frozenPlan.placements.every(
+      (p) => p.kind === 'model' && p.modelSpec.sourcePath === conveyorAsset.path,
+    ),
+    true,
+    '未单独覆写时所有组应绑定到用户指定的模型',
+  );
+  assert.equal(preferredPreview.card.options.preferredAssetPath, conveyorAsset.path);
+  assert.ok(preferredPreview.card.options.preferredAssetName);
+  assert.equal(preferredPreview.card.options.preferredRotationOffsetDeg, 90);
+  assert.equal(
+    preferredPreview.card.groups.every(
+      (g) => g.recommendationConfidence === 'manual' && g.rotationOffsetDeg === 90,
+    ),
+    true,
+  );
+  const confirmItemsPreferred = cadMod.buildCadEquipmentPlacementConfirmationPreviewItems(
+    preferredPreview.frozenPlan,
+  );
+  assert.ok(
+    confirmItemsPreferred.some(
+      (item) =>
+        item.label === '指定模型' &&
+        item.value === preferredPreview.card.options.preferredAssetName,
+    ),
+    '确认单预览项必须展示用户指定的模型名称',
+  );
+
+  // 2. 单组 groupOverrides 优先级必须高于 preferredAssetPath；全组均被 override 时确认单不得残留旧指定模型名
+  const allOverridden: Record<
+    string,
+    { placementMode: 'model_asset'; assetPath: string; rotationOffsetDeg: number }
+  > = {};
+  for (const grp of preferredPreview.card.groups) {
+    allOverridden[grp.groupKey] = {
+      placementMode: 'model_asset',
+      assetPath: rackAsset.path,
+      rotationOffsetDeg: 0,
+    };
+  }
+  const overriddenPreview = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing,
+    availableLibraryAssets: libraryAssets,
+    regionBounds: regionA,
+    preferredPlacementMode: 'model_asset',
+    preferredAssetPath: conveyorAsset.path,
+    groupOverrides: allOverridden,
+  });
+  assert.ok(overriddenPreview.frozenPlan);
+  assert.equal(
+    overriddenPreview.frozenPlan.placements.every(
+      (p) => p.kind === 'model' && p.modelSpec.sourcePath === rackAsset.path,
+    ),
+    true,
+  );
+  assert.equal(
+    overriddenPreview.frozenPlan.preferredAssetName,
+    undefined,
+    '全部组均被手动替换为其他模型后，frozenPlan 不得错误保留旧指定模型名',
+  );
+  assert.equal(
+    overriddenPreview.card.options.preferredAssetName,
+    undefined,
+    '全部组均被手动替换为其他模型后，card.options 不得残留旧指定模型名',
+  );
+  assert.doesNotMatch(
+    overriddenPreview.card.summary,
+    new RegExp(preferredPreview.card.options.preferredAssetName!),
+    '全部组替换后卡片摘要不得谎称仍按旧模型摆放',
+  );
+
+  // 3. 用户显式选择 3D 占位体块模式
+  const placeholderPreview = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing,
+    availableLibraryAssets: libraryAssets,
+    regionBounds: regionA,
+    preferredPlacementMode: 'placeholder',
+  });
+  assert.ok(placeholderPreview.frozenPlan);
+  assert.equal(placeholderPreview.card.counts.totalPlannedPlaceholders, 3);
+  assert.equal(placeholderPreview.card.counts.totalPlannedModels, 0);
+  assert.equal(
+    placeholderPreview.frozenPlan.placements.every((p) => p.kind === 'placeholder'),
+    true,
+  );
+
+  // 4. 空白框选区（无任何 CAD 设备块/闭合轮廓）：指定具体模型或占位体块时必须在选框中心兜底定位并支持单步撤销
+  const emptyRegion = {
+    cadEntityId: drawing.cadEntityId,
+    drawingName: drawing.drawingName,
+    minX: -19,
+    maxX: -15,
+    minZ: -14,
+    maxZ: -8, // 4m x 6m（纵向更长，验证自动沿 Z 轴对齐 π/2）
+    groundYMeters: 0,
+    widthMeters: 4,
+    depthMeters: 6,
+    centerX: -17,
+    centerZ: -11,
+    label: '西南空地选区',
+  };
+  const emptyAuto = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing,
+    availableLibraryAssets: libraryAssets,
+    regionBounds: emptyRegion,
+  });
+  assert.equal(emptyAuto.frozenPlan, null, '未指定模型时空白区域应保持 0 项并提示调整选框');
+
+  const emptyWithModel = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing,
+    availableLibraryAssets: libraryAssets,
+    regionBounds: emptyRegion,
+    preferredPlacementMode: 'model_asset',
+    preferredAssetPath: rackAsset.path,
+  });
+  assert.ok(emptyWithModel.frozenPlan);
+  assert.equal(emptyWithModel.frozenPlan.placements.length, 1);
+  const centerPlaced = emptyWithModel.frozenPlan.placements[0];
+  assert.equal(centerPlaced.kind, 'model');
+  assert.equal(centerPlaced.modelSpec.sourcePath, rackAsset.path);
+  assert.equal(centerPlaced.position.x, -17);
+  assert.equal(centerPlaced.position.z, -11);
+  assert.ok(
+    Math.abs(centerPlaced.rotation.y - Math.PI / 2) < 0.02,
+    `纵向空白选区 (4m×6m) 主轴应沿 Z 轴 (π/2)，实际为 ${centerPlaced.rotation.y}`,
+  );
+  assert.ok(
+    emptyWithModel.card.warnings.some((w) => w.includes('在框选区域中心')),
+    '空白选区兜底放入必须给出清晰的中心定位说明',
+  );
+
+  // 原子写入空白选区指定模型并验证 Ctrl+Z / Ctrl+Y 完整可逆且实体 ID 恒定
+  const baseIds = [...scene.entityIds];
+  let history = historyMod.createCommandHistory();
+  const applied = cadMod.applyCadEquipmentPlacementPlan(
+    scene,
+    history,
+    emptyWithModel.frozenPlan,
+  );
+  assert.equal(applied.executionCard.ok, true);
+  history = applied.history;
+  const afterIds = [...applied.scene.entityIds];
+  assert.ok(afterIds.length > baseIds.length);
+  const undone = historyMod.undoCommand(applied.scene, history);
+  assert.deepEqual(undone.scene.entityIds, baseIds);
+  const redone = historyMod.redoCommand(undone.scene, undone.history);
+  assert.deepEqual(redone.scene.entityIds, afterIds);
+
+  // 空白框选区覆写闭环：先指定货架 -> 卡片替换为输送机 -> 切跳过 -> 再换回堆垛机，合成组不丢失且不残留旧模型名
+  const blankGroupKey = emptyWithModel.card.groups[0].groupKey;
+  const blankReplaced = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing,
+    availableLibraryAssets: libraryAssets,
+    regionBounds: emptyRegion,
+    preferredPlacementMode: 'model_asset',
+    preferredAssetPath: rackAsset.path,
+    groupOverrides: {
+      [blankGroupKey]: {
+        placementMode: 'model_asset',
+        assetPath: conveyorAsset.path,
+        rotationOffsetDeg: 90,
+        autoFitParameters: true,
+      },
+    },
+  });
+  assert.equal(blankReplaced.card.groups.length, 1);
+  assert.equal(blankReplaced.card.options.preferredAssetName, undefined);
+  assert.equal(blankReplaced.frozenPlan?.preferredAssetName, undefined);
+  assert.doesNotMatch(blankReplaced.card.summary, /高位货架/);
+  assert.ok(
+    blankReplaced.card.warnings.some((w) => w.includes(conveyorAsset.displayName ?? conveyorAsset.name)),
+    '空白区替换模型后提示文案应反映替换后的实际模型名',
+  );
+
+  // 继续在无 preferredAssetPath 情况下将合成组切为跳过，再改回堆垛机，确认合成组绝不丢失
+  const blankSkipped = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing,
+    availableLibraryAssets: libraryAssets,
+    regionBounds: emptyRegion,
+    groupOverrides: {
+      [blankGroupKey]: {
+        placementMode: 'skip',
+        assetPath: null,
+        rotationOffsetDeg: 0,
+        autoFitParameters: true,
+      },
+    },
+  });
+  assert.equal(blankSkipped.card.groups.length, 1, '合成组切为跳过后仍应保留供用户再次改回');
+  assert.equal(blankSkipped.frozenPlan, null);
+
+  const blankRebound = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing,
+    availableLibraryAssets: libraryAssets,
+    regionBounds: emptyRegion,
+    groupOverrides: {
+      [blankGroupKey]: {
+        placementMode: 'model_asset',
+        assetPath: stackerAsset.path,
+        rotationOffsetDeg: 0,
+        autoFitParameters: true,
+      },
+    },
+  });
+  assert.equal(blankRebound.card.groups.length, 1);
+  assert.equal(blankRebound.frozenPlan?.placements[0]?.kind, 'model');
+  assert.equal(blankRebound.frozenPlan?.placements[0]?.modelSpec.sourcePath, stackerAsset.path);
+
+  // 空白框选区先选 3D 占位体块 -> 覆写替换为真实模型后，不得再残留 placeholder 模式或矛盾摘要
+  const emptyWithPlaceholder = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing,
+    availableLibraryAssets: libraryAssets,
+    regionBounds: emptyRegion,
+    preferredPlacementMode: 'placeholder',
+  });
+  assert.ok(emptyWithPlaceholder.frozenPlan);
+  assert.equal(emptyWithPlaceholder.frozenPlan.placements.length, 1);
+  assert.equal(emptyWithPlaceholder.frozenPlan.placements[0].kind, 'placeholder');
+  assert.equal(emptyWithPlaceholder.frozenPlan.placements[0].position.x, -17);
+  assert.equal(emptyWithPlaceholder.frozenPlan.placements[0].position.z, -11);
+
+  const phGroupKey = emptyWithPlaceholder.card.groups[0].groupKey;
+  const phReplacedByModel = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing,
+    availableLibraryAssets: libraryAssets,
+    regionBounds: emptyRegion,
+    preferredPlacementMode: 'placeholder',
+    groupOverrides: {
+      [phGroupKey]: {
+        placementMode: 'model_asset',
+        assetPath: conveyorAsset.path,
+        rotationOffsetDeg: 0,
+        autoFitParameters: true,
+      },
+    },
+  });
+  assert.equal(phReplacedByModel.card.options.preferredPlacementMode, undefined);
+  assert.doesNotMatch(phReplacedByModel.card.summary, /3D 占位体块模式/);
+  assert.equal(phReplacedByModel.card.counts.totalPlannedModels, 1);
+  assert.equal(phReplacedByModel.card.counts.totalPlannedPlaceholders, 0);
+
+  // 空白框选区中心附近 0.5m 已存在模型时应准确告知已跳过，不得误报已定位生成放置方案
+  const duplicateBlankPreview = cadMod.previewCadEquipmentPlacementPlan({
+    scene: applied.scene,
+    drawing,
+    availableLibraryAssets: libraryAssets,
+    regionBounds: emptyRegion,
+    preferredPlacementMode: 'model_asset',
+    preferredAssetPath: conveyorAsset.path,
+  });
+  assert.equal(duplicateBlankPreview.frozenPlan, null);
+  assert.equal(duplicateBlankPreview.card.counts.totalSkippedExisting, 1);
+  assert.ok(
+    duplicateBlankPreview.card.warnings.some((w) => w.includes('已存在其他模型设备')),
+    '空白区中心已存在模型被跳过时应提示重复叠放原因',
+  );
+
+  // 5. 无效 preferredAssetPath 优雅告警并回退至自动推荐
+  const invalidPreferred = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing,
+    availableLibraryAssets: libraryAssets,
+    regionBounds: regionA,
+    preferredAssetPath: 'Assets/Models/not_exists/ghost.glb',
+  });
+  assert.ok(
+    invalidPreferred.card.warnings.some((w) => w.includes('当前不在可用模型库中')),
+    '无效模型路径必须告警并安全回退',
+  );
+  assert.ok(invalidPreferred.frozenPlan && invalidPreferred.frozenPlan.placements.length === 3);
+});

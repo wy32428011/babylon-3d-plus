@@ -109,6 +109,7 @@ export interface FrozenCadEquipmentPlacementPlan {
   rootFolderId: string;
   rootFolderName: string;
   regionBounds?: CadSelectionRegionBoundsMeters | null;
+  preferredAssetName?: string | null;
   placements: FrozenCadEquipmentPlacementItem[];
   skippedExistingCount: number;
   parametricFittedCount: number;
@@ -129,6 +130,12 @@ export interface PreviewCadEquipmentPlacementOptions {
   zoneNameFilter?: string | null;
   categoryFilter?: readonly CadEquipmentCategory[];
   regionBounds?: CadSelectionRegionBoundsMeters | null;
+  /** 用户在框选后明确指定放入该区域的具体模型路径（优先于自动推荐，低于单组 groupOverrides）。 */
+  preferredAssetPath?: string | null;
+  /** 用户在框选后明确指定的默认摆放模式（如指定真实模型或统一使用 3D 占位体块）。 */
+  preferredPlacementMode?: CadEquipmentPlacementMode | null;
+  /** 用户在框选后指定的默认绕 Y 轴朝向偏置角度（度），低于单组 groupOverrides.rotationOffsetDeg。 */
+  preferredRotationOffsetDeg?: number;
   elevationOffsetMeters?: number;
   autoFitParameters?: boolean;
   skipExistingWithinMeters?: number;
@@ -392,6 +399,46 @@ function mergeUniqueCandidateAssets(
     }
   }
   return [...merged.values()];
+}
+
+/** 汇总项目模型库与当前场景已有模型模板的唯一可用真实模型列表（与摆放引擎候选池完全一致）。 */
+export function collectAvailablePlacementModelAssets(
+  libraryAssets: readonly AssetEntry[],
+  scene: SceneDocument,
+): AssetEntry[] {
+  return mergeUniqueCandidateAssets(libraryAssets, scene);
+}
+
+/** 根据模型资产的 deviceType、数据驱动类型、显示名称与路径推断所属 CAD 设备大类。 */
+export function inferAssetEquipmentCategory(asset: AssetEntry): CadEquipmentCategory {
+  const rawText = [
+    asset.deviceType ?? '',
+    asset.dataDrivenConfig?.device.devType ?? '',
+    asset.displayName ?? '',
+    asset.name ?? '',
+    asset.packagePath ?? '',
+    asset.defaultAssetCode ?? '',
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  const orderedCategories: readonly CadEquipmentCategory[] = [
+    'stacker',
+    'lift',
+    'shuttle_rgv',
+    'agv_station',
+    'robot_workstation',
+    'rack',
+    'conveyor',
+    'building_shell',
+  ];
+  for (const cat of orderedCategories) {
+    const pats = CATEGORY_KEYWORDS[cat];
+    if (pats.some((pat) => pat.test(rawText))) {
+      return cat;
+    }
+  }
+  return 'generic_equipment';
 }
 
 /**
@@ -744,12 +791,130 @@ export function previewCadEquipmentPlacementPlan(
     assetByPath.set(a.path.trim().toLowerCase(), a);
   }
 
+  const trimmedPreferredAssetPath =
+    typeof options.preferredAssetPath === 'string' && options.preferredAssetPath.trim()
+      ? options.preferredAssetPath.trim()
+      : null;
+  const preferredAsset = trimmedPreferredAssetPath
+    ? (assetByPath.get(trimmedPreferredAssetPath) ??
+      assetByPath.get(trimmedPreferredAssetPath.toLowerCase()) ??
+      null)
+    : null;
+  if (trimmedPreferredAssetPath && !preferredAsset) {
+    warnings.push(
+      `您指定的模型（${trimmedPreferredAssetPath}）当前不在可用模型库中，已自动回退为按 CAD 特征智能推荐模型。`,
+    );
+  }
+  const preferredPlacementMode: CadEquipmentPlacementMode | null =
+    options.preferredPlacementMode === 'model_asset' ||
+    options.preferredPlacementMode === 'placeholder' ||
+    options.preferredPlacementMode === 'skip'
+      ? options.preferredPlacementMode
+      : preferredAsset
+        ? 'model_asset'
+        : null;
+  const preferredRotationOffsetDeg = Number.isFinite(options.preferredRotationOffsetDeg)
+    ? options.preferredRotationOffsetDeg!
+    : 0;
+  const preferredAssetDisplayName =
+    preferredAsset?.displayName?.trim() || preferredAsset?.name || null;
+
+  const effectiveGroups: CadEquipmentGroup[] = [...extracted.groups];
+  let effectiveTotalFeatures = extracted.totalFeatures;
+  let usedUserRegionCenterFallback = false;
+
+  const syntheticGroupKey = normalizedRegionBounds
+    ? `user_region::${createShortStableHash(
+        `${normalizedRegionBounds.minX.toFixed(2)},${normalizedRegionBounds.maxX.toFixed(2)},${normalizedRegionBounds.minZ.toFixed(2)},${normalizedRegionBounds.maxZ.toFixed(2)}`,
+      )}`
+    : null;
+  const syntheticOverride = syntheticGroupKey
+    ? options.groupOverrides?.[syntheticGroupKey]
+    : undefined;
+  const syntheticOverrideAsset = syntheticOverride?.assetPath
+    ? (assetByPath.get(syntheticOverride.assetPath) ??
+      assetByPath.get(syntheticOverride.assetPath.trim().toLowerCase()) ??
+      null)
+    : null;
+
+  // 若用户在空白/无标准 CAD 设备块的框选区明确选择了具体模型或 3D 占位体块（或在卡片中原地修改了已生成的空白区合成组），
+  // 自动在框选区中心生成/保留放置点位，避免“选好模型却 0 项可摆”或卡片编辑后合成组消失
+  if (
+    effectiveGroups.length === 0 &&
+    normalizedRegionBounds &&
+    ((preferredPlacementMode === 'model_asset' && preferredAsset !== null) ||
+      preferredPlacementMode === 'placeholder' ||
+      Boolean(syntheticOverride))
+  ) {
+    const categoryAsset = syntheticOverrideAsset ?? preferredAsset;
+    const fallbackCategory: CadEquipmentCategory = categoryAsset
+      ? inferAssetEquipmentCategory(categoryAsset)
+      : options.categoryFilter?.[0] ?? 'generic_equipment';
+    const fallbackCategoryLabel = CAD_EQUIPMENT_CATEGORY_LABELS[fallbackCategory];
+    const major = roundMeters(
+      Math.max(0.25, normalizedRegionBounds.widthMeters, normalizedRegionBounds.depthMeters),
+    );
+    const minor = roundMeters(
+      Math.max(0.25, Math.min(normalizedRegionBounds.widthMeters, normalizedRegionBounds.depthMeters)),
+    );
+    const alignAlongZ = normalizedRegionBounds.depthMeters > normalizedRegionBounds.widthMeters;
+    const regionLabelName = normalizedRegionBounds.label?.trim() || '框选区域';
+    const resolvedSyntheticKey = syntheticGroupKey!;
+    const syntheticFeature: CadEquipmentFeatureMeters = {
+      featureId: 'cad_eq_user_region_1',
+      groupKey: resolvedSyntheticKey,
+      category: fallbackCategory,
+      categoryLabel: fallbackCategoryLabel,
+      sourceKind: 'polyline_footprint',
+      layerName: 'USER_SELECTION',
+      blockName: null,
+      displayLabel: `${regionLabelName}指定放置 (${normalizedRegionBounds.widthMeters.toFixed(1)}×${normalizedRegionBounds.depthMeters.toFixed(1)}m)`,
+      center: {
+        x: normalizedRegionBounds.centerX,
+        z: normalizedRegionBounds.centerZ,
+      },
+      groundYMeters: groundY,
+      lengthMeters: major,
+      depthMeters: minor,
+      rotationY: alignAlongZ ? roundMeters(Math.PI / 2) : 0,
+      extractedAssetCode: null,
+      extractedDimensions: null,
+      nearbyAnnotations: [],
+      zoneName: null,
+      regionName: regionLabelName,
+      regionSource: 'user_selection',
+    };
+    effectiveGroups.push({
+      groupKey: resolvedSyntheticKey,
+      category: fallbackCategory,
+      categoryLabel: fallbackCategoryLabel,
+      layerName: 'USER_SELECTION',
+      blockName: null,
+      displayName: `${regionLabelName}指定放置 (${normalizedRegionBounds.widthMeters.toFixed(1)}×${normalizedRegionBounds.depthMeters.toFixed(1)}m)`,
+      sourceKind: 'polyline_footprint',
+      avgLengthMeters: major,
+      avgDepthMeters: minor,
+      sampleAssetCodes: [],
+      zoneNames: [],
+      regionName: regionLabelName,
+      regionSource: 'user_selection',
+      features: [syntheticFeature],
+    });
+    effectiveTotalFeatures = 1;
+    usedUserRegionCenterFallback = true;
+    warnings.length = 0;
+  }
+
   const regionHashPart = normalizedRegionBounds
     ? `:rect:${normalizedRegionBounds.minX.toFixed(2)},${normalizedRegionBounds.maxX.toFixed(2)},${normalizedRegionBounds.minZ.toFixed(2)},${normalizedRegionBounds.maxZ.toFixed(2)}`
     : '';
   const filterHashPart = `${options.zoneNameFilter ? `:z:${options.zoneNameFilter}` : ''}${
     options.layerFilter?.length ? `:l:${options.layerFilter.join(',')}` : ''
-  }`;
+  }${options.categoryFilter?.length ? `:c:${options.categoryFilter.join(',')}` : ''}${
+    preferredAsset ? `:pa:${preferredAsset.path.toLowerCase()}` : ''
+  }${
+    preferredPlacementMode && !preferredAsset ? `:pm:${preferredPlacementMode}` : ''
+  }${preferredRotationOffsetDeg !== 0 ? `:pr:${preferredRotationOffsetDeg}` : ''}`;
   const planId =
     options.planId?.trim() ||
     `cadplace_${createShortStableHash(`${drawing.cadEntityId}:${drawing.drawingName}:${elevationOffsetMeters}${regionHashPart}${filterHashPart}`)}`;
@@ -773,32 +938,50 @@ export function previewCadEquipmentPlacementPlan(
   let totalParametricFitted = 0;
 
   let lowConfidenceAutoGroups = 0;
+  let usedPreferredAssetCount = 0;
+  let usedPreferredPlaceholderCount = 0;
+  let usedManualOverrideCount = 0;
 
-  for (const group of extracted.groups) {
+  for (const group of effectiveGroups) {
     const recommended = matchModelAssetsForCadGroup(group, candidatePool);
     const override = options.groupOverrides?.[group.groupKey];
 
     let selectedAsset: AssetEntry | null = null;
     let isManualSelection = false;
+    let selectedByPreferredModel = false;
     if (override?.assetPath) {
       selectedAsset =
         assetByPath.get(override.assetPath) ??
         assetByPath.get(override.assetPath.trim().toLowerCase()) ??
         null;
       isManualSelection = Boolean(selectedAsset);
-    } else if (override?.assetPath === undefined && recommended[0]) {
-      selectedAsset =
-        assetByPath.get(recommended[0].assetPath) ??
-        assetByPath.get(recommended[0].assetPath.trim().toLowerCase()) ??
-        null;
+    } else if (override?.assetPath === undefined) {
+      if (preferredPlacementMode === 'model_asset' && preferredAsset) {
+        selectedAsset = preferredAsset;
+        isManualSelection = true;
+        selectedByPreferredModel = true;
+      } else if (preferredPlacementMode !== 'placeholder' && preferredPlacementMode !== 'skip' && recommended[0]) {
+        selectedAsset =
+          assetByPath.get(recommended[0].assetPath) ??
+          assetByPath.get(recommended[0].assetPath.trim().toLowerCase()) ??
+          null;
+      }
     }
 
     let placementMode: CadEquipmentPlacementMode;
+    let selectedByPreferredPlaceholder = false;
     if (override?.placementMode) {
       placementMode =
         override.placementMode === 'model_asset' && !selectedAsset
           ? 'skip'
           : override.placementMode;
+      usedManualOverrideCount += 1;
+    } else if (preferredPlacementMode === 'placeholder') {
+      placementMode = 'placeholder';
+      selectedByPreferredPlaceholder = true;
+      usedPreferredPlaceholderCount += 1;
+    } else if (preferredPlacementMode === 'skip') {
+      placementMode = 'skip';
     } else {
       placementMode = selectedAsset ? 'model_asset' : 'skip';
     }
@@ -806,7 +989,13 @@ export function previewCadEquipmentPlacementPlan(
     let recommendationConfidence: CadPlacementRecommendationConfidence = 'none';
     let recommendationReason: string | null = null;
     if (placementMode === 'model_asset' && selectedAsset) {
-      if (isManualSelection && override?.assetPath !== recommended[0]?.assetPath) {
+      if (selectedByPreferredModel) {
+        usedPreferredAssetCount += 1;
+        recommendationConfidence = 'manual';
+        recommendationReason = usedUserRegionCenterFallback
+          ? '已按用户框选后指定模型在选区中心定位'
+          : '已按用户框选后指定模型绑定';
+      } else if (isManualSelection && override?.assetPath !== recommended[0]?.assetPath) {
         recommendationConfidence = 'manual';
         recommendationReason = '已由用户手动替换指定';
       } else if (recommended[0]) {
@@ -822,11 +1011,15 @@ export function previewCadEquipmentPlacementPlan(
       } else {
         recommendationConfidence = 'manual';
       }
+    } else if (placementMode === 'placeholder' && selectedByPreferredPlaceholder) {
+      recommendationReason = usedUserRegionCenterFallback
+        ? '已按用户选择的 3D 占位体块在选区中心定位'
+        : '已按用户选择统一使用 3D 占位体块';
     }
 
     const rotationOffsetDeg = Number.isFinite(override?.rotationOffsetDeg)
       ? override!.rotationOffsetDeg!
-      : 0;
+      : preferredRotationOffsetDeg;
     const autoFitForGroup = override?.autoFitParameters ?? defaultAutoFit;
 
     if (selectedAsset) {
@@ -1013,7 +1206,7 @@ export function previewCadEquipmentPlacementPlan(
       features: CadEquipmentFeatureMeters[];
     }
   >();
-  for (const grp of extracted.groups) {
+  for (const grp of effectiveGroups) {
     const regionId = `reg_${createShortStableHash(grp.regionName)}`;
     const existing = regionBucketMap.get(regionId);
     if (existing) {
@@ -1053,7 +1246,28 @@ export function previewCadEquipmentPlacementPlan(
       };
     });
 
-  if (candidatePool.length === 0 && extracted.groups.length > 0) {
+  if (usedUserRegionCenterFallback && normalizedRegionBounds) {
+    const primaryGroup = groupSummaries[0];
+    if (placements.length > 0) {
+      const actualChoiceLabel =
+        primaryGroup?.placementMode === 'placeholder'
+          ? '3D 占位体块'
+          : (primaryGroup?.selectedAssetName ?? preferredAssetDisplayName ?? '指定模型');
+      warnings.push(
+        `框选区域内未检出标准 CAD 设备块或闭合轮廓，已按「${actualChoiceLabel}」在框选区域中心 (${normalizedRegionBounds.centerX.toFixed(1)}m, ${normalizedRegionBounds.centerZ.toFixed(1)}m) 定位生成放置方案；您可在下方调整朝向、替换模型或调参后确认写入场景。`,
+      );
+    } else if (totalSkippedExisting > 0) {
+      warnings.push(
+        `框选区域内未检出标准 CAD 设备块，且选区中心 (${normalizedRegionBounds.centerX.toFixed(1)}m, ${normalizedRegionBounds.centerZ.toFixed(1)}m) 附近 ${skipExistingWithinMeters}m 内已存在其他模型设备，已自动跳过以防重复叠放。`,
+      );
+    } else {
+      warnings.push(
+        `框选区域中心点位当前已设为暂不摆放（跳过）；您可在下方下拉重新选择真实模型或 3D 占位体块。`,
+      );
+    }
+  }
+
+  if (candidatePool.length === 0 && effectiveGroups.length > 0 && preferredPlacementMode !== 'placeholder') {
     warnings.push(
       '当前项目模型库为空（0 个可用 GLB 模型），未能自动绑定真实模型；请先打开包含模型库的项目或导入模型包，也可在下方切换为 3D 占位体块。',
     );
@@ -1062,11 +1276,24 @@ export function previewCadEquipmentPlacementPlan(
       `有 ${lowConfidenceAutoGroups} 组设备图层命名较笼统，已按外廓尺寸与区域语义自动预选近似推荐模型（标有橙色提示）；建议点击对应组的「在场景高亮定位」查看图纸实际区域后按需手动替换。`,
     );
   }
-  if (totalSkippedExisting > 0) {
+  if (totalSkippedExisting > 0 && !usedUserRegionCenterFallback) {
     warnings.push(
       `检测到 ${totalSkippedExisting} 处 CAD 位置 ${skipExistingWithinMeters}m 内已存在模型设备，已自动跳过以防重复叠放。`,
     );
   }
+
+  const effectivePreferredAssetPath =
+    usedPreferredAssetCount > 0 && preferredAsset ? preferredAsset.path : null;
+  const effectivePreferredAssetName =
+    usedPreferredAssetCount > 0 && preferredAssetDisplayName ? preferredAssetDisplayName : null;
+  const effectivePreferredPlacementMode: CadEquipmentPlacementMode | null =
+    usedPreferredAssetCount > 0
+      ? 'model_asset'
+      : usedPreferredPlaceholderCount > 0
+        ? 'placeholder'
+        : preferredPlacementMode === 'skip' && usedManualOverrideCount === 0
+          ? 'skip'
+          : null;
 
   const frozenPlan: FrozenCadEquipmentPlacementPlan | null =
     placements.length > 0
@@ -1079,6 +1306,9 @@ export function previewCadEquipmentPlacementPlan(
           rootFolderId,
           rootFolderName,
           ...(normalizedRegionBounds ? { regionBounds: normalizedRegionBounds } : {}),
+          ...(effectivePreferredAssetName
+            ? { preferredAssetName: effectivePreferredAssetName }
+            : {}),
           placements,
           skippedExistingCount: totalSkippedExisting,
           parametricFittedCount: totalParametricFitted,
@@ -1099,6 +1329,14 @@ export function previewCadEquipmentPlacementPlan(
   const scopePrefixText = normalizedRegionBounds
     ? `已在框选 CAD 区域（${normalizedRegionBounds.widthMeters.toFixed(1)}m × ${normalizedRegionBounds.depthMeters.toFixed(1)}m，${formatBoundsRangeText(normalizedRegionBounds)}）内`
     : `已在 ${regions.length} 个空间区域`;
+  const userChoiceText =
+    effectivePreferredAssetName && effectivePreferredPlacementMode === 'model_asset'
+      ? `按您选择的「${effectivePreferredAssetName}」`
+      : effectivePreferredPlacementMode === 'placeholder'
+        ? '按您选择的 3D 占位体块模式'
+        : usedManualOverrideCount > 0
+          ? '按当前手动配置'
+          : '自动选出并';
 
   const card: CadEquipmentPlacementPlanCardPayload = {
     cardType: 'cad_equipment_placement_plan',
@@ -1108,8 +1346,8 @@ export function previewCadEquipmentPlacementPlan(
       : `CAD 模型设备摆放与参数适配方案：${drawing.drawingName}`,
     summary:
       placements.length > 0
-        ? `${scopePrefixText}识别出 ${extracted.groups.length} 类设备（共 ${extracted.totalFeatures} 处），自动选出并预计摆放 ${totalPlannedModels} 台真实模型${totalPlannedPlaceholders > 0 ? ` + ${totalPlannedPlaceholders} 个 3D 占位块` : ''}${totalParametricFitted > 0 ? `（含 ${totalParametricFitted} 台自动按 CAD 拟合参数）` : ''}。点击下方区域可在 3D 场景高亮定位并随时手动替换模型。`
-        : `${scopePrefixText}识别出 ${extracted.groups.length} 类设备（共 ${extracted.totalFeatures} 处），当前暂无待创建项；可在下方下拉挑选模型、切换 3D 占位体块或调整框选范围。`,
+        ? `${scopePrefixText}${usedUserRegionCenterFallback ? '定位到选区中心，' : `识别出 ${effectiveGroups.length} 类设备（共 ${effectiveTotalFeatures} 处），`}${userChoiceText}预计摆放 ${totalPlannedModels} 台真实模型${totalPlannedPlaceholders > 0 ? ` + ${totalPlannedPlaceholders} 个 3D 占位块` : ''}${totalParametricFitted > 0 ? `（含 ${totalParametricFitted} 台自动按 CAD 拟合参数）` : ''}。点击下方区域可在 3D 场景高亮定位并随时手动替换模型。`
+        : `${scopePrefixText}${usedUserRegionCenterFallback ? '定位到选区中心，' : `识别出 ${effectiveGroups.length} 类设备（共 ${effectiveTotalFeatures} 处），`}当前暂无待创建项；可在下方下拉挑选模型、切换 3D 占位体块或调整框选范围。`,
     cadEntityId: drawing.cadEntityId,
     drawingName: drawing.drawingName,
     sourceUnitName: drawing.unitInfo.sourceUnitName,
@@ -1120,10 +1358,19 @@ export function previewCadEquipmentPlacementPlan(
       skipExistingWithinMeters,
       ...(options.zoneNameFilter ? { zoneNameFilter: options.zoneNameFilter } : {}),
       ...(options.layerFilter?.length ? { layerFilter: [...options.layerFilter] } : {}),
+      ...(options.categoryFilter?.length ? { categoryFilter: [...options.categoryFilter] } : {}),
       ...(normalizedRegionBounds ? { regionBounds: normalizedRegionBounds } : {}),
+      ...(effectivePreferredAssetPath ? { preferredAssetPath: effectivePreferredAssetPath } : {}),
+      ...(effectivePreferredAssetName ? { preferredAssetName: effectivePreferredAssetName } : {}),
+      ...(effectivePreferredPlacementMode
+        ? { preferredPlacementMode: effectivePreferredPlacementMode }
+        : {}),
+      ...(preferredRotationOffsetDeg !== 0
+        ? { preferredRotationOffsetDeg }
+        : {}),
     },
     counts: {
-      totalGroups: extracted.groups.length,
+      totalGroups: effectiveGroups.length,
       matchedGroups,
       unmatchedGroups,
       totalPlannedModels,
@@ -1177,6 +1424,9 @@ export function buildCadEquipmentPlacementConfirmationPreviewItems(
             value: `${plan.regionBounds.widthMeters.toFixed(1)}m × ${plan.regionBounds.depthMeters.toFixed(1)}m (${formatBoundsRangeText(plan.regionBounds)})`,
           },
         ]
+      : []),
+    ...(plan.preferredAssetName
+      ? [{ label: '指定模型', value: plan.preferredAssetName }]
       : []),
     { label: '归属分组', value: plan.rootFolderName },
     { label: '待摆放真实模型', value: `${modelCount} 台` },

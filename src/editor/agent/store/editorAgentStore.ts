@@ -24,6 +24,7 @@ import type {
   WorkbenchAuthoringPreviewCardPayload,
 } from '../../../../electron/shared/editorAgent';
 import { createId } from '../../../shared/ids';
+import type { CadRegionPlacementTriggerEvent } from '../cadRegionSelectionState';
 import { extractAgentIpcErrorMessage } from '../ui/agentUiUtils';
 import { getSceneViewportDiagnosticBridge } from '../ViewportDiagnosticBridge';
 import { getWindowEditorAgentApi, useAgentLicenseLiteStore } from './agentLicenseLiteStore';
@@ -493,6 +494,7 @@ export interface EditorAgentStoreState extends AgentStreamReductionSlice {
   modelConfig: EditorAgentModelConfigSnapshot | null;
   modelConfigDialogOpen: boolean;
   knowledgeDialogOpen: boolean;
+  pendingCadRegionModelPrompt: CadRegionPlacementTriggerEvent | null;
   confirmationStates: Record<string, LocalConfirmationViewState>;
   confirmationErrors: Record<string, string>;
 
@@ -510,6 +512,8 @@ export interface EditorAgentStoreState extends AgentStreamReductionSlice {
   setModelConfig: (config: EditorAgentModelConfigSnapshot | null) => void;
   setModelConfigDialogOpen: (open: boolean) => void;
   setKnowledgeDialogOpen: (open: boolean) => void;
+  openCadRegionModelPrompt: (event: CadRegionPlacementTriggerEvent) => void;
+  closeCadRegionModelPrompt: () => void;
   clearUnread: () => void;
   clearError: () => void;
 
@@ -714,6 +718,7 @@ export const useEditorAgentStore = create<EditorAgentStoreState>((set, get) => (
   modelConfig: null,
   modelConfigDialogOpen: false,
   knowledgeDialogOpen: false,
+  pendingCadRegionModelPrompt: null,
   confirmationStates: {},
   confirmationErrors: {},
 
@@ -797,6 +802,9 @@ export const useEditorAgentStore = create<EditorAgentStoreState>((set, get) => (
   setModelConfig: (modelConfig) => set({ modelConfig }),
   setModelConfigDialogOpen: (modelConfigDialogOpen) => set({ modelConfigDialogOpen }),
   setKnowledgeDialogOpen: (knowledgeDialogOpen) => set({ knowledgeDialogOpen }),
+  openCadRegionModelPrompt: (pendingCadRegionModelPrompt) =>
+    set({ pendingCadRegionModelPrompt }),
+  closeCadRegionModelPrompt: () => set({ pendingCadRegionModelPrompt: null }),
   clearUnread: () => set({ unreadCount: 0 }),
   clearError: () => set({ lastError: null }),
 
@@ -1544,6 +1552,7 @@ export const useEditorAgentStore = create<EditorAgentStoreState>((set, get) => (
     }
     const frozenRecord = card.frozenPlan as {
       rootFolderName?: string;
+      preferredAssetName?: string | null;
       regionBounds?: {
         minX: number;
         maxX: number;
@@ -1554,6 +1563,10 @@ export const useEditorAgentStore = create<EditorAgentStoreState>((set, get) => (
       } | null;
     };
     const regionBounds = card.options.regionBounds ?? frozenRecord.regionBounds ?? null;
+    const confirmedPreferredAssetName =
+      typeof frozenRecord.preferredAssetName === 'string' && frozenRecord.preferredAssetName.trim()
+        ? frozenRecord.preferredAssetName.trim()
+        : null;
     return get().issueCardConfirmation(
       {
         supersedeConfirmToken: card.confirmToken ?? null,
@@ -1576,6 +1589,9 @@ export const useEditorAgentStore = create<EditorAgentStoreState>((set, get) => (
                   value: `${regionBounds.widthMeters.toFixed(1)}m × ${regionBounds.depthMeters.toFixed(1)}m (X: ${regionBounds.minX.toFixed(1)}~${regionBounds.maxX.toFixed(1)}m, Z: ${regionBounds.minZ.toFixed(1)}~${regionBounds.maxZ.toFixed(1)}m)`,
                 },
               ]
+            : []),
+          ...(confirmedPreferredAssetName
+            ? [{ label: '指定模型', value: confirmedPreferredAssetName }]
             : []),
           ...(typeof frozenRecord.rootFolderName === 'string' && frozenRecord.rootFolderName.trim()
             ? [{ label: '归属分组', value: frozenRecord.rootFolderName.trim() }]

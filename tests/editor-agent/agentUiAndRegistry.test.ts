@@ -32,6 +32,8 @@ const ssrEntries = [
   'src/editor/agent/ViewportDiagnosticBridge.ts',
   'src/editor/agent/cadRegionSelectionState.ts',
   'src/editor/panels/scene-view/CadRegionSelectionHud.tsx',
+  'src/editor/agent/cadRegionModelPicker.ts',
+  'src/editor/agent/ui/CadRegionModelPickerDialog.tsx',
 ];
 
 const helperEntryPath = path.join(temporaryDir, 'entry.tsx');
@@ -74,6 +76,8 @@ const bundle = (await import(
   mod8: typeof import('../../src/editor/agent/ViewportDiagnosticBridge.ts');
   mod9: typeof import('../../src/editor/agent/cadRegionSelectionState.ts');
   mod10: typeof import('../../src/editor/panels/scene-view/CadRegionSelectionHud.tsx');
+  mod11: typeof import('../../src/editor/agent/cadRegionModelPicker.ts');
+  mod12: typeof import('../../src/editor/agent/ui/CadRegionModelPickerDialog.tsx');
 };
 
 const {
@@ -88,6 +92,8 @@ const {
   mod8: viewportBridgeMod,
   mod9: cadRegionSelMod,
   mod10: cadRegionHudMod,
+  mod11: cadRegionPickerMod,
+  mod12: cadRegionPickerDialogMod,
 } = bundle;
 
 function makeLicenseSnapshot(
@@ -1850,4 +1856,786 @@ test('CAD 框选区域全链路闭环：状态机、sceneContext 透传、ToolRe
   } finally {
     cadRegionSelMod.clearCadRegionSelection();
   }
+});
+
+test('CAD 框选完成后询问选模闭环：目录排序筛选、派发构建、ToolRegistry/卡片原地重算、本地对话路径透传与原生 dialog SSR', async () => {
+  const { generateKeyPairSync, sign } = await import('node:crypto');
+  const {
+    EDITOR_AGENT_FEATURES,
+    EDITOR_AGENT_LICENSE_PRODUCT_CODE,
+    EDITOR_AGENT_LICENSE_TOKEN_PREFIX,
+  } = await import('../../electron/shared/editorAgent.ts');
+  const { createAgentLicenseService } = await import(
+    '../../electron/editor-agent/agentLicenseService.ts'
+  );
+  const { AgentLicenseVerifier } = await import(
+    '../../electron/editor-agent/agentLicenseVerifier.ts'
+  );
+  const { EditorMachineFingerprint } = await import(
+    '../../electron/license/editorMachineFingerprint.ts'
+  );
+  const { AgentModelConfigStore } = await import(
+    '../../electron/editor-agent/agentModelConfigStore.ts'
+  );
+  const { AgentKnowledgeBase } = await import(
+    '../../electron/editor-agent/agentKnowledgeBase.ts'
+  );
+  const { AgentConfirmationService } = await import(
+    '../../electron/editor-agent/agentConfirmationService.ts'
+  );
+  const { AgentOrchestratorService } = await import(
+    '../../electron/editor-agent/agentOrchestratorService.ts'
+  );
+
+  const sampleAssets = [
+    {
+      id: 'asset_conv_1',
+      name: '滚筒输送机.glb',
+      displayName: '动力滚筒输送机',
+      path: 'Assets/Models/conveyor/roller.glb',
+      sourceUrl: 'editor-asset://local/roller.glb',
+      kind: 'model' as const,
+      libraryKind: 'model' as const,
+      deviceType: 'conveyor',
+      lengthUnit: 'meter' as const,
+      unitScaleToMeters: 1,
+    },
+    {
+      id: 'asset_rack_1',
+      name: '高位货架.glb',
+      displayName: '高位重型货架',
+      path: 'Assets/Models/rack/heavy_rack.glb',
+      sourceUrl: 'editor-asset://local/heavy_rack.glb',
+      kind: 'model' as const,
+      libraryKind: 'model' as const,
+      deviceType: 'rack',
+      lengthUnit: 'meter' as const,
+      unitScaleToMeters: 1,
+      parameterConfig: {
+        schemaVersion: 1,
+        parameters: [
+          {
+            key: 'length',
+            label: '长度',
+            type: 'number' as const,
+            defaultValue: 6,
+            min: 2,
+            max: 20,
+            unit: 'm',
+          },
+        ],
+      },
+    },
+    {
+      id: 'scene_asset_srm_1',
+      name: '巷道堆垛机.glb',
+      displayName: '双立柱堆垛机',
+      path: 'Assets/Models/stacker/srm.glb',
+      sourceUrl: 'editor-asset://local/srm.glb',
+      kind: 'model' as const,
+      libraryKind: 'model' as const,
+      deviceType: 'stacker',
+      lengthUnit: 'meter' as const,
+      unitScaleToMeters: 1,
+    },
+  ];
+
+  // 1. 目录排序与筛选：命中本区 CAD 货架特征时，高位重型货架必须置顶并标记 isCadRecommended
+  const mockRackGroup = {
+    groupKey: 'grp_rack_1',
+    category: 'rack' as const,
+    categoryLabel: '货架 / 立库库位',
+    layerName: 'EQ-RACK',
+    blockName: 'RACK_BLK',
+    displayName: 'RACK_BLK [货架 / 立库库位]',
+    sourceKind: 'block_instance' as const,
+    avgLengthMeters: 8,
+    avgDepthMeters: 1.2,
+    sampleAssetCodes: ['RACK-01'],
+    zoneNames: ['立库区'],
+    regionName: '框选区域',
+    regionSource: 'user_selection' as const,
+    features: [
+      {
+        featureId: 'f1',
+        groupKey: 'grp_rack_1',
+        category: 'rack' as const,
+        categoryLabel: '货架 / 立库库位',
+        sourceKind: 'block_instance' as const,
+        layerName: 'EQ-RACK',
+        blockName: 'RACK_BLK',
+        displayLabel: 'RACK_BLK',
+        center: { x: 6, z: -4 },
+        groundYMeters: 0,
+        lengthMeters: 8,
+        depthMeters: 1.2,
+        rotationY: 0,
+        extractedAssetCode: 'RACK-01',
+        extractedDimensions: null,
+        nearbyAnnotations: [],
+        zoneName: '立库区',
+        regionName: '框选区域',
+        regionSource: 'user_selection' as const,
+      },
+    ],
+  };
+
+  const builtCatalog = cadRegionPickerMod.buildCadRegionModelCatalog({
+    assets: sampleAssets,
+    cadGroups: [mockRackGroup],
+  });
+  assert.equal(builtCatalog.items.length, 3);
+  assert.equal(builtCatalog.items[0].assetPath, sampleAssets[1].path, '匹配度最高的货架应置顶');
+  assert.equal(builtCatalog.items[0].isCadRecommended, true);
+  assert.equal(builtCatalog.items[0].hasParameters, true);
+  assert.equal(
+    builtCatalog.items.find((i) => i.assetPath === sampleAssets[2].path)?.sourceKind,
+    'scene',
+    '场景兜底模型必须标记 sourceKind=scene',
+  );
+  assert.equal(builtCatalog.scanSummary.totalFeatures, 1);
+  assert.equal(builtCatalog.scanSummary.totalGroups, 1);
+
+  const filteredBySearch = cadRegionPickerMod.filterCadRegionModelCatalog(builtCatalog.items, {
+    query: '滚筒',
+    categoryFilter: 'all',
+  });
+  assert.equal(filteredBySearch.length, 1);
+  assert.equal(filteredBySearch[0].assetPath, sampleAssets[0].path);
+
+  const filteredByCategory = cadRegionPickerMod.filterCadRegionModelCatalog(builtCatalog.items, {
+    categoryFilter: 'stacker',
+  });
+  assert.equal(filteredByCategory.length, 1);
+  assert.equal(filteredByCategory[0].assetPath, sampleAssets[2].path);
+
+  // 2. 派发参数构建：指定模型 / 自动匹配+类型筛选 / 占位体块 / 自定义自然语言对话
+  const regionEvent = {
+    cadEntityId: 'cad_pick_1',
+    drawingName: '一期车间平面图',
+    source: 'drag_complete' as const,
+    regionBounds: {
+      cadEntityId: 'cad_pick_1',
+      drawingName: '一期车间平面图',
+      minX: 4,
+      maxX: 18,
+      minZ: -8,
+      maxZ: 4,
+      groundYMeters: 0,
+      widthMeters: 14,
+      depthMeters: 12,
+      centerX: 11,
+      centerZ: -2,
+      label: '框选区域',
+    },
+  };
+
+  const specificDispatch = cadRegionPickerMod.buildCadRegionPlacementDispatch({
+    event: regionEvent,
+    choice: {
+      mode: 'specific_model',
+      preferredAssetPath: sampleAssets[1].path,
+      preferredAssetName: '高位重型货架',
+      autoFitParameters: true,
+      rotationOffsetDeg: 90,
+    },
+  });
+  assert.equal(specificDispatch.dispatchKind, 'workflow');
+  assert.match(specificDispatch.promptLabel, /高位重型货架/);
+  assert.equal(specificDispatch.workflowParams.preferredPlacementMode, 'model_asset');
+  assert.equal(specificDispatch.workflowParams.preferredAssetPath, sampleAssets[1].path);
+  assert.equal(specificDispatch.workflowParams.preferredAssetName, '高位重型货架');
+  assert.equal(specificDispatch.workflowParams.preferredRotationOffsetDeg, 90);
+
+  const autoCatDispatch = cadRegionPickerMod.buildCadRegionPlacementDispatch({
+    event: regionEvent,
+    choice: {
+      mode: 'auto_recommend',
+      categoryFilter: ['rack', 'stacker'],
+      autoFitParameters: false,
+    },
+  });
+  assert.equal(autoCatDispatch.dispatchKind, 'workflow');
+  assert.deepEqual(autoCatDispatch.workflowParams.categoryFilter, ['rack', 'stacker']);
+  assert.equal(autoCatDispatch.workflowParams.autoFitParameters, false);
+
+  const placeholderDispatch = cadRegionPickerMod.buildCadRegionPlacementDispatch({
+    event: regionEvent,
+    choice: {
+      mode: 'placeholder',
+    },
+  });
+  assert.equal(placeholderDispatch.dispatchKind, 'workflow');
+  assert.equal(placeholderDispatch.workflowParams.preferredPlacementMode, 'placeholder');
+
+  const chatDispatch = cadRegionPickerMod.buildCadRegionPlacementDispatch({
+    event: regionEvent,
+    choice: {
+      mode: 'specific_model',
+      preferredAssetPath: sampleAssets[0].path,
+      preferredAssetName: '动力滚筒输送机',
+      customInstruction: '沿东侧通道顺着对齐摆放',
+      dispatchAsChat: true,
+    },
+  });
+  assert.equal(chatDispatch.dispatchKind, 'chat');
+  assert.match(chatDispatch.promptLabel, /Assets\/Models\/conveyor\/roller\.glb/);
+  assert.match(chatDispatch.promptLabel, /沿东侧通道顺着对齐摆放/);
+
+  // 3. ToolRegistry + 卡片原地重算 + 本地确定性对话透传指定模型路径
+  const scene = sceneDocMod.createEmptySceneDocument();
+  scene.id = 'scene_cad_picker_e2e';
+  scene.name = '框选选模验证场景';
+  scene.entityIds.push('cad_pick_1');
+  scene.entities['cad_pick_1'] = {
+    id: 'cad_pick_1',
+    name: '一期车间平面图',
+    isFolder: false,
+    visible: true,
+    locked: true,
+    parentId: null,
+    childrenIds: [],
+    components: {
+      transform: {
+        position: { x: 0, y: 0, z: 0 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+      },
+      cadReference: {
+        sourcePath: 'C:/Drawings/plant1.dxf',
+        sourceUrl: 'editor-asset://local/plant1.dxf',
+        sourceFileSizeBytes: 512,
+        importMode: 'standard',
+        sourceUnitCode: 4,
+        sourceUnitName: '毫米 (mm)',
+        unitDetection: 'insunits',
+        unitScaleToMeters: 0.001,
+        originMode: 'centered',
+        lineColor: '#35d6ff',
+        opacity: 0.8,
+        layerStats: [],
+        bounds: {
+          min: { x: -20, y: 0, z: -20 },
+          max: { x: 20, y: 0, z: 20 },
+          center: { x: 0, y: 0, z: 0 },
+          size: { x: 40, y: 0, z: 40 },
+        },
+        polylineCount: 0,
+        pointCount: 0,
+      },
+    },
+  };
+  const emptyParse: CadReferenceParseResult = {
+    sourceUnitCode: 4,
+    sourceUnitName: '毫米 (mm)',
+    unitDetection: 'insunits',
+    unitScaleToMeters: 0.001,
+    polylineCount: 0,
+    pointCount: 0,
+    budgetLimited: false,
+    bounds: {
+      min: { x: -20, y: 0, z: -20 },
+      max: { x: 20, y: 0, z: 20 },
+      center: { x: 0, y: 0, z: 0 },
+      size: { x: 40, y: 0, z: 40 },
+    },
+    layerStats: [],
+    layers: [],
+  };
+  const pickerTestAdapter: import('../../src/editor/agent/toolRegistry.ts').EditorAgentHostAdapter =
+    {
+      getSnapshot: () => ({
+        scene,
+        history: historyMod.createCommandHistory(),
+        hierarchySelectionIds: [],
+        runtimeMode: 'edit',
+        projectAssets: sampleAssets,
+      }),
+      commitSceneAndHistory: () => undefined,
+      loadCadParseResults: async () => ({ cad_pick_1: emptyParse }),
+    };
+
+  const blankRegionRes = await registryMod.invokeEditorAgentRendererTool(
+    {
+      invocationId: 'inv_blank_preferred',
+      sessionId: 'ses_picker',
+      toolName: 'preview_cad_equipment_placement',
+      args: specificDispatch.workflowParams,
+    },
+    pickerTestAdapter,
+  );
+  assert.equal(blankRegionRes.ok, true);
+  const blankCard = blankRegionRes.uiCards?.[0] as Extract<
+    EditorAgentUiCard,
+    { cardType: 'cad_equipment_placement_plan' }
+  >;
+  assert.equal(blankCard.counts.totalPlannedModels, 1, '空白框选区指定模型后必须生成 1 台待摆模型');
+  assert.equal(blankCard.options.preferredAssetPath, sampleAssets[1].path);
+  assert.equal(blankCard.options.preferredAssetName, '高位重型货架');
+
+  // 在卡片上原地替换空白选区合成组为输送机，验证透传 preferredAssetPath 不丢组且成功替换
+  const syntheticGroupKey = blankCard.groups[0].groupKey;
+  const recalcReplaced = await registryMod.recalculateCadEquipmentPlacementForCard(
+    {
+      planId: blankCard.planId,
+      cadEntityId: blankCard.cadEntityId,
+      regionBounds: blankCard.options.regionBounds,
+      preferredAssetPath: blankCard.options.preferredAssetPath,
+      preferredPlacementMode: blankCard.options.preferredPlacementMode,
+      preferredRotationOffsetDeg: blankCard.options.preferredRotationOffsetDeg,
+      groupOverrides: {
+        [syntheticGroupKey]: {
+          placementMode: 'model_asset',
+          assetPath: sampleAssets[0].path,
+          rotationOffsetDeg: 180,
+          autoFitParameters: true,
+        },
+      },
+    },
+    pickerTestAdapter,
+  );
+  assert.ok(recalcReplaced);
+  assert.equal(recalcReplaced.groups.length, 1);
+  assert.equal(recalcReplaced.groups[0].selectedAssetPath, sampleAssets[0].path);
+  assert.equal(recalcReplaced.groups[0].rotationOffsetDeg, 180);
+  assert.equal(
+    recalcReplaced.options.preferredAssetName,
+    undefined,
+    '卡片原地将空白区全部组替换为另一款模型后，options 不得残留旧指定模型名',
+  );
+
+  // 验证卡片重签确认单展示“指定模型”，而在全部替换后的卡片重签确认单不得残留旧模型名
+  let issuedPickerConfirm: Record<string, unknown> | null = null;
+  const mockPickerConfirmApi = {
+    issueConfirmation: async (req: Record<string, unknown>) => {
+      issuedPickerConfirm = req;
+      return { ok: true, card: null };
+    },
+  } as unknown as Parameters<
+    ReturnType<
+      typeof agentStoreMod.useEditorAgentStore.getState
+    >['issueConfirmationForCadEquipmentPlacement']
+  >[2];
+  await agentStoreMod.useEditorAgentStore
+    .getState()
+    .issueConfirmationForCadEquipmentPlacement(blankCard, 'ses_picker', mockPickerConfirmApi);
+  assert.ok(issuedPickerConfirm);
+  const pickerConfirmItems = (issuedPickerConfirm['previewItems'] ?? []) as Array<{
+    label: string;
+    value: string;
+  }>;
+  assert.ok(
+    pickerConfirmItems.some(
+      (item) => item.label === '指定模型' && item.value === '高位重型货架',
+    ),
+  );
+
+  issuedPickerConfirm = null;
+  await agentStoreMod.useEditorAgentStore
+    .getState()
+    .issueConfirmationForCadEquipmentPlacement(recalcReplaced, 'ses_picker', mockPickerConfirmApi);
+  assert.ok(issuedPickerConfirm);
+  const replacedConfirmItems = (issuedPickerConfirm['previewItems'] ?? []) as Array<{
+    label: string;
+    value: string;
+  }>;
+  assert.equal(
+    replacedConfirmItems.some((item) => item.label === '指定模型'),
+    false,
+    '全部组手动替换后，L2 确认单不得残留旧的「指定模型」预览项误导用户',
+  );
+
+  // 验证 Orchestrator 本地确定性对话回退能从 chatDispatch prompt 中提取指定模型路径并透传
+  const orchDir = await mkdtemp(path.join(temporaryDir, 'cad-picker-orch-'));
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const payload = {
+    schemaVersion: 2,
+    licenseId: 'lic_picker_test',
+    productCode: EDITOR_AGENT_LICENSE_PRODUCT_CODE,
+    customerName: '选模测试',
+    edition: 'AGENT_ENTERPRISE',
+    features: [...EDITOR_AGENT_FEATURES],
+    quotas: null,
+    machineBindingMode: 'UNBOUND',
+    machineCode: null,
+    machineCodes: [],
+    issuedAt: '2026-01-01T00:00:00.000Z',
+    notBefore: '2026-01-01T00:00:00.000Z',
+    expiresAt: '2027-01-01T00:00:00.000Z',
+    remark: '选模测试证',
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sigB64 = sign(
+    null,
+    Buffer.from(`${EDITOR_AGENT_LICENSE_TOKEN_PREFIX}.${payloadB64}`, 'ascii'),
+    privateKey,
+  ).toString('base64url');
+  const mockCipher = {
+    isEncryptionAvailable: () => false,
+    encryptString: (s: string) => Buffer.from(s, 'utf8'),
+    decryptString: (b: Buffer) => b.toString('utf8'),
+  };
+  const licenseSvc = createAgentLicenseService({
+    userDataDir: orchDir,
+    safeStorage: mockCipher,
+    verifier: new AgentLicenseVerifier({ publicKey }),
+    machineFingerprint: EditorMachineFingerprint.fixedForTest('CDP-MC-V1-PICK000000000001'),
+    clock: () => new Date('2026-06-01T00:00:00.000Z'),
+    envLicenseFilePath: null,
+    installDir: null,
+  });
+  assert.equal(licenseSvc.activate(`${EDITOR_AGENT_LICENSE_TOKEN_PREFIX}.${payloadB64}.${sigB64}`).ok, true);
+  const orchestrator = new AgentOrchestratorService({
+    userDataDir: orchDir,
+    licenseService: licenseSvc,
+    modelConfigStore: new AgentModelConfigStore({ userDataDir: orchDir, safeStorage: mockCipher }),
+    knowledgeBase: new AgentKnowledgeBase({ userDataDir: orchDir }),
+    confirmationService: new AgentConfirmationService({ licenseService: licenseSvc }),
+  });
+  orchestrator.registerRendererTools([...registryMod.EDITOR_AGENT_RENDERER_TOOL_DEFINITIONS]);
+  const capturedCalls: Array<{ toolName: string; args: Record<string, unknown> }> = [];
+  orchestrator.setRendererToolDispatcher((req) => {
+    capturedCalls.push({ toolName: req.toolName, args: req.args });
+    void registryMod.invokeEditorAgentRendererTool(req, pickerTestAdapter).then((resp) => {
+      orchestrator.handleRendererToolResponse(resp);
+    });
+  });
+  cadRegionSelMod.setSelectedCadRegion(regionEvent.regionBounds);
+  try {
+    const ctx = uiUtilsMod.buildEditorSceneContextSummary(scene, []);
+    const chatDone = new Promise<void>((resolve) => {
+      orchestrator.setStreamEventHandler((ev) => {
+        if (ev.type === 'done' || ev.type === 'error') resolve();
+      });
+    });
+    assert.equal(
+      orchestrator.sendChatStream({ prompt: chatDispatch.promptLabel, sceneContext: ctx }).ok,
+      true,
+    );
+    await chatDone;
+    assert.ok(
+      capturedCalls.some(
+        (c) =>
+          c.toolName === 'preview_cad_equipment_placement' &&
+          c.args.preferredAssetPath === sampleAssets[0].path &&
+          (c.args.regionBounds as { minX?: number } | undefined)?.minX === 4,
+      ),
+      '本地确定性对话回退必须提取并透传用户通过询问框指定的模型路径与框选区域',
+    );
+
+    // 回归：含中文括号路径 + 朝向偏置 + 关闭参数拟合 + 补充要求含“全图”不得误丢 regionBounds 或截断路径
+    const parenPath = 'Assets/Models/rack/高位货架（标准版）.glb';
+    const richChatDispatch = cadRegionPickerMod.buildCadRegionPlacementDispatch({
+      event: regionEvent,
+      choice: {
+        mode: 'specific_model',
+        preferredAssetPath: parenPath,
+        preferredAssetName: '高位货架（标准版）',
+        autoFitParameters: false,
+        rotationOffsetDeg: 90,
+        customInstruction: '参考全图其他货架朝向保持一致',
+        dispatchAsChat: true,
+      },
+    });
+    capturedCalls.length = 0;
+    const richDone = new Promise<void>((resolve) => {
+      orchestrator.setStreamEventHandler((ev) => {
+        if (ev.type === 'done' || ev.type === 'error') resolve();
+      });
+    });
+    assert.equal(
+      orchestrator.sendChatStream({ prompt: richChatDispatch.promptLabel, sceneContext: ctx }).ok,
+      true,
+    );
+    await richDone;
+    assert.ok(
+      capturedCalls.some(
+        (c) =>
+          c.toolName === 'preview_cad_equipment_placement' &&
+          c.args.preferredAssetPath === parenPath &&
+          c.args.preferredRotationOffsetDeg === 90 &&
+          c.args.autoFitParameters === false &&
+          (c.args.regionBounds as { minX?: number } | undefined)?.minX === 4,
+      ),
+      '含中文括号路径、旋转偏置、关闭自动调参及“参考全图”补充说明时必须完整无损透传且保留框选区域',
+    );
+
+    // 回归：自动匹配 + 限定设备类别 走对话模式也能透传 categoryFilter
+    const catChatDispatch = cadRegionPickerMod.buildCadRegionPlacementDispatch({
+      event: regionEvent,
+      choice: {
+        mode: 'auto_recommend',
+        categoryFilter: ['rack', 'stacker'],
+        customInstruction: '按通道顺序编号',
+        dispatchAsChat: true,
+      },
+    });
+    capturedCalls.length = 0;
+    const catDone = new Promise<void>((resolve) => {
+      orchestrator.setStreamEventHandler((ev) => {
+        if (ev.type === 'done' || ev.type === 'error') resolve();
+      });
+    });
+    assert.equal(
+      orchestrator.sendChatStream({ prompt: catChatDispatch.promptLabel, sceneContext: ctx }).ok,
+      true,
+    );
+    await catDone;
+    assert.ok(
+      capturedCalls.some(
+        (c) =>
+          c.toolName === 'preview_cad_equipment_placement' &&
+          Array.isArray(c.args.categoryFilter) &&
+          c.args.categoryFilter.includes('rack') &&
+          c.args.categoryFilter.includes('stacker'),
+      ),
+      '自动匹配限定设备类别走补充要求对话时必须透传 categoryFilter',
+    );
+  } finally {
+    orchestrator.dispose();
+    cadRegionSelMod.clearCadRegionSelection();
+  }
+
+  // 4. SSR 验证：原生 <dialog> 弹窗（含模型列表、多组自动模式、空库降级、Host 联动及卡片换选按钮）
+  const singleGroupDialogHtml = renderToStaticMarkup(
+    React.createElement(cadRegionPickerDialogMod.CadRegionModelPickerDialog, {
+      event: regionEvent,
+      initialCatalogItems: builtCatalog.items,
+      initialScanSummary: builtCatalog.scanSummary,
+      onClose: () => undefined,
+      onConfirm: () => undefined,
+      onReselectRegion: () => undefined,
+    }),
+  );
+  assert.match(singleGroupDialogHtml, /<dialog\b/);
+  assert.match(singleGroupDialogHtml, /data-cad-region-model-picker-dialog="true"/);
+  assert.match(
+    singleGroupDialogHtml,
+    /closedby="closerequest"/,
+    '挂载首帧必须处于 light-dismiss 保护期（closedby="closerequest"），阻断同手势尾随事件瞬闪轻退',
+  );
+  assert.doesNotMatch(
+    singleGroupDialogHtml,
+    /role="dialog"|aria-modal="true"/,
+    '原生模态 <dialog> 不应冗余设置 role="dialog" 或 aria-modal',
+  );
+  assert.match(singleGroupDialogHtml, /<h1[^>]*>要在这个框选区域放入什么模型？<\/h1>/);
+  assert.match(singleGroupDialogHtml, /14\.0m × 12\.0m/);
+  assert.match(singleGroupDialogHtml, /高位重型货架/);
+  assert.match(singleGroupDialogHtml, /★ 推荐/);
+  assert.match(singleGroupDialogHtml, /放入「高位重型货架」并预览方案/);
+
+  const busyDialogHtml = renderToStaticMarkup(
+    React.createElement(cadRegionPickerDialogMod.CadRegionModelPickerDialog, {
+      busy: true,
+      event: regionEvent,
+      initialCatalogItems: builtCatalog.items,
+      initialScanSummary: builtCatalog.scanSummary,
+      onClose: () => undefined,
+      onConfirm: () => undefined,
+      onReselectRegion: () => undefined,
+    }),
+  );
+  assert.match(
+    busyDialogHtml,
+    /closedby="none"/,
+    'busy={true} 时必须保持 closedby="none" 阻断轻退与 Esc',
+  );
+
+  // 5. 表单回车与按钮禁用态共享提交守卫 evaluateCadRegionModelChoiceSubmitGuard 全分支校验
+  const guardLoadingDirect = cadRegionPickerMod.evaluateCadRegionModelChoiceSubmitGuard({
+    busy: false,
+    loading: true,
+    mode: 'specific_model',
+    selectedAssetPath: sampleAssets[1].path,
+    scanTotalFeatures: 1,
+    customInstruction: '',
+    dispatchAsChat: false,
+  });
+  assert.equal(guardLoadingDirect.canSubmitDirect, false, 'loading 期间不得直接提交');
+  assert.equal(guardLoadingDirect.canSubmit, false);
+
+  const guardLoadingChat = cadRegionPickerMod.evaluateCadRegionModelChoiceSubmitGuard({
+    busy: false,
+    loading: true,
+    mode: 'auto_recommend',
+    selectedAssetPath: null,
+    scanTotalFeatures: 0,
+    customInstruction: '请放 2 台货架',
+    dispatchAsChat: true,
+  });
+  assert.equal(guardLoadingChat.canSubmitChat, false, 'loading 期间即使有补充要求也不得回车提交');
+  assert.equal(guardLoadingChat.canSubmit, false);
+
+  const guardEmptyAutoDirect = cadRegionPickerMod.evaluateCadRegionModelChoiceSubmitGuard({
+    busy: false,
+    loading: false,
+    mode: 'auto_recommend',
+    selectedAssetPath: sampleAssets[1].path,
+    scanTotalFeatures: 0,
+    customInstruction: '   ',
+    dispatchAsChat: false,
+  });
+  assert.equal(guardEmptyAutoDirect.isEmptyAutoRegion, true);
+  assert.equal(guardEmptyAutoDirect.hasCustomNote, false);
+  assert.equal(
+    guardEmptyAutoDirect.canSubmitDirect,
+    false,
+    '空白框选区 auto_recommend 且无补充要求时必须阻断直接提交，防止回车派发 0 项请求',
+  );
+  assert.equal(guardEmptyAutoDirect.canSubmit, false);
+
+  const guardEmptyAutoChat = cadRegionPickerMod.evaluateCadRegionModelChoiceSubmitGuard({
+    busy: false,
+    loading: false,
+    mode: 'auto_recommend',
+    selectedAssetPath: null,
+    scanTotalFeatures: 0,
+    customInstruction: '请沿东侧放 2 台堆垛机',
+    dispatchAsChat: true,
+  });
+  assert.equal(guardEmptyAutoChat.isEmptyAutoRegion, true);
+  assert.equal(guardEmptyAutoChat.canSubmitDirect, false, '忽略补充要求直接预览仍必须保持禁用');
+  assert.equal(guardEmptyAutoChat.canSubmitChat, true, '加载完成后输入补充要求走对话提交必须放行');
+  assert.equal(guardEmptyAutoChat.canSubmit, true);
+
+  const guardSpecificMissingAsset = cadRegionPickerMod.evaluateCadRegionModelChoiceSubmitGuard({
+    busy: false,
+    loading: false,
+    mode: 'specific_model',
+    selectedAssetPath: null,
+    scanTotalFeatures: 2,
+    customInstruction: '',
+    dispatchAsChat: false,
+  });
+  assert.equal(guardSpecificMissingAsset.canSubmit, false);
+
+  const guardPlaceholderBlank = cadRegionPickerMod.evaluateCadRegionModelChoiceSubmitGuard({
+    busy: false,
+    loading: false,
+    mode: 'placeholder',
+    selectedAssetPath: null,
+    scanTotalFeatures: 0,
+    customInstruction: '',
+    dispatchAsChat: false,
+  });
+  assert.equal(guardPlaceholderBlank.canSubmit, true, '空白框选区 3D 占位体块允许直接提交');
+
+  const guardBusy = cadRegionPickerMod.evaluateCadRegionModelChoiceSubmitGuard({
+    busy: true,
+    loading: false,
+    mode: 'placeholder',
+    selectedAssetPath: sampleAssets[1].path,
+    scanTotalFeatures: 3,
+    customInstruction: '测试要求',
+    dispatchAsChat: true,
+  });
+  assert.equal(guardBusy.canSubmitDirect, false);
+  assert.equal(guardBusy.canSubmitChat, false);
+  assert.equal(guardBusy.canSubmit, false);
+
+  const multiGroupDialogHtml = renderToStaticMarkup(
+    React.createElement(cadRegionPickerDialogMod.CadRegionModelPickerDialog, {
+      event: regionEvent,
+      initialCatalogItems: builtCatalog.items,
+      initialScanSummary: {
+        totalFeatures: 4,
+        totalGroups: 2,
+        groups: [
+          {
+            groupKey: 'g1',
+            displayName: '货架组',
+            category: 'rack',
+            categoryLabel: '货架',
+            featureCount: 2,
+            topRecommendedName: '高位重型货架',
+            topRecommendedScore: 95,
+          },
+          {
+            groupKey: 'g2',
+            displayName: '堆垛机组',
+            category: 'stacker',
+            categoryLabel: '堆垛机',
+            featureCount: 2,
+            topRecommendedName: '双立柱堆垛机',
+            topRecommendedScore: 92,
+          },
+        ],
+        recommendedAssetPaths: [sampleAssets[1].path, sampleAssets[2].path],
+      },
+      onClose: () => undefined,
+      onConfirm: () => undefined,
+      onReselectRegion: () => undefined,
+    }),
+  );
+  assert.match(multiGroupDialogHtml, /data-cad-picker-auto-section="true"/);
+  assert.match(multiGroupDialogHtml, /按 CAD 自动匹配并预览方案/);
+
+  const emptyLibraryDialogHtml = renderToStaticMarkup(
+    React.createElement(cadRegionPickerDialogMod.CadRegionModelPickerDialog, {
+      event: regionEvent,
+      initialCatalogItems: [],
+      initialScanSummary: { totalFeatures: 0, totalGroups: 0, groups: [], recommendedAssetPaths: [] },
+      onClose: () => undefined,
+      onConfirm: () => undefined,
+      onReselectRegion: () => undefined,
+    }),
+  );
+  assert.match(
+    emptyLibraryDialogHtml,
+    /data-cad-picker-placeholder-section="true"/,
+    '空模型库时必须自动降级为 3D 占位体块模式确保可用',
+  );
+
+  // Store 驱动 EditorAgentHost 渲染弹窗 + 关闭后彻底卸载
+  liteStoreMod.useAgentLicenseLiteStore.getState().setLicenseStatus(makeLicenseSnapshot('ACTIVE'));
+  liteStoreMod.useAgentLicenseLiteStore.getState().setDrawerOpen(false);
+  agentStoreMod.useEditorAgentStore.getState().openCadRegionModelPrompt(regionEvent);
+  Object.assign(
+    liteStoreMod.useAgentLicenseLiteStore.getInitialState(),
+    liteStoreMod.useAgentLicenseLiteStore.getState(),
+  );
+  Object.assign(
+    agentStoreMod.useEditorAgentStore.getInitialState(),
+    agentStoreMod.useEditorAgentStore.getState(),
+  );
+  try {
+    const hostWithDialogHtml = renderToStaticMarkup(React.createElement(hostMod.EditorAgentHost));
+    assert.match(
+      hostWithDialogHtml,
+      /data-cad-region-model-picker-dialog="true"/,
+      '即使右侧抽屉收起，框选完成后也必须立即挂载模型选择询问弹窗',
+    );
+  } finally {
+    agentStoreMod.useEditorAgentStore.getState().closeCadRegionModelPrompt();
+    Object.assign(
+      agentStoreMod.useEditorAgentStore.getInitialState(),
+      agentStoreMod.useEditorAgentStore.getState(),
+    );
+  }
+  const hostAfterCloseHtml = renderToStaticMarkup(React.createElement(hostMod.EditorAgentHost));
+  assert.doesNotMatch(hostAfterCloseHtml, /data-cad-region-model-picker-dialog="true"/);
+
+  // 预览卡片携带指定模型时显示徽标与“换选模型”入口
+  const cardWithPreferredHtml = renderToStaticMarkup(
+    React.createElement(cardsMod.EditorAgentCardRenderer, { card: blankCard }),
+  );
+  assert.match(cardWithPreferredHtml, /指定模型：高位重型货架/);
+  assert.match(cardWithPreferredHtml, /data-cad-card-pick-model="true"/);
+
+  // 源码级防穿透与统一询问契约：模态 dialog[open] 必须阻断底层快捷键/相机热键，抽屉快捷入口已有框选区时必须先弹窗询问
+  const [layoutSrc, sceneKeysSrc, engineSrc, drawerSrc] = await Promise.all([
+    readFile(path.resolve('src/editor/layout/EditorLayout.tsx'), 'utf8'),
+    readFile(path.resolve('src/editor/panels/scene-view/useSceneKeyboardShortcuts.ts'), 'utf8'),
+    readFile(path.resolve('src/runtime/babylon/createEngine.ts'), 'utf8'),
+    readFile(path.resolve('src/editor/agent/ui/EditorAgentDrawer.tsx'), 'utf8'),
+  ]);
+  assert.match(layoutSrc, /document\.querySelector\('dialog\[open\]'\)/);
+  assert.match(sceneKeysSrc, /document\.querySelector\('dialog\[open\]'\)/);
+  assert.match(engineSrc, /document\.querySelector\('dialog\[open\]'\)/);
+  assert.match(
+    drawerSrc,
+    /workflowId === 'cad_equipment_place'[\s\S]*?requestCadRegionPlacement\('drawer_button'/,
+    '已有框选区时点击快捷工作流「按 CAD 摆模型」必须走模型选择询问弹窗，不得绕过用户直接自动摆放',
+  );
 });

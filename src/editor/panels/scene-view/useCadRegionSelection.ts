@@ -24,6 +24,7 @@ import type { SceneDocument } from '../../model/SceneDocument';
 import { useEditorStore } from '../../store/editorStore';
 
 const MIN_DRAG_SCREEN_PX = 6;
+const TRAILING_POINTER_GUARD_MS = 400;
 
 type UseCadRegionSelectionOptions = {
   sceneSessionId: string;
@@ -74,6 +75,21 @@ export function useCadRegionSelection({
     startClientY: number;
     maxScreenTravelPx: number;
   } | null>(null);
+  const pendingCompleteTimerRef = useRef<number | null>(null);
+  const dragSeqRef = useRef(0);
+  const trailingPointerGuardCleanupRef = useRef<(() => void) | null>(null);
+
+  // 组件卸载时兜底清理延迟完成定时器和拖拽尾随事件拦截器
+  useEffect(() => {
+    return () => {
+      if (pendingCompleteTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(pendingCompleteTimerRef.current);
+        pendingCompleteTimerRef.current = null;
+      }
+      trailingPointerGuardCleanupRef.current?.();
+      trailingPointerGuardCleanupRef.current = null;
+    };
+  }, []);
 
   // 与特效路径/区域绘制模式双向严格互斥：一旦用户启动特效路径绘制，立即退出 CAD 框选交互态
   useEffect(() => {
@@ -228,13 +244,25 @@ export function useCadRegionSelection({
       const cur = getCadRegionSelectionSnapshot();
       // 保留 Ctrl/Meta+左键 编辑器标准平移视角手势，确保无中键触控板用户也能流畅平移
       if (
-        cur.phase !== 'selecting' ||
         event.button !== 0 ||
         !event.isPrimary ||
         event.ctrlKey ||
         event.metaKey ||
         event.altKey
       ) {
+        return;
+      }
+
+      // 拖拽刚松手、正等待跨出同步事件栈完成选区期间（phase 仍为 dragging），
+      // 拦住落到画布上的连续左键按下，避免穿透触发底层 3D 视口拾取或相机拖拽。
+      if (cur.phase === 'dragging' || pendingCompleteTimerRef.current !== null) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        clickSnapshotRef.current = null;
+        return;
+      }
+      if (cur.phase !== 'selecting') {
         return;
       }
 
@@ -285,10 +313,97 @@ export function useCadRegionSelection({
       }
     };
 
+    const clearPendingComplete = () => {
+      dragSeqRef.current += 1;
+      if (pendingCompleteTimerRef.current !== null) {
+        window.clearTimeout(pendingCompleteTimerRef.current);
+        pendingCompleteTimerRef.current = null;
+      }
+    };
+
+    /**
+     * 拖拽松手后吞噬同一轮手势产生的尾随 mouseup / click / dblclick，防止穿透误触底层画布实体或组合编辑双击；
+     * 绝不误吞已打开 <dialog> 内部表单控件的点击；一旦检测到新一轮 pointerdown/mousedown/keydown 或超时即自动卸载。
+     */
+    const armTrailingPointerGuard = () => {
+      trailingPointerGuardCleanupRef.current?.();
+      let active = true;
+      let timerId: number | null = null;
+
+      const isInsideOpenDialogContent = (target: EventTarget | null) => {
+        if (!(target instanceof Element)) return false;
+        if (target.tagName === 'DIALOG') return false;
+        return Boolean(target.closest('dialog[open]'));
+      };
+
+      const shouldSwallowTrailingMouseEvent = (event: MouseEvent) => {
+        if (!active || event.button !== 0) return false;
+        if (isInsideOpenDialogContent(event.target)) return false;
+        return (
+          event.target === canvas ||
+          (event.target instanceof Node && canvas.contains(event.target)) ||
+          event.isTrusted
+        );
+      };
+
+      const cleanup = () => {
+        if (!active) return;
+        active = false;
+        if (timerId !== null) {
+          window.clearTimeout(timerId);
+          timerId = null;
+        }
+        window.removeEventListener('mouseup', onTrailingMouseEvent, true);
+        window.removeEventListener('click', onTrailingMouseEvent, true);
+        window.removeEventListener('dblclick', onTrailingMouseEvent, true);
+        window.removeEventListener('pointerdown', onNewInteraction, true);
+        window.removeEventListener('mousedown', onNewInteraction, true);
+        window.removeEventListener('keydown', onNewInteraction, true);
+        if (trailingPointerGuardCleanupRef.current === cleanup) {
+          trailingPointerGuardCleanupRef.current = null;
+        }
+      };
+
+      const onTrailingMouseEvent = (event: MouseEvent) => {
+        if (!shouldSwallowTrailingMouseEvent(event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+      };
+
+      const onNewInteraction = () => {
+        cleanup();
+      };
+
+      window.addEventListener('mouseup', onTrailingMouseEvent, true);
+      window.addEventListener('click', onTrailingMouseEvent, true);
+      window.addEventListener('dblclick', onTrailingMouseEvent, true);
+      window.addEventListener('pointerdown', onNewInteraction, true);
+      window.addEventListener('mousedown', onNewInteraction, true);
+      window.addEventListener('keydown', onNewInteraction, true);
+      timerId = window.setTimeout(cleanup, TRAILING_POINTER_GUARD_MS);
+      trailingPointerGuardCleanupRef.current = cleanup;
+    };
+
+    const scheduleCompleteDrag = (endPoint: { x: number; z: number }) => {
+      clearPendingComplete();
+      const seq = dragSeqRef.current;
+      // 跨出当前 pointerup 同步事件栈后再完成框选并弹出选模弹窗，
+      // 确保同手势 pointerup 默认行为与尾随 mouseup/click 彻底结束后才挂载模态 <dialog>。
+      pendingCompleteTimerRef.current = window.setTimeout(() => {
+        pendingCompleteTimerRef.current = null;
+        if (seq !== dragSeqRef.current || getCadRegionSelectionSnapshot().phase !== 'dragging') {
+          return;
+        }
+        completeCadRegionDrag(endPoint);
+      }, 0);
+    };
+
     const finishDrag = (event: PointerEvent, cancelled: boolean) => {
       const drag = dragPointerRef.current;
       if (!drag || drag.pointerId !== event.pointerId) return;
       dragPointerRef.current = null;
+      clearPendingComplete();
 
       event.preventDefault();
       event.stopPropagation();
@@ -305,6 +420,9 @@ export function useCadRegionSelection({
         cancelCadRegionDrag();
         return;
       }
+
+      // 无论本次抬手是有效拖拽还是误单击，都吞噬同手势尾随 mouseup/click，避免穿透误选画布实体
+      armTrailingPointerGuard();
 
       const travel = Math.max(
         drag.maxScreenTravelPx,
@@ -335,13 +453,13 @@ export function useCadRegionSelection({
             Math.abs(curBounds.maxZ - anchor.z) >= Math.abs(curBounds.minZ - anchor.z)
               ? curBounds.maxZ
               : curBounds.minZ;
-          completeCadRegionDrag({ x: endX, z: endZ });
+          scheduleCompleteDrag({ x: endX, z: endZ });
         } else {
           cancelCadRegionDrag();
         }
         return;
       }
-      completeCadRegionDrag(hit);
+      scheduleCompleteDrag(hit);
     };
 
     const onPointerUp = (event: PointerEvent) => finishDrag(event, false);
@@ -351,6 +469,7 @@ export function useCadRegionSelection({
       const drag = dragPointerRef.current;
       if (!drag) return;
       dragPointerRef.current = null;
+      clearPendingComplete();
       if (canvas.hasPointerCapture(drag.pointerId)) {
         try {
           canvas.releasePointerCapture(drag.pointerId);
@@ -369,6 +488,7 @@ export function useCadRegionSelection({
       event.stopPropagation();
       event.stopImmediatePropagation();
       dragPointerRef.current = null;
+      clearPendingComplete();
       stopCadRegionSelectionMode();
     };
 
@@ -385,6 +505,7 @@ export function useCadRegionSelection({
     window.addEventListener('keydown', onKeyDown, true);
 
     return () => {
+      clearPendingComplete();
       canvas.style.cursor = prevCursor;
       canvas.removeEventListener('pointerdown', onPointerDown, { capture: true });
       canvas.removeEventListener('pointermove', onPointerMove, { capture: true });

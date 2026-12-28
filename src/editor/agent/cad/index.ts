@@ -247,6 +247,20 @@ export const CAD_AGENT_TOOL_DEFINITIONS: readonly EditorAgentToolDefinition[] = 
           type: 'boolean',
           description: '设为 true 时忽略视口当前已框选区域，对整张 CAD 图纸生成摆放方案。',
         },
+        preferredAssetPath: {
+          type: 'string',
+          description:
+            '可选用户明确指定放入该区域的项目模型资产路径；传入后优先将识别到的设备（或在框选空白区中心）绑定到该模型。',
+        },
+        preferredPlacementMode: {
+          type: 'string',
+          enum: ['model_asset', 'placeholder', 'skip'],
+          description: '可选用户指定的默认摆放模式（model_asset 指定真模 / placeholder 3D 占位体块 / skip 跳过）。',
+        },
+        preferredRotationOffsetDeg: {
+          type: 'number',
+          description: '可选用户指定的默认绕 Y 轴朝向偏置角度（度，如 0 / 90 / -90 / 180）。',
+        },
         elevationOffsetMeters: { type: 'number', description: '楼层标高偏移（米），默认 0。' },
         autoFitParameters: { type: 'boolean', description: '摆放参数化模型时是否自动按 CAD 轮廓/标注尺寸适配参数，默认 true。' },
         skipExistingWithinMeters: { type: 'number', description: '跳过已有邻近设备的去重半径（米），默认 0.5。' },

@@ -555,7 +555,6 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
         return;
       }
       const params: Record<string, unknown> = {};
-      let effectivePrompt = prompt;
       if (workflowId === 'cad_env_build') {
         params.wallHeightMeters = cadWallHeight;
         params.wallThicknessMeters = cadWallThickness;
@@ -565,13 +564,9 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
         cadRegionSelection.phase === 'selected' &&
         cadRegionSelection.regionBounds
       ) {
-        params.regionBounds = cadRegionSelection.regionBounds;
-        if (cadRegionSelection.cadEntityId) {
-          params.cadEntityId = cadRegionSelection.cadEntityId;
-        }
-        effectivePrompt = `请在已框选的 CAD 区域（${formatCadSelectionRegionText(
-          cadRegionSelection.regionBounds,
-        )}）内识别设备，匹配项目模型库并生成带参数自适应的模型摆放方案。`;
+        // 已有 CAD 框选区域时，统一先询问用户选择要放入该区域的模型，避免绕过选模直接自动摆放
+        requestCadRegionPlacement('drawer_button', cadRegionSelection.regionBounds);
+        return;
       } else if (workflowId === 'model_optimize') {
         params.scope = (sceneContext.selectedEntityIds?.length ?? 0) > 0 ? 'selected' : 'scene';
         params.selectedEntityIds = sceneContext.selectedEntityIds ?? [];
@@ -581,11 +576,10 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
         params.operationMode =
           (sceneContext.selectedEntityIds?.length ?? 0) > 0 ? 'grid_array' : 'orthogonal_align';
       }
-      void runQuickWorkflow(workflowId, effectivePrompt, params, sceneContext);
+      void runQuickWorkflow(workflowId, prompt, params, sceneContext);
     },
     [
       cadGenerateFloor,
-      cadRegionSelection.cadEntityId,
       cadRegionSelection.phase,
       cadRegionSelection.regionBounds,
       cadWallHeight,
@@ -940,7 +934,7 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
               onClick={() => handleStartCadRegionSelect(true)}
               title={
                 cadBuildUnlocked
-                  ? '在 3D 视口导入的 CAD 图纸上直接按住左键框选目标区域，松手后自动针对该区域调用智能体摆放模型'
+                  ? '在 3D 视口导入的 CAD 图纸上直接按住左键框选目标区域，松手后将询问您选择要放入场景的模型'
                   : '需开通 agent.cad.build 功能包'
               }
               type="button"
@@ -1063,7 +1057,7 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
               您可以直接点击上方全链路工作流，或用自然语言下达建厂、阵列、装配、巡检与发布验收指令：
             </span>
             <span>• “按 CAD 图纸生成 8 米车间（含门洞切分、AGV 仿真路网与安全光墙）”</span>
-            <span>• 点击上方「📐 框选CAD区域摆模型」，在图纸上直接拉出矩形区域即可定向摆放模型</span>
+            <span>• 点击上方「📐 框选CAD区域摆模型」，在图纸上拉出矩形区域后选择想要放入的模型即可定向摆放</span>
             <span>• “将选中的货架生成 2 排 × 6 列矩阵阵列，巷道净宽 1.8 米并自动递增唯一资产编码”</span>
             <span>• “一键配对堆垛机与两侧货格巷道号，并挂载本地已同步的中台大屏点击交互”</span>
             <span>• “生成全工段黄金区域视角、平滑自动巡检航线，并执行烘焙与发布前合规体检”</span>
@@ -1281,6 +1275,7 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
                 onClick={() =>
                   requestCadRegionPlacement('drawer_button', cadRegionSelection.regionBounds)
                 }
+                title="选择要放入该 CAD 框选区域的模型并生成摆放方案"
                 type="button"
               >
                 在此区域摆模型
@@ -1288,7 +1283,7 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
               <button
                 className={styles.iconBtn}
                 disabled={streaming}
-                onClick={() => handleStartCadRegionSelect(false)}
+                onClick={() => handleStartCadRegionSelect(true)}
                 type="button"
               >
                 重框
@@ -1328,8 +1323,8 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
                     : styles.iconBtn
                 }
                 disabled={streaming}
-                onClick={() => handleStartCadRegionSelect(false)}
-                title="在 3D 视口 CAD 图纸上框选区域，后续发送指令或点击摆放按钮将自动限定在该区域内"
+                onClick={() => handleStartCadRegionSelect(true)}
+                title="在 3D 视口 CAD 图纸上框选区域，框选完成后将询问您选择要放入场景的模型"
                 type="button"
               >
                 {isSelectingCadRegion ? '框选中…' : hasLockedCadRegion ? '已框CAD区' : '框选CAD区'}

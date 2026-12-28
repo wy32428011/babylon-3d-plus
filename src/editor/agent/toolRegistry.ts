@@ -940,6 +940,18 @@ export async function invokeEditorAgentRendererTool(
             | CadEquipmentCategory[]
             | undefined,
           regionBounds: effectiveRegionBounds,
+          ...(typeof args.preferredAssetPath === 'string' && args.preferredAssetPath.trim()
+            ? { preferredAssetPath: args.preferredAssetPath.trim() }
+            : {}),
+          ...(args.preferredPlacementMode === 'model_asset' ||
+          args.preferredPlacementMode === 'placeholder' ||
+          args.preferredPlacementMode === 'skip'
+            ? { preferredPlacementMode: args.preferredPlacementMode }
+            : {}),
+          ...(typeof args.preferredRotationOffsetDeg === 'number' &&
+          Number.isFinite(args.preferredRotationOffsetDeg)
+            ? { preferredRotationOffsetDeg: args.preferredRotationOffsetDeg }
+            : {}),
           ...(typeof args.elevationOffsetMeters === 'number'
             ? { elevationOffsetMeters: args.elevationOffsetMeters }
             : {}),

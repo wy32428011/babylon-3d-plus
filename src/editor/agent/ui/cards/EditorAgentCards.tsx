@@ -30,7 +30,9 @@ import { useEditorStore } from '../../../store/editorStore';
 import {
   clearCadRegionSelection,
   formatCadSelectionRegionText,
+  requestCadRegionPlacement,
   resolveTargetCadEntityForSelection,
+  setSelectedCadRegion,
   startCadRegionSelection,
 } from '../../cadRegionSelectionState';
 import { useAgentLicenseLiteStore } from '../../store/agentLicenseLiteStore';
@@ -1959,6 +1961,18 @@ export function CadEquipmentPlacementPlanCard({
         skipExistingWithinMeters: card.options.skipExistingWithinMeters,
         zoneNameFilter: card.options.zoneNameFilter,
         layerFilter: card.options.layerFilter,
+        ...(!scopeChanged && card.options.categoryFilter?.length
+          ? { categoryFilter: card.options.categoryFilter }
+          : {}),
+        ...(!scopeChanged && card.options.preferredAssetPath
+          ? { preferredAssetPath: card.options.preferredAssetPath }
+          : {}),
+        ...(!scopeChanged && card.options.preferredPlacementMode
+          ? { preferredPlacementMode: card.options.preferredPlacementMode }
+          : {}),
+        ...(!scopeChanged && typeof card.options.preferredRotationOffsetDeg === 'number'
+          ? { preferredRotationOffsetDeg: card.options.preferredRotationOffsetDeg }
+          : {}),
         regionBounds: effectiveRegionBounds,
         ignoreActiveRegionSelection:
           extra?.ignoreActiveRegionSelection ?? !effectiveRegionBounds,
@@ -2051,10 +2065,36 @@ export function CadEquipmentPlacementPlanCard({
               gap: 6,
             }}
           >
-            <strong style={{ color: '#a7f3d0', fontSize: 11.5 }}>
-              📐 框选 CAD 范围：{formatCadSelectionRegionText(card.options.regionBounds)}
-            </strong>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <strong style={{ color: '#a7f3d0', fontSize: 11.5 }}>
+                📐 框选 CAD 范围：{formatCadSelectionRegionText(card.options.regionBounds)}
+              </strong>
+              {card.options.preferredAssetName ? (
+                <span className={`${styles.cardTag} ${styles.cardTagSuccess}`}>
+                  指定模型：{card.options.preferredAssetName}
+                </span>
+              ) : card.options.preferredPlacementMode === 'placeholder' ? (
+                <span className={`${styles.cardTag} ${styles.cardTagWarning}`}>
+                  指定方式：3D 占位体块
+                </span>
+              ) : null}
+            </div>
             <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+              <button
+                className={styles.iconBtn}
+                data-cad-card-pick-model="true"
+                disabled={isRecalculating}
+                onClick={() => {
+                  const targetBounds = card.options.regionBounds;
+                  if (targetBounds) {
+                    setSelectedCadRegion(targetBounds);
+                  }
+                  requestCadRegionPlacement('drawer_button', targetBounds);
+                }}
+                type="button"
+              >
+                换选模型
+              </button>
               <button
                 className={styles.iconBtn}
                 onClick={() => triggerFocusCadRegionBounds(card.options.regionBounds!)}

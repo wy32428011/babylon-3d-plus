@@ -604,6 +604,7 @@ function createCameraFlyKeyControls(
 
   const handleKeyDown = (event: KeyboardEvent): void => {
     if (!isEnabled()) return;
+    if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) return;
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     if (!CAMERA_FLY_KEY_CODES.has(event.code)) return;
     const active = document.activeElement;

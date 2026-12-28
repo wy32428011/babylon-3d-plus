@@ -683,6 +683,26 @@ export interface CadSelectionRegionBoundsMeters {
   label?: string | null;
 }
 
+export type CadRegionModelChoiceMode = 'specific_model' | 'auto_recommend' | 'placeholder';
+
+export interface CadRegionModelChoiceSubmission {
+  mode: CadRegionModelChoiceMode;
+  /** 当 mode === 'specific_model' 时用户选择的模型路径。 */
+  preferredAssetPath?: string | null;
+  /** 用户所选模型的展示名称（用于生成清晰对话指令与确认单预览）。 */
+  preferredAssetName?: string | null;
+  /** 当 mode === 'auto_recommend' 时可选按设备类别限定。 */
+  categoryFilter?: CadEquipmentCategory[];
+  /** 是否按 CAD 轮廓与标注自动拟合参数化模型尺寸，默认 true。 */
+  autoFitParameters?: boolean;
+  /** 可选默认绕 Y 轴朝向偏置角度（度）。 */
+  rotationOffsetDeg?: number;
+  /** 用户补充说明或自然语言自定义描述。 */
+  customInstruction?: string | null;
+  /** 为 true 时直接以自由对话发给智能体（携带当前框选区域与所选模型/要求）。 */
+  dispatchAsChat?: boolean;
+}
+
 export interface CadEquipmentPlacementRegionSummary {
   regionId: string;
   regionName: string;
@@ -746,7 +766,12 @@ export interface CadEquipmentPlacementPlanCardPayload {
     skipExistingWithinMeters: number;
     zoneNameFilter?: string | null;
     layerFilter?: string[];
+    categoryFilter?: CadEquipmentCategory[];
     regionBounds?: CadSelectionRegionBoundsMeters | null;
+    preferredAssetPath?: string | null;
+    preferredAssetName?: string | null;
+    preferredPlacementMode?: CadEquipmentPlacementMode | null;
+    preferredRotationOffsetDeg?: number;
   };
   counts: {
     totalGroups: number;

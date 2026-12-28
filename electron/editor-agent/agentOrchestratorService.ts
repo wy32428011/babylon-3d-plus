@@ -1040,12 +1040,25 @@ export class AgentOrchestratorService {
           signal,
         );
         const hasRegion = Boolean(effectiveArgs.regionBounds);
+        const preferredName =
+          typeof effectiveArgs.preferredAssetName === 'string' &&
+          effectiveArgs.preferredAssetName.trim()
+            ? effectiveArgs.preferredAssetName.trim()
+            : null;
+        const preferredMode =
+          typeof effectiveArgs.preferredPlacementMode === 'string'
+            ? effectiveArgs.preferredPlacementMode
+            : null;
         this.appendDelta(
           streamId,
           session,
           assistantMessage,
           hasRegion
-            ? '已仅针对您框选的 CAD 区域提取设备图块、闭合轮廓与输送线段，并完成模型库智能推荐与参数自适应方案预览。您可在卡片内高亮核对点位、手动替换模型，或随时重框/切回全图后确认写入场景。'
+            ? preferredName && preferredMode !== 'placeholder'
+              ? `已按您选择的模型「${preferredName}」在框选 CAD 区域内生成摆放与参数自适应方案预览。您可在卡片内高亮核对点位、微调朝向或替换模型，确认后即可单步可撤销写入场景。`
+              : preferredMode === 'placeholder'
+                ? '已按您的选择在框选 CAD 区域内生成带物理尺寸的 3D 占位体块方案预览。您可在卡片内高亮核对点位、随时替换为真实模型，确认后即可单步可撤销写入场景。'
+                : '已仅针对您框选的 CAD 区域提取设备图块、闭合轮廓与输送线段，并完成模型库智能推荐与参数自适应方案预览。您可在卡片内高亮核对点位、手动替换模型，或随时重框/切回全图后确认写入场景。'
             : '已深度提取 CAD 设备图块、轮廓主轴朝向与邻近设备编号/尺寸标注，并完成项目模型库智能匹配与参数自适应方案预览。您可在卡片内高亮定位区域、手动替换模型或框选局部区域后确认写入场景。',
         );
       } else if (workflowId === 'model_optimize') {
@@ -1630,8 +1643,10 @@ export class AgentOrchestratorService {
       return;
     }
 
-    const wantsFullCadDrawing =
-      /(全图|整张图|整张\s*cad|全部图纸|忽略框选|不要框选|取消框选|不限区域|整图)/.test(lower);
+    const explicitlyScopedToSelection = /^请在已框选的\s*cad\s*区域/.test(lower);
+    const wantsFullCadDrawing = explicitlyScopedToSelection
+      ? /(忽略框选|不要框选|取消框选|改回全图|切回全图|改为全图)/.test(lower)
+      : /(全图|整张图|整张\s*cad|全部图纸|忽略框选|不要框选|取消框选|不限区域|整图)/.test(lower);
 
     if (
       this.licenseService.hasFeature('agent.cad.build') &&
@@ -1644,6 +1659,33 @@ export class AgentOrchestratorService {
       const regionBounds = wantsFullCadDrawing
         ? undefined
         : (sceneContext?.activeCadSelectionRegion ?? undefined);
+      const explicitPathMatch =
+        prompt.match(/（路径：`([^`]+)`）/) ??
+        prompt.match(/（路径：([^\n]+?\.gl(?:b|tf))）/i) ??
+        prompt.match(/（路径：([^）]+)）/);
+      const explicitPreferredAssetPath = explicitPathMatch?.[1]?.trim() || undefined;
+      const wantsPlaceholder = !explicitPreferredAssetPath && /3d\s*占位体块|占位体块/.test(lower);
+      const rotMatch = prompt.match(/朝向偏置\s*([+-]?\d+)\s*°/);
+      const parsedRotOffset = rotMatch ? Number(rotMatch[1]) : undefined;
+      const disableAutoFit = /不自动拟合模型参数|关闭参数拟合|不自动适配参数/.test(prompt);
+      const catClauseMatch = prompt.match(/限定设备类别：([^。，,\n]+)/);
+      const parsedCategories: string[] = [];
+      if (catClauseMatch?.[1]) {
+        const catClause = catClauseMatch[1];
+        const categoryPatterns: Array<[string, RegExp]> = [
+          ['rack', /货架|立库/],
+          ['conveyor', /输送/],
+          ['stacker', /堆垛机/],
+          ['lift', /提升机|升降机/],
+          ['shuttle_rgv', /穿梭车|RGV/i],
+          ['agv_station', /AGV/i],
+          ['robot_workstation', /机械臂|工作站|工站/],
+          ['generic_equipment', /通用设备/],
+        ];
+        for (const [cat, pat] of categoryPatterns) {
+          if (pat.test(catClause)) parsedCategories.push(cat);
+        }
+      }
       await this.runSingleToolStep(
         streamId,
         session,
@@ -1651,12 +1693,27 @@ export class AgentOrchestratorService {
         'preview_cad_equipment_placement',
         wantsFullCadDrawing
           ? { ignoreActiveRegionSelection: true }
-          : regionBounds
-            ? {
-                regionBounds,
-                ...(regionBounds.cadEntityId ? { cadEntityId: regionBounds.cadEntityId } : {}),
-              }
-            : {},
+          : {
+              ...(regionBounds
+                ? {
+                    regionBounds,
+                    ...(regionBounds.cadEntityId ? { cadEntityId: regionBounds.cadEntityId } : {}),
+                  }
+                : {}),
+              ...(explicitPreferredAssetPath
+                ? {
+                    preferredPlacementMode: 'model_asset',
+                    preferredAssetPath: explicitPreferredAssetPath,
+                  }
+                : wantsPlaceholder
+                  ? { preferredPlacementMode: 'placeholder' }
+                  : {}),
+              ...(typeof parsedRotOffset === 'number' && Number.isFinite(parsedRotOffset) && parsedRotOffset !== 0
+                ? { preferredRotationOffsetDeg: parsedRotOffset }
+                : {}),
+              ...(disableAutoFit ? { autoFitParameters: false } : {}),
+              ...(parsedCategories.length > 0 ? { categoryFilter: parsedCategories } : {}),
+            },
         signal,
         projectScopeId,
         sceneContext,
@@ -2580,7 +2637,7 @@ export class AgentOrchestratorService {
     if (sceneContext) {
       const region = sceneContext.activeCadSelectionRegion;
       const regionText = region
-        ? `，已框选 CAD 目标区域=${region.drawingName ?? 'CAD图纸'} ${region.widthMeters.toFixed(1)}m×${region.depthMeters.toFixed(1)}m (X:${region.minX.toFixed(2)}~${region.maxX.toFixed(2)}m, Z:${region.minZ.toFixed(2)}~${region.maxZ.toFixed(2)}m, Y=${region.groundYMeters.toFixed(2)}m${region.cadEntityId ? `, cadEntityId=${region.cadEntityId}` : ''})——当用户要求在该区域/选区/这里摆放或分析模型时，必须传入 regionBounds；当用户明确要求“全图/整张图纸/忽略框选”时，必须传入 ignoreActiveRegionSelection: true`
+        ? `，已框选 CAD 目标区域=${region.drawingName ?? 'CAD图纸'} ${region.widthMeters.toFixed(1)}m×${region.depthMeters.toFixed(1)}m (X:${region.minX.toFixed(2)}~${region.maxX.toFixed(2)}m, Z:${region.minZ.toFixed(2)}~${region.maxZ.toFixed(2)}m, Y=${region.groundYMeters.toFixed(2)}m${region.cadEntityId ? `, cadEntityId=${region.cadEntityId}` : ''})——当用户要求在该区域/选区/这里摆放或分析模型时，必须传入 regionBounds（若用户已指定具体模型或类型，可传入 preferredAssetPath / preferredPlacementMode / categoryFilter）；当用户尚未说明放入什么模型且仅询问建议时，应先结合模型库询问或推荐候选用模；当用户明确要求“全图/整张图纸/忽略框选”时，必须传入 ignoreActiveRegionSelection: true`
         : '';
       sections.push(
         `当前编辑器上下文：场景名=${sceneContext.sceneName ?? '未命名'}，` +

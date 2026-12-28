@@ -26,6 +26,7 @@ export function useSceneKeyboardShortcuts({
       }
       const target = event.target;
       if (target instanceof Element && target.closest('dialog.manual-roam-avatar-preview[open]')) return;
+      if (document.querySelector('dialog[open]')) return;
       const inputFocused = target instanceof HTMLInputElement
         || target instanceof HTMLTextAreaElement
         || target instanceof HTMLSelectElement
@@ -61,6 +62,7 @@ export function useSceneKeyboardShortcuts({
     const handleKeyDown = (event: KeyboardEvent): void => {
       if (isScenePreparationActive()) return;
       if (event.key !== 'Escape') return;
+      if (document.querySelector('dialog[open]')) return;
       setEnvironmentAdjustmentActive(false);
     };
     window.addEventListener('keydown', handleKeyDown);

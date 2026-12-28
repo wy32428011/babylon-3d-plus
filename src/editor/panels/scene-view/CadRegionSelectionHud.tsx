@@ -152,6 +152,7 @@ export function CadRegionSelectionHud({ isRuntimePreview }: CadRegionSelectionHu
                   ? { ...HUD_PRIMARY_BTN_STYLE, opacity: 0.6, cursor: 'not-allowed' }
                   : HUD_PRIMARY_BTN_STYLE
               }
+              title="选择要放入此 CAD 框选区域的模型，并由智能体生成摆放方案"
               type="button"
             >
               {selection.placementBusy ? '智能体生成中…' : '用智能体在此区域摆模型'}
@@ -173,7 +174,7 @@ export function CadRegionSelectionHud({ isRuntimePreview }: CadRegionSelectionHu
                     bounds.drawingName ??
                     'CAD图纸',
                   groundYMeters: liveTarget?.groundYMeters ?? selection.groundYMeters,
-                  autoLaunchPlacementOnComplete: false,
+                  autoLaunchPlacementOnComplete: true,
                 });
               }}
               style={HUD_BTN_STYLE}
