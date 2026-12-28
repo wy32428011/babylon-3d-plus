@@ -423,7 +423,7 @@
 | tests/digitalTwin/warehouseLightingPresets.test.ts | Node 测试候选 | test、test:ci、test:digital-twin、test:digital-twin:unit、test:warehouse-lighting | 未证明跨平台 | Node 原生 strip-types；Node 原生 transform-types；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/editor-agent/agentUiAndRegistry.test.ts | 包含文件/源码断言候选 | test、test:ci、test:editor-agent | 未证明跨平台 | Node 原生 strip-types；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/editor-agent/cadEnvironmentBuilder.test.ts | Node 测试候选 | test、test:ci、test:editor-agent | 未证明跨平台 | Node 原生 strip-types；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
-| tests/editor-agent/cadSceneConstruction.test.ts | Node 测试候选 | test、test:ci、test:editor-agent | 未证明跨平台 | Node 原生 strip-types；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
+| tests/editor-agent/cadSceneConstruction.test.ts | NullEngine | test、test:ci、test:editor-agent | 未证明跨平台 | Node 原生 strip-types；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/editor-agent/editorAgentLicenseAndRuntime.test.ts | 包含文件/源码断言候选 | test、test:ci、test:editor-agent | 未证明跨平台 | Node 原生 strip-types；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/editor-agent/editorAgentV2FullSuite.test.ts | 包含文件/源码断言候选 | test、test:ci、test:editor-agent | 含 Windows 路径/命令，需 Windows 复核 | Node 原生 strip-types；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/editor-agent/optimizationAndParametric.test.ts | Node 测试候选 | test、test:ci、test:editor-agent | 未证明跨平台 | Node 原生 strip-types；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |

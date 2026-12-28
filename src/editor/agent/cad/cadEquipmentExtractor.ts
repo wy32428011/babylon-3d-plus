@@ -34,6 +34,8 @@ export interface CadExtractedDimensionsMeters {
   sourceAnnotationText?: string;
 }
 
+export type CadEquipmentRegionSource = 'cad_zone' | 'cad_annotation' | 'spatial_quadrant';
+
 export interface CadEquipmentFeatureMeters {
   featureId: string;
   groupKey: string;
@@ -57,8 +59,12 @@ export interface CadEquipmentFeatureMeters {
   extractedDimensions: CadExtractedDimensionsMeters | null;
   /** 附近文字标签原文（最多 3 条）。 */
   nearbyAnnotations: string[];
-  /** 所属 CAD 功能分区名（如有）。 */
+  /** 所属 CAD 显式功能分区名（来自 ZONE 框或区域标题标注；纯九宫格方位回退时为 null）。 */
   zoneName: string | null;
+  /** 始终非空的明确空间区域名称（优先 CAD 分区/区域标注，无标注时自动生成九宫格空间方位如“图纸西北区”）。 */
+  regionName: string;
+  /** 空间区域名称来源。 */
+  regionSource: CadEquipmentRegionSource;
 }
 
 export interface CadEquipmentGroup {
@@ -73,6 +79,8 @@ export interface CadEquipmentGroup {
   avgDepthMeters: number;
   sampleAssetCodes: string[];
   zoneNames: string[];
+  regionName: string;
+  regionSource: CadEquipmentRegionSource;
   features: CadEquipmentFeatureMeters[];
 }
 
@@ -476,33 +484,132 @@ function findNearbyAnnotations(
   return out;
 }
 
-function resolveContainingZoneName(
+const REGION_ANNOTATION_KEYWORD =
+  /区|车间|库|产线|线体|工位|站|月台|收货|发货|暂存|分拣|装配|包装|拆盘|码垛|充电|通道|间|房|厅|zone|area|bay|workshop|dock|storage|line/iu;
+
+function extractAnnotationZoneSeeds(
+  annotations: readonly CadAnnotationMeters[],
+  existingZones: readonly CadZoneFeatureMeters[],
+): Array<{ name: string; x: number; z: number; radiusMeters: number }> {
+  const occupiedNames = new Set(existingZones.map((z) => z.name.trim().toLowerCase()));
+  const seeds: Array<{ name: string; x: number; z: number; radiusMeters: number }> = [];
+  for (const ann of annotations) {
+    const clean = ann.text.replace(/\s+/gu, ' ').trim();
+    if (!clean || clean.length < 2 || clean.length > 26) continue;
+    if (!REGION_ANNOTATION_KEYWORD.test(clean)) continue;
+    if (/[LWHB]\s*[=:：]/i.test(clean) || /^[A-Z]{2,6}[-_]\d+/i.test(clean)) continue;
+    const key = clean.toLowerCase();
+    if (occupiedNames.has(key)) continue;
+    occupiedNames.add(key);
+    seeds.push({
+      name: clean,
+      x: ann.x,
+      z: ann.z,
+      radiusMeters: Math.max(12, Math.min(36, (ann.heightMeters || 0.5) * 18)),
+    });
+  }
+  return seeds;
+}
+
+function resolveSpatialQuadrantName(
   center: CadPointXZMeters,
-  zones: readonly CadZoneFeatureMeters[],
-): string | null {
-  for (const zone of zones) {
+  drawing: CadDrawingAnalysis,
+): string {
+  const bounds = drawing.effectiveBoundsMeters;
+  const spanX = bounds.size.x;
+  const spanZ = bounds.size.z;
+  if (spanX < 8 && spanZ < 8) {
+    return '图纸核心区';
+  }
+  const rx = spanX > 1e-3 ? (center.x - bounds.min.x) / spanX : 0.5;
+  const rz = spanZ > 1e-3 ? (center.z - bounds.min.z) / spanZ : 0.5;
+  const col: 'west' | 'mid' | 'east' = rx < 0.34 ? 'west' : rx > 0.66 ? 'east' : 'mid';
+  const row: 'south' | 'mid' | 'north' = rz < 0.34 ? 'south' : rz > 0.66 ? 'north' : 'mid';
+
+  if (row === 'north' && col === 'west') return '图纸西北区';
+  if (row === 'north' && col === 'mid') return '图纸北侧区';
+  if (row === 'north' && col === 'east') return '图纸东北区';
+  if (row === 'mid' && col === 'west') return '图纸西侧区';
+  if (row === 'mid' && col === 'east') return '图纸东侧区';
+  if (row === 'south' && col === 'west') return '图纸西南区';
+  if (row === 'south' && col === 'mid') return '图纸南侧区';
+  if (row === 'south' && col === 'east') return '图纸东南区';
+  return '图纸中心区';
+}
+
+function isGenuineSpatialZone(zone: CadZoneFeatureMeters): boolean {
+  const clean = zone.name.trim();
+  if (!clean) return false;
+  // 纯大写连字符设备号（如 MYSTERY-X9 / SRM-01 / EQ-02）不是空间功能区域名
+  if (/^[A-Z]{2,10}[-_][A-Z0-9]{1,10}$/i.test(clean) && !REGION_ANNOTATION_KEYWORD.test(clean)) {
+    return false;
+  }
+  const areaSqm = zone.widthMeters * zone.depthMeters;
+  return REGION_ANNOTATION_KEYWORD.test(clean) || areaSqm >= 24;
+}
+
+function resolveFeatureRegionInfo(
+  center: CadPointXZMeters,
+  drawing: CadDrawingAnalysis,
+  annotationZoneSeeds: ReadonlyArray<{ name: string; x: number; z: number; radiusMeters: number }>,
+): { zoneName: string | null; regionName: string; regionSource: CadEquipmentRegionSource } {
+  for (const zone of drawing.zones) {
+    if (!isGenuineSpatialZone(zone)) continue;
     const halfW = zone.widthMeters / 2 + 0.5;
     const halfD = zone.depthMeters / 2 + 0.5;
     if (
       Math.abs(center.x - zone.center.x) <= halfW &&
       Math.abs(center.z - zone.center.z) <= halfD
     ) {
-      return zone.name;
+      return {
+        zoneName: zone.name,
+        regionName: zone.name,
+        regionSource: 'cad_zone',
+      };
     }
   }
-  return null;
+
+  let bestSeed: { name: string; dist: number } | null = null;
+  for (const seed of annotationZoneSeeds) {
+    const dist = Math.hypot(center.x - seed.x, center.z - seed.z);
+    if (dist <= seed.radiusMeters && (!bestSeed || dist < bestSeed.dist)) {
+      bestSeed = { name: seed.name, dist };
+    }
+  }
+  if (bestSeed) {
+    return {
+      zoneName: bestSeed.name,
+      regionName: bestSeed.name,
+      regionSource: 'cad_annotation',
+    };
+  }
+
+  return {
+    zoneName: null,
+    regionName: resolveSpatialQuadrantName(center, drawing),
+    regionSource: 'spatial_quadrant',
+  };
 }
 
-function buildBlockGroupKey(layerName: string, blockName: string | null): string {
+function buildBlockGroupKey(
+  layerName: string,
+  blockName: string | null,
+  explicitZoneName: string | null,
+): string {
+  const zoneSuffix = explicitZoneName ? `::zone:${explicitZoneName.trim().toLowerCase()}` : '';
   return blockName
-    ? `blk::${blockName.trim().toLowerCase()}::${layerName.trim().toLowerCase()}`
-    : `layer_blk::${layerName.trim().toLowerCase()}`;
+    ? `blk::${blockName.trim().toLowerCase()}::${layerName.trim().toLowerCase()}${zoneSuffix}`
+    : `layer_blk::${layerName.trim().toLowerCase()}${zoneSuffix}`;
 }
 
-function buildSizeClusterKey(layerName: string, lengthMeters: number, depthMeters: number): string {
-  // 按 10% 量化尺寸指纹聚类未建块的同类设备轮廓，避免细微绘图误差拆成几十个孤立组
-  const quantize = (v: number) => Math.max(1, Math.round(v * 5)); // 0.2m 桶宽
-  return `poly::${layerName.trim().toLowerCase()}::${quantize(lengthMeters)}x${quantize(depthMeters)}`;
+function buildSizeClusterKey(
+  layerName: string,
+  lengthMeters: number,
+  depthMeters: number,
+  regionKeyForSplit: string,
+): string {
+  const quantize = (v: number) => Math.max(1, Math.round(v * 5));
+  return `poly::${layerName.trim().toLowerCase()}::${quantize(lengthMeters)}x${quantize(depthMeters)}::${regionKeyForSplit.trim().toLowerCase()}`;
 }
 
 function shouldInspectLayerForEquipment(layer: CadAnalyzedLayer): boolean {
@@ -557,6 +664,7 @@ export function extractCadEquipmentFeatures(
 
   const features: CadEquipmentFeatureMeters[] = [];
   const usedCodeSet = new Set<string>();
+  const annotationZoneSeeds = extractAnnotationZoneSeeds(drawing.annotations, drawing.zones);
 
   const claimAssetCode = (rawCode: string | null): string | null => {
     if (!rawCode) return null;
@@ -570,11 +678,12 @@ export function extractCadEquipmentFeatures(
   const pushFeature = (feature: CadEquipmentFeatureMeters) => {
     if (features.length >= maxFeatures) return;
     if (categoryAllowSet && !categoryAllowSet.has(feature.category)) return;
-    if (
-      zoneNeedle &&
-      (!feature.zoneName || !feature.zoneName.toLowerCase().includes(zoneNeedle))
-    ) {
-      return;
+    if (zoneNeedle) {
+      const hitZone = feature.zoneName?.toLowerCase().includes(zoneNeedle) ?? false;
+      const hitRegion = feature.regionName.toLowerCase().includes(zoneNeedle);
+      if (!hitZone && !hitRegion) {
+        return;
+      }
     }
     features.push(feature);
   };
@@ -611,12 +720,16 @@ export function extractCadEquipmentFeatures(
       });
       const extractedCode = claimAssetCode(extractAssetCodeFromAnnotations(nearby));
       const extractedDimensions = parseCadAnnotationDimensions(nearby);
-      const zoneName = resolveContainingZoneName(center, drawing.zones);
+      const regionInfo = resolveFeatureRegionInfo(center, drawing, annotationZoneSeeds);
       const blockLabel = inst.blockName?.trim() || layer.layerName;
 
       pushFeature({
         featureId: `cad_eq_${features.length + 1}`,
-        groupKey: buildBlockGroupKey(layer.layerName, inst.blockName ?? null),
+        groupKey: buildBlockGroupKey(
+          layer.layerName,
+          inst.blockName ?? null,
+          regionInfo.zoneName,
+        ),
         category,
         categoryLabel: CAD_EQUIPMENT_CATEGORY_LABELS[category],
         sourceKind: 'block_instance',
@@ -631,7 +744,9 @@ export function extractCadEquipmentFeatures(
         extractedAssetCode: extractedCode,
         extractedDimensions,
         nearbyAnnotations: nearby,
-        zoneName,
+        zoneName: regionInfo.zoneName,
+        regionName: regionInfo.regionName,
+        regionSource: regionInfo.regionSource,
       });
     }
 
@@ -672,11 +787,16 @@ export function extractCadEquipmentFeatures(
       });
       const extractedCode = claimAssetCode(extractAssetCodeFromAnnotations(nearby));
       const extractedDimensions = parseCadAnnotationDimensions(nearby);
-      const zoneName = resolveContainingZoneName(obb.center, drawing.zones);
+      const regionInfo = resolveFeatureRegionInfo(obb.center, drawing, annotationZoneSeeds);
 
       pushFeature({
         featureId: `cad_eq_${features.length + 1}`,
-        groupKey: buildSizeClusterKey(layer.layerName, obb.lengthMeters, obb.depthMeters),
+        groupKey: buildSizeClusterKey(
+          layer.layerName,
+          obb.lengthMeters,
+          obb.depthMeters,
+          regionInfo.regionName,
+        ),
         category,
         categoryLabel: CAD_EQUIPMENT_CATEGORY_LABELS[category],
         sourceKind: 'polyline_footprint',
@@ -693,7 +813,9 @@ export function extractCadEquipmentFeatures(
         extractedAssetCode: extractedCode,
         extractedDimensions,
         nearbyAnnotations: nearby,
-        zoneName,
+        zoneName: regionInfo.zoneName,
+        regionName: regionInfo.regionName,
+        regionSource: regionInfo.regionSource,
       });
     }
 
@@ -727,11 +849,14 @@ export function extractCadEquipmentFeatures(
           );
           const extractedCode = claimAssetCode(extractAssetCodeFromAnnotations(nearby));
           const extractedDimensions = parseCadAnnotationDimensions(nearby);
-          const zoneName = resolveContainingZoneName(center, drawing.zones);
+          const regionInfo = resolveFeatureRegionInfo(center, drawing, annotationZoneSeeds);
+          const convZoneSuffix = regionInfo.zoneName
+            ? `::zone:${regionInfo.zoneName.trim().toLowerCase()}`
+            : '';
 
           pushFeature({
             featureId: `cad_eq_${features.length + 1}`,
-            groupKey: `conv_line::${layer.layerName.trim().toLowerCase()}`,
+            groupKey: `conv_line::${layer.layerName.trim().toLowerCase()}${convZoneSuffix}`,
             category: 'conveyor',
             categoryLabel: CAD_EQUIPMENT_CATEGORY_LABELS.conveyor,
             sourceKind: 'conveyor_segment',
@@ -748,7 +873,9 @@ export function extractCadEquipmentFeatures(
             extractedAssetCode: extractedCode,
             extractedDimensions,
             nearbyAnnotations: nearby,
-            zoneName,
+            zoneName: regionInfo.zoneName,
+            regionName: regionInfo.regionName,
+            regionSource: regionInfo.regionSource,
           });
         }
       }
@@ -775,6 +902,27 @@ export function extractCadEquipmentFeatures(
     const zoneNames = [
       ...new Set(list.map((f) => f.zoneName).filter((z): z is string => Boolean(z))),
     ];
+    const regionCounts = new Map<
+      string,
+      { count: number; source: CadEquipmentRegionSource }
+    >();
+    for (const f of list) {
+      const prev = regionCounts.get(f.regionName);
+      regionCounts.set(f.regionName, {
+        count: (prev?.count ?? 0) + 1,
+        source: prev?.source === 'cad_zone' ? 'cad_zone' : f.regionSource,
+      });
+    }
+    let dominantRegionName = first.regionName;
+    let dominantRegionSource: CadEquipmentRegionSource = first.regionSource;
+    let bestRegCount = -1;
+    for (const [rName, meta] of regionCounts) {
+      if (meta.count > bestRegCount) {
+        bestRegCount = meta.count;
+        dominantRegionName = rName;
+        dominantRegionSource = meta.source;
+      }
+    }
     const displayName = first.blockName
       ? `${first.blockName} [${first.categoryLabel}]`
       : `${first.layerName} · ${first.categoryLabel} (${avgLen.toFixed(1)}×${avgDepth.toFixed(1)}m)`;
@@ -791,6 +939,8 @@ export function extractCadEquipmentFeatures(
       avgDepthMeters: avgDepth,
       sampleAssetCodes: codes,
       zoneNames,
+      regionName: dominantRegionName,
+      regionSource: dominantRegionSource,
       features: list,
     });
   }

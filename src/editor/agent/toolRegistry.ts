@@ -200,7 +200,16 @@ export function createDefaultEditorAgentHostAdapter(): EditorAgentHostAdapter {
         return [];
       }
       const res = await window.editorApi.listProjectAssets().catch(() => null);
-      return res?.assets ?? [];
+      if (!res) return [];
+      const merged = new Map<string, AssetEntry>();
+      for (const item of [...(res.assets ?? []), ...(res.localAssets ?? [])]) {
+        if (!item?.path) continue;
+        const key = item.path.trim().toLowerCase();
+        if (!merged.has(key)) {
+          merged.set(key, item);
+        }
+      }
+      return [...merged.values()];
     },
     loadSyncedCharts: async () => {
       if (typeof window === 'undefined') return [];
@@ -1818,6 +1827,7 @@ export async function executeConfirmedEditorAgentL2Tool(
       { confirmationId, toolName },
     );
     if (applied.executionCard.ok) {
+      getSceneViewportDiagnosticBridge()?.clearCadPlacementHighlight?.();
       adapter.commitSceneAndHistory({
         scene: applied.scene,
         history: applied.history,

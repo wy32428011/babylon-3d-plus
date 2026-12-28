@@ -5,6 +5,10 @@ import type {
   CadEquipmentPlacementGroupSummary,
   CadEquipmentPlacementMode,
   CadEquipmentPlacementPlanCardPayload,
+  CadEquipmentPlacementRegionSummary,
+  CadPlacementHighlightRegionPayload,
+  CadPlacementHighlightSpot,
+  CadPlacementRecommendationConfidence,
   EditorAgentConfirmationPreviewItem,
   ExecutionResultCardPayload,
 } from '../../../../electron/shared/editorAgent.ts';
@@ -143,13 +147,15 @@ export interface ApplyCadEquipmentPlacementExecutionResult extends CommandResult
 }
 
 const CATEGORY_KEYWORDS: Readonly<Record<CadEquipmentCategory, readonly RegExp[]>> = {
-  stacker: [/srm|stacker|crane|堆垛机|巷道机/iu],
-  conveyor: [/conv|roller|chain|belt|transfer|输送|滚筒|链条|皮带|移载|线体/iu],
-  rack: [/rack|shelf|shelves|storage|asrs|货架|立库|库位|料架/iu],
-  lift: [/lift|elevator|hoist|tztsj|hclift|提升机|升降机|换层/iu],
-  shuttle_rgv: [/rgv|shuttle|ems|穿梭车|四向车|有轨车/iu],
-  agv_station: [/agv|amr|charg|充电桩|接驳/iu],
-  robot_workstation: [/robot|arm|palletizer|kuka|abb|机械臂|机器人|码垛|工作站|控制柜/iu],
+  stacker: [/srm|stacker|crane|ddj|堆垛机|巷道机/iu],
+  conveyor: [/conv|roller|chain|belt|transfer|ssx|ssj|gtsx|ltsx|pdsx|yzj|输送|滚筒|链条|皮带|移载|顶升|线体/iu],
+  rack: [/rack|shelf|shelves|storage|asrs|hj|lkhj|gwhj|货架|立库|库位|料架/iu],
+  lift: [/lift|elevator|hoist|tztsj|hclift|tsj|sjj|hcpt|提升机|升降机|换层/iu],
+  shuttle_rgv: [/rgv|shuttle|ems|csc|sxc|zmc|穿梭车|四向车|子母车|有轨车/iu],
+  agv_station: [/agv|amr|charg|cdz|agvz|充电桩|充电站|接驳/iu],
+  robot_workstation: [
+    /robot|arm|palletizer|depalletizer|wrapper|kuka|abb|fanuc|jxb|jqr|mdj|cpj|cmj|gzt|kzg|机械臂|机器人|码垛|拆垛|拆盘|缠膜|工作站|拣选|包装|控制柜|电控柜/iu,
+  ],
   building_shell: [/building|plant|workshop|factory|厂房|车间/iu],
   generic_equipment: [],
 };
@@ -247,15 +253,148 @@ function createFullModelSpecFromAssetEntry(
 }
 
 function tokenizeNameForSimilarity(text: string): string[] {
-  return text
+  const normalized = text
     .toLowerCase()
     .replace(/[^a-z0-9\u4e00-\u9fa5]+/gu, ' ')
-    .trim()
-    .split(/\s+/)
-    .filter((tok) => tok.length >= 2);
+    .trim();
+  if (!normalized) return [];
+  const rawTokens = normalized.split(/\s+/).filter((tok) => tok.length >= 2);
+  const tokens = new Set<string>(rawTokens);
+  for (const tok of rawTokens) {
+    const cjkRuns = tok.match(/[\u4e00-\u9fa5]{3,}/gu);
+    if (!cjkRuns) continue;
+    for (const run of cjkRuns) {
+      for (let i = 0; i <= run.length - 2; i += 1) {
+        tokens.add(run.slice(i, i + 2));
+      }
+    }
+  }
+  return [...tokens];
 }
 
-/** 为每个 CAD 设备组从项目模型库中按多维语义与参数化能力打分推荐 Top 候选真实 GLB 模型。 */
+function estimateAssetTypicalDimensionsMeters(asset: AssetEntry): {
+  minLen?: number;
+  maxLen?: number;
+  defaultLen?: number;
+  defaultDepth?: number;
+} {
+  let minLen: number | undefined;
+  let maxLen: number | undefined;
+  let defaultLen: number | undefined;
+  let defaultDepth: number | undefined;
+
+  if (asset.parameterConfig?.parameters.length) {
+    for (const p of asset.parameterConfig.parameters) {
+      if (p.type !== 'number') continue;
+      const keyLabel = `${p.key} ${p.label}`.toLowerCase();
+      const unit = (p.unit ?? '').trim().toLowerCase();
+      const scale =
+        unit === 'mm' || unit === '毫米'
+          ? 0.001
+          : unit === 'cm' || unit === '厘米'
+            ? 0.01
+            : unit === 'dm' || unit === '分米'
+              ? 0.1
+              : 1;
+      if (/len|length|总长|长度|线长|span/iu.test(keyLabel)) {
+        defaultLen = p.defaultValue * scale;
+        if (typeof p.min === 'number') minLen = p.min * scale;
+        if (typeof p.max === 'number') maxLen = p.max * scale;
+      } else if (/width|depth|宽|进深/iu.test(keyLabel)) {
+        defaultDepth = p.defaultValue * scale;
+      }
+    }
+  }
+
+  if (defaultLen === undefined && asset.sourceModelDensity?.findings?.length) {
+    let maxX = 0;
+    let maxZ = 0;
+    for (const f of asset.sourceModelDensity.findings) {
+      if (Array.isArray(f.sizeMeters) && f.sizeMeters.length >= 3) {
+        maxX = Math.max(maxX, f.sizeMeters[0] || 0);
+        maxZ = Math.max(maxZ, f.sizeMeters[2] || 0);
+      }
+    }
+    if (maxX > 0.1 || maxZ > 0.1) {
+      defaultLen = Math.max(maxX, maxZ);
+      defaultDepth = Math.min(maxX, maxZ);
+    }
+  }
+
+  return { minLen, maxLen, defaultLen, defaultDepth };
+}
+
+/** 从当前场景已有真实模型实体提取兜底候选资产，确保未打开工程资产面板或离线单场景时也能推荐和替换模型。 */
+export function collectSceneFallbackModelAssets(scene: SceneDocument): AssetEntry[] {
+  const byPath = new Map<string, AssetEntry>();
+  for (const id of scene.entityIds) {
+    const ent = scene.entities[id];
+    const ma = ent?.components.modelAsset;
+    if (!ent || ent.isFolder || !ma?.sourcePath || !ma.sourceUrl) continue;
+    const normKey = ma.sourcePath.trim().toLowerCase();
+    if (byPath.has(normKey)) continue;
+    const cleanBaseName =
+      ent.name.replace(/[_-][A-Z0-9]{2,12}$/i, '').trim() ||
+      ma.sourcePath.split(/[\\/]/).pop()?.replace(/\.(gltf|glb)$/i, '') ||
+      '场景模型';
+    byPath.set(normKey, {
+      id: `scene_asset_${id}`,
+      name: cleanBaseName,
+      displayName: cleanBaseName,
+      path: ma.sourcePath,
+      sourceUrl: ma.sourceUrl,
+      kind: 'model',
+      libraryKind: 'model',
+      ...(ma.assetRevision ? { assetRevision: ma.assetRevision } : {}),
+      ...(ma.deviceType ? { deviceType: ma.deviceType } : {}),
+      lengthUnit: ma.lengthUnit ?? 'meter',
+      unitScaleToMeters: ma.unitScaleToMeters ?? 1,
+      ...(ma.parameterConfig ? { parameterConfig: ma.parameterConfig } : {}),
+      ...(ma.dataDrivenConfig ? { dataDrivenConfig: ma.dataDrivenConfig } : {}),
+      ...(ma.builtInSlotBindingConfig
+        ? { builtInSlotBindingConfig: ma.builtInSlotBindingConfig }
+        : {}),
+      ...(ma.layerChangePlatformBindingConfig
+        ? { layerChangePlatformBindingConfig: ma.layerChangePlatformBindingConfig }
+        : {}),
+      ...(ma.runtimeCapabilities ? { runtimeCapabilities: ma.runtimeCapabilities } : {}),
+      ...(ma.metaExtensions ? { metaExtensions: ma.metaExtensions } : {}),
+    });
+  }
+  return [...byPath.values()];
+}
+
+function mergeUniqueCandidateAssets(
+  libraryAssets: readonly AssetEntry[],
+  scene: SceneDocument,
+): AssetEntry[] {
+  const merged = new Map<string, AssetEntry>();
+  for (const a of libraryAssets) {
+    if (
+      a.kind !== 'model' ||
+      a.libraryKind === 'environment' ||
+      a.availability === 'deleted' ||
+      a.availability === 'unavailable' ||
+      !a.path ||
+      !a.sourceUrl
+    ) {
+      continue;
+    }
+    merged.set(a.path.trim().toLowerCase(), a);
+  }
+  for (const fallback of collectSceneFallbackModelAssets(scene)) {
+    const key = fallback.path.trim().toLowerCase();
+    if (!merged.has(key)) {
+      merged.set(key, fallback);
+    }
+  }
+  return [...merged.values()];
+}
+
+/**
+ * 为每个 CAD 设备组从可用模型库中按「设备类别 + 块名/图层/区域双字词语义 + 几何尺寸/长宽比 + 参数化能力」
+ * 多维智能打分，始终输出 Top-5 推荐候选模型（保证非空模型库下一定能自动选出推荐模型）。
+ */
 export function matchModelAssetsForCadGroup(
   group: CadEquipmentGroup,
   availableLibraryAssets: readonly AssetEntry[],
@@ -270,62 +409,109 @@ export function matchModelAssetsForCadGroup(
   );
   if (modelAssets.length === 0) return [];
 
-  const groupTokens = tokenizeNameForSimilarity(
-    `${group.blockName ?? ''} ${group.layerName} ${group.displayName}`,
-  );
+  const groupContextText = [
+    group.blockName ?? '',
+    group.layerName,
+    group.displayName,
+    group.regionName ?? '',
+    ...group.zoneNames,
+    ...group.sampleAssetCodes,
+  ].join(' ');
+  const groupTokens = tokenizeNameForSimilarity(groupContextText);
   const categoryPatterns = CATEGORY_KEYWORDS[group.category] ?? [];
+  const cadLen = Math.max(0.2, group.avgLengthMeters);
+  const cadDepth = Math.max(0.2, group.avgDepthMeters);
+  const cadAspect = cadLen / cadDepth;
 
   const scored: CadEquipmentPlacementCandidateAsset[] = [];
   for (const asset of modelAssets) {
     const assetName = asset.displayName?.trim() || asset.name.replace(/\.(gltf|glb)$/i, '');
     const assetText =
-      `${assetName} ${asset.name} ${asset.deviceType ?? ''} ${asset.defaultAssetCode ?? ''} ${asset.dataDrivenConfig?.device.devType ?? ''}`.toLowerCase();
+      `${assetName} ${asset.name} ${asset.packagePath ?? ''} ${asset.deviceType ?? ''} ${asset.defaultAssetCode ?? ''} ${asset.dataDrivenConfig?.device.devType ?? ''}`.toLowerCase();
 
-    let score = 0;
+    let score = 10;
     const reasons: string[] = [];
 
-    // 1. 设备类型 / 语义大类命中
-    if (categoryPatterns.some((pat) => pat.test(assetText))) {
+    // 1. 明确设备类型 / 语义大类命中
+    if (categoryPatterns.length > 0 && categoryPatterns.some((pat) => pat.test(assetText))) {
       score += 55;
-      reasons.push(`匹配设备类型「${group.categoryLabel}」`);
+      reasons.push(`匹配类型「${group.categoryLabel}」`);
+    } else if (group.category === 'generic_equipment') {
+      for (const [catKey, pats] of Object.entries(CATEGORY_KEYWORDS)) {
+        if (catKey === 'generic_equipment' || catKey === 'building_shell') continue;
+        if (
+          pats.some((p) => p.test(groupContextText)) &&
+          pats.some((p) => p.test(assetText))
+        ) {
+          score += 32;
+          reasons.push(`契合区域语义「${group.regionName || '上下文'}」`);
+          break;
+        }
+      }
     }
 
-    // 2. 块名 / 图层名关键词交集
+    // 2. 块名 / 图层名 / 区域名双字词与词根交集
     if (groupTokens.length > 0) {
       let tokenHits = 0;
       for (const tok of groupTokens) {
-        if (assetText.includes(tok)) tokenHits += 1;
+        if (tok.length >= 2 && assetText.includes(tok)) tokenHits += 1;
       }
       if (tokenHits > 0) {
-        score += Math.min(35, tokenHits * 15);
-        reasons.push('块名/图层关键词命中');
+        score += Math.min(32, tokenHits * 10);
+        reasons.push('名称/区域词根吻合');
       }
     }
 
-    // 3. 参数化能力加分（支持按 CAD 轮廓自适应伸缩）
-    const hasParams = Boolean(asset.parameterConfig?.parameters.length);
-    if (score > 0 && hasParams) {
+    // 3. 物理几何尺寸与长宽比契合度打分
+    const dims = estimateAssetTypicalDimensionsMeters(asset);
+    if (
+      dims.minLen !== undefined &&
+      dims.maxLen !== undefined &&
+      cadLen >= dims.minLen * 0.85 &&
+      cadLen <= dims.maxLen * 1.15
+    ) {
+      score += 16;
+      reasons.push(`尺寸(${cadLen.toFixed(1)}m)在参数范围内`);
+    } else if (dims.defaultLen !== undefined && dims.defaultLen > 0.1) {
+      const ratio = Math.max(cadLen, dims.defaultLen) / Math.max(0.1, Math.min(cadLen, dims.defaultLen));
+      if (ratio <= 1.45) {
+        score += 18;
+        reasons.push(`外廓尺寸高度接近(${cadLen.toFixed(1)}m)`);
+      } else if (ratio <= 2.2) {
+        score += 9;
+        reasons.push('尺寸量级相近');
+      }
+    }
+
+    const isLinearAsset = /conv|输送|滚筒|链条|皮带|线体|rack|shelf|货架|立库/iu.test(assetText);
+    if (cadAspect >= 2.6 && isLinearAsset) {
       score += 12;
-      reasons.push('支持参数化自适应');
+      if (reasons.length === 0) reasons.push(`细长轮廓(${cadLen.toFixed(1)}×${cadDepth.toFixed(1)}m)契合线体/货架`);
+    } else if (cadAspect < 2.6 && !isLinearAsset) {
+      score += 12;
+      if (reasons.length === 0) reasons.push(`紧凑轮廓(${cadLen.toFixed(1)}×${cadDepth.toFixed(1)}m)契合单机设备`);
     }
 
-    // 4. 具备完整数据驱动能力加分
-    if (score > 0 && asset.dataDrivenConfig) {
-      score += 6;
-      reasons.push('含遥测驱动元数据');
+    // 4. 参数化自适应与遥测驱动完整度加分
+    const hasParams = Boolean(asset.parameterConfig?.parameters.length);
+    if (hasParams) {
+      score += 8;
+      if (score >= 45) reasons.push('支持按 CAD 自动调参');
+    }
+    if (asset.dataDrivenConfig) {
+      score += 4;
     }
 
-    if (score >= 30) {
-      scored.push({
-        assetPath: asset.path,
-        sourceUrl: asset.sourceUrl,
-        displayName: assetName,
-        ...(asset.deviceType ? { deviceType: asset.deviceType } : {}),
-        hasParameters: hasParams,
-        matchScore: Math.min(100, score),
-        matchReason: reasons.join(' · ') || '名称相似',
-      });
-    }
+    scored.push({
+      assetPath: asset.path,
+      sourceUrl: asset.sourceUrl,
+      displayName: assetName,
+      ...(asset.deviceType ? { deviceType: asset.deviceType } : {}),
+      ...(asset.thumbnailUrl ? { thumbnailUrl: asset.thumbnailUrl } : {}),
+      hasParameters: hasParams,
+      matchScore: Math.min(100, score),
+      matchReason: reasons.slice(0, 2).join(' · ') || '形态近似候选',
+    });
   }
 
   scored.sort((a, b) => b.matchScore - a.matchScore);
@@ -403,18 +589,89 @@ function createShortStableHash(text: string): string {
   return (hash >>> 0).toString(16).padStart(8, '0').slice(0, 8);
 }
 
+function buildHighlightPayloadFromFeatures(params: {
+  highlightKey: string;
+  regionTitle: string;
+  accentColor: string;
+  groundY: number;
+  features: readonly CadEquipmentFeatureMeters[];
+}): CadPlacementHighlightRegionPayload {
+  let minX = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let minZ = Number.POSITIVE_INFINITY;
+  let maxZ = Number.NEGATIVE_INFINITY;
+  const spots: CadPlacementHighlightSpot[] = [];
+
+  for (const f of params.features) {
+    const cos = Math.abs(Math.cos(f.rotationY));
+    const sin = Math.abs(Math.sin(f.rotationY));
+    const halfSpanX = (f.lengthMeters * cos + f.depthMeters * sin) / 2;
+    const halfSpanZ = (f.lengthMeters * sin + f.depthMeters * cos) / 2;
+    minX = Math.min(minX, f.center.x - halfSpanX);
+    maxX = Math.max(maxX, f.center.x + halfSpanX);
+    minZ = Math.min(minZ, f.center.z - halfSpanZ);
+    maxZ = Math.max(maxZ, f.center.z + halfSpanZ);
+    if (spots.length < 240) {
+      spots.push({
+        centerX: roundMeters(f.center.x),
+        centerZ: roundMeters(f.center.z),
+        lengthMeters: roundMeters(Math.max(0.25, f.lengthMeters)),
+        depthMeters: roundMeters(Math.max(0.25, f.depthMeters)),
+        rotationY: roundMeters(f.rotationY),
+        ...(f.extractedAssetCode ? { label: f.extractedAssetCode } : {}),
+      });
+    }
+  }
+
+  if (!Number.isFinite(minX)) {
+    minX = -1;
+    maxX = 1;
+    minZ = -1;
+    maxZ = 1;
+  }
+
+  return {
+    highlightKey: params.highlightKey,
+    regionTitle: params.regionTitle,
+    accentColor: params.accentColor,
+    groundYMeters: params.groundY,
+    bounds: {
+      minX: roundMeters(minX),
+      maxX: roundMeters(maxX),
+      minZ: roundMeters(minZ),
+      maxZ: roundMeters(maxZ),
+      centerX: roundMeters((minX + maxX) / 2),
+      centerZ: roundMeters((minZ + maxZ) / 2),
+      widthMeters: roundMeters(Math.max(0.5, maxX - minX)),
+      depthMeters: roundMeters(Math.max(0.5, maxZ - minZ)),
+    },
+    spots,
+  };
+}
+
+function formatBoundsRangeText(bounds: {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+}): string {
+  return `X: ${bounds.minX.toFixed(1)}~${bounds.maxX.toFixed(1)}m, Z: ${bounds.minZ.toFixed(1)}~${bounds.maxZ.toFixed(1)}m`;
+}
+
 /**
  * L1 零副作用 CAD 真实模型设备摆放与参数适配方案生成器：
- * - 自动识别图纸中的设备块、闭合轮廓与输送段，关联邻近设备编号与尺寸标注；
- * - 从项目模型库多维智能匹配候选真实 GLB 模型；
- * - 严格兑现用户拍板 A1：未命中真实 GLB 模型的设备组默认设为 `skip`（卡片标记“待指定模型（默认跳过）”，支持下拉指定模型或切换占位体块）；
+ * - 自动识别图纸中的设备块、闭合轮廓与输送段，划分明确空间区域并关联邻近编号与尺寸标注；
+ * - 合并项目模型库 + 本地工程资产 + 当前场景已有模型模板，为每个设备组自动选出最佳推荐模型（支持在卡片中手动替换并同步高亮核对）；
  * - 命中参数化模型且开启 `autoFitParameters` 时，落地前即自动按 CAD 轮廓与标注尺寸推算精准参数值！
  */
 export function previewCadEquipmentPlacementPlan(
   options: PreviewCadEquipmentPlacementOptions,
 ): PreviewCadEquipmentPlacementResult {
   const { scene, drawing } = options;
-  const availableLibraryAssets = options.availableLibraryAssets ?? [];
+  const candidatePool = mergeUniqueCandidateAssets(
+    options.availableLibraryAssets ?? [],
+    scene,
+  );
   const elevationOffsetMeters = roundMeters(
     Number.isFinite(options.elevationOffsetMeters) ? options.elevationOffsetMeters! : 0,
   );
@@ -436,10 +693,9 @@ export function previewCadEquipmentPlacementPlan(
 
   const warnings = [...extracted.warnings];
   const assetByPath = new Map<string, AssetEntry>();
-  for (const a of availableLibraryAssets) {
-    if (a.kind === 'model' && a.path) {
-      assetByPath.set(a.path, a);
-    }
+  for (const a of candidatePool) {
+    assetByPath.set(a.path, a);
+    assetByPath.set(a.path.trim().toLowerCase(), a);
   }
 
   const planId =
@@ -461,16 +717,25 @@ export function previewCadEquipmentPlacementPlan(
   let totalSkippedExisting = 0;
   let totalParametricFitted = 0;
 
+  let lowConfidenceAutoGroups = 0;
+
   for (const group of extracted.groups) {
-    const recommended = matchModelAssetsForCadGroup(group, availableLibraryAssets);
+    const recommended = matchModelAssetsForCadGroup(group, candidatePool);
     const override = options.groupOverrides?.[group.groupKey];
 
-    // 确定该设备组的摆放模式与目标模型（严格遵守用户拍板 A1：未匹配默认 skip！）
     let selectedAsset: AssetEntry | null = null;
+    let isManualSelection = false;
     if (override?.assetPath) {
-      selectedAsset = assetByPath.get(override.assetPath) ?? null;
+      selectedAsset =
+        assetByPath.get(override.assetPath) ??
+        assetByPath.get(override.assetPath.trim().toLowerCase()) ??
+        null;
+      isManualSelection = Boolean(selectedAsset);
     } else if (override?.assetPath === undefined && recommended[0]) {
-      selectedAsset = assetByPath.get(recommended[0].assetPath) ?? null;
+      selectedAsset =
+        assetByPath.get(recommended[0].assetPath) ??
+        assetByPath.get(recommended[0].assetPath.trim().toLowerCase()) ??
+        null;
     }
 
     let placementMode: CadEquipmentPlacementMode;
@@ -481,6 +746,27 @@ export function previewCadEquipmentPlacementPlan(
           : override.placementMode;
     } else {
       placementMode = selectedAsset ? 'model_asset' : 'skip';
+    }
+
+    let recommendationConfidence: CadPlacementRecommendationConfidence = 'none';
+    let recommendationReason: string | null = null;
+    if (placementMode === 'model_asset' && selectedAsset) {
+      if (isManualSelection && override?.assetPath !== recommended[0]?.assetPath) {
+        recommendationConfidence = 'manual';
+        recommendationReason = '已由用户手动替换指定';
+      } else if (recommended[0]) {
+        recommendationReason = recommended[0].matchReason;
+        if (recommended[0].matchScore >= 60) {
+          recommendationConfidence = 'high';
+        } else if (recommended[0].matchScore >= 35) {
+          recommendationConfidence = 'medium';
+        } else {
+          recommendationConfidence = 'low';
+          lowConfidenceAutoGroups += 1;
+        }
+      } else {
+        recommendationConfidence = 'manual';
+      }
     }
 
     const rotationOffsetDeg = Number.isFinite(override?.rotationOffsetDeg)
@@ -623,6 +909,16 @@ export function previewCadEquipmentPlacementPlan(
       }
     }
 
+    const regionId = `reg_${createShortStableHash(group.regionName)}`;
+    const groupHighlight = buildHighlightPayloadFromFeatures({
+      highlightKey: `group:${planId}:${group.groupKey}`,
+      regionTitle: `${group.regionName} · ${group.displayName}`,
+      accentColor: CATEGORY_PLACEHOLDER_COLORS[group.category] ?? '#38bdf8',
+      groundY,
+      features: group.features,
+    });
+    const regionLabel = `${group.regionName} [${formatBoundsRangeText(groupHighlight.bounds)}]`;
+
     groupSummaries.push({
       groupKey: group.groupKey,
       displayName: group.displayName,
@@ -630,6 +926,8 @@ export function previewCadEquipmentPlacementPlan(
       categoryLabel: group.categoryLabel,
       layerName: group.layerName,
       blockName: group.blockName,
+      regionId,
+      regionLabel,
       featureCount: group.features.length,
       plannedCreateCount: plannedForGroup,
       skippedExistingCount: skippedForGroup,
@@ -638,18 +936,75 @@ export function previewCadEquipmentPlacementPlan(
       selectedAssetPath: selectedAsset?.path ?? null,
       selectedAssetName:
         selectedAsset?.displayName?.trim() || selectedAsset?.name || null,
+      recommendationConfidence,
+      recommendationReason,
       rotationOffsetDeg,
       autoFitParameters: autoFitForGroup,
       sampleAssetCodes:
         sampleCodesForGroup.length > 0 ? sampleCodesForGroup : group.sampleAssetCodes,
       ...(firstParamPreview ? { parameterPreviewText: firstParamPreview } : {}),
       recommendedAssets: recommended,
+      highlightPayload: groupHighlight,
     });
   }
 
-  if (unmatchedGroups > 0) {
+  const regionBucketMap = new Map<
+    string,
+    {
+      regionId: string;
+      regionName: string;
+      regionSource: 'cad_zone' | 'cad_annotation' | 'spatial_quadrant';
+      groupKeys: string[];
+      features: CadEquipmentFeatureMeters[];
+    }
+  >();
+  for (const grp of extracted.groups) {
+    const regionId = `reg_${createShortStableHash(grp.regionName)}`;
+    const existing = regionBucketMap.get(regionId);
+    if (existing) {
+      existing.groupKeys.push(grp.groupKey);
+      existing.features.push(...grp.features);
+      if (grp.regionSource === 'cad_zone') existing.regionSource = 'cad_zone';
+    } else {
+      regionBucketMap.set(regionId, {
+        regionId,
+        regionName: grp.regionName,
+        regionSource: grp.regionSource,
+        groupKeys: [grp.groupKey],
+        features: [...grp.features],
+      });
+    }
+  }
+
+  const regions: CadEquipmentPlacementRegionSummary[] = [...regionBucketMap.values()]
+    .sort((a, b) => b.features.length - a.features.length)
+    .map((bucket) => {
+      const highlightPayload = buildHighlightPayloadFromFeatures({
+        highlightKey: `region:${planId}:${bucket.regionId}`,
+        regionTitle: bucket.regionName,
+        accentColor: '#38bdf8',
+        groundY,
+        features: bucket.features,
+      });
+      return {
+        regionId: bucket.regionId,
+        regionName: bucket.regionName,
+        regionSource: bucket.regionSource,
+        boundsText: formatBoundsRangeText(highlightPayload.bounds),
+        groupCount: bucket.groupKeys.length,
+        featureCount: bucket.features.length,
+        groupKeys: bucket.groupKeys,
+        highlightPayload,
+      };
+    });
+
+  if (candidatePool.length === 0 && extracted.groups.length > 0) {
     warnings.push(
-      `有 ${unmatchedGroups} 类 CAD 设备图块未在项目模型库中找到自动匹配项，已默认标记为「待指定模型（跳过）」；您可以在下方卡片中为它们手动挑选模型或切换为 3D 占位体块后刷新方案。`,
+      '当前项目模型库为空（0 个可用 GLB 模型），未能自动绑定真实模型；请先打开包含模型库的项目或导入模型包，也可在下方切换为 3D 占位体块。',
+    );
+  } else if (lowConfidenceAutoGroups > 0) {
+    warnings.push(
+      `有 ${lowConfidenceAutoGroups} 组设备图层命名较笼统，已按外廓尺寸与区域语义自动预选近似推荐模型（标有橙色提示）；建议点击对应组的「在场景高亮定位」查看图纸实际区域后按需手动替换。`,
     );
   }
   if (totalSkippedExisting > 0) {
@@ -674,21 +1029,15 @@ export function previewCadEquipmentPlacementPlan(
         }
       : null;
 
-  const availableModelAssets: CadEnvPlanModelAssetOption[] = availableLibraryAssets
-    .filter(
-      (a) =>
-        a.kind === 'model' &&
-        a.libraryKind !== 'environment' &&
-        a.availability !== 'deleted' &&
-        a.path &&
-        a.sourceUrl,
-    )
-    .slice(0, 120)
+  const availableModelAssets: CadEnvPlanModelAssetOption[] = candidatePool
+    .slice(0, 200)
     .map((a) => ({
       assetPath: a.path,
       sourceUrl: a.sourceUrl,
       displayName: a.displayName?.trim() || a.name,
       ...(a.deviceType ? { deviceType: a.deviceType } : {}),
+      ...(a.thumbnailUrl ? { thumbnailUrl: a.thumbnailUrl } : {}),
+      hasParameters: Boolean(a.parameterConfig?.parameters.length),
     }));
 
   const card: CadEquipmentPlacementPlanCardPayload = {
@@ -697,8 +1046,8 @@ export function previewCadEquipmentPlacementPlan(
     title: `CAD 模型设备摆放与参数适配方案：${drawing.drawingName}`,
     summary:
       placements.length > 0
-        ? `从图纸识别出 ${extracted.groups.length} 类设备（共 ${extracted.totalFeatures} 处）：预计摆放 ${totalPlannedModels} 台真实模型${totalPlannedPlaceholders > 0 ? ` + ${totalPlannedPlaceholders} 个 3D 占位块` : ''}${totalParametricFitted > 0 ? `，并自动按 CAD 轮廓拟合 ${totalParametricFitted} 台设备参数` : ''}${unmatchedGroups > 0 ? `（${unmatchedGroups} 类待指定模型默认跳过）` : ''}。`
-        : `从图纸识别出 ${extracted.groups.length} 类设备（共 ${extracted.totalFeatures} 处），但当前没有可立即摆放的匹配组（未匹配组已默认跳过）；请在卡片中下拉指定真实模型或切换占位体块后点击刷新。`,
+        ? `已在 ${regions.length} 个空间区域识别出 ${extracted.groups.length} 类设备（共 ${extracted.totalFeatures} 处），自动选出并预计摆放 ${totalPlannedModels} 台真实模型${totalPlannedPlaceholders > 0 ? ` + ${totalPlannedPlaceholders} 个 3D 占位块` : ''}${totalParametricFitted > 0 ? `（含 ${totalParametricFitted} 台自动按 CAD 拟合参数）` : ''}。点击下方区域可在 3D 场景高亮定位并随时手动替换模型。`
+        : `已在 ${regions.length} 个空间区域识别出 ${extracted.groups.length} 类设备（共 ${extracted.totalFeatures} 处），当前暂无待创建项；可在下方下拉挑选模型或切换 3D 占位体块。`,
     cadEntityId: drawing.cadEntityId,
     drawingName: drawing.drawingName,
     sourceUnitName: drawing.unitInfo.sourceUnitName,
@@ -719,6 +1068,7 @@ export function previewCadEquipmentPlacementPlan(
       totalSkippedExisting,
       totalParametricFitted,
     },
+    regions,
     groups: groupSummaries,
     ...(availableModelAssets.length > 0 ? { availableModelAssets } : {}),
     warnings,

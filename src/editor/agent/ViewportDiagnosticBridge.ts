@@ -1,3 +1,4 @@
+import type { CadPlacementHighlightRegionPayload } from '../../../electron/shared/editorAgent';
 import type { ModelRuntimeTelemetrySnapshot } from './diagnostics/modelOptimizationAdvisor';
 import type { SceneRuntimeTelemetrySnapshot } from './diagnostics/sceneOptimizationAdvisor';
 
@@ -31,10 +32,64 @@ export interface SceneViewportDiagnosticBridge {
   }) => Promise<ViewportScreenshotCapture | null>;
   /** 一键试播指定自动巡检路线实体。 */
   startPatrolPreview?: (routeEntityId?: string | null) => boolean;
+  /** 在 3D 视口内高亮显示指定 CAD 摆放区域与每一处待摆设备 OBB 轮廓，并可选平滑聚焦相机。 */
+  highlightCadPlacementRegion?: (
+    payload: CadPlacementHighlightRegionPayload,
+    options?: { focusCamera?: boolean },
+  ) => boolean;
+  /** 清除 3D 视口内的 CAD 摆放区域高亮覆盖层。 */
+  clearCadPlacementHighlight?: () => void;
+  /** 读取当前正处于高亮状态的区域/设备组 highlightKey。 */
+  getActiveCadPlacementHighlightKey?: () => string | null;
 }
 
 let activeViewportBridge: SceneViewportDiagnosticBridge | null = null;
 let activeDialogOpener: ((target: AgentHostDialogTarget) => boolean) | null = null;
+let activeCadHighlightKeySnapshot: string | null = null;
+const cadHighlightListeners = new Set<(activeKey: string | null) => void>();
+
+function emitCadHighlightChange(nextKey: string | null): void {
+  activeCadHighlightKeySnapshot = nextKey;
+  for (const fn of cadHighlightListeners) {
+    try {
+      fn(nextKey);
+    } catch {
+      // 忽略单个订阅者异常
+    }
+  }
+}
+
+export function subscribeCadPlacementHighlightChange(
+  listener: (activeKey: string | null) => void,
+): () => void {
+  cadHighlightListeners.add(listener);
+  return () => {
+    cadHighlightListeners.delete(listener);
+  };
+}
+
+export function getActiveCadPlacementHighlightKeySnapshot(): string | null {
+  return activeViewportBridge?.getActiveCadPlacementHighlightKey?.() ?? activeCadHighlightKeySnapshot;
+}
+
+export function triggerCadPlacementRegionHighlight(
+  payload: CadPlacementHighlightRegionPayload,
+  options?: { focusCamera?: boolean; toggleIfSame?: boolean },
+): boolean {
+  const currentKey = getActiveCadPlacementHighlightKeySnapshot();
+  if (options?.toggleIfSame && currentKey === payload.highlightKey) {
+    clearActiveCadPlacementRegionHighlight();
+    return false;
+  }
+  const ok = Boolean(activeViewportBridge?.highlightCadPlacementRegion?.(payload, options));
+  emitCadHighlightChange(ok ? payload.highlightKey : null);
+  return ok;
+}
+
+export function clearActiveCadPlacementRegionHighlight(): void {
+  activeViewportBridge?.clearCadPlacementHighlight?.();
+  emitCadHighlightChange(null);
+}
 
 /**
  * 由 SceneViewPanel 在视口就绪后注册按需诊断与截图桥，卸载时自动清理。
@@ -44,9 +99,13 @@ export function registerSceneViewportDiagnosticBridge(
   bridge: SceneViewportDiagnosticBridge | null,
 ): () => void {
   activeViewportBridge = bridge;
+  if (!bridge) {
+    emitCadHighlightChange(null);
+  }
   return () => {
     if (activeViewportBridge === bridge) {
       activeViewportBridge = null;
+      emitCadHighlightChange(null);
     }
   };
 }

@@ -6,6 +6,8 @@ import path from 'node:path';
 import test, { after } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { build } from 'vite';
+import { NullEngine } from '@babylonjs/core/Engines/nullEngine.js';
+import { Scene } from '@babylonjs/core/scene.js';
 import { AgentConfirmationService } from '../../electron/editor-agent/agentConfirmationService.ts';
 import { createAgentLicenseService } from '../../electron/editor-agent/agentLicenseService.ts';
 import type { AgentSafeStorageCipher } from '../../electron/editor-agent/agentLicenseStore.ts';
@@ -20,6 +22,7 @@ import type { AssetEntry } from '../../src/editor/assets/AssetDatabase.ts';
 import type { CadReferenceParseResult } from '../../src/editor/cad/cadReferenceCore.ts';
 import type { Entity } from '../../src/editor/model/Entity.ts';
 import type { SceneDocument } from '../../src/editor/model/SceneDocument.ts';
+import { CadPlacementRegionHighlightRuntime } from '../../src/runtime/babylon/overlays/CadPlacementRegionHighlightRuntime.ts';
 
 // 轻量 Vite SSR 预打包，兼容 node --experimental-strip-types 与渲染进程无扩展名模块解析。
 const temporaryDir = await mkdtemp(path.join(os.tmpdir(), 'cad-scene-construction-test-'));
@@ -795,7 +798,7 @@ test('模型 ↔ CAD 双向高精度对齐：偏心原点 worldBounds 补偿、A
   assert.ok(Math.abs(reversePreview.frozenPlan.items[0].nextPosition.z - -8) < 0.05);
 });
 
-test('按 CAD 图纸摆放真实模型设备：A1 未匹配默认 skip、模型库多维打分、增量防重叠、createModelEntity 完整孪生元数据及恒定 ID 撤销重做', () => {
+test('按 CAD 图纸摆放真实模型设备：全源自动推荐模型、空间区域划分与高亮载荷、卡片手动替换、createModelEntity 完整孪生元数据及恒定 ID 撤销重做', () => {
   const { scene, drawing } = createCadSceneWithDrawing();
   const libraryAssets = createLibraryAssetFixtures();
 
@@ -826,7 +829,7 @@ test('按 CAD 图纸摆放真实模型设备：A1 未匹配默认 skip、模型�
   scene.entityIds.push(existingModel.id);
   scene.entities[existingModel.id] = existingModel;
 
-  // 1. 默认 L1 预览：命中货架/堆垛机/输送机真实模型，未匹配的 MYSTERY-X9 严格默认 skip（兑现 A1）
+  // 1. 默认 L1 预览：所有识别出的设备组（含命名笼统的 EQ-CUSTOM）均自动选出最佳推荐模型，且划分明确空间区域与高亮几何
   const preview = cadMod.previewCadEquipmentPlacementPlan({
     scene,
     drawing,
@@ -837,17 +840,67 @@ test('按 CAD 图纸摆放真实模型设备：A1 未匹配默认 skip、模型�
 
   assert.equal(preview.card.cardType, 'cad_equipment_placement_plan');
   assert.ok(preview.frozenPlan, '应生成可冻结摆放方案');
+  assert.ok(preview.card.regions && preview.card.regions.length >= 2, '应划分出明确的空间区域导览列表');
+  assert.ok(
+    preview.card.regions.some((r) => r.regionName === '立库存储区'),
+    '应包含 CAD 标注识别出的立库存储区',
+  );
+  for (const reg of preview.card.regions) {
+    assert.ok(reg.highlightPayload.spots.length >= 1, `区域 ${reg.regionName} 必须包含待高亮的 3D 设备轮廓点位`);
+    assert.ok(reg.highlightPayload.bounds.widthMeters > 0);
+  }
 
-  const unmatchedGroup = preview.card.groups.find((g) => g.layerName === 'EQ-CUSTOM');
-  assert.ok(unmatchedGroup, '应保留未匹配模型库的设备组供卡片交互');
-  assert.equal(unmatchedGroup.placementMode, 'skip', 'A1 铁律：未匹配到真实 GLB 的设备组默认必须 skip');
-  assert.equal(unmatchedGroup.selectedAssetPath, null);
-  assert.equal(preview.card.counts.totalPlannedPlaceholders, 0, '默认不擅自塞入 3D 占位体块');
+  const customGroup = preview.card.groups.find((g) => g.layerName === 'EQ-CUSTOM');
+  assert.ok(customGroup, '应识别 EQ-CUSTOM 通用设备组');
+  assert.equal(customGroup.placementMode, 'model_asset', '非空模型库下应自动预选最佳推荐模型');
+  assert.ok(customGroup.selectedAssetPath, '应自动选出推荐模型路径');
+  assert.ok(customGroup.recommendedAssets.length >= 2, '应提供多个按匹配度排序的推荐候选供一键替换');
+  assert.ok(customGroup.regionLabel && customGroup.regionLabel.includes('图纸东北区'), `应明确标出方位区域，实际为 ${customGroup.regionLabel}`);
+  assert.ok(customGroup.highlightPayload && customGroup.highlightPayload.spots.length === 1);
+
+  // 1b. 验证离线单场景兜底：当项目模型库传空 [] 时，仍能自动从当前场景已有实体提炼候选模型并自动推荐；纯空场景 + 空库时安全降级 skip
+  const fallbackFromScene = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing,
+    availableLibraryAssets: [],
+  });
+  assert.ok(fallbackFromScene.card.counts.matchedGroups >= 1, '空资产库但场景已有模型时应自动提取场景模型推荐');
+
+  const emptyScene = structuredClone(scene);
+  delete emptyScene.entities[existingModel.id];
+  emptyScene.entityIds = emptyScene.entityIds.filter((id) => id !== existingModel.id);
+  const trulyEmptyPreview = cadMod.previewCadEquipmentPlacementPlan({
+    scene: emptyScene,
+    drawing,
+    availableLibraryAssets: [],
+  });
+  assert.equal(trulyEmptyPreview.card.counts.matchedGroups, 0);
 
   // 确认 (-6, 5) 已有货架点位被增量跳过
   assert.equal(preview.frozenPlan.skippedExistingCount, 1);
 
-  // 2. 用户在卡片下拉把未匹配设备组切换为 3D 占位体块（placeholder），重算方案生效
+  // 2. 用户在预览卡片手动将 EQ-CUSTOM 从首推模型替换为第 2 候选模型（验证 manual 置信度标记），随后也可切换为 3D 占位体块
+  const alternateAssetPath = customGroup.recommendedAssets[1]!.assetPath;
+  const previewManualReplaced = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing,
+    availableLibraryAssets: libraryAssets,
+    autoFitParameters: true,
+    skipExistingWithinMeters: 0.5,
+    groupOverrides: {
+      [customGroup.groupKey]: {
+        placementMode: 'model_asset',
+        assetPath: alternateAssetPath,
+      },
+    },
+  });
+  const replacedCustomGroup = previewManualReplaced.card.groups.find(
+    (g) => g.groupKey === customGroup.groupKey,
+  );
+  assert.ok(replacedCustomGroup);
+  assert.equal(replacedCustomGroup.selectedAssetPath, alternateAssetPath);
+  assert.equal(replacedCustomGroup.recommendationConfidence, 'manual');
+
   const previewWithPlaceholder = cadMod.previewCadEquipmentPlacementPlan({
     scene,
     drawing,
@@ -855,7 +908,7 @@ test('按 CAD 图纸摆放真实模型设备：A1 未匹配默认 skip、模型�
     autoFitParameters: true,
     skipExistingWithinMeters: 0.5,
     groupOverrides: {
-      [unmatchedGroup.groupKey]: {
+      [customGroup.groupKey]: {
         placementMode: 'placeholder',
         assetPath: null,
       },
@@ -1044,4 +1097,56 @@ test('主进程 AgentConfirmationService 对 CAD 3.0 新增 L2 工具的权威�
   assert.ok(okIssued.card?.confirmToken);
   const consumed = confirmSvc.consume(okIssued.card!.confirmToken);
   assert.equal(consumed.ok, true);
+});
+
+test('Babylon NullEngine 3D 视口区域高亮覆盖层：绘制地垫/围栏/设备 OBB 朝向线框、editorOverlay 隔离及无残留释放', () => {
+  const { scene, drawing } = createCadSceneWithDrawing();
+  const preview = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing,
+    availableLibraryAssets: createLibraryAssetFixtures(),
+  });
+  const targetRegion = preview.card.regions?.[0];
+  assert.ok(targetRegion, '应存在可高亮的空间区域');
+
+  const engine = new NullEngine();
+  const bjsScene = new Scene(engine);
+  try {
+    const highlightRuntime = new CadPlacementRegionHighlightRuntime(bjsScene);
+    highlightRuntime.show(targetRegion.highlightPayload);
+    assert.equal(
+      highlightRuntime.getActiveHighlightKey(),
+      targetRegion.highlightPayload.highlightKey,
+    );
+
+    const overlayMeshes = bjsScene.meshes.filter(
+      (m) =>
+        (m.metadata as { cadAgentRegionHighlight?: boolean } | null)?.cadAgentRegionHighlight ===
+        true,
+    );
+    assert.ok(
+      overlayMeshes.length >= 3,
+      `应至少创建区域地垫、立体围栏与设备 OBB 轮廓线框 3 个覆盖层网格，实际为 ${overlayMeshes.length}`,
+    );
+    for (const mesh of overlayMeshes) {
+      const meta = mesh.metadata as Record<string, unknown>;
+      assert.equal(meta.editorOverlay, true, '必须标记 editorOverlay=true 排除阴影、烘焙与面数统计');
+      assert.equal(mesh.isPickable, false);
+      assert.equal(mesh.checkCollisions, false);
+      assert.equal(mesh.receiveShadows, false);
+    }
+
+    // 清除与销毁后必须 0 网格残留
+    highlightRuntime.dispose();
+    assert.equal(highlightRuntime.getActiveHighlightKey(), null);
+    const remaining = bjsScene.meshes.filter(
+      (m) =>
+        (m.metadata as { cadAgentRegionHighlight?: boolean } | null)?.cadAgentRegionHighlight ===
+        true,
+    );
+    assert.equal(remaining.length, 0, 'dispose 后必须彻底清除所有高亮网格零残留');
+  } finally {
+    bjsScene.dispose();
+    engine.dispose();
+  }
 });

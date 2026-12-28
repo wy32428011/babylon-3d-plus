@@ -1523,6 +1523,12 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
     }
 
     runtime.registerHostSceneObservers();
+    let cadPlacementHighlightRuntime:
+      | import('../../runtime/babylon/overlays/CadPlacementRegionHighlightRuntime').CadPlacementRegionHighlightRuntime
+      | null = null;
+    let activeCadHighlightKey: string | null = null;
+    let cadHighlightRequestSeq = 0;
+
     const unregisterAgentViewportBridge = registerSceneViewportDiagnosticBridge({
       collectRuntimeTelemetry: () => {
         const curViewport = viewportRef.current;
@@ -1680,6 +1686,62 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
         }
         return false;
       },
+      highlightCadPlacementRegion: (payload, opts) => {
+        const curViewport = viewportRef.current;
+        if (!curViewport || curViewport.scene.isDisposed) return false;
+        activeCadHighlightKey = payload.highlightKey;
+        const reqSeq = ++cadHighlightRequestSeq;
+
+        void import('../../runtime/babylon/overlays/CadPlacementRegionHighlightRuntime')
+          .then(({ CadPlacementRegionHighlightRuntime }) => {
+            if (reqSeq !== cadHighlightRequestSeq || !viewportRef.current || viewportRef.current.scene.isDisposed) {
+              return;
+            }
+            if (!cadPlacementHighlightRuntime) {
+              cadPlacementHighlightRuntime = new CadPlacementRegionHighlightRuntime(
+                viewportRef.current.scene,
+              );
+            }
+            cadPlacementHighlightRuntime.show(payload);
+          })
+          .catch((err) => {
+            console.warn('加载 CAD 区域高亮覆盖层失败：', err);
+          });
+
+        if (opts?.focusCamera !== false) {
+          manualRoamRef.current?.setEnabled(false);
+          const span = Math.max(payload.bounds.widthMeters, payload.bounds.depthMeters, 2.5);
+          const radiusMeters = Math.max(2.2, span * 0.68);
+          const curScene = sceneDocumentRef.current;
+          const baseViewDist = curScene?.sceneSettings.camera.viewDistance ?? 2000;
+          curViewport.setViewDistance(
+            Math.min(20000, Math.max(baseViewDist, Math.ceil(radiusMeters * 5))),
+          );
+          curViewport.focusOnBounds(
+            {
+              center: {
+                x: payload.bounds.centerX,
+                y: Number.isFinite(payload.groundYMeters) ? payload.groundYMeters : 0,
+                z: payload.bounds.centerZ,
+              },
+              radiusMeters,
+            },
+            {
+              animate: true,
+              maxRadiusMeters: Number.POSITIVE_INFINITY,
+              useModelFocusAngle: false,
+              ensureBoundsVisible: true,
+            },
+          );
+        }
+        return true;
+      },
+      clearCadPlacementHighlight: () => {
+        cadHighlightRequestSeq += 1;
+        activeCadHighlightKey = null;
+        cadPlacementHighlightRuntime?.clear();
+      },
+      getActiveCadPlacementHighlightKey: () => activeCadHighlightKey,
     });
     const initializedPerformanceMonitor = performanceMonitor;
     const canvas = canvasRef.current;
@@ -1710,6 +1772,10 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
         preservedViewportViewRef.current = null;
         console.warn('释放 Scene View 时相机视图不可保存。', error);
       }
+      cadHighlightRequestSeq += 1;
+      activeCadHighlightKey = null;
+      cadPlacementHighlightRuntime?.dispose();
+      cadPlacementHighlightRuntime = null;
       unregisterAgentViewportBridge();
       skyboxStatus.dispose();
       syncViewportRenderSize = null;

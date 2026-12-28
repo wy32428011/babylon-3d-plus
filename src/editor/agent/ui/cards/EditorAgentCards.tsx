@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   hasEditorAgentFeature,
   type ActionConfirmationCardPayload,
@@ -29,8 +29,12 @@ import { useEditorStore } from '../../../store/editorStore';
 import { useAgentLicenseLiteStore } from '../../store/agentLicenseLiteStore';
 import { useEditorAgentStore } from '../../store/editorAgentStore';
 import {
+  clearActiveCadPlacementRegionHighlight,
+  getActiveCadPlacementHighlightKeySnapshot,
   getSceneViewportDiagnosticBridge,
   openAgentHostDialog,
+  subscribeCadPlacementHighlightChange,
+  triggerCadPlacementRegionHighlight,
 } from '../../ViewportDiagnosticBridge';
 import {
   getRegisteredParametricWorkbenchSessionHook,
@@ -1867,27 +1871,24 @@ export function CadEquipmentPlacementPlanCard({
     hasEditorAgentFeature(licenseStatus, 'agent.tools.write') &&
     hasEditorAgentFeature(licenseStatus, 'agent.cad.build');
 
+  const searchInputId = useId();
   const [isRecalculating, setRecalculating] = useState(false);
-  const [groupOverrides, setGroupOverrides] = useState<
-    Record<
-      string,
-      {
-        placementMode: CadEquipmentPlacementMode;
-        assetPath: string | null;
-        rotationOffsetDeg: number;
-        autoFitParameters: boolean;
-      }
-    >
-  >(() => {
-    const initial: Record<
-      string,
-      {
-        placementMode: CadEquipmentPlacementMode;
-        assetPath: string | null;
-        rotationOffsetDeg: number;
-        autoFitParameters: boolean;
-      }
-    > = {};
+  const [selectedRegionFilterId, setSelectedRegionFilterId] = useState<string | null>(null);
+  const [assetSearchQuery, setAssetSearchQuery] = useState('');
+  const [activeHighlightKey, setActiveHighlightKey] = useState<string | null>(() =>
+    getActiveCadPlacementHighlightKeySnapshot(),
+  );
+  const recalcSeqRef = useRef(0);
+
+  type GroupOverrideEntry = {
+    placementMode: CadEquipmentPlacementMode;
+    assetPath: string | null;
+    rotationOffsetDeg: number;
+    autoFitParameters: boolean;
+  };
+
+  const [groupOverrides, setGroupOverrides] = useState<Record<string, GroupOverrideEntry>>(() => {
+    const initial: Record<string, GroupOverrideEntry> = {};
     for (const g of card.groups) {
       initial[g.groupKey] = {
         placementMode: g.placementMode,
@@ -1899,7 +1900,29 @@ export function CadEquipmentPlacementPlanCard({
     return initial;
   });
 
-  const handleRecalculate = async () => {
+  useEffect(() => {
+    return subscribeCadPlacementHighlightChange((nextKey) => {
+      setActiveHighlightKey(nextKey);
+    });
+  }, []);
+
+  useEffect(() => {
+    setGroupOverrides((prev) => {
+      const next: Record<string, GroupOverrideEntry> = { ...prev };
+      for (const g of card.groups) {
+        next[g.groupKey] = {
+          placementMode: g.placementMode,
+          assetPath: g.selectedAssetPath,
+          rotationOffsetDeg: g.rotationOffsetDeg,
+          autoFitParameters: g.autoFitParameters,
+        };
+      }
+      return next;
+    });
+  }, [card.groups]);
+
+  const runRecalculate = async (nextOverrides: Record<string, GroupOverrideEntry>) => {
+    const seq = ++recalcSeqRef.current;
     setRecalculating(true);
     try {
       const mod = await import('../../toolRegistry');
@@ -1911,15 +1934,37 @@ export function CadEquipmentPlacementPlanCard({
         skipExistingWithinMeters: card.options.skipExistingWithinMeters,
         zoneNameFilter: card.options.zoneNameFilter,
         layerFilter: card.options.layerFilter,
-        groupOverrides,
+        groupOverrides: nextOverrides,
       });
-      if (updated) {
+      if (updated && seq === recalcSeqRef.current) {
         updateCadEquipmentPlacementCardInMessages(card.planId, updated);
       }
     } finally {
-      setRecalculating(false);
+      if (seq === recalcSeqRef.current) {
+        setRecalculating(false);
+      }
     }
   };
+
+  const applyGroupOverridePatch = (
+    groupKey: string,
+    current: GroupOverrideEntry,
+    patch: Partial<GroupOverrideEntry>,
+  ) => {
+    const mergedEntry: GroupOverrideEntry = { ...current, ...patch };
+    const nextOverrides: Record<string, GroupOverrideEntry> = {
+      ...groupOverrides,
+      [groupKey]: mergedEntry,
+    };
+    setGroupOverrides(nextOverrides);
+    void runRecalculate(nextOverrides);
+  };
+
+  const regions = card.regions ?? [];
+  const trimmedAssetQuery = assetSearchQuery.trim().toLowerCase();
+  const visibleGroups = selectedRegionFilterId
+    ? card.groups.filter((g) => g.regionId === selectedRegionFilterId)
+    : card.groups;
 
   const totalToCreate = card.counts.totalPlannedModels + card.counts.totalPlannedPlaceholders;
 
@@ -1930,21 +1975,26 @@ export function CadEquipmentPlacementPlanCard({
           <div className={styles.cardTitle}>{card.title}</div>
           <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
             图纸：{card.drawingName} · 单位：{card.sourceUnitName}（×{card.unitScaleToMeters}）
+            {regions.length > 0 ? ` · 共划分 ${regions.length} 个空间区域` : ''}
             {card.options.zoneNameFilter ? ` · 分区筛选：${card.options.zoneNameFilter}` : ''}
           </div>
         </div>
-        <span className={styles.cardTag}>L1 CAD 设备摆放</span>
+        <span className={styles.cardTag}>
+          {isRecalculating ? '同步重算中…' : 'L1 CAD 设备摆放'}
+        </span>
       </div>
 
       <div className={styles.cardSummary}>{card.summary}</div>
 
       <div className={styles.metricGrid}>
         <div className={styles.metricCell}>
-          <span className={styles.metricLabel}>识别设备组</span>
-          <span className={styles.metricValue}>{card.counts.totalGroups} 类</span>
+          <span className={styles.metricLabel}>空间区域 / 设备组</span>
+          <span className={styles.metricValue}>
+            {Math.max(1, regions.length)} 区 / {card.counts.totalGroups} 类
+          </span>
         </div>
         <div className={styles.metricCell}>
-          <span className={styles.metricLabel}>已配真模 / 待指定</span>
+          <span className={styles.metricLabel}>已选真模 / 跳过</span>
           <span className={styles.metricValue}>
             {card.counts.matchedGroups} / {card.counts.unmatchedGroups}
           </span>
@@ -1961,9 +2011,129 @@ export function CadEquipmentPlacementPlanCard({
         </div>
       </div>
 
-      {card.groups.length > 0 ? (
+      {regions.length > 0 ? (
+        <div
+          className={styles.itemRow}
+          data-cad-region-navigator="true"
+          style={{
+            background: 'rgba(14, 116, 144, 0.12)',
+            border: '1px solid rgba(56, 189, 248, 0.28)',
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 6,
+              flexWrap: 'wrap',
+            }}
+          >
+            <strong style={{ color: '#bae6fd', fontSize: 11.5 }}>
+              图纸空间区域导览（点击即可在 3D 场景高亮显示并飞往该区域核对模型）
+            </strong>
+            {activeHighlightKey ? (
+              <button
+                className={styles.iconBtn}
+                data-cad-clear-highlight="true"
+                onClick={() => clearActiveCadPlacementRegionHighlight()}
+                type="button"
+              >
+                清除场景高亮
+              </button>
+            ) : null}
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+            <button
+              className={styles.iconBtn}
+              onClick={() => {
+                setSelectedRegionFilterId(null);
+                clearActiveCadPlacementRegionHighlight();
+              }}
+              style={
+                selectedRegionFilterId === null
+                  ? {
+                      borderColor: '#38bdf8',
+                      background: 'rgba(56, 189, 248, 0.2)',
+                      color: '#f0f9ff',
+                    }
+                  : undefined
+              }
+              type="button"
+            >
+              全部区域 ({card.groups.length}组)
+            </button>
+            {regions.map((reg) => {
+              const isSelected = selectedRegionFilterId === reg.regionId;
+              const isHighlighted = activeHighlightKey === reg.highlightPayload.highlightKey;
+              return (
+                <button
+                  key={reg.regionId}
+                  className={styles.iconBtn}
+                  data-cad-region-chip={reg.regionId}
+                  onClick={() => {
+                    const nextFilter = isSelected ? null : reg.regionId;
+                    setSelectedRegionFilterId(nextFilter);
+                    triggerCadPlacementRegionHighlight(reg.highlightPayload, {
+                      focusCamera: true,
+                      toggleIfSame: isSelected && isHighlighted,
+                    });
+                  }}
+                  style={
+                    isHighlighted || isSelected
+                      ? {
+                          borderColor: '#38bdf8',
+                          background: isHighlighted
+                            ? 'rgba(14, 165, 233, 0.32)'
+                            : 'rgba(56, 189, 248, 0.16)',
+                          color: '#f0f9ff',
+                        }
+                      : undefined
+                  }
+                  title={`范围：${reg.boundsText}（点击在 3D 视口高亮整片区域并聚焦相机）`}
+                  type="button"
+                >
+                  {isHighlighted ? '✦ ' : '📍 '}
+                  {reg.regionName} ({reg.groupCount}组·{reg.featureCount}处)
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      {card.availableModelAssets && card.availableModelAssets.length > 6 ? (
+        <search style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+          <label
+            htmlFor={searchInputId}
+            style={{ fontSize: 11, color: '#94a3b8', fontWeight: 500 }}
+          >
+            快速检索替换模型库（共 {card.availableModelAssets.length} 个可用模型，切换下拉即自动生效）
+          </label>
+          <input
+            autoCapitalize="none"
+            autoCorrect="off"
+            id={searchInputId}
+            onChange={(e) => setAssetSearchQuery(e.target.value)}
+            placeholder="输入关键字（如：输送、货架、堆垛机、提升机、CV）过滤下方可选模型…"
+            spellCheck={false}
+            style={{
+              background: '#090e17',
+              color: '#f8fafc',
+              border: '1px solid #334155',
+              borderRadius: 4,
+              padding: '4px 8px',
+              fontSize: 11.5,
+            }}
+            type="search"
+            value={assetSearchQuery}
+          />
+        </search>
+      ) : null}
+
+      {visibleGroups.length > 0 ? (
         <div className={styles.itemList}>
-          {card.groups.map((g) => {
+          {visibleGroups.map((g) => {
             const ov = groupOverrides[g.groupKey] ?? {
               placementMode: g.placementMode,
               assetPath: g.selectedAssetPath,
@@ -1977,86 +2147,208 @@ export function CadEquipmentPlacementPlanCard({
                   ? '__placeholder__'
                   : ov.assetPath || '__skip__';
 
+            const isGroupHighlighted =
+              Boolean(g.highlightPayload) &&
+              activeHighlightKey === g.highlightPayload?.highlightKey;
+            const confidence = g.recommendationConfidence ?? 'none';
+
+            const recommendedPathSet = new Set(g.recommendedAssets.map((r) => r.assetPath));
+            const filteredLibraryAssets = (card.availableModelAssets ?? []).filter((asset) => {
+              if (asset.assetPath === ov.assetPath) return true;
+              if (!trimmedAssetQuery) return !recommendedPathSet.has(asset.assetPath);
+              const hay = `${asset.displayName} ${asset.deviceType ?? ''} ${asset.assetPath}`.toLowerCase();
+              return hay.includes(trimmedAssetQuery);
+            });
+
+            let badgeText = '暂不摆放(跳过)';
+            let badgeClass = styles.cardTag;
+            if (ov.placementMode === 'placeholder') {
+              badgeText = '3D 占位体块';
+              badgeClass = `${styles.cardTag} ${styles.cardTagWarning}`;
+            } else if (ov.placementMode === 'model_asset') {
+              if (confidence === 'manual') {
+                badgeText = '✎ 已手动替换';
+                badgeClass = `${styles.cardTag} ${styles.cardTagSuccess}`;
+              } else if (confidence === 'low') {
+                badgeText = '⚠ 近似推荐 · 请高亮核对';
+                badgeClass = `${styles.cardTag} ${styles.cardTagWarning}`;
+              } else {
+                const topScore = g.recommendedAssets.find(
+                  (r) => r.assetPath === ov.assetPath,
+                )?.matchScore;
+                badgeText = topScore ? `★ 智能推荐 (${topScore}分)` : '★ 智能推荐';
+                badgeClass = `${styles.cardTag} ${styles.cardTagSuccess}`;
+              }
+            }
+
             return (
-              <div key={g.groupKey} className={styles.itemRow}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+              <div
+                key={g.groupKey}
+                className={styles.itemRow}
+                style={
+                  isGroupHighlighted
+                    ? {
+                        borderColor: '#38bdf8',
+                        boxShadow: '0 0 0 1px rgba(56, 189, 248, 0.35)',
+                        background: 'rgba(14, 116, 144, 0.16)',
+                      }
+                    : undefined
+                }
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 6,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span
+                    style={{
+                      fontSize: 10.5,
+                      color: '#7dd3fc',
+                      background: 'rgba(15, 23, 42, 0.75)',
+                      border: '1px solid rgba(56, 189, 248, 0.25)',
+                      borderRadius: 4,
+                      padding: '1px 6px',
+                    }}
+                  >
+                    区域：{g.regionLabel || '图纸核心区'}
+                  </span>
+                  {g.highlightPayload ? (
+                    <button
+                      className={styles.iconBtn}
+                      data-cad-group-highlight={g.groupKey}
+                      onClick={() =>
+                        triggerCadPlacementRegionHighlight(g.highlightPayload!, {
+                          focusCamera: true,
+                          toggleIfSame: true,
+                        })
+                      }
+                      style={
+                        isGroupHighlighted
+                          ? {
+                              borderColor: '#38bdf8',
+                              background: 'rgba(14, 165, 233, 0.32)',
+                              color: '#f0f9ff',
+                            }
+                          : undefined
+                      }
+                      title="在 3D 视口内高亮圈出这组设备所在区域与每一处轮廓朝向，并将镜头聚焦过去核对"
+                      type="button"
+                    >
+                      {isGroupHighlighted
+                        ? '✦ 场景高亮中（再点取消）'
+                        : `📍 在场景高亮定位 (${g.featureCount}处)`}
+                    </button>
+                  ) : null}
+                </div>
+
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    gap: 6,
+                    flexWrap: 'wrap',
+                    marginTop: 2,
+                  }}
+                >
                   <strong style={{ color: '#e0f2fe' }}>{g.displayName}</strong>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <code style={{ fontSize: 10.5, color: '#7dd3fc' }}>
+                    <code style={{ fontSize: 10.5, color: '#cbd5e1' }}>
                       {g.featureCount} 处 · {g.avgDimensionsMeters}
                     </code>
-                    <span
-                      className={`${styles.cardTag} ${
-                        ov.placementMode === 'model_asset'
-                          ? styles.cardTagSuccess
-                          : ov.placementMode === 'placeholder'
-                            ? styles.cardTagWarning
-                            : ''
-                      }`}
-                    >
-                      {ov.placementMode === 'model_asset'
-                        ? '真实模型'
-                        : ov.placementMode === 'placeholder'
-                          ? '3D 占位体块'
-                          : '待指定(跳过)'}
-                    </span>
+                    <span className={badgeClass}>{badgeText}</span>
                   </div>
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 90px', gap: 6, marginTop: 4, fontSize: 11 }}>
+                {g.recommendationReason && ov.placementMode === 'model_asset' ? (
+                  <div style={{ fontSize: 10.5, color: confidence === 'low' ? '#fde68a' : '#94a3b8' }}>
+                    推荐依据：{g.recommendationReason}
+                  </div>
+                ) : null}
+
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: '1fr 90px',
+                    gap: 6,
+                    marginTop: 4,
+                    fontSize: 11,
+                  }}
+                >
                   <select
-                    aria-label={`为 ${g.displayName} 选择模型或摆放模式`}
-                    style={{ background: '#090e17', color: '#e0f2fe', colorScheme: 'dark', border: '1px solid #334155', borderRadius: 4, padding: '3px 6px' }}
+                    aria-label={`为 ${g.displayName} 选择或替换模型`}
+                    style={{
+                      background: '#090e17',
+                      color: '#e0f2fe',
+                      colorScheme: 'dark',
+                      border: '1px solid #334155',
+                      borderRadius: 4,
+                      padding: '4px 6px',
+                    }}
                     value={selectVal}
                     onChange={(e) => {
                       const val = e.target.value;
-                      setGroupOverrides((prev) => ({
-                        ...prev,
-                        [g.groupKey]: {
-                          ...ov,
-                          placementMode:
-                            val === '__skip__'
-                              ? 'skip'
-                              : val === '__placeholder__'
-                                ? 'placeholder'
-                                : 'model_asset',
-                          assetPath:
-                            val === '__skip__' || val === '__placeholder__' ? null : val,
-                        },
-                      }));
+                      applyGroupOverridePatch(g.groupKey, ov, {
+                        placementMode:
+                          val === '__skip__'
+                            ? 'skip'
+                            : val === '__placeholder__'
+                              ? 'placeholder'
+                              : 'model_asset',
+                        assetPath:
+                          val === '__skip__' || val === '__placeholder__' ? null : val,
+                      });
                     }}
                   >
-                    <option value="__skip__">待指定模型（默认跳过不摆放）</option>
-                    <option value="__placeholder__">生成带尺寸 3D 占位体块</option>
                     {g.recommendedAssets.length > 0 ? (
-                      <optgroup label="智能推荐真实模型">
+                      <optgroup label="★ 智能推荐真实模型（按匹配度排序）">
                         {g.recommendedAssets.map((rec) => (
                           <option key={`rec_${rec.assetPath}`} value={rec.assetPath}>
-                            ★ {rec.displayName} ({rec.matchScore}分)
+                            ★ {rec.displayName} ({rec.matchScore}分 · {rec.matchReason})
                           </option>
                         ))}
                       </optgroup>
                     ) : null}
-                    {card.availableModelAssets && card.availableModelAssets.length > 0 ? (
-                      <optgroup label="项目模型库全部资产">
-                        {card.availableModelAssets.map((asset) => (
+                    {filteredLibraryAssets.length > 0 ? (
+                      <optgroup
+                        label={
+                          trimmedAssetQuery
+                            ? `搜索匹配模型 (${filteredLibraryAssets.length})`
+                            : '项目模型库其他可用模型'
+                        }
+                      >
+                        {filteredLibraryAssets.map((asset) => (
                           <option key={`all_${asset.assetPath}`} value={asset.assetPath}>
                             {asset.displayName}
+                            {asset.deviceType ? ` [${asset.deviceType}]` : ''}
                           </option>
                         ))}
                       </optgroup>
                     ) : null}
+                    <optgroup label="占位或跳过选项">
+                      <option value="__placeholder__">生成带尺寸 3D 占位体块</option>
+                      <option value="__skip__">暂不摆放此组设备（跳过）</option>
+                    </optgroup>
                   </select>
 
                   <select
                     aria-label={`${g.displayName} 朝向偏置`}
-                    style={{ background: '#090e17', color: '#e0f2fe', colorScheme: 'dark', border: '1px solid #334155', borderRadius: 4, padding: '3px 4px' }}
+                    style={{
+                      background: '#090e17',
+                      color: '#e0f2fe',
+                      colorScheme: 'dark',
+                      border: '1px solid #334155',
+                      borderRadius: 4,
+                      padding: '4px 4px',
+                    }}
                     value={ov.rotationOffsetDeg}
                     onChange={(e) =>
-                      setGroupOverrides((prev) => ({
-                        ...prev,
-                        [g.groupKey]: { ...ov, rotationOffsetDeg: Number(e.target.value) },
-                      }))
+                      applyGroupOverridePatch(g.groupKey, ov, {
+                        rotationOffsetDeg: Number(e.target.value),
+                      })
                     }
                   >
                     <option value={0}>朝向 0°</option>
@@ -2066,7 +2358,52 @@ export function CadEquipmentPlacementPlanCard({
                   </select>
                 </div>
 
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6, fontSize: 11, color: '#94a3b8' }}>
+                {g.recommendedAssets.length > 1 ? (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: 4,
+                      marginTop: 2,
+                      fontSize: 10.5,
+                    }}
+                  >
+                    <span style={{ color: '#94a3b8' }}>一键换为候选：</span>
+                    {g.recommendedAssets
+                      .filter((rec) => rec.assetPath !== ov.assetPath || ov.placementMode !== 'model_asset')
+                      .slice(0, 3)
+                      .map((rec) => (
+                        <button
+                          key={`quick_${rec.assetPath}`}
+                          className={styles.iconBtn}
+                          onClick={() =>
+                            applyGroupOverridePatch(g.groupKey, ov, {
+                              placementMode: 'model_asset',
+                              assetPath: rec.assetPath,
+                            })
+                          }
+                          style={{ padding: '1px 6px', fontSize: 10.5 }}
+                          title={rec.matchReason}
+                          type="button"
+                        >
+                          {rec.displayName} ({rec.matchScore}分)
+                        </button>
+                      ))}
+                  </div>
+                ) : null}
+
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 6,
+                    fontSize: 11,
+                    color: '#94a3b8',
+                  }}
+                >
                   <span>
                     图层：{g.layerName}
                     {g.sampleAssetCodes.length > 0
@@ -2077,10 +2414,9 @@ export function CadEquipmentPlacementPlanCard({
                     <input
                       checked={ov.autoFitParameters}
                       onChange={(e) =>
-                        setGroupOverrides((prev) => ({
-                          ...prev,
-                          [g.groupKey]: { ...ov, autoFitParameters: e.target.checked },
-                        }))
+                        applyGroupOverridePatch(g.groupKey, ov, {
+                          autoFitParameters: e.target.checked,
+                        })
                       }
                       type="checkbox"
                     />
@@ -2099,14 +2435,17 @@ export function CadEquipmentPlacementPlanCard({
         </div>
       ) : null}
 
-      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+        <span style={{ fontSize: 10.5, color: '#94a3b8' }}>
+          提示：切换上方下拉框或候选模型会自动更新方案；可先点「在场景高亮定位」核对图纸区域。
+        </span>
         <button
           className={styles.secondaryBtn}
           disabled={isRecalculating}
-          onClick={() => void handleRecalculate()}
+          onClick={() => void runRecalculate(groupOverrides)}
           type="button"
         >
-          {isRecalculating ? '重算摆放方案中…' : '刷新摆放方案与参数预览'}
+          {isRecalculating ? '重算中…' : '重新核对刷新'}
         </button>
       </div>
 
@@ -2124,11 +2463,11 @@ export function CadEquipmentPlacementPlanCard({
             ? '已在下方附带 L2 二次确认卡片，确认后单步写入场景（支持 Ctrl+Z 撤销）'
             : totalToCreate > 0
               ? '确认后将按 createModelEntity 规范完整创建并保留遥测与货格能力'
-              : '请先为上方设备组挑选真实模型或占位体块并点击「刷新摆放方案」'}
+              : '当前无待创建设备，请先为上方设备组挑选真实模型或 3D 占位体块'}
         </span>
         <button
           className={styles.primaryBtn}
-          disabled={!canExecute || totalToCreate === 0}
+          disabled={!canExecute || totalToCreate === 0 || isRecalculating}
           onClick={() => void issueConfirmationForCadEquipmentPlacement(card, sceneSessionId)}
           type="button"
         >

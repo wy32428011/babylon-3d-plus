@@ -634,11 +634,57 @@ export interface CadAlignmentPreviewCardPayload {
 
 export type CadEquipmentPlacementMode = 'model_asset' | 'placeholder' | 'skip';
 
+export type CadPlacementRecommendationConfidence =
+  | 'high'
+  | 'medium'
+  | 'low'
+  | 'manual'
+  | 'none';
+
+export interface CadPlacementHighlightSpot {
+  centerX: number;
+  centerZ: number;
+  lengthMeters: number;
+  depthMeters: number;
+  rotationY: number;
+  label?: string;
+}
+
+export interface CadPlacementHighlightRegionPayload {
+  highlightKey: string;
+  regionTitle: string;
+  accentColor?: string;
+  groundYMeters: number;
+  bounds: {
+    minX: number;
+    maxX: number;
+    minZ: number;
+    maxZ: number;
+    centerX: number;
+    centerZ: number;
+    widthMeters: number;
+    depthMeters: number;
+  };
+  spots: CadPlacementHighlightSpot[];
+}
+
+export interface CadEquipmentPlacementRegionSummary {
+  regionId: string;
+  regionName: string;
+  regionSource: 'cad_zone' | 'cad_annotation' | 'spatial_quadrant';
+  boundsText: string;
+  groupCount: number;
+  featureCount: number;
+  groupKeys: string[];
+  highlightPayload: CadPlacementHighlightRegionPayload;
+}
+
 export interface CadEquipmentPlacementCandidateAsset {
   assetPath: string;
   sourceUrl: string;
   displayName: string;
   deviceType?: string;
+  thumbnailUrl?: string;
   hasParameters?: boolean;
   matchScore: number;
   matchReason: string;
@@ -651,6 +697,8 @@ export interface CadEquipmentPlacementGroupSummary {
   categoryLabel: string;
   layerName: string;
   blockName: string | null;
+  regionId?: string;
+  regionLabel?: string;
   featureCount: number;
   plannedCreateCount: number;
   skippedExistingCount: number;
@@ -658,11 +706,14 @@ export interface CadEquipmentPlacementGroupSummary {
   placementMode: CadEquipmentPlacementMode;
   selectedAssetPath: string | null;
   selectedAssetName: string | null;
+  recommendationConfidence?: CadPlacementRecommendationConfidence;
+  recommendationReason?: string | null;
   rotationOffsetDeg: number;
   autoFitParameters: boolean;
   sampleAssetCodes: string[];
   parameterPreviewText?: string | null;
   recommendedAssets: CadEquipmentPlacementCandidateAsset[];
+  highlightPayload?: CadPlacementHighlightRegionPayload;
 }
 
 export interface CadEquipmentPlacementPlanCardPayload {
@@ -690,6 +741,7 @@ export interface CadEquipmentPlacementPlanCardPayload {
     totalSkippedExisting: number;
     totalParametricFitted: number;
   };
+  regions?: CadEquipmentPlacementRegionSummary[];
   groups: CadEquipmentPlacementGroupSummary[];
   availableModelAssets?: CadEnvPlanModelAssetOption[];
   warnings: string[];
@@ -728,6 +780,8 @@ export interface CadEnvPlanModelAssetOption {
   sourceUrl: string;
   displayName: string;
   deviceType?: string;
+  thumbnailUrl?: string;
+  hasParameters?: boolean;
 }
 
 export interface CadEnvPlanCardPayload {

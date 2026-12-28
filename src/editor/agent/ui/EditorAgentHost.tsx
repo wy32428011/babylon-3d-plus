@@ -6,6 +6,7 @@ import {
   useAgentLicenseLiteStore,
 } from '../store/agentLicenseLiteStore';
 import { useEditorAgentStore } from '../store/editorAgentStore';
+import { clearActiveCadPlacementRegionHighlight } from '../ViewportDiagnosticBridge';
 import { EditorAgentDrawer } from './EditorAgentDrawer';
 import { EditorAgentFloatingOrb } from './EditorAgentFloatingOrb';
 import { EditorAgentKnowledgeDialog } from './EditorAgentKnowledgeDialog';
@@ -87,6 +88,15 @@ export function EditorAgentHost() {
     if (typeof document === 'undefined') return;
     setDockTarget(document.getElementById(EDITOR_AGENT_DOCK_SLOT_ID));
   }, [displayMode, drawerOpen]);
+
+  useEffect(() => {
+    if (!visibility.showDrawer) {
+      clearActiveCadPlacementRegionHighlight();
+    }
+    return () => {
+      clearActiveCadPlacementRegionHighlight();
+    };
+  }, [visibility.showDrawer]);
 
   if (!visibility.licensed) return null;
 

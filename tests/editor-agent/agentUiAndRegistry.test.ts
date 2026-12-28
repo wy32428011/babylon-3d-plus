@@ -29,6 +29,7 @@ const ssrEntries = [
   'src/editor/agent/toolRegistry.ts',
   'src/editor/model/SceneDocument.ts',
   'src/editor/commands/CommandHistory.ts',
+  'src/editor/agent/ViewportDiagnosticBridge.ts',
 ];
 
 const helperEntryPath = path.join(temporaryDir, 'entry.tsx');
@@ -68,6 +69,7 @@ const bundle = (await import(
   mod5: typeof import('../../src/editor/agent/toolRegistry.ts');
   mod6: typeof import('../../src/editor/model/SceneDocument.ts');
   mod7: typeof import('../../src/editor/commands/CommandHistory.ts');
+  mod8: typeof import('../../src/editor/agent/ViewportDiagnosticBridge.ts');
 };
 
 const {
@@ -79,6 +81,7 @@ const {
   mod5: registryMod,
   mod6: sceneDocMod,
   mod7: historyMod,
+  mod8: viewportBridgeMod,
 } = bundle;
 
 function makeLicenseSnapshot(
@@ -1099,6 +1102,33 @@ test('CAD 驱动场景构建 3.0：新卡片 SSR 零虚假健康分、快捷按�
         autoFitParameters: true,
         skipExistingWithinMeters: 0.5,
       },
+      regions: [
+        {
+          regionId: 'reg_asrs',
+          regionName: '立库存储区',
+          regionSource: 'cad_zone',
+          boundsText: 'X: -12.0~0.0m, Z: -0.6~5.6m',
+          groupCount: 1,
+          featureCount: 3,
+          groupKeys: ['grp_rack'],
+          highlightPayload: {
+            highlightKey: 'region:place_ssr_01:reg_asrs',
+            regionTitle: '立库存储区',
+            groundYMeters: 0,
+            bounds: {
+              minX: -12,
+              maxX: 0,
+              minZ: -0.6,
+              maxZ: 5.6,
+              centerX: -6,
+              centerZ: 2.5,
+              widthMeters: 12,
+              depthMeters: 6.2,
+            },
+            spots: [{ centerX: -6, centerZ: 0, lengthMeters: 12, depthMeters: 1.2, rotationY: 0 }],
+          },
+        },
+      ],
       groups: [
         {
           groupKey: 'grp_rack',
@@ -1107,12 +1137,18 @@ test('CAD 驱动场景构建 3.0：新卡片 SSR 零虚假健康分、快捷按�
           displayName: '货架 / 立库库位 (EQ-RACK)',
           layerName: 'EQ-RACK',
           blockName: null,
+          regionId: 'reg_asrs',
+          regionLabel: '立库存储区 [X: -12.0~0.0m, Z: -0.6~5.6m]',
           featureCount: 3,
+          plannedCreateCount: 3,
+          skippedExistingCount: 0,
           avgDimensionsMeters: '12.0m × 1.2m',
           sampleAssetCodes: ['RACK-A01', 'RACK-A02'],
           placementMode: 'model_asset',
           selectedAssetPath: 'Assets/Models/rack/model.glb',
           selectedAssetName: '高位重型货架',
+          recommendationConfidence: 'high',
+          recommendationReason: '匹配类型「货架 / 立库库位」 · 支持按 CAD 自动调参',
           recommendedAssets: [
             {
               assetPath: 'Assets/Models/rack/model.glb',
@@ -1122,7 +1158,31 @@ test('CAD 驱动场景构建 3.0：新卡片 SSR 零虚假健康分、快捷按�
               matchScore: 95,
               matchReason: '匹配设备类型',
             },
+            {
+              assetPath: 'Assets/Models/rack_light/model.glb',
+              sourceUrl: 'editor-asset://local/rack_light.glb',
+              displayName: '轻型料箱货架',
+              hasParameters: true,
+              matchScore: 76,
+              matchReason: '名称词根吻合',
+            },
           ],
+          highlightPayload: {
+            highlightKey: 'group:place_ssr_01:grp_rack',
+            regionTitle: '立库存储区 · 货架',
+            groundYMeters: 0,
+            bounds: {
+              minX: -12,
+              maxX: 0,
+              minZ: -0.6,
+              maxZ: 5.6,
+              centerX: -6,
+              centerZ: 2.5,
+              widthMeters: 12,
+              depthMeters: 6.2,
+            },
+            spots: [{ centerX: -6, centerZ: 0, lengthMeters: 12, depthMeters: 1.2, rotationY: 0 }],
+          },
           rotationOffsetDeg: 0,
           autoFitParameters: true,
           parameterPreviewText: 'length→12.5m, layers→6',
@@ -1134,13 +1194,27 @@ test('CAD 驱动场景构建 3.0：新卡片 SSR 零虚假健康分、快捷按�
           displayName: '通用自定义设备 (EQ-CUSTOM)',
           layerName: 'EQ-CUSTOM',
           blockName: null,
+          regionId: 'reg_ne',
+          regionLabel: '图纸东北区 [X: 12.9~15.1m, Z: 8.1~9.9m]',
           featureCount: 1,
+          plannedCreateCount: 1,
+          skippedExistingCount: 0,
           avgDimensionsMeters: '2.2m × 1.8m',
           sampleAssetCodes: ['MYSTERY-X9'],
-          placementMode: 'skip',
-          selectedAssetPath: null,
-          selectedAssetName: null,
-          recommendedAssets: [],
+          placementMode: 'model_asset',
+          selectedAssetPath: 'Assets/Models/stacker/model.glb',
+          selectedAssetName: '巷道堆垛机',
+          recommendationConfidence: 'low',
+          recommendationReason: '紧凑轮廓契合单机设备',
+          recommendedAssets: [
+            {
+              assetPath: 'Assets/Models/stacker/model.glb',
+              sourceUrl: 'editor-asset://local/stacker.glb',
+              displayName: '巷道堆垛机',
+              matchScore: 26,
+              matchReason: '紧凑轮廓契合单机设备',
+            },
+          ],
           rotationOffsetDeg: 0,
           autoFitParameters: true,
         },
@@ -1184,6 +1258,54 @@ test('CAD 驱动场景构建 3.0：新卡片 SSR 零虚假健康分、快捷按�
   );
   assert.match(paramHtml, /CAD 尺寸依据：/);
   assert.match(paramHtml, /CV-102/);
+
+  const placeHtml = renderToStaticMarkup(
+    React.createElement(cardsMod.EditorAgentCardRenderer, { card: cad3Cards[1] }),
+  );
+  assert.match(placeHtml, /data-cad-region-navigator="true"/);
+  assert.match(placeHtml, /data-cad-group-highlight="grp_rack"/);
+  assert.match(placeHtml, /在场景高亮定位/);
+  assert.match(placeHtml, /近似推荐 · 请高亮核对/);
+  assert.match(placeHtml, /一键换为候选/);
+
+  // 验证 ViewportDiagnosticBridge 的 CAD 区域高亮触发、toggle 再次点击取消与清除通知
+  let currentKey: string | null = null;
+  let observedKey: string | null = null;
+  const unsubHighlight = viewportBridgeMod.subscribeCadPlacementHighlightChange((k) => {
+    observedKey = k;
+  });
+  const unregBridge = viewportBridgeMod.registerSceneViewportDiagnosticBridge({
+    collectRuntimeTelemetry: () => null,
+    highlightCadPlacementRegion: (payload) => {
+      currentKey = payload.highlightKey;
+      return true;
+    },
+    clearCadPlacementHighlight: () => {
+      currentKey = null;
+    },
+    getActiveCadPlacementHighlightKey: () => currentKey,
+  });
+  try {
+    const sampleRegionPayload = (
+      cad3Cards[1] as Extract<EditorAgentUiCard, { cardType: 'cad_equipment_placement_plan' }>
+    ).regions![0].highlightPayload;
+    const activated = viewportBridgeMod.triggerCadPlacementRegionHighlight(sampleRegionPayload, {
+      focusCamera: true,
+      toggleIfSame: true,
+    });
+    assert.equal(activated, true);
+    assert.equal(observedKey, 'region:place_ssr_01:reg_asrs');
+    // 再次点击同一区域自动取消高亮
+    const toggledOff = viewportBridgeMod.triggerCadPlacementRegionHighlight(sampleRegionPayload, {
+      focusCamera: true,
+      toggleIfSame: true,
+    });
+    assert.equal(toggledOff, false);
+    assert.equal(observedKey, null);
+  } finally {
+    unsubHighlight();
+    unregBridge();
+  }
 
   // 3. 验证卡片原地刷新时（updateCadAlignmentCardInMessages / updateCadEquipmentPlacementCardInMessages）自动废止旧 confirmToken
   const alignWithConfirm: EditorAgentUiCard = {
