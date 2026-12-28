@@ -4,6 +4,7 @@ import { useDigitalTwinPublish } from '../deployment/useDigitalTwinPublish';
 import { ConsolePanel } from '../panels/ConsolePanel';
 import { HierarchyPanel } from '../panels/HierarchyPanel';
 import { InspectorPanel } from '../panels/InspectorPanel';
+import { ModelParametersFloatingWindow } from '../panels/ModelParametersFloatingWindow';
 import { ProjectPanel } from '../panels/ProjectPanel';
 import { SceneViewPanel } from '../panels/SceneViewPanel';
 import { isEntityEffectivelyLocked } from '../model/entityHierarchy';
@@ -75,6 +76,8 @@ export function EditorLayout({ onBackToHome, appUpdateState, onCheckForUpdate }:
   const [isDeploymentExportDialogOpen, setDeploymentExportDialogOpen] = useState(false);
   const [isDigitalTwinPublishDialogOpen, setDigitalTwinPublishDialogOpen] = useState(false);
   const [isHistoryReplaySettingsOpen, setHistoryReplaySettingsOpen] = useState(false);
+  const [isModelParametersFloatingOpen, setModelParametersFloatingOpen] = useState(false);
+  const [modelParametersFloatingFocusTick, setModelParametersFloatingFocusTick] = useState(0);
   const sceneSessionId = useEditorStore(state => state.sceneSessionId);
   const lightingManagerOpen = useEditorStore(state => state.lightingManagerOpen);
   const [performanceHudVisible, setPerformanceHudVisible] = useState(true);
@@ -131,6 +134,10 @@ export function EditorLayout({ onBackToHome, appUpdateState, onCheckForUpdate }:
   });
   const canUndo = useEditorStore((state) => state.history.undoStack.length > 0);
   const canRedo = useEditorStore((state) => state.history.redoStack.length > 0);
+
+  useEffect(() => {
+    setModelParametersFloatingOpen(false);
+  }, [sceneSessionId]);
 
   /** 进入全屏前收起 Console 弹窗，避免底栏被隐藏后对话框仍占着 Esc。 */
   const handleToggleSceneFullscreen = useCallback(async (): Promise<void> => {
@@ -487,9 +494,22 @@ export function EditorLayout({ onBackToHome, appUpdateState, onCheckForUpdate }:
           </div>
         </main>
         <aside className={styles.rightColumn} onMouseOverCapture={event => handleInspectorLabelMouseOver(event.target)}>
-          <InspectorPanel readOnly={isRuntimePreview} />
+          <InspectorPanel
+            readOnly={isRuntimePreview}
+            modelParametersFloatingOpen={isModelParametersFloatingOpen}
+            onOpenModelParametersFloating={() => setModelParametersFloatingOpen(true)}
+            onFocusModelParametersFloating={() => setModelParametersFloatingFocusTick((tick) => tick + 1)}
+            onCloseModelParametersFloating={() => setModelParametersFloatingOpen(false)}
+          />
         </aside>
       </div>
+      {isModelParametersFloatingOpen ? (
+        <ModelParametersFloatingWindow
+          focusRequestTick={modelParametersFloatingFocusTick}
+          onClose={() => setModelParametersFloatingOpen(false)}
+          readOnly={isRuntimePreview}
+        />
+      ) : null}
       <ScenePreparationOverlay cancelling={isCancellingLoading} onCancel={() => void handleBackToHome(true)} />
     </div>
   );

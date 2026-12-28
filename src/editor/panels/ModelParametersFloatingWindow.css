@@ -1,0 +1,541 @@
+/* ============================================================================
+ * 模型参数化配置：独立可拖动、可 8 方向缩放浮窗 + Inspector 内嵌入口样式
+ * 贴合「星枢工坊 · Prism Foundry」视觉系统，非模态不阻塞 3D 视口交互。
+ * ============================================================================ */
+
+.model-parameters-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--prism-border-subtle, rgb(148 179 219 / 16%));
+}
+
+.model-parameters-count {
+  color: var(--prism-text-secondary, #98acc7);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.model-parameters-float-btn,
+.model-parameters-dock-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid color-mix(in oklab, var(--prism-spatial, #38bdf8) 42%, var(--prism-border-subtle, rgb(148 179 219 / 16%)));
+  border-radius: var(--prism-radius-sm, 5px);
+  color: #cbeaff;
+  background: color-mix(in oklab, var(--prism-spatial, #38bdf8) 14%, var(--prism-surface-control, #222f44));
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.model-parameters-float-btn:hover,
+.model-parameters-dock-btn:hover {
+  border-color: var(--prism-spatial, #38bdf8);
+  color: #ffffff;
+  background: color-mix(in oklab, var(--prism-spatial, #38bdf8) 26%, var(--prism-surface-control-hover, #2b3b55));
+}
+
+.model-parameters-float-btn:focus-visible,
+.model-parameters-dock-btn:focus-visible,
+.mp-floating-action-btn:focus-visible {
+  outline: 2px solid var(--prism-spatial, #38bdf8);
+  outline-offset: 1px;
+}
+
+.model-parameters-floating-placeholder {
+  display: grid;
+  gap: 8px;
+  padding: 8px;
+  border: 1px dashed color-mix(in oklab, var(--prism-spatial, #38bdf8) 40%, var(--prism-border-subtle, rgb(148 179 219 / 16%)));
+  border-radius: var(--prism-radius-sm, 5px);
+  background: color-mix(in oklab, var(--prism-spatial, #38bdf8) 7%, var(--prism-surface-well, #101723));
+}
+
+.model-parameters-floating-placeholder-text {
+  margin: 0;
+  color: var(--prism-text-secondary, #98acc7);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.model-parameters-floating-placeholder-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.model-parameters-dock-btn-secondary {
+  border-color: var(--prism-border-subtle, rgb(148 179 219 / 16%));
+  color: var(--prism-text-primary, #eef4fc);
+  background: var(--prism-surface-control, #222f44);
+}
+
+.model-parameters-dock-btn-secondary:hover {
+  border-color: var(--prism-border-strong, rgb(148 179 219 / 30%));
+  background: var(--prism-surface-control-hover, #2b3b55);
+}
+
+/* ============================================================================
+ * 独立浮窗本体（z-index: 900：高于 3D HUD，低于右键菜单 1000 及模态弹窗 1100+）
+ * ============================================================================ */
+.mp-floating-window {
+  position: fixed;
+  z-index: 900;
+  display: grid;
+  grid-template-rows: 40px minmax(0, 1fr) 26px;
+  min-width: 180px;
+  min-height: 160px;
+  overflow: visible;
+  border: 1px solid var(--prism-border-strong, rgb(148 179 219 / 30%));
+  border-radius: var(--prism-radius-lg, 11px);
+  color: var(--prism-text-primary, #eef4fc);
+  background: color-mix(in oklab, var(--prism-surface-elevated, #1b2535) 94%, transparent);
+  backdrop-filter: blur(12px);
+  box-shadow:
+    0 20px 50px rgb(0 0 0 / 54%),
+    0 0 0 1px rgb(255 255 255 / 4%) inset;
+  animation: mp-floating-enter 160ms var(--prism-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.mp-floating-window[data-interacting='true'] {
+  user-select: none;
+  border-color: color-mix(in oklab, var(--prism-spatial, #38bdf8) 72%, var(--prism-border-strong, rgb(148 179 219 / 30%)));
+  box-shadow:
+    0 24px 60px rgb(0 0 0 / 62%),
+    0 0 0 1px color-mix(in oklab, var(--prism-spatial, #38bdf8) 45%, transparent);
+}
+
+.mp-floating-window[data-focus-pulse='true'] {
+  animation: mp-floating-focus-pulse 560ms var(--prism-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+@keyframes mp-floating-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes mp-floating-focus-pulse {
+  0% {
+    box-shadow:
+      0 20px 50px rgb(0 0 0 / 54%),
+      0 0 0 0 color-mix(in oklab, var(--prism-spatial, #38bdf8) 85%, transparent);
+  }
+
+  45% {
+    box-shadow:
+      0 22px 54px rgb(0 0 0 / 58%),
+      0 0 0 4px color-mix(in oklab, var(--prism-spatial, #38bdf8) 55%, transparent);
+  }
+
+  100% {
+    box-shadow:
+      0 20px 50px rgb(0 0 0 / 54%),
+      0 0 0 1px rgb(255 255 255 / 4%) inset;
+  }
+}
+
+/* 顶部拖拽标题栏 */
+.mp-floating-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 10px 0 12px;
+  border-bottom: 1px solid var(--prism-border-subtle, rgb(148 179 219 / 16%));
+  border-radius: var(--prism-radius-lg, 11px) var(--prism-radius-lg, 11px) 0 0;
+  background: linear-gradient(180deg, rgb(32 45 66 / 95%) 0%, rgb(20 28 40 / 95%) 100%);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.mp-floating-window[data-interacting='true'] .mp-floating-header {
+  cursor: grabbing;
+}
+
+.mp-floating-title-group {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mp-floating-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--prism-text-muted, #6c819e);
+}
+
+.mp-floating-title {
+  margin: 0;
+  flex-shrink: 0;
+  color: var(--prism-text-primary, #eef4fc);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.mp-floating-entity-chip {
+  min-width: 0;
+  padding: 2px 7px;
+  overflow: hidden;
+  border: 1px solid color-mix(in oklab, var(--prism-spatial, #38bdf8) 32%, transparent);
+  border-radius: 999px;
+  color: #bae6fd;
+  background: color-mix(in oklab, var(--prism-spatial, #38bdf8) 14%, var(--prism-surface-well, #101723));
+  font-size: 11px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mp-floating-status-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border: 1px solid color-mix(in oklab, var(--prism-light, #fbbf24) 40%, transparent);
+  border-radius: 999px;
+  color: #fde68a;
+  background: color-mix(in oklab, var(--prism-light, #fbbf24) 14%, var(--prism-surface-well, #101723));
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.mp-floating-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.mp-floating-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: var(--prism-radius-sm, 5px);
+  color: var(--prism-text-secondary, #98acc7);
+  background: transparent;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.mp-floating-action-btn:hover {
+  border-color: var(--prism-border-subtle, rgb(148 179 219 / 16%));
+  color: var(--prism-text-primary, #eef4fc);
+  background: var(--prism-surface-control, #222f44);
+}
+
+.mp-floating-action-btn-close:hover {
+  border-color: color-mix(in oklab, var(--prism-danger, #f87171) 45%, transparent);
+  color: #fecaca;
+  background: color-mix(in oklab, var(--prism-danger, #f87171) 20%, var(--prism-surface-control, #222f44));
+}
+
+/* 可滚动参数内容区（开启容器查询，拉宽后自动多列舒展排版） */
+.mp-floating-body {
+  min-width: 0;
+  min-height: 0;
+  padding: 12px 14px;
+  overflow: auto;
+  container-type: inline-size;
+  container-name: mp-floating-body;
+}
+
+.mp-floating-empty {
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 6px;
+  min-height: 140px;
+  padding: 16px;
+  border: 1px dashed var(--prism-border-subtle, rgb(148 179 219 / 16%));
+  border-radius: var(--prism-radius-md, 8px);
+  background: color-mix(in oklab, var(--prism-surface-well, #101723) 80%, transparent);
+  text-align: center;
+}
+
+.mp-floating-empty-title {
+  margin: 0;
+  color: var(--prism-text-primary, #eef4fc);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.mp-floating-empty-desc {
+  margin: 0;
+  max-width: 300px;
+  color: var(--prism-text-secondary, #98acc7);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* 浮窗内参数列表排版 */
+.model-parameters-floating-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px 14px;
+  align-items: start;
+}
+
+.model-parameters-floating-grid > .inspector-row,
+.model-parameters-floating-grid > .number-row {
+  grid-template-columns: minmax(104px, 36%) minmax(0, 1fr);
+  gap: 8px;
+}
+
+.model-parameters-floating-grid > .inspector-row > span,
+.model-parameters-floating-grid > .number-row > span {
+  color: var(--prism-text-secondary, #98acc7);
+  font-size: 12px;
+  line-height: 1.35;
+  overflow: visible;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+  white-space: normal;
+}
+
+.model-parameters-floating-grid > .inspector-row input,
+.model-parameters-floating-grid > .inspector-row select,
+.model-parameters-floating-grid > .number-row input {
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.model-parameters-floating-grid > .inspector-row input[type='checkbox'] {
+  justify-self: start;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--prism-spatial, #38bdf8);
+}
+
+.model-parameters-floating-grid > .inspector-row input[type='color'] {
+  height: 28px;
+  padding: 2px;
+}
+
+.model-parameters-floating-grid > .model-parameter-vector {
+  margin: 2px 0;
+  padding: 8px 10px 10px;
+  border: 1px solid var(--prism-border-subtle, rgb(148 179 219 / 16%));
+  border-radius: var(--prism-radius-md, 8px);
+  background: color-mix(in oklab, var(--prism-surface-card, #192334) 80%, var(--prism-surface-panel, #141c28));
+}
+
+.model-parameters-floating-grid > .model-parameter-vector > legend {
+  padding: 0 6px;
+  color: #d5e6fb;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.model-parameters-floating-grid > .model-parameter-vector > .number-row {
+  grid-template-columns: 24px minmax(0, 1fr);
+  gap: 6px;
+}
+
+.model-parameters-floating-grid > .model-parameter-vector > .number-row > input {
+  height: 26px;
+  padding: 0 7px;
+  font-size: 12px;
+}
+
+.model-parameters-floating-grid > .texture-parameter-row {
+  display: grid;
+  grid-template-columns: minmax(104px, 36%) minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+}
+
+.model-parameters-floating-grid > .texture-parameter-row > .texture-parameter-label {
+  padding-top: 4px;
+  color: var(--prism-text-secondary, #98acc7);
+  font-size: 12px;
+  overflow: visible;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+  white-space: normal;
+}
+
+/* 拉宽浮窗时，向量三轴自动横排；更宽时整个参数列表自动 2 列 / 3 列铺开 */
+@container mp-floating-body (min-width: 390px) {
+  .model-parameters-floating-grid > .model-parameter-vector {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+}
+
+@container mp-floating-body (min-width: 560px) {
+  .model-parameters-floating-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .model-parameters-floating-grid > .model-parameter-vector,
+  .model-parameters-floating-grid > .texture-parameter-row {
+    grid-column: 1 / -1;
+  }
+
+  .model-parameters-floating-grid > .texture-parameter-row {
+    grid-template-columns: minmax(110px, 18%) minmax(0, 1fr);
+  }
+}
+
+@container mp-floating-body (min-width: 860px) {
+  .model-parameters-floating-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+/* 底部微状态栏 */
+.mp-floating-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding: 0 22px 0 12px;
+  border-top: 1px solid var(--prism-border-subtle, rgb(148 179 219 / 16%));
+  border-radius: 0 0 var(--prism-radius-lg, 11px) var(--prism-radius-lg, 11px);
+  background: color-mix(in oklab, var(--prism-surface-panel, #141c28) 92%, transparent);
+  color: var(--prism-text-muted, #6c819e);
+  font-size: 11px;
+  user-select: none;
+}
+
+.mp-floating-footer-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mp-floating-footer-size {
+  flex-shrink: 0;
+  font-family: Consolas, 'SFMono-Regular', monospace;
+  font-size: 10px;
+  color: var(--prism-text-secondary, #98acc7);
+}
+
+/* 8 方向自由缩放热区 + 右下角斜纹视觉提示 */
+.mp-resize-handle {
+  position: absolute;
+  z-index: 3;
+  touch-action: none;
+}
+
+.mp-resize-handle-n {
+  top: -4px;
+  right: 10px;
+  left: 10px;
+  height: 8px;
+  cursor: ns-resize;
+}
+
+.mp-resize-handle-s {
+  right: 10px;
+  bottom: -4px;
+  left: 10px;
+  height: 8px;
+  cursor: ns-resize;
+}
+
+.mp-resize-handle-e {
+  top: 10px;
+  right: -4px;
+  bottom: 10px;
+  width: 8px;
+  cursor: ew-resize;
+}
+
+.mp-resize-handle-w {
+  top: 10px;
+  bottom: 10px;
+  left: -4px;
+  width: 8px;
+  cursor: ew-resize;
+}
+
+.mp-resize-handle-nw {
+  top: -4px;
+  left: -4px;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+}
+
+.mp-resize-handle-ne {
+  top: -4px;
+  right: -4px;
+  width: 14px;
+  height: 14px;
+  cursor: nesw-resize;
+}
+
+.mp-resize-handle-sw {
+  bottom: -4px;
+  left: -4px;
+  width: 14px;
+  height: 14px;
+  cursor: nesw-resize;
+}
+
+.mp-resize-handle-se {
+  right: -2px;
+  bottom: -2px;
+  width: 18px;
+  height: 18px;
+  cursor: nwse-resize;
+}
+
+.mp-resize-handle-se::after {
+  content: '';
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+  width: 10px;
+  height: 10px;
+  background: linear-gradient(
+    135deg,
+    transparent 35%,
+    rgb(148 179 219 / 52%) 35% 47%,
+    transparent 47% 65%,
+    rgb(148 179 219 / 68%) 65% 77%,
+    transparent 77%
+  );
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mp-floating-window,
+  .mp-floating-window[data-focus-pulse='true'] {
+    animation: none;
+  }
+}

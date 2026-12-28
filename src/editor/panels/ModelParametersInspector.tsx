@@ -21,6 +21,11 @@ type ModelParametersInspectorProps = {
   modelAsset: ModelAssetComponent;
   disabled?: boolean;
   compact?: boolean;
+  floating?: boolean;
+  isFloatingOpen?: boolean;
+  onOpenFloating?: () => void;
+  onFocusFloating?: () => void;
+  onCloseFloating?: () => void;
 };
 
 type DraftValues = Record<string, string>;
@@ -57,7 +62,16 @@ function getTexturePreviewUrl(value: ModelParameterValue | undefined): string | 
   return resolveBuiltInImageSourceUrl(value) ?? resolveSyncedImageSourceUrl(value);
 }
 
-export function ModelParametersInspector({ modelAsset, disabled = false, compact = false }: ModelParametersInspectorProps) {
+export function ModelParametersInspector({
+  modelAsset,
+  disabled = false,
+  compact = false,
+  floating = false,
+  isFloatingOpen = false,
+  onOpenFloating,
+  onFocusFloating,
+  onCloseFloating,
+}: ModelParametersInspectorProps) {
   const updateSelectedModelParameterValue = useEditorStore((state) => state.updateSelectedModelParameterValue);
   const previewSelectedModelParameterValue = useEditorStore((state) => state.previewSelectedModelParameterValue);
   const commitSelectedModelParameterValues = useEditorStore((state) => state.commitSelectedModelParameterValues);
@@ -269,7 +283,7 @@ export function ModelParametersInspector({ modelAsset, disabled = false, compact
           const draft = draftValues[draftKey] ?? String(getVectorAxisValue(currentValue, axis));
 
           return (
-            <label className="number-row" key={draftKey}>
+            <label className="number-row" data-axis={axis} key={draftKey}>
               <span>{axis.toUpperCase()}</span>
               <input
                 type="number"
@@ -386,9 +400,72 @@ export function ModelParametersInspector({ modelAsset, disabled = false, compact
     return renderTextureParameter(definition);
   }
 
+  if (floating) {
+    return (
+      <div className="model-parameters-floating-grid">
+        {config.parameters.map(renderParameter)}
+      </div>
+    );
+  }
+
+  const fieldsetClassName = compact
+    ? 'transform-fieldset model-parameters-fieldset model-parameters-fieldset-compact'
+    : 'transform-fieldset model-parameters-fieldset';
+
+  if (isFloatingOpen) {
+    return (
+      <fieldset className={fieldsetClassName}>
+        <legend>模型参数</legend>
+        <div className="model-parameters-floating-placeholder">
+          <p className="model-parameters-floating-placeholder-text">
+            模型参数（共 {config.parameters.length} 项）已在独立浮窗中打开，可在界面中自由拖动位置与调整大小。
+          </p>
+          <div className="model-parameters-floating-placeholder-actions">
+            {onFocusFloating ? (
+              <button
+                className="model-parameters-dock-btn"
+                onClick={onFocusFloating}
+                type="button"
+              >
+                定位浮窗
+              </button>
+            ) : null}
+            {onCloseFloating ? (
+              <button
+                className="model-parameters-dock-btn model-parameters-dock-btn-secondary"
+                onClick={onCloseFloating}
+                type="button"
+              >
+                收回面板
+              </button>
+            ) : null}
+          </div>
+        </div>
+      </fieldset>
+    );
+  }
+
   return (
-    <fieldset className={compact ? 'transform-fieldset model-parameters-fieldset model-parameters-fieldset-compact' : 'transform-fieldset model-parameters-fieldset'}>
+    <fieldset className={fieldsetClassName}>
       <legend>模型参数</legend>
+      {onOpenFloating ? (
+        <div className="model-parameters-toolbar">
+          <span className="model-parameters-count">共 {config.parameters.length} 项参数</span>
+          <button
+            aria-label="以独立浮窗打开模型参数"
+            className="model-parameters-float-btn"
+            onClick={onOpenFloating}
+            title="弹出独立浮窗，可随意拖动位置和调整大小"
+            type="button"
+          >
+            <svg aria-hidden="true" fill="none" height="12" viewBox="0 0 16 16" width="12">
+              <rect height="10" rx="1.6" stroke="currentColor" strokeWidth="1.4" width="11" x="2" y="4" />
+              <path d="M8.5 2h5.5v5.5M14 2 8.5 7.5" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.4" />
+            </svg>
+            <span>浮窗</span>
+          </button>
+        </div>
+      ) : null}
       {config.parameters.map(renderParameter)}
     </fieldset>
   );

@@ -146,6 +146,10 @@ function getTransformInputStep(field: TransformField): string {
 
 type InspectorPanelProps = {
   readOnly?: boolean;
+  modelParametersFloatingOpen?: boolean;
+  onOpenModelParametersFloating?: () => void;
+  onFocusModelParametersFloating?: () => void;
+  onCloseModelParametersFloating?: () => void;
 };
 
 function selectInspectorActions(state: ReturnType<typeof useEditorStore.getState>) {
@@ -882,7 +886,16 @@ export function InspectorPanel(props: InspectorPanelProps) {
               ) : null}
             </>
           ) : null}
-          <ModelParametersInspector modelAsset={modelAsset} disabled={isLocked} compact={isCompactModelInspector} />
+          <ModelParametersInspector
+            key={selectedEntity.id}
+            modelAsset={modelAsset}
+            disabled={isLocked}
+            compact={isCompactModelInspector}
+            isFloatingOpen={props.modelParametersFloatingOpen}
+            onOpenFloating={props.onOpenModelParametersFloating}
+            onFocusFloating={props.onFocusModelParametersFloating}
+            onCloseFloating={props.onCloseModelParametersFloating}
+          />
           <InspectionBindingInspector key={selectedEntity.id} modelAsset={modelAsset} disabled={isLocked} />
         </>
       ) : null}

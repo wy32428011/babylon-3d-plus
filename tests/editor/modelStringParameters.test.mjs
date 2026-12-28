@@ -244,13 +244,14 @@ test('模型参数全链路读取、同步并渲染 placeholder 属性', async (
           parameters: 'src/editor/model/modelParameters.ts',
           scanner: 'electron/ipc/modelPackageScanner.ts',
           inspector: 'src/editor/panels/ModelParametersInspector.tsx',
+          floatingGeometry: 'src/editor/panels/modelParametersFloatingGeometry.ts',
         },
         output: { entryFileNames: '[name].mjs' },
       },
     },
   });
-  const [modelParameters, scanner, inspector] = await Promise.all(
-    ['parameters', 'scanner', 'inspector'].map((name) =>
+  const [modelParameters, scanner, inspector, floatingGeometry] = await Promise.all(
+    ['parameters', 'scanner', 'inspector', 'floatingGeometry'].map((name) =>
       import(pathToFileURL(path.join(output, `${name}.mjs`)))),
   );
 
@@ -438,5 +439,120 @@ test('模型参数全链路读取、同步并渲染 placeholder 属性', async (
     assert.match(html, new RegExp(
       `${texLabel}可选贴图<\\/span>(?:(?!<select).)*<select(?![^>]*placeholder=)[^>]*>`,
     ));
+  });
+
+  await t.test('ModelParametersInspector 支持内嵌弹出入口、浮窗占位与独立浮窗网格渲染', () => {
+    const config = {
+      schema: 'babylon-editor.model-parameters',
+      version: 1,
+      parameters: [
+        { key: 'length', label: '长度', type: 'number', defaultValue: 2.5 },
+        { key: 'offset', label: '偏移', type: 'vector3', defaultValue: { x: 0, y: 1, z: 2 } },
+      ],
+      bindings: [],
+    };
+    const modelAsset = {
+      sourcePath: 'C:/Models/Conveyor.glb',
+      sourceUrl: 'editor-asset://local/Conveyor.glb',
+      parameterConfig: config,
+      parameterValues: modelParameters.createDefaultModelParameterValues(config),
+    };
+
+    const dockedHtml = renderToStaticMarkup(
+      createElement(inspector.ModelParametersInspector, {
+        modelAsset,
+        onOpenFloating: () => {},
+      }),
+    );
+    assert.match(dockedHtml, /class="model-parameters-float-btn"/);
+    assert.match(dockedHtml, /共 2 项参数/);
+
+    const placeholderHtml = renderToStaticMarkup(
+      createElement(inspector.ModelParametersInspector, {
+        modelAsset,
+        isFloatingOpen: true,
+        onFocusFloating: () => {},
+        onCloseFloating: () => {},
+      }),
+    );
+    assert.match(placeholderHtml, /class="model-parameters-floating-placeholder"/);
+    assert.match(placeholderHtml, /定位浮窗/);
+    assert.match(placeholderHtml, /收回面板/);
+    assert.doesNotMatch(placeholderHtml, /<input[^>]*type="number"/);
+
+    const floatingHtml = renderToStaticMarkup(
+      createElement(inspector.ModelParametersInspector, {
+        modelAsset,
+        floating: true,
+      }),
+    );
+    assert.match(floatingHtml, /class="model-parameters-floating-grid"/);
+    assert.doesNotMatch(floatingHtml, /<legend>模型参数<\/legend>/);
+    assert.match(floatingHtml, /<span>长度<\/span><input[^>]*type="number"/);
+    assert.match(floatingHtml, /data-axis="x"/);
+  });
+
+  await t.test('模型参数浮窗几何算法支持自由拖动、8 方向锚定缩放与持久化校验', () => {
+    const viewport = { width: 1600, height: 900 };
+    const defaultRect = floatingGeometry.createDefaultFloatingRect(viewport);
+    assert.equal(defaultRect.width, 420);
+    assert.equal(defaultRect.height, 520);
+    assert.ok(defaultRect.x >= 12 && defaultRect.x + defaultRect.width <= viewport.width - 12);
+    assert.ok(defaultRect.y >= 56);
+
+    // 自由拖动与防丢边界钳制
+    const moved = floatingGeometry.moveFloatingRect(defaultRect, -200, 120, viewport);
+    assert.equal(moved.x, defaultRect.x - 200);
+    assert.equal(moved.y, defaultRect.y + 120);
+    assert.equal(moved.width, defaultRect.width);
+    assert.equal(moved.height, defaultRect.height);
+
+    const clampedTopOut = floatingGeometry.moveFloatingRect(defaultRect, 0, -9999, viewport);
+    assert.equal(clampedTopOut.y, 0);
+    const clampedBottomOut = floatingGeometry.moveFloatingRect(defaultRect, 0, 9999, viewport);
+    assert.equal(clampedBottomOut.y, viewport.height - 44);
+    const clampedRightOut = floatingGeometry.moveFloatingRect(defaultRect, 9999, 0, viewport);
+    assert.equal(clampedRightOut.x, viewport.width - 140);
+    const clampedLeftOut = floatingGeometry.moveFloatingRect(defaultRect, -9999, 0, viewport);
+    assert.equal(clampedLeftOut.x, -(defaultRect.width - 140));
+
+    // SE 方向扩大与最小尺寸钳制
+    const resizedSe = floatingGeometry.resizeFloatingRect(defaultRect, 'se', 180, 90, viewport);
+    assert.equal(resizedSe.x, defaultRect.x);
+    assert.equal(resizedSe.y, defaultRect.y);
+    assert.equal(resizedSe.width, defaultRect.width + 180);
+    assert.equal(resizedSe.height, defaultRect.height + 90);
+
+    const shrunkSe = floatingGeometry.resizeFloatingRect(defaultRect, 'se', -999, -999, viewport);
+    assert.equal(shrunkSe.width, 300);
+    assert.equal(shrunkSe.height, 240);
+
+    // NW 方向缩放严格锚定右下角（不漂移）
+    const startRight = defaultRect.x + defaultRect.width;
+    const startBottom = defaultRect.y + defaultRect.height;
+    const resizedNw = floatingGeometry.resizeFloatingRect(defaultRect, 'nw', -100, -40, viewport);
+    assert.equal(resizedNw.x + resizedNw.width, startRight);
+    assert.equal(resizedNw.y + resizedNw.height, startBottom);
+    assert.equal(resizedNw.width, defaultRect.width + 100);
+    assert.equal(resizedNw.height, defaultRect.height + 40);
+
+    // NW 方向过度向内缩小时撞到最小宽高，右边界与底边界仍牢牢锚定
+    const shrunkNw = floatingGeometry.resizeFloatingRect(defaultRect, 'nw', 999, 999, viewport);
+    assert.equal(shrunkNw.width, 300);
+    assert.equal(shrunkNw.height, 240);
+    assert.equal(shrunkNw.x + shrunkNw.width, startRight);
+    assert.equal(shrunkNw.y + shrunkNw.height, startBottom);
+
+    // 持久化序列化与小视口自动纠偏
+    const serialized = floatingGeometry.serializeFloatingRect(resizedSe);
+    const restoredSmall = floatingGeometry.parseStoredFloatingRect(serialized, { width: 500, height: 400 });
+    assert.ok(restoredSmall);
+    assert.ok(restoredSmall.width <= 500 - 24);
+    assert.ok(restoredSmall.height <= 400 - 24);
+    assert.equal(floatingGeometry.parseStoredFloatingRect('not-json', viewport), null);
+    assert.equal(
+      floatingGeometry.parseStoredFloatingRect(JSON.stringify({ x: 10, y: 10, width: -5, height: 300 }), viewport),
+      null,
+    );
   });
 });
