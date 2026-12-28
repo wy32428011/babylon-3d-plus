@@ -28,6 +28,167 @@ import { getWindowEditorAgentApi, useAgentLicenseLiteStore } from './agentLicens
 
 export type AgentDisplayMode = 'drawer' | 'docked' | 'floating';
 
+export type AgentResizeDirection = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
+
+export interface AgentFloatingRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export const AGENT_PANEL_MIN_WIDTH = 340;
+export const AGENT_PANEL_MIN_HEIGHT = 360;
+export const AGENT_DRAWER_DEFAULT_WIDTH = 480;
+export const AGENT_DOCKED_DEFAULT_WIDTH = 460;
+export const AGENT_FLOATING_DEFAULT_SIZE = { width: 520, height: 720 } as const;
+const AGENT_TOOLBAR_TOP_SAFE_PX = 48;
+const AGENT_VIEWPORT_EDGE_PAD_PX = 8;
+
+/**
+ * 钳制右侧抽屉 (drawer) 或右侧停靠栏 (docked) 的宽度：
+ * - drawer 浮层最高可拉开至视口宽度 - 48px；
+ * - docked 分栏保留左侧层级树 + 中间 3D 视口 + Inspector 的安全最小宽度。
+ */
+export function clampSidePanelWidth(
+  width: number,
+  mode: 'drawer' | 'docked',
+  viewportWidth = 1440,
+): number {
+  const safeVw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1440;
+  const reservedPx = mode === 'docked' ? 680 : 48;
+  const maxW = Math.max(AGENT_PANEL_MIN_WIDTH, Math.floor(safeVw - reservedPx));
+  const candidate = Number.isFinite(width)
+    ? width
+    : mode === 'docked'
+      ? AGENT_DOCKED_DEFAULT_WIDTH
+      : AGENT_DRAWER_DEFAULT_WIDTH;
+  return Math.round(Math.min(maxW, Math.max(AGENT_PANEL_MIN_WIDTH, candidate)));
+}
+
+/** 钳制自由悬浮窗的坐标与宽高，确保标题栏与四边始终留在可视窗口内。 */
+export function clampFloatingWindowRect(
+  rect: AgentFloatingRect,
+  viewportWidth = 1440,
+  viewportHeight = 900,
+): AgentFloatingRect {
+  const safeVw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1440;
+  const safeVh = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 900;
+  const maxW = Math.max(
+    AGENT_PANEL_MIN_WIDTH,
+    Math.floor(safeVw - AGENT_VIEWPORT_EDGE_PAD_PX * 2),
+  );
+  const maxH = Math.max(
+    AGENT_PANEL_MIN_HEIGHT,
+    Math.floor(safeVh - AGENT_TOOLBAR_TOP_SAFE_PX - AGENT_VIEWPORT_EDGE_PAD_PX),
+  );
+  const width = Math.round(
+    Math.min(
+      maxW,
+      Math.max(
+        AGENT_PANEL_MIN_WIDTH,
+        Number.isFinite(rect.width) ? rect.width : AGENT_FLOATING_DEFAULT_SIZE.width,
+      ),
+    ),
+  );
+  const height = Math.round(
+    Math.min(
+      maxH,
+      Math.max(
+        AGENT_PANEL_MIN_HEIGHT,
+        Number.isFinite(rect.height) ? rect.height : AGENT_FLOATING_DEFAULT_SIZE.height,
+      ),
+    ),
+  );
+  const maxLeft = Math.max(
+    AGENT_VIEWPORT_EDGE_PAD_PX,
+    safeVw - width - AGENT_VIEWPORT_EDGE_PAD_PX,
+  );
+  const maxTop = Math.max(
+    AGENT_TOOLBAR_TOP_SAFE_PX,
+    safeVh - height - AGENT_VIEWPORT_EDGE_PAD_PX,
+  );
+  const x = Math.round(
+    Math.max(
+      AGENT_VIEWPORT_EDGE_PAD_PX,
+      Math.min(maxLeft, Number.isFinite(rect.x) ? rect.x : 80),
+    ),
+  );
+  const y = Math.round(
+    Math.max(
+      AGENT_TOOLBAR_TOP_SAFE_PX,
+      Math.min(maxTop, Number.isFinite(rect.y) ? rect.y : 72),
+    ),
+  );
+  return { x, y, width, height };
+}
+
+/**
+ * 自由悬浮窗 8 方向（四边 n/s/e/w + 四角 ne/nw/se/sw）缩放几何纯函数：
+ * 拖拉左边缘或上边缘时严格锚定右边缘/下边缘不动，达到最小尺寸或视口边界时绝不推走窗口。
+ */
+export function computeFloatingResizeRect(
+  startRect: AgentFloatingRect,
+  direction: AgentResizeDirection,
+  deltaX: number,
+  deltaY: number,
+  viewportWidth = 1440,
+  viewportHeight = 900,
+): AgentFloatingRect {
+  const safeVw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1440;
+  const safeVh = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 900;
+  const rightEdge = startRect.x + startRect.width;
+  const bottomEdge = startRect.y + startRect.height;
+
+  let x = startRect.x;
+  let y = startRect.y;
+  let width = startRect.width;
+  let height = startRect.height;
+
+  if (direction.includes('e')) {
+    const maxW = Math.max(
+      AGENT_PANEL_MIN_WIDTH,
+      safeVw - AGENT_VIEWPORT_EDGE_PAD_PX - startRect.x,
+    );
+    width = Math.min(maxW, Math.max(AGENT_PANEL_MIN_WIDTH, startRect.width + deltaX));
+  } else if (direction.includes('w')) {
+    const maxLeft = Math.max(
+      AGENT_VIEWPORT_EDGE_PAD_PX,
+      rightEdge - AGENT_PANEL_MIN_WIDTH,
+    );
+    x = Math.max(
+      AGENT_VIEWPORT_EDGE_PAD_PX,
+      Math.min(maxLeft, startRect.x + deltaX),
+    );
+    width = Math.max(AGENT_PANEL_MIN_WIDTH, rightEdge - x);
+  }
+
+  if (direction.includes('s')) {
+    const maxH = Math.max(
+      AGENT_PANEL_MIN_HEIGHT,
+      safeVh - AGENT_VIEWPORT_EDGE_PAD_PX - startRect.y,
+    );
+    height = Math.min(maxH, Math.max(AGENT_PANEL_MIN_HEIGHT, startRect.height + deltaY));
+  } else if (direction.includes('n')) {
+    const maxTop = Math.max(
+      AGENT_TOOLBAR_TOP_SAFE_PX,
+      bottomEdge - AGENT_PANEL_MIN_HEIGHT,
+    );
+    y = Math.max(
+      AGENT_TOOLBAR_TOP_SAFE_PX,
+      Math.min(maxTop, startRect.y + deltaY),
+    );
+    height = Math.max(AGENT_PANEL_MIN_HEIGHT, bottomEdge - y);
+  }
+
+  return {
+    x: Math.round(x),
+    y: Math.round(y),
+    width: Math.round(width),
+    height: Math.round(height),
+  };
+}
+
 export type LocalConfirmationViewState =
   | 'PENDING'
   | 'EXECUTING'
@@ -318,7 +479,11 @@ export type PreviewConfirmableCard =
 
 export interface EditorAgentStoreState extends AgentStreamReductionSlice {
   displayMode: AgentDisplayMode;
+  drawerWidth: number;
+  dockedWidth: number;
   floatingPos: { x: number; y: number };
+  floatingSize: { width: number; height: number };
+  panelMaximized: boolean;
   sessions: EditorAgentSessionSummary[];
   sessionListOpen: boolean;
   composerDraft: string;
@@ -330,7 +495,13 @@ export interface EditorAgentStoreState extends AgentStreamReductionSlice {
   confirmationErrors: Record<string, string>;
 
   setDisplayMode: (mode: AgentDisplayMode) => void;
+  setDrawerWidth: (width: number) => void;
+  setDockedWidth: (width: number) => void;
   setFloatingPos: (pos: { x: number; y: number }) => void;
+  setFloatingSize: (size: { width: number; height: number }) => void;
+  setFloatingRect: (rect: AgentFloatingRect) => void;
+  setPanelMaximized: (maximized: boolean) => void;
+  resetPanelSize: () => void;
   setSessionListOpen: (open: boolean) => void;
   setComposerDraft: (draft: string) => void;
   setAttachViewportScreenshot: (attach: boolean) => void;
@@ -409,6 +580,14 @@ export interface EditorAgentStoreState extends AgentStreamReductionSlice {
 }
 
 const DISPLAY_MODE_STORAGE_KEY = 'zending-editor-agent-display-mode';
+const PANEL_GEOMETRY_STORAGE_KEY = 'zending-editor-agent-panel-geometry-v1';
+
+interface PersistedPanelGeometry {
+  drawerWidth: number;
+  dockedWidth: number;
+  floatingPos: { x: number; y: number };
+  floatingSize: { width: number; height: number };
+}
 
 function readInitialDisplayMode(): AgentDisplayMode {
   if (typeof window === 'undefined') return 'drawer';
@@ -421,9 +600,84 @@ function readInitialDisplayMode(): AgentDisplayMode {
   return 'drawer';
 }
 
+function readInitialPanelGeometry(): PersistedPanelGeometry {
+  const defaults: PersistedPanelGeometry = {
+    drawerWidth: AGENT_DRAWER_DEFAULT_WIDTH,
+    dockedWidth: AGENT_DOCKED_DEFAULT_WIDTH,
+    floatingPos: { x: 80, y: 72 },
+    floatingSize: { ...AGENT_FLOATING_DEFAULT_SIZE },
+  };
+  if (typeof window === 'undefined') return defaults;
+  try {
+    const raw = window.localStorage.getItem(PANEL_GEOMETRY_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<PersistedPanelGeometry>;
+    const vw = window.innerWidth || 1440;
+    const vh = window.innerHeight || 900;
+    const drawerWidth = clampSidePanelWidth(
+      typeof parsed.drawerWidth === 'number' ? parsed.drawerWidth : defaults.drawerWidth,
+      'drawer',
+      vw,
+    );
+    const dockedWidth = clampSidePanelWidth(
+      typeof parsed.dockedWidth === 'number' ? parsed.dockedWidth : defaults.dockedWidth,
+      'docked',
+      vw,
+    );
+    const clampedFloating = clampFloatingWindowRect(
+      {
+        x: typeof parsed.floatingPos?.x === 'number' ? parsed.floatingPos.x : defaults.floatingPos.x,
+        y: typeof parsed.floatingPos?.y === 'number' ? parsed.floatingPos.y : defaults.floatingPos.y,
+        width:
+          typeof parsed.floatingSize?.width === 'number'
+            ? parsed.floatingSize.width
+            : defaults.floatingSize.width,
+        height:
+          typeof parsed.floatingSize?.height === 'number'
+            ? parsed.floatingSize.height
+            : defaults.floatingSize.height,
+      },
+      vw,
+      vh,
+    );
+    return {
+      drawerWidth,
+      dockedWidth,
+      floatingPos: { x: clampedFloating.x, y: clampedFloating.y },
+      floatingSize: { width: clampedFloating.width, height: clampedFloating.height },
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function persistPanelGeometry(state: Pick<
+  EditorAgentStoreState,
+  'drawerWidth' | 'dockedWidth' | 'floatingPos' | 'floatingSize'
+>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const payload: PersistedPanelGeometry = {
+      drawerWidth: state.drawerWidth,
+      dockedWidth: state.dockedWidth,
+      floatingPos: state.floatingPos,
+      floatingSize: state.floatingSize,
+    };
+    window.localStorage.setItem(PANEL_GEOMETRY_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // 忽略存储限制
+  }
+}
+
+const initialGeometry = readInitialPanelGeometry();
+
 export const useEditorAgentStore = create<EditorAgentStoreState>((set, get) => ({
   displayMode: readInitialDisplayMode(),
-  floatingPos: { x: 80, y: 72 },
+  drawerWidth: initialGeometry.drawerWidth,
+  dockedWidth: initialGeometry.dockedWidth,
+  floatingPos: initialGeometry.floatingPos,
+  floatingSize: initialGeometry.floatingSize,
+  panelMaximized: false,
   sessions: [],
   activeSessionId: null,
   messages: [],
@@ -442,7 +696,7 @@ export const useEditorAgentStore = create<EditorAgentStoreState>((set, get) => (
   confirmationErrors: {},
 
   setDisplayMode: (displayMode) => {
-    set({ displayMode });
+    set({ displayMode, panelMaximized: false });
     if (typeof window !== 'undefined') {
       try {
         window.localStorage.setItem(DISPLAY_MODE_STORAGE_KEY, displayMode);
@@ -454,7 +708,67 @@ export const useEditorAgentStore = create<EditorAgentStoreState>((set, get) => (
       });
     }
   },
-  setFloatingPos: (floatingPos) => set({ floatingPos }),
+  setDrawerWidth: (width) => {
+    const vw = typeof window !== 'undefined' ? window.innerWidth || 1440 : 1440;
+    const drawerWidth = clampSidePanelWidth(width, 'drawer', vw);
+    set({ drawerWidth, panelMaximized: false });
+    persistPanelGeometry({ ...get(), drawerWidth });
+  },
+  setDockedWidth: (width) => {
+    const vw = typeof window !== 'undefined' ? window.innerWidth || 1440 : 1440;
+    const dockedWidth = clampSidePanelWidth(width, 'docked', vw);
+    set({ dockedWidth, panelMaximized: false });
+    persistPanelGeometry({ ...get(), dockedWidth });
+  },
+  setFloatingPos: (floatingPos) => {
+    set({ floatingPos });
+    persistPanelGeometry({ ...get(), floatingPos });
+  },
+  setFloatingSize: (floatingSize) => {
+    const vw = typeof window !== 'undefined' ? window.innerWidth || 1440 : 1440;
+    const vh = typeof window !== 'undefined' ? window.innerHeight || 900 : 900;
+    const clamped = clampFloatingWindowRect(
+      { ...get().floatingPos, ...floatingSize },
+      vw,
+      vh,
+    );
+    const nextPos = { x: clamped.x, y: clamped.y };
+    const nextSize = { width: clamped.width, height: clamped.height };
+    set({ floatingPos: nextPos, floatingSize: nextSize, panelMaximized: false });
+    persistPanelGeometry({ ...get(), floatingPos: nextPos, floatingSize: nextSize });
+  },
+  setFloatingRect: (rect) => {
+    const vw = typeof window !== 'undefined' ? window.innerWidth || 1440 : 1440;
+    const vh = typeof window !== 'undefined' ? window.innerHeight || 900 : 900;
+    const clamped = clampFloatingWindowRect(rect, vw, vh);
+    const floatingPos = { x: clamped.x, y: clamped.y };
+    const floatingSize = { width: clamped.width, height: clamped.height };
+    set({ floatingPos, floatingSize, panelMaximized: false });
+    persistPanelGeometry({ ...get(), floatingPos, floatingSize });
+  },
+  setPanelMaximized: (panelMaximized) => {
+    set({ panelMaximized });
+    if (typeof window !== 'undefined') {
+      window.requestAnimationFrame(() => {
+        window.dispatchEvent(new Event('resize'));
+      });
+    }
+  },
+  resetPanelSize: () => {
+    const next = {
+      drawerWidth: AGENT_DRAWER_DEFAULT_WIDTH,
+      dockedWidth: AGENT_DOCKED_DEFAULT_WIDTH,
+      floatingSize: { ...AGENT_FLOATING_DEFAULT_SIZE },
+      panelMaximized: false,
+    };
+    set(next);
+    persistPanelGeometry({ ...get(), ...next });
+    if (typeof window !== 'undefined') {
+      window.requestAnimationFrame(() => {
+        window.dispatchEvent(new Event('resize'));
+      });
+    }
+  },
   setSessionListOpen: (sessionListOpen) => set({ sessionListOpen }),
   setComposerDraft: (composerDraft) => set({ composerDraft }),
   setAttachViewportScreenshot: (attachViewportScreenshot) => set({ attachViewportScreenshot }),

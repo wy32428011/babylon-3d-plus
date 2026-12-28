@@ -858,3 +858,144 @@ test('首屏懒加载边界、Viewer 零污染与渲染进程零 Node API / Baby
     );
   }
 });
+
+test('三态智能体窗口自由拖拉大小：侧边抽屉/停靠调宽钳制、悬浮窗 8 方向对边锚定缩放与手柄 SSR', () => {
+  // 1. 抽屉与停靠栏调宽钳制
+  assert.equal(agentStoreMod.clampSidePanelWidth(200, 'drawer', 1920), 340);
+  assert.equal(agentStoreMod.clampSidePanelWidth(820, 'drawer', 1920), 820);
+  assert.equal(agentStoreMod.clampSidePanelWidth(3000, 'drawer', 1920), 1872);
+  assert.equal(agentStoreMod.clampSidePanelWidth(900, 'docked', 1920), 900);
+  assert.equal(agentStoreMod.clampSidePanelWidth(1800, 'docked', 1920), 1240);
+
+  // 2. 自由悬浮窗 8 方向缩放（向左上角 nw 拉大与挤压到最小宽高时右/下边缘严格锚定不漂移）
+  const startRect = { x: 400, y: 160, width: 500, height: 600 };
+  const resizedSE = agentStoreMod.computeFloatingResizeRect(startRect, 'se', 180, 120, 1920, 1080);
+  assert.deepEqual(resizedSE, { x: 400, y: 160, width: 680, height: 720 });
+
+  const resizedNWExpand = agentStoreMod.computeFloatingResizeRect(
+    startRect,
+    'nw',
+    -150,
+    -60,
+    1920,
+    1080,
+  );
+  assert.deepEqual(resizedNWExpand, { x: 250, y: 100, width: 650, height: 660 });
+
+  const resizedNWMinClamp = agentStoreMod.computeFloatingResizeRect(
+    startRect,
+    'nw',
+    400,
+    500,
+    1920,
+    1080,
+  );
+  assert.equal(
+    resizedNWMinClamp.x + resizedNWMinClamp.width,
+    startRect.x + startRect.width,
+    '向左内推到最小宽度时右边框必须锚定不动',
+  );
+  assert.equal(
+    resizedNWMinClamp.y + resizedNWMinClamp.height,
+    startRect.y + startRect.height,
+    '向上内推到最小高度时下边框必须锚定不动',
+  );
+  assert.equal(resizedNWMinClamp.width, agentStoreMod.AGENT_PANEL_MIN_WIDTH);
+  assert.equal(resizedNWMinClamp.height, agentStoreMod.AGENT_PANEL_MIN_HEIGHT);
+
+  // 3. SSR 验证抽屉模式渲染左侧缩放分隔条，悬浮模式渲染全部 8 个方向的缩放热区与宽屏按钮
+  liteStoreMod.useAgentLicenseLiteStore.getState().setLicenseStatus(makeLicenseSnapshot('ACTIVE'));
+  liteStoreMod.useAgentLicenseLiteStore.getState().setDrawerOpen(true);
+  Object.assign(
+    liteStoreMod.useAgentLicenseLiteStore.getInitialState(),
+    liteStoreMod.useAgentLicenseLiteStore.getState(),
+  );
+
+  agentStoreMod.useEditorAgentStore.getState().setDisplayMode('drawer');
+  agentStoreMod.useEditorAgentStore.getState().setDrawerWidth(680);
+  Object.assign(
+    agentStoreMod.useEditorAgentStore.getInitialState(),
+    agentStoreMod.useEditorAgentStore.getState(),
+  );
+  const drawerMarkup = renderToStaticMarkup(React.createElement(hostMod.EditorAgentHost));
+  assert.match(drawerMarkup, /data-agent-resize-handle="side-left"/);
+  assert.match(drawerMarkup, /width:680px/);
+  assert.match(drawerMarkup, /宽屏展开智能体窗口/);
+
+  agentStoreMod.useEditorAgentStore.getState().setDisplayMode('floating');
+  agentStoreMod.useEditorAgentStore
+    .getState()
+    .setFloatingRect({ x: 120, y: 90, width: 740, height: 680 });
+  Object.assign(
+    agentStoreMod.useEditorAgentStore.getInitialState(),
+    agentStoreMod.useEditorAgentStore.getState(),
+  );
+  const floatingMarkup = renderToStaticMarkup(React.createElement(hostMod.EditorAgentHost));
+  for (const dir of ['n', 's', 'e', 'w', 'nw', 'ne', 'sw', 'se']) {
+    assert.match(floatingMarkup, new RegExp(`data-agent-resize-handle="floating-${dir}"`));
+  }
+  assert.match(floatingMarkup, /width:740px/);
+  assert.match(floatingMarkup, /height:680px/);
+});
+
+test('大模型网关配置选择防重置回归：打开周期守卫阻止异步回包覆盖用户选择、预设切换与弹窗 SSR', async () => {
+  // 1. 验证 hydrationGuard：用户在弹窗打开后一旦点击选择预设/鉴权/勾选框，晚到的异步 getModelConfig 绝不覆盖用户选择
+  const guard = uiUtilsMod.createModelDialogHydrationGuard();
+  const cycle1 = guard.beginOpenCycle();
+  assert.equal(guard.canApplyAsyncSnapshot(cycle1), true);
+  guard.markUserTouched();
+  assert.equal(
+    guard.canApplyAsyncSnapshot(cycle1),
+    false,
+    '用户点击选择后必须阻止异步旧快照覆盖表单',
+  );
+
+  // 重新关闭再打开弹窗开启新周期后恢复初始回填许可，且旧周期回包被丢弃
+  const cycle2 = guard.beginOpenCycle();
+  assert.equal(guard.canApplyAsyncSnapshot(cycle1), false);
+  assert.equal(guard.canApplyAsyncSnapshot(cycle2), true);
+
+  // 2. 验证常用网关预设选择（Ollama 免密 / DeepSeek Bearer 等）
+  const ollamaPreset = uiUtilsMod.resolveModelGatewayPreset('ollama_local');
+  assert.ok(ollamaPreset);
+  const ollamaDraft = uiUtilsMod.buildDraftFromModelGatewayPreset(ollamaPreset);
+  assert.equal(ollamaDraft.authType, 'NONE');
+  assert.equal(ollamaDraft.baseUrl, 'http://127.0.0.1:11434/v1');
+  assert.equal(uiUtilsMod.matchModelGatewayPresetId(ollamaDraft.baseUrl), 'ollama_local');
+
+  const deepseekPreset = uiUtilsMod.resolveModelGatewayPreset('deepseek');
+  assert.ok(deepseekPreset);
+  const deepseekDraft = uiUtilsMod.buildDraftFromModelGatewayPreset(deepseekPreset);
+  assert.equal(deepseekDraft.authType, 'BEARER');
+  assert.equal(deepseekDraft.modelName, 'deepseek-chat');
+  assert.equal(uiUtilsMod.matchModelGatewayPresetId('https://custom.corp/v1'), 'custom');
+
+  // 3. 静态防回归审计：EditorAgentModelConfigDialog 的初始化 useEffect 依赖数组严禁再次包含 storedConfig
+  const dialogSrc = await readFile(
+    path.resolve('src/editor/agent/ui/EditorAgentModelConfigDialog.tsx'),
+    'utf8',
+  );
+  assert.doesNotMatch(
+    dialogSrc,
+    /\[hydrateFromSnapshot,\s*open,\s*setModelConfig,\s*storedConfig\]/,
+    '严禁将 storedConfig 对象引用放入初始化 useEffect 依赖引发无限 IPC 回填死循环',
+  );
+
+  // 4. SSR 验证开启 modelConfigDialogOpen 时正确渲染网关预设选择区与深色鉴权下拉框
+  liteStoreMod.useAgentLicenseLiteStore.getState().setLicenseStatus(makeLicenseSnapshot('ACTIVE'));
+  agentStoreMod.useEditorAgentStore.getState().setModelConfigDialogOpen(true);
+  Object.assign(
+    liteStoreMod.useAgentLicenseLiteStore.getInitialState(),
+    liteStoreMod.useAgentLicenseLiteStore.getState(),
+  );
+  Object.assign(
+    agentStoreMod.useEditorAgentStore.getInitialState(),
+    agentStoreMod.useEditorAgentStore.getState(),
+  );
+  const hostWithModelDialog = renderToStaticMarkup(React.createElement(hostMod.EditorAgentHost));
+  assert.match(hostWithModelDialog, /data-agent-model-dialog="true"/);
+  assert.match(hostWithModelDialog, /data-model-preset-select="true"/);
+  assert.match(hostWithModelDialog, /data-model-preset-id="ollama_local"/);
+  assert.match(hostWithModelDialog, /data-model-preset-id="deepseek"/);
+  agentStoreMod.useEditorAgentStore.getState().setModelConfigDialogOpen(false);
+});

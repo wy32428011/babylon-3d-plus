@@ -15,8 +15,17 @@ import { useEditorStore } from '../../store/editorStore';
 import { IconAgentSpark } from '../../ui/PrismIcons';
 import { useAgentLicenseLiteStore } from '../store/agentLicenseLiteStore';
 import {
+  AGENT_DOCKED_DEFAULT_WIDTH,
+  AGENT_DRAWER_DEFAULT_WIDTH,
+  AGENT_PANEL_MIN_HEIGHT,
+  AGENT_PANEL_MIN_WIDTH,
+  clampFloatingWindowRect,
+  clampSidePanelWidth,
+  computeFloatingResizeRect,
   useEditorAgentStore,
   type AgentDisplayMode,
+  type AgentFloatingRect,
+  type AgentResizeDirection,
 } from '../store/editorAgentStore';
 import { subscribeParametricWorkbenchSession } from '../workbenchSessionBridge';
 import {
@@ -33,9 +42,24 @@ const DISPLAY_MODE_OPTIONS: ReadonlyArray<{
   shortLabel: string;
   title: string;
 }> = [
-  { mode: 'drawer', shortLabel: '抽屉', title: '右侧浮层抽屉模式' },
-  { mode: 'docked', shortLabel: '停靠', title: '嵌入工作区右侧并排显示（零遮挡视口）' },
-  { mode: 'floating', shortLabel: '悬浮', title: '独立自由悬浮窗（可拖动标题栏）' },
+  { mode: 'drawer', shortLabel: '抽屉', title: '右侧浮层抽屉模式（可拖拉左边缘调宽）' },
+  { mode: 'docked', shortLabel: '停靠', title: '嵌入工作区右侧并排显示（可拖拉左边缘调宽，零遮挡视口）' },
+  { mode: 'floating', shortLabel: '悬浮', title: '独立自由悬浮窗（可拖动标题栏，四边四角自由拖拉缩放）' },
+];
+
+const FLOATING_RESIZE_HANDLES: ReadonlyArray<{
+  dir: AgentResizeDirection;
+  className: string;
+  label: string;
+}> = [
+  { dir: 'n', className: 'resizeHandleN', label: '向上或向下拖动调整窗口高度' },
+  { dir: 's', className: 'resizeHandleS', label: '向上或向下拖动调整窗口高度' },
+  { dir: 'w', className: 'resizeHandleW', label: '向左或向右拖动调整窗口宽度' },
+  { dir: 'e', className: 'resizeHandleE', label: '向左或向右拖动调整窗口宽度' },
+  { dir: 'nw', className: 'resizeHandleNW', label: '拖动左上角同时调整窗口宽度和高度' },
+  { dir: 'ne', className: 'resizeHandleNE', label: '拖动右上角同时调整窗口宽度和高度' },
+  { dir: 'sw', className: 'resizeHandleSW', label: '拖动左下角同时调整窗口宽度和高度' },
+  { dir: 'se', className: 'resizeHandleSE', label: '拖动右下角同时调整窗口宽度和高度' },
 ];
 
 /**
@@ -56,8 +80,17 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
 
   const displayMode = useEditorAgentStore((s) => s.displayMode);
   const setDisplayMode = useEditorAgentStore((s) => s.setDisplayMode);
+  const drawerWidth = useEditorAgentStore((s) => s.drawerWidth);
+  const setDrawerWidth = useEditorAgentStore((s) => s.setDrawerWidth);
+  const dockedWidth = useEditorAgentStore((s) => s.dockedWidth);
+  const setDockedWidth = useEditorAgentStore((s) => s.setDockedWidth);
   const floatingPos = useEditorAgentStore((s) => s.floatingPos);
   const setFloatingPos = useEditorAgentStore((s) => s.setFloatingPos);
+  const floatingSize = useEditorAgentStore((s) => s.floatingSize);
+  const setFloatingRect = useEditorAgentStore((s) => s.setFloatingRect);
+  const panelMaximized = useEditorAgentStore((s) => s.panelMaximized);
+  const setPanelMaximized = useEditorAgentStore((s) => s.setPanelMaximized);
+  const resetPanelSize = useEditorAgentStore((s) => s.resetPanelSize);
   const sessions = useEditorAgentStore((s) => s.sessions);
   const activeSessionId = useEditorAgentStore((s) => s.activeSessionId);
   const messages = useEditorAgentStore((s) => s.messages);
@@ -111,13 +144,66 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
 
   const rootRef = useRef<HTMLElement>(null);
   const streamEndRef = useRef<HTMLDivElement>(null);
+  const resizeFrameRef = useRef<number | null>(null);
+  const [activeResizeKey, setActiveResizeKey] = useState<string | null>(null);
+  const [liveA11yAnnouncement, setLiveA11yAnnouncement] = useState('');
+  const [viewportSize, setViewportSize] = useState(() => ({
+    width: typeof window !== 'undefined' ? window.innerWidth || 1440 : 1440,
+    height: typeof window !== 'undefined' ? window.innerHeight || 900 : 900,
+  }));
+
   const dragWindowRef = useRef<{
     pointerId: number;
     startClientX: number;
     startClientY: number;
     startX: number;
     startY: number;
+    width: number;
+    height: number;
   } | null>(null);
+
+  const sideResizeRef = useRef<{
+    pointerId: number;
+    mode: 'drawer' | 'docked';
+    startClientX: number;
+    startWidth: number;
+  } | null>(null);
+
+  const floatingResizeRef = useRef<{
+    pointerId: number;
+    direction: AgentResizeDirection;
+    startClientX: number;
+    startClientY: number;
+    startRect: AgentFloatingRect;
+  } | null>(null);
+
+  const scheduleCanvasResizeNotify = useCallback(() => {
+    if (typeof window === 'undefined' || resizeFrameRef.current !== null) return;
+    resizeFrameRef.current = window.requestAnimationFrame(() => {
+      resizeFrameRef.current = null;
+      window.dispatchEvent(new Event('resize'));
+    });
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (typeof window !== 'undefined' && resizeFrameRef.current !== null) {
+        window.cancelAnimationFrame(resizeFrameRef.current);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onWindowResize = () => {
+      const vw = window.innerWidth || 1440;
+      const vh = window.innerHeight || 900;
+      setViewportSize({ width: vw, height: vh });
+    };
+    window.addEventListener('resize', onWindowResize);
+    return () => window.removeEventListener('resize', onWindowResize);
+  }, []);
 
   useEffect(() => {
     clearUnread();
@@ -146,29 +232,89 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
     };
   }, [setDrawerOpen]);
 
+  const resolvedDrawerWidth = useMemo(() => {
+    const target = panelMaximized
+      ? Math.max(920, Math.floor(viewportSize.width * 0.76))
+      : drawerWidth;
+    return clampSidePanelWidth(target, 'drawer', viewportSize.width);
+  }, [drawerWidth, panelMaximized, viewportSize.width]);
+
+  const resolvedDockedWidth = useMemo(() => {
+    const target = panelMaximized
+      ? Math.max(820, Math.floor(viewportSize.width * 0.56))
+      : dockedWidth;
+    return clampSidePanelWidth(target, 'docked', viewportSize.width);
+  }, [dockedWidth, panelMaximized, viewportSize.width]);
+
+  const resolvedFloatingRect = useMemo<AgentFloatingRect>(() => {
+    if (panelMaximized) {
+      return clampFloatingWindowRect(
+        {
+          x: Math.round(viewportSize.width * 0.06),
+          y: 54,
+          width: Math.round(viewportSize.width * 0.88),
+          height: Math.round(viewportSize.height - 68),
+        },
+        viewportSize.width,
+        viewportSize.height,
+      );
+    }
+    return clampFloatingWindowRect(
+      {
+        x: floatingPos.x,
+        y: floatingPos.y,
+        width: floatingSize.width,
+        height: floatingSize.height,
+      },
+      viewportSize.width,
+      viewportSize.height,
+    );
+  }, [
+    floatingPos.x,
+    floatingPos.y,
+    floatingSize.height,
+    floatingSize.width,
+    panelMaximized,
+    viewportSize.height,
+    viewportSize.width,
+  ]);
+
   const handleHeaderPointerDown = useCallback(
     (event: ReactPointerEvent<HTMLElement>) => {
       if (effectiveDisplayMode !== 'floating' || event.button !== 0) return;
-      if ((event.target as HTMLElement).closest('button')) return;
+      if ((event.target as HTMLElement).closest('button, input, select, textarea, a')) return;
+      if (panelMaximized) {
+        setPanelMaximized(false);
+      }
       event.currentTarget.setPointerCapture(event.pointerId);
       dragWindowRef.current = {
         pointerId: event.pointerId,
         startClientX: event.clientX,
         startClientY: event.clientY,
-        startX: floatingPos.x,
-        startY: floatingPos.y,
+        startX: resolvedFloatingRect.x,
+        startY: resolvedFloatingRect.y,
+        width: resolvedFloatingRect.width,
+        height: resolvedFloatingRect.height,
       };
     },
-    [effectiveDisplayMode, floatingPos.x, floatingPos.y],
+    [effectiveDisplayMode, panelMaximized, resolvedFloatingRect, setPanelMaximized],
   );
 
   const handleHeaderPointerMove = useCallback(
     (event: ReactPointerEvent<HTMLElement>) => {
       const drag = dragWindowRef.current;
       if (!drag || drag.pointerId !== event.pointerId) return;
-      const nextX = Math.max(8, Math.min(window.innerWidth - 320, drag.startX + event.clientX - drag.startClientX));
-      const nextY = Math.max(48, Math.min(window.innerHeight - 120, drag.startY + event.clientY - drag.startClientY));
-      setFloatingPos({ x: nextX, y: nextY });
+      const clamped = clampFloatingWindowRect(
+        {
+          x: drag.startX + event.clientX - drag.startClientX,
+          y: drag.startY + event.clientY - drag.startClientY,
+          width: drag.width,
+          height: drag.height,
+        },
+        window.innerWidth || 1440,
+        window.innerHeight || 900,
+      );
+      setFloatingPos({ x: clamped.x, y: clamped.y });
     },
     [setFloatingPos],
   );
@@ -180,6 +326,150 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
+  }, []);
+
+  const handleSideResizePointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (effectiveDisplayMode === 'floating' || event.button !== 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const mode = effectiveDisplayMode === 'docked' ? 'docked' : 'drawer';
+      const currentW = mode === 'docked' ? resolvedDockedWidth : resolvedDrawerWidth;
+      event.currentTarget.setPointerCapture(event.pointerId);
+      sideResizeRef.current = {
+        pointerId: event.pointerId,
+        mode,
+        startClientX: event.clientX,
+        startWidth: currentW,
+      };
+      setActiveResizeKey('side-left');
+    },
+    [effectiveDisplayMode, resolvedDockedWidth, resolvedDrawerWidth],
+  );
+
+  const handleSideResizePointerMove = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      const state = sideResizeRef.current;
+      if (!state || state.pointerId !== event.pointerId) return;
+      const deltaLeft = state.startClientX - event.clientX;
+      const nextWidth = state.startWidth + deltaLeft;
+      if (state.mode === 'docked') {
+        setDockedWidth(nextWidth);
+        scheduleCanvasResizeNotify();
+      } else {
+        setDrawerWidth(nextWidth);
+      }
+    },
+    [scheduleCanvasResizeNotify, setDockedWidth, setDrawerWidth],
+  );
+
+  const handleSideResizeEnd = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      const state = sideResizeRef.current;
+      if (!state || state.pointerId !== event.pointerId) return;
+      const wasDocked = state.mode === 'docked';
+      sideResizeRef.current = null;
+      setActiveResizeKey(null);
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+      if (wasDocked) {
+        scheduleCanvasResizeNotify();
+      }
+      setLiveA11yAnnouncement('智能体面板宽度已调整');
+    },
+    [scheduleCanvasResizeNotify],
+  );
+
+  const handleSideResizeKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (effectiveDisplayMode === 'floating') return;
+      const step = event.shiftKey ? 64 : 24;
+      const isDocked = effectiveDisplayMode === 'docked';
+      const currentW = isDocked ? resolvedDockedWidth : resolvedDrawerWidth;
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        if (isDocked) {
+          setDockedWidth(currentW + step);
+          scheduleCanvasResizeNotify();
+        } else {
+          setDrawerWidth(currentW + step);
+        }
+        setLiveA11yAnnouncement('智能体面板已加宽');
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        if (isDocked) {
+          setDockedWidth(currentW - step);
+          scheduleCanvasResizeNotify();
+        } else {
+          setDrawerWidth(currentW - step);
+        }
+        setLiveA11yAnnouncement('智能体面板已收窄');
+      } else if (event.key === 'Home') {
+        event.preventDefault();
+        if (isDocked) {
+          setDockedWidth(AGENT_DOCKED_DEFAULT_WIDTH);
+          scheduleCanvasResizeNotify();
+        } else {
+          setDrawerWidth(AGENT_DRAWER_DEFAULT_WIDTH);
+        }
+        setLiveA11yAnnouncement('智能体面板已恢复默认宽度');
+      }
+    },
+    [
+      effectiveDisplayMode,
+      resolvedDockedWidth,
+      resolvedDrawerWidth,
+      scheduleCanvasResizeNotify,
+      setDockedWidth,
+      setDrawerWidth,
+    ],
+  );
+
+  const handleFloatingResizePointerDown = useCallback(
+    (direction: AgentResizeDirection, event: ReactPointerEvent<HTMLDivElement>) => {
+      if (effectiveDisplayMode !== 'floating' || event.button !== 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.currentTarget.setPointerCapture(event.pointerId);
+      floatingResizeRef.current = {
+        pointerId: event.pointerId,
+        direction,
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        startRect: { ...resolvedFloatingRect },
+      };
+      setActiveResizeKey(`float-${direction}`);
+    },
+    [effectiveDisplayMode, resolvedFloatingRect],
+  );
+
+  const handleFloatingResizePointerMove = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      const state = floatingResizeRef.current;
+      if (!state || state.pointerId !== event.pointerId) return;
+      const nextRect = computeFloatingResizeRect(
+        state.startRect,
+        state.direction,
+        event.clientX - state.startClientX,
+        event.clientY - state.startClientY,
+        window.innerWidth || 1440,
+        window.innerHeight || 900,
+      );
+      setFloatingRect(nextRect);
+    },
+    [setFloatingRect],
+  );
+
+  const handleFloatingResizeEnd = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    const state = floatingResizeRef.current;
+    if (!state || state.pointerId !== event.pointerId) return;
+    floatingResizeRef.current = null;
+    setActiveResizeKey(null);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    setLiveA11yAnnouncement('智能体悬浮窗口尺寸已调整');
   }, []);
 
   const handleTriggerQuickAction = useCallback(
@@ -241,7 +531,34 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
       : effectiveDisplayMode === 'floating'
         ? styles.modeFloating
         : styles.modeDrawer,
-  ].join(' ');
+    activeResizeKey ? styles.panelResizing : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const panelInlineStyle = useMemo(() => {
+    if (effectiveDisplayMode === 'floating') {
+      return {
+        left: resolvedFloatingRect.x,
+        top: resolvedFloatingRect.y,
+        width: resolvedFloatingRect.width,
+        height: resolvedFloatingRect.height,
+      };
+    }
+    if (effectiveDisplayMode === 'docked') {
+      return {
+        width: resolvedDockedWidth,
+      };
+    }
+    return {
+      width: resolvedDrawerWidth,
+    };
+  }, [
+    effectiveDisplayMode,
+    resolvedDockedWidth,
+    resolvedDrawerWidth,
+    resolvedFloatingRect,
+  ]);
 
   const isExternalLlmActive = Boolean(modelConfig?.enabled && modelConfig.baseUrl && modelConfig.modelName);
   const isExpiringSoon =
@@ -258,19 +575,81 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
       aria-label="数字孪生 3D 编辑器智能体助手"
       className={shellClass}
       data-agent-display-mode={effectiveDisplayMode}
+      data-agent-panel-maximized={panelMaximized ? 'true' : 'false'}
       data-editor-agent-panel="true"
-      style={
-        effectiveDisplayMode === 'floating'
-          ? { left: floatingPos.x, top: floatingPos.y }
-          : undefined
-      }
+      style={panelInlineStyle}
     >
+      <div className={styles.srOnlyLive} aria-live="polite">
+        {liveA11yAnnouncement}
+      </div>
+
+      {effectiveDisplayMode !== 'floating' ? (
+        <div
+          aria-label="拖动或按左右方向键调整智能体窗口宽度，双击恢复默认宽度"
+          aria-orientation="vertical"
+          aria-valuemin={AGENT_PANEL_MIN_WIDTH}
+          aria-valuenow={
+            effectiveDisplayMode === 'docked' ? resolvedDockedWidth : resolvedDrawerWidth
+          }
+          className={
+            activeResizeKey === 'side-left'
+              ? `${styles.sideResizeHandle} ${styles.resizeHandleActive}`
+              : styles.sideResizeHandle
+          }
+          data-agent-resize-handle="side-left"
+          onDoubleClick={() => resetPanelSize()}
+          onKeyDown={handleSideResizeKeyDown}
+          onLostPointerCapture={handleSideResizeEnd}
+          onPointerCancel={handleSideResizeEnd}
+          onPointerDown={handleSideResizePointerDown}
+          onPointerMove={handleSideResizePointerMove}
+          onPointerUp={handleSideResizeEnd}
+          role="separator"
+          tabIndex={0}
+          title="左右拖动调整面板宽度（双击恢复默认宽度）"
+        >
+          <span className={styles.sideResizeGrip} aria-hidden="true" />
+        </div>
+      ) : (
+        FLOATING_RESIZE_HANDLES.map((h) => {
+          const handleCls = styles[h.className] ?? '';
+          const activeCls =
+            activeResizeKey === `float-${h.dir}` ? styles.resizeHandleActive : '';
+          return (
+            <div
+              key={h.dir}
+              aria-label={h.label}
+              className={`${styles.floatingResizeHandle} ${handleCls} ${activeCls}`.trim()}
+              data-agent-resize-handle={`floating-${h.dir}`}
+              onDoubleClick={() => resetPanelSize()}
+              onLostPointerCapture={handleFloatingResizeEnd}
+              onPointerCancel={handleFloatingResizeEnd}
+              onPointerDown={(e) => handleFloatingResizePointerDown(h.dir, e)}
+              onPointerMove={handleFloatingResizePointerMove}
+              onPointerUp={handleFloatingResizeEnd}
+              title={`${h.label}（双击恢复默认大小）`}
+            >
+              {h.dir === 'se' ? (
+                <span className={styles.cornerResizeGrip} aria-hidden="true" />
+              ) : null}
+            </div>
+          );
+        })
+      )}
+
       <header
         className={
           effectiveDisplayMode === 'floating'
             ? `${styles.header} ${styles.headerDraggable}`
             : styles.header
         }
+        onDoubleClick={(event) => {
+          if ((event.target as HTMLElement).closest('button, input, select, textarea, a')) {
+            return;
+          }
+          setPanelMaximized(!panelMaximized);
+        }}
+        onLostPointerCapture={handleHeaderPointerUp}
         onPointerCancel={handleHeaderPointerUp}
         onPointerDown={handleHeaderPointerDown}
         onPointerMove={handleHeaderPointerMove}
@@ -356,6 +735,19 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
               {opt.shortLabel}
             </button>
           ))}
+          <button
+            aria-label={panelMaximized ? '还原智能体窗口大小' : '宽屏展开智能体窗口'}
+            className={panelMaximized ? `${styles.iconBtn} ${styles.iconBtnActive}` : styles.iconBtn}
+            onClick={() => setPanelMaximized(!panelMaximized)}
+            title={
+              panelMaximized
+                ? '还原自定义尺寸（也可拖拉边缘自由调节，双击边缘恢复默认）'
+                : `宽屏展开以查看完整方案与长表格（最小 ${AGENT_PANEL_MIN_WIDTH}×${AGENT_PANEL_MIN_HEIGHT}，支持自由拖拉边缘）`
+            }
+            type="button"
+          >
+            {panelMaximized ? '还原' : '宽屏'}
+          </button>
           <button
             aria-label="收起智能体面板"
             className={styles.iconBtn}

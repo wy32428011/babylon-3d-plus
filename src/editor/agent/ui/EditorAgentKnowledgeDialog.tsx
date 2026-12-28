@@ -322,28 +322,50 @@ export function EditorAgentKnowledgeDialog({ open, onClose }: EditorAgentKnowled
               />
               <select
                 className="editor-license-textarea"
-                style={{ minHeight: 32, height: 32, padding: '4px 8px' }}
+                style={{
+                  minHeight: 32,
+                  height: 32,
+                  padding: '4px 8px',
+                  backgroundColor: '#0f1622',
+                  color: '#eef5ff',
+                  colorScheme: 'dark',
+                  cursor: 'pointer',
+                }}
                 disabled={isBusy}
                 value={category}
                 onChange={(e) => setCategory(e.target.value as EditorAgentKnowledgeCategory)}
               >
                 {CATEGORY_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
+                  <option
+                    key={opt.value}
+                    value={opt.value}
+                    style={{ backgroundColor: '#0f1622', color: '#eef5ff' }}
+                  >
                     {opt.label}
                   </option>
                 ))}
               </select>
               <select
                 className="editor-license-textarea"
-                style={{ minHeight: 32, height: 32, padding: '4px 8px' }}
+                style={{
+                  minHeight: 32,
+                  height: 32,
+                  padding: '4px 8px',
+                  backgroundColor: '#0f1622',
+                  color: '#eef5ff',
+                  colorScheme: 'dark',
+                  cursor: 'pointer',
+                }}
                 disabled={isBusy}
                 value={scope}
                 onChange={(e) => setScope(e.target.value === 'GLOBAL' ? 'GLOBAL' : 'PROJECT')}
               >
-                <option value="PROJECT">
+                <option value="PROJECT" style={{ backgroundColor: '#0f1622', color: '#eef5ff' }}>
                   当前场景专属（{currentSceneName || currentSceneId}）
                 </option>
-                <option value="GLOBAL">本机全局通用（GLOBAL）</option>
+                <option value="GLOBAL" style={{ backgroundColor: '#0f1622', color: '#eef5ff' }}>
+                  本机全局通用（GLOBAL）
+                </option>
               </select>
             </div>
 

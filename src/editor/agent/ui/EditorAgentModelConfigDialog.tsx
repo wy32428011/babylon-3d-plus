@@ -11,8 +11,13 @@ import {
 } from '../store/agentLicenseLiteStore';
 import { useEditorAgentStore } from '../store/editorAgentStore';
 import {
+  buildDraftFromModelGatewayPreset,
+  createModelDialogHydrationGuard,
+  EDITOR_AGENT_MODEL_GATEWAY_PRESETS,
   extractAgentIpcErrorMessage,
+  matchModelGatewayPresetId,
   normalizeModelGatewayOrigin,
+  resolveModelGatewayPreset,
   validateAgentModelConfigDraft,
 } from './agentUiUtils';
 import '../../license/EditorLicenseDialog.css';
@@ -30,6 +35,7 @@ export interface EditorAgentModelConfigDialogProps {
  */
 export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModelConfigDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const hydrationGuardRef = useRef(createModelDialogHydrationGuard());
   const licenseStatus = useAgentLicenseLiteStore((s) => s.licenseStatus);
   const storedConfig = useEditorAgentStore((s) => s.modelConfig);
   const setModelConfig = useEditorAgentStore((s) => s.setModelConfig);
@@ -91,6 +97,34 @@ export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModel
     setClearFallbackApiKey(false);
   }, []);
 
+  const markTouched = useCallback(() => {
+    hydrationGuardRef.current.markUserTouched();
+  }, []);
+
+  const handleSelectGatewayPreset = useCallback(
+    (presetId: string) => {
+      const preset = resolveModelGatewayPreset(presetId);
+      if (!preset || isBusy) return;
+      hydrationGuardRef.current.markUserTouched();
+      const patch = buildDraftFromModelGatewayPreset(preset);
+      setEnabled(patch.enabled);
+      setProviderName(patch.providerName);
+      setBaseUrl(patch.baseUrl);
+      setModelName(patch.modelName);
+      setAuthType(patch.authType);
+      if (patch.visionModelName !== undefined) {
+        setVisionModelName(patch.visionModelName);
+      }
+      if (patch.embeddingModelName !== undefined) {
+        setEmbeddingModelName(patch.embeddingModelName);
+      }
+      setErrorMessage(null);
+      setSuccessMessage(null);
+      setTestResult(null);
+    },
+    [isBusy],
+  );
+
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
@@ -107,22 +141,32 @@ export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModel
   }, [open]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) return undefined;
+    const cycleId = hydrationGuardRef.current.beginOpenCycle();
     setErrorMessage(null);
     setSuccessMessage(null);
     setTestResult(null);
-    hydrateFromSnapshot(storedConfig);
+    // 仅在弹窗打开瞬间用当前 store 快照初始化一次，严禁将 storedConfig 放入依赖数组引发无限回填死循环！
+    hydrateFromSnapshot(useEditorAgentStore.getState().modelConfig);
+
+    let cancelled = false;
     const api = getWindowEditorAgentApi();
     if (api) {
       void api
         .getModelConfig()
         .then((latest) => {
+          if (cancelled) return;
           setModelConfig(latest);
-          hydrateFromSnapshot(latest);
+          if (hydrationGuardRef.current.canApplyAsyncSnapshot(cycleId)) {
+            hydrateFromSnapshot(latest);
+          }
         })
         .catch(() => undefined);
     }
-  }, [hydrateFromSnapshot, open, setModelConfig, storedConfig]);
+    return () => {
+      cancelled = true;
+    };
+  }, [hydrateFromSnapshot, open, setModelConfig]);
 
   const handleTestConnection = useCallback(async () => {
     if (isBusy) return;
@@ -361,6 +405,92 @@ export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModel
             支持企业内网明文 <code>http://</code>（vLLM / Ollama / SGLang）与公网 <code>https://</code> OpenAI 兼容接口；API Key 采用本机 AES-256-GCM / SafeStorage 静态加密且绝不回显明文。未启用外部模型时，10 大场景快捷副驾驶工作流仍可通过本地确定性引擎直接诊断与搭建。
           </p>
 
+          <section
+            aria-label="常用大模型网关预设选择"
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 7,
+              padding: '10px 12px',
+              borderRadius: 8,
+              background: 'rgb(13 20 33 / 78%)',
+              border: '1px solid rgb(56 189 248 / 22%)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 12, fontWeight: 600, color: '#bae6fd' }}>
+                快速选择常用网关预设（点击自动填入地址与推荐模型，亦可下方自由修改）
+              </span>
+              <select
+                aria-label="选择大模型网关预设"
+                data-model-preset-select="true"
+                disabled={isBusy}
+                style={{
+                  height: 30,
+                  padding: '2px 8px',
+                  borderRadius: 6,
+                  border: '1px solid rgb(148 179 219 / 30%)',
+                  backgroundColor: '#0f1622',
+                  color: '#eef5ff',
+                  colorScheme: 'dark',
+                  fontSize: 12,
+                  cursor: 'pointer',
+                }}
+                value={matchModelGatewayPresetId(baseUrl)}
+                onChange={(e) => {
+                  if (e.target.value !== 'custom') {
+                    handleSelectGatewayPreset(e.target.value);
+                  }
+                }}
+              >
+                <option value="custom" style={{ backgroundColor: '#0f1622', color: '#eef5ff' }}>
+                  自定义网关配置
+                </option>
+                {EDITOR_AGENT_MODEL_GATEWAY_PRESETS.map((preset) => (
+                  <option
+                    key={preset.id}
+                    value={preset.id}
+                    style={{ backgroundColor: '#0f1622', color: '#eef5ff' }}
+                  >
+                    {preset.shortLabel}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {EDITOR_AGENT_MODEL_GATEWAY_PRESETS.map((preset) => {
+                const isSelected = matchModelGatewayPresetId(baseUrl) === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    data-model-preset-id={preset.id}
+                    disabled={isBusy}
+                    onClick={() => handleSelectGatewayPreset(preset.id)}
+                    style={{
+                      height: 28,
+                      padding: '0 10px',
+                      borderRadius: 6,
+                      border: isSelected
+                        ? '1px solid #38bdf8'
+                        : '1px solid rgb(148 179 219 / 24%)',
+                      background: isSelected
+                        ? 'rgb(14 116 144 / 45%)'
+                        : 'rgb(24 35 52 / 78%)',
+                      color: isSelected ? '#e0f2fe' : '#cbd5e1',
+                      fontSize: 11.5,
+                      fontWeight: isSelected ? 600 : 400,
+                      cursor: isBusy ? 'not-allowed' : 'pointer',
+                    }}
+                    title={preset.description}
+                    type="button"
+                  >
+                    {preset.shortLabel}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
           <div
             style={{
               display: 'grid',
@@ -368,11 +498,14 @@ export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModel
               gap: 10,
             }}
           >
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
               <input
                 checked={enabled}
                 disabled={isBusy}
-                onChange={(e) => setEnabled(e.target.checked)}
+                onChange={(e) => {
+                  markTouched();
+                  setEnabled(e.target.checked);
+                }}
                 type="checkbox"
               />
               <span>启用 OpenAI 兼容流式推理网关</span>
@@ -385,6 +518,7 @@ export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModel
                 gap: 8,
                 fontSize: 13,
                 opacity: knowledgeLicensed ? 1 : 0.55,
+                cursor: knowledgeLicensed ? 'pointer' : 'not-allowed',
               }}
               title={
                 knowledgeLicensed
@@ -395,7 +529,10 @@ export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModel
               <input
                 checked={knowledgeLicensed && enableBuiltinKnowledge}
                 disabled={isBusy || !knowledgeLicensed}
-                onChange={(e) => setEnableBuiltinKnowledge(e.target.checked)}
+                onChange={(e) => {
+                  markTouched();
+                  setEnableBuiltinKnowledge(e.target.checked);
+                }}
                 type="checkbox"
               />
               <span>启用双层领域知识增强 (RAG)</span>
@@ -411,7 +548,10 @@ export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModel
                 disabled={isBusy}
                 placeholder="企业内网 Qwen / DeepSeek"
                 value={providerName}
-                onChange={(e) => setProviderName(e.target.value)}
+                onChange={(e) => {
+                  markTouched();
+                  setProviderName(e.target.value);
+                }}
               />
             </label>
 
@@ -423,7 +563,10 @@ export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModel
                 disabled={isBusy}
                 placeholder="如 Qwen2.5-72B-Instruct / deepseek-chat"
                 value={modelName}
-                onChange={(e) => setModelName(e.target.value)}
+                onChange={(e) => {
+                  markTouched();
+                  setModelName(e.target.value);
+                }}
               />
             </label>
           </div>
@@ -438,24 +581,40 @@ export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModel
               disabled={isBusy}
               placeholder="例如 http://192.168.1.50:8000/v1 或 https://api.deepseek.com/v1"
               value={baseUrl}
-              onChange={(e) => setBaseUrl(e.target.value)}
+              onChange={(e) => {
+                markTouched();
+                setBaseUrl(e.target.value);
+              }}
             />
           </label>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '150px 1fr', gap: 10 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '170px 1fr', gap: 10 }}>
             <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12 }}>
               <span style={{ color: '#98acc7' }}>鉴权方式</span>
               <select
                 className="editor-license-textarea"
-                style={{ minHeight: 34, height: 34, padding: '4px 8px' }}
+                style={{
+                  minHeight: 34,
+                  height: 34,
+                  padding: '4px 8px',
+                  backgroundColor: '#0f1622',
+                  color: '#eef5ff',
+                  colorScheme: 'dark',
+                  cursor: 'pointer',
+                }}
                 disabled={isBusy}
                 value={authType}
-                onChange={(e) =>
-                  setAuthType(e.target.value === 'NONE' ? 'NONE' : 'BEARER')
-                }
+                onChange={(e) => {
+                  markTouched();
+                  setAuthType(e.target.value === 'NONE' ? 'NONE' : 'BEARER');
+                }}
               >
-                <option value="BEARER">Bearer API Key</option>
-                <option value="NONE">免鉴权 (NONE)</option>
+                <option value="BEARER" style={{ backgroundColor: '#0f1622', color: '#eef5ff' }}>
+                  Bearer API Key
+                </option>
+                <option value="NONE" style={{ backgroundColor: '#0f1622', color: '#eef5ff' }}>
+                  免鉴权 (NONE)
+                </option>
               </select>
             </label>
 
@@ -483,6 +642,7 @@ export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModel
                 }
                 value={apiKeyDraft}
                 onChange={(e) => {
+                  markTouched();
                   setApiKeyDraft(e.target.value);
                   if (e.target.value) setClearApiKey(false);
                 }}
@@ -491,11 +651,14 @@ export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModel
           </div>
 
           {storedConfig?.hasApiKey && authType === 'BEARER' ? (
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: '#fca5a5' }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: '#fca5a5', cursor: 'pointer' }}>
               <input
                 checked={clearApiKey}
                 disabled={isBusy}
-                onChange={(e) => setClearApiKey(e.target.checked)}
+                onChange={(e) => {
+                  markTouched();
+                  setClearApiKey(e.target.checked);
+                }}
                 type="checkbox"
               />
               <span>保存时清除本机已存储的主网关 API Key</span>
@@ -514,7 +677,10 @@ export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModel
                 max="1.5"
                 step="0.05"
                 value={temperature}
-                onChange={(e) => setTemperature(Number(e.target.value))}
+                onChange={(e) => {
+                  markTouched();
+                  setTemperature(Number(e.target.value));
+                }}
               />
             </label>
             <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12 }}>
@@ -528,7 +694,10 @@ export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModel
                 max="16384"
                 step="128"
                 value={maxTokens}
-                onChange={(e) => setMaxTokens(Number(e.target.value))}
+                onChange={(e) => {
+                  markTouched();
+                  setMaxTokens(Number(e.target.value));
+                }}
               />
             </label>
             <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12 }}>
@@ -542,7 +711,10 @@ export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModel
                 max="180000"
                 step="1000"
                 value={timeoutMs}
-                onChange={(e) => setTimeoutMs(Number(e.target.value))}
+                onChange={(e) => {
+                  markTouched();
+                  setTimeoutMs(Number(e.target.value));
+                }}
               />
             </label>
           </div>
@@ -592,7 +764,10 @@ export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModel
                       disabled={isBusy || !visionLicensed}
                       placeholder="如 Qwen2.5-VL-72B-Instruct / gpt-4o"
                       value={visionModelName}
-                      onChange={(e) => setVisionModelName(e.target.value)}
+                      onChange={(e) => {
+                        markTouched();
+                        setVisionModelName(e.target.value);
+                      }}
                     />
                   </label>
 
@@ -609,7 +784,10 @@ export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModel
                       <input
                         checked={knowledgeLicensed && enableEmbeddings}
                         disabled={isBusy || !knowledgeLicensed}
-                        onChange={(e) => setEnableEmbeddings(e.target.checked)}
+                        onChange={(e) => {
+                          markTouched();
+                          setEnableEmbeddings(e.target.checked);
+                        }}
                         type="checkbox"
                       />
                       <span>启用 /v1/embeddings 向量混合检索</span>
@@ -620,16 +798,22 @@ export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModel
                       disabled={isBusy || !knowledgeLicensed || !enableEmbeddings}
                       placeholder="如 bge-m3 / text-embedding-3-small"
                       value={embeddingModelName}
-                      onChange={(e) => setEmbeddingModelName(e.target.value)}
+                      onChange={(e) => {
+                        markTouched();
+                        setEmbeddingModelName(e.target.value);
+                      }}
                     />
                   </label>
                 </div>
 
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5 }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
                   <input
                     checked={fallbackEnabled}
                     disabled={isBusy}
-                    onChange={(e) => setFallbackEnabled(e.target.checked)}
+                    onChange={(e) => {
+                      markTouched();
+                      setFallbackEnabled(e.target.checked);
+                    }}
                     type="checkbox"
                   />
                   <span>
@@ -645,7 +829,10 @@ export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModel
                       disabled={isBusy}
                       placeholder="备用 Base URL（如 http://127.0.0.1:11434/v1）"
                       value={fallbackBaseUrl}
-                      onChange={(e) => setFallbackBaseUrl(e.target.value)}
+                      onChange={(e) => {
+                        markTouched();
+                        setFallbackBaseUrl(e.target.value);
+                      }}
                     />
                     <input
                       className="editor-license-textarea"
@@ -653,19 +840,35 @@ export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModel
                       disabled={isBusy}
                       placeholder="备用模型名（如 qwen2.5:14b）"
                       value={fallbackModelName}
-                      onChange={(e) => setFallbackModelName(e.target.value)}
+                      onChange={(e) => {
+                        markTouched();
+                        setFallbackModelName(e.target.value);
+                      }}
                     />
                     <select
                       className="editor-license-textarea"
-                      style={{ minHeight: 32, height: 32, padding: '4px 8px' }}
+                      style={{
+                        minHeight: 32,
+                        height: 32,
+                        padding: '4px 8px',
+                        backgroundColor: '#0f1622',
+                        color: '#eef5ff',
+                        colorScheme: 'dark',
+                        cursor: 'pointer',
+                      }}
                       disabled={isBusy}
                       value={fallbackAuthType}
-                      onChange={(e) =>
-                        setFallbackAuthType(e.target.value === 'BEARER' ? 'BEARER' : 'NONE')
-                      }
+                      onChange={(e) => {
+                        markTouched();
+                        setFallbackAuthType(e.target.value === 'BEARER' ? 'BEARER' : 'NONE');
+                      }}
                     >
-                      <option value="NONE">备用免鉴权 (NONE)</option>
-                      <option value="BEARER">备用 Bearer API Key</option>
+                      <option value="NONE" style={{ backgroundColor: '#0f1622', color: '#eef5ff' }}>
+                        备用免鉴权 (NONE)
+                      </option>
+                      <option value="BEARER" style={{ backgroundColor: '#0f1622', color: '#eef5ff' }}>
+                        备用 Bearer API Key
+                      </option>
                     </select>
                     <input
                       className="editor-license-textarea"
@@ -679,7 +882,10 @@ export function EditorAgentModelConfigDialog({ open, onClose }: EditorAgentModel
                           : '备用网关 API Key'
                       }
                       value={fallbackApiKeyDraft}
-                      onChange={(e) => setFallbackApiKeyDraft(e.target.value)}
+                      onChange={(e) => {
+                        markTouched();
+                        setFallbackApiKeyDraft(e.target.value);
+                      }}
                     />
                   </div>
                 ) : null}

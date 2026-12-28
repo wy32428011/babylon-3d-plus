@@ -45,10 +45,10 @@
 
 .workspace:has(.agentDockSlot:not(:empty)) {
   grid-template-columns:
-    clamp(180px, 20vw, 250px)
-    minmax(320px, 1fr)
-    clamp(220px, 24vw, 300px)
-    clamp(350px, 28vw, 430px);
+    clamp(180px, 18vw, 250px)
+    minmax(260px, 1fr)
+    clamp(200px, 20vw, 300px)
+    auto;
 }
 
 .agentDockSlot {

@@ -529,3 +529,154 @@ export function isAgentFeatureEnabled(
 ): boolean {
   return hasEditorAgentFeature(snapshot, feature);
 }
+
+export interface EditorAgentModelGatewayPreset {
+  id: string;
+  shortLabel: string;
+  providerName: string;
+  baseUrl: string;
+  defaultModelName: string;
+  defaultVisionModelName?: string;
+  defaultEmbeddingModelName?: string;
+  authType: EditorAgentModelAuthType;
+  description: string;
+}
+
+export const EDITOR_AGENT_MODEL_GATEWAY_PRESETS: ReadonlyArray<EditorAgentModelGatewayPreset> = [
+  {
+    id: 'ollama_local',
+    shortLabel: '本地 Ollama (免密)',
+    providerName: '本机 Ollama 网关',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    defaultModelName: 'qwen2.5:14b',
+    defaultVisionModelName: 'qwen2.5vl:7b',
+    defaultEmbeddingModelName: 'bge-m3',
+    authType: 'NONE',
+    description: '连接本机 Ollama 服务（默认免鉴权 NONE，开箱即用）',
+  },
+  {
+    id: 'intranet_vllm',
+    shortLabel: '企业内网 vLLM / SGLang',
+    providerName: '企业内网推理网关',
+    baseUrl: 'http://192.168.1.50:8000/v1',
+    defaultModelName: 'Qwen2.5-72B-Instruct',
+    defaultVisionModelName: 'Qwen2.5-VL-72B-Instruct',
+    defaultEmbeddingModelName: 'bge-m3',
+    authType: 'NONE',
+    description: '连接局域网私有化部署的 vLLM / SGLang / Xinference 服务（可按需切换 Bearer 密钥）',
+  },
+  {
+    id: 'deepseek',
+    shortLabel: 'DeepSeek 官方',
+    providerName: 'DeepSeek 官方网关',
+    baseUrl: 'https://api.deepseek.com/v1',
+    defaultModelName: 'deepseek-chat',
+    authType: 'BEARER',
+    description: 'DeepSeek V3 / R1 官方接口（模型名可填 deepseek-chat 或 deepseek-reasoner）',
+  },
+  {
+    id: 'dashscope_qwen',
+    shortLabel: '阿里云百炼 (Qwen)',
+    providerName: '阿里云百炼 DashScope',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    defaultModelName: 'qwen-plus',
+    defaultVisionModelName: 'qwen-vl-max',
+    defaultEmbeddingModelName: 'text-embedding-v3',
+    authType: 'BEARER',
+    description: '阿里云百炼 OpenAI 兼容网关（支持通义千问文本、VL 视觉与向量模型）',
+  },
+  {
+    id: 'siliconflow',
+    shortLabel: '硅基流动 SiliconFlow',
+    providerName: 'SiliconFlow 网关',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    defaultModelName: 'Qwen/Qwen2.5-72B-Instruct',
+    defaultVisionModelName: 'Qwen/Qwen2.5-VL-72B-Instruct',
+    defaultEmbeddingModelName: 'BAAI/bge-m3',
+    authType: 'BEARER',
+    description: '硅基流动云端推理网关',
+  },
+  {
+    id: 'openai_official',
+    shortLabel: 'OpenAI / 通用兼容',
+    providerName: 'OpenAI 兼容网关',
+    baseUrl: 'https://api.openai.com/v1',
+    defaultModelName: 'gpt-4o',
+    defaultVisionModelName: 'gpt-4o',
+    defaultEmbeddingModelName: 'text-embedding-3-small',
+    authType: 'BEARER',
+    description: '标准 OpenAI 或任意第三方兼容网关',
+  },
+];
+
+export function resolveModelGatewayPreset(
+  presetId: string,
+): EditorAgentModelGatewayPreset | null {
+  return EDITOR_AGENT_MODEL_GATEWAY_PRESETS.find((item) => item.id === presetId) ?? null;
+}
+
+export function matchModelGatewayPresetId(rawBaseUrl: string): string {
+  const trimmed = rawBaseUrl.trim().replace(/\/+$/, '').toLowerCase();
+  if (!trimmed) return 'custom';
+  for (const preset of EDITOR_AGENT_MODEL_GATEWAY_PRESETS) {
+    if (preset.baseUrl.replace(/\/+$/, '').toLowerCase() === trimmed) {
+      return preset.id;
+    }
+  }
+  return 'custom';
+}
+
+export interface ModelGatewayDraftPatch {
+  enabled: boolean;
+  providerName: string;
+  baseUrl: string;
+  modelName: string;
+  authType: EditorAgentModelAuthType;
+  visionModelName?: string;
+  embeddingModelName?: string;
+}
+
+/**
+ * 点击选择网关预设时生成新的表单草稿值：
+ * - 自动填入标准 providerName、baseUrl、authType 并开启 enabled；
+ * - 若当前 modelName 为空，或恰好等于其他预设的默认模型名，则平滑切换为新预设推荐的模型名；若用户手填过自定义模型名也可在预设切换时更新为匹配该网关的默认模型。
+ */
+export function buildDraftFromModelGatewayPreset(
+  preset: EditorAgentModelGatewayPreset,
+): ModelGatewayDraftPatch {
+  return {
+    enabled: true,
+    providerName: preset.providerName,
+    baseUrl: preset.baseUrl,
+    modelName: preset.defaultModelName,
+    authType: preset.authType,
+    visionModelName: preset.defaultVisionModelName ?? '',
+    embeddingModelName: preset.defaultEmbeddingModelName ?? '',
+  };
+}
+
+/**
+ * 模型配置弹窗打开周期的防重置会话守卫：
+ * 根治因 Zustand store 引用更新触发 useEffect 重复回填、或异步 getModelConfig 晚到覆盖用户刚点击选择的表单项。
+ */
+export function createModelDialogHydrationGuard() {
+  let openCycleId = 0;
+  let userTouchedInCycle = false;
+
+  return {
+    beginOpenCycle(): number {
+      openCycleId += 1;
+      userTouchedInCycle = false;
+      return openCycleId;
+    },
+    markUserTouched(): void {
+      userTouchedInCycle = true;
+    },
+    canApplyAsyncSnapshot(cycleId: number): boolean {
+      return cycleId === openCycleId && !userTouchedInCycle;
+    },
+    hasUserTouched(): boolean {
+      return userTouchedInCycle;
+    },
+  };
+}
