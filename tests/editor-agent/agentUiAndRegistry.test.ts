@@ -1026,3 +1026,211 @@ test('大模型网关配置选择防重置回归：打开周期守卫阻止异�
   assert.match(hostWithModelDialog, /从网关获取模型/);
   agentStoreMod.useEditorAgentStore.getState().setModelConfigDialogOpen(false);
 });
+
+test('CAD 驱动场景构建 3.0：新卡片 SSR 零虚假健康分、快捷按钮与原地刷新自动作废旧 confirmToken', async () => {
+  liteStoreMod.useAgentLicenseLiteStore.getState().setLicenseStatus(makeLicenseSnapshot('ACTIVE'));
+
+  // 1. 验证新增的 2 个快捷副驾驶动作按钮已注册
+  const workflowIds = uiUtilsMod.QUICK_COPILOT_ACTIONS.map((a) => a.workflowId);
+  assert.ok(workflowIds.includes('cad_model_align'));
+  assert.ok(workflowIds.includes('cad_equipment_place'));
+
+  // 2. 验证 cad_alignment_preview 与 cad_equipment_placement_plan 两张新交互卡片 SSR 渲染完整且无虚假健康分
+  const cad3Cards: EditorAgentUiCard[] = [
+    {
+      cardType: 'cad_alignment_preview',
+      previewId: 'align_ssr_01',
+      cadEntityId: 'cad_1',
+      drawingName: '立库一层平面图',
+      mode: 'snap_models_to_cad_features',
+      anchor: 'center',
+      title: '模型对齐 CAD 图纸预览',
+      summary: '预计对齐 2 台设备，平均位移 1.35m',
+      metrics: {
+        alignedCount: 2,
+        avgShiftMeters: 1.35,
+        maxShiftMeters: 2.1,
+        parametricAdjustedCount: 1,
+        scaleMismatchCount: 1,
+      },
+      options: {
+        alignGround: true,
+        autoMatchOrientation: true,
+        rotationOffsetDeg: 0,
+        elevationOffsetMeters: 0,
+        fitParametricOnAlign: true,
+        applyScaleToMatchCad: false,
+        maxSnapDistanceMeters: 12,
+      },
+      items: [
+        {
+          entityId: 'rack_1',
+          entityName: '高位货架_A01',
+          targetKind: 'model_to_cad',
+          matchedFeatureLabel: 'RACK-A01 (12.5m×1.2m)',
+          distanceMovedMeters: 1.4,
+          deltaRotationYDeg: 0,
+          boundsSource: 'babylon_world_bounds',
+          parametricSummary: '货架总长度: 6→12.5m',
+        },
+      ],
+      warnings: [],
+    },
+    {
+      cardType: 'cad_equipment_placement_plan',
+      planId: 'place_ssr_01',
+      cadEntityId: 'cad_1',
+      drawingName: '立库一层平面图',
+      sourceUnitName: 'millimeter',
+      unitScaleToMeters: 0.001,
+      elevationOffsetMeters: 0,
+      title: '按 CAD 图纸摆放模型设备预览',
+      summary: '识别 2 类设备组，待摆真模 3 台，1 组待指定模型（默认跳过）',
+      counts: {
+        totalGroups: 2,
+        matchedGroups: 1,
+        unmatchedGroups: 1,
+        totalPlannedModels: 3,
+        totalPlannedPlaceholders: 0,
+        totalSkippedExisting: 0,
+        totalParametricFitted: 3,
+      },
+      options: {
+        autoFitParameters: true,
+        skipExistingWithinMeters: 0.5,
+      },
+      groups: [
+        {
+          groupKey: 'grp_rack',
+          category: 'rack',
+          categoryLabel: '货架 / 立库库位',
+          displayName: '货架 / 立库库位 (EQ-RACK)',
+          layerName: 'EQ-RACK',
+          blockName: null,
+          featureCount: 3,
+          avgDimensionsMeters: '12.0m × 1.2m',
+          sampleAssetCodes: ['RACK-A01', 'RACK-A02'],
+          placementMode: 'model_asset',
+          selectedAssetPath: 'Assets/Models/rack/model.glb',
+          selectedAssetName: '高位重型货架',
+          recommendedAssets: [
+            {
+              assetPath: 'Assets/Models/rack/model.glb',
+              sourceUrl: 'editor-asset://local/rack.glb',
+              displayName: '高位重型货架',
+              hasParameters: true,
+              matchScore: 95,
+              matchReason: '匹配设备类型',
+            },
+          ],
+          rotationOffsetDeg: 0,
+          autoFitParameters: true,
+          parameterPreviewText: 'length→12.5m, layers→6',
+        },
+        {
+          groupKey: 'grp_unknown',
+          category: 'generic_equipment',
+          categoryLabel: '通用自定义设备',
+          displayName: '通用自定义设备 (EQ-CUSTOM)',
+          layerName: 'EQ-CUSTOM',
+          blockName: null,
+          featureCount: 1,
+          avgDimensionsMeters: '2.2m × 1.8m',
+          sampleAssetCodes: ['MYSTERY-X9'],
+          placementMode: 'skip',
+          selectedAssetPath: null,
+          selectedAssetName: null,
+          recommendedAssets: [],
+          rotationOffsetDeg: 0,
+          autoFitParameters: true,
+        },
+      ],
+      warnings: [],
+    },
+    {
+      cardType: 'parametric_adjustment_preview',
+      previewId: 'pprev_cad_basis',
+      title: '按 CAD 图纸拟合设备参数',
+      summary: '共 1 项参数变更',
+      targetSystem: 'scene_entity',
+      valid: true,
+      changes: [
+        {
+          entityId: 'conv_1',
+          entityName: '输送机_CV102',
+          parameterKey: 'conveyorLength',
+          parameterLabel: '线体长度',
+          parameterType: 'number',
+          unit: 'mm',
+          oldValue: 2000,
+          newValue: 8000,
+          cadBasisText: 'CV-102 · CAD标注 L=8000',
+          valid: true,
+        },
+      ],
+      warnings: [],
+    },
+  ];
+
+  for (const card of cad3Cards) {
+    const html = renderToStaticMarkup(
+      React.createElement(cardsMod.EditorAgentCardRenderer, { card }),
+    );
+    assert.match(html, new RegExp(`data-agent-card="${card.cardType}"`));
+    assert.doesNotMatch(html, /健康分|health\s*score/i);
+  }
+  const paramHtml = renderToStaticMarkup(
+    React.createElement(cardsMod.EditorAgentCardRenderer, { card: cad3Cards[2] }),
+  );
+  assert.match(paramHtml, /CAD 尺寸依据：/);
+  assert.match(paramHtml, /CV-102/);
+
+  // 3. 验证卡片原地刷新时（updateCadAlignmentCardInMessages / updateCadEquipmentPlacementCardInMessages）自动废止旧 confirmToken
+  const alignWithConfirm: EditorAgentUiCard = {
+    ...(cad3Cards[0] as Extract<EditorAgentUiCard, { cardType: 'cad_alignment_preview' }>),
+    confirmToken: 'tok_old_align',
+  };
+  const oldConfirmCard: ActionConfirmationCardPayload = {
+    cardType: 'action_confirmation',
+    confirmationId: 'cfm_old_align',
+    confirmToken: 'tok_old_align',
+    toolName: 'apply_align_models_to_cad',
+    title: '旧确认单',
+    summary: '旧摘要',
+    riskTier: 'L2',
+    requiredFeatures: ['agent.tools.write', 'agent.cad.build'],
+    previewItems: [],
+    undoHint: 'Ctrl+Z',
+    status: 'PENDING',
+    createdAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 600_000).toISOString(),
+  };
+
+  agentStoreMod.useEditorAgentStore.setState({
+    messages: [
+      {
+        id: 'msg_cad3_align',
+        role: 'assistant',
+        content: '对齐预览',
+        createdAt: new Date().toISOString(),
+        uiCards: [alignWithConfirm, oldConfirmCard],
+      },
+    ],
+    confirmationStates: { cfm_old_align: 'PENDING' },
+  });
+
+  agentStoreMod.useEditorAgentStore.getState().updateCadAlignmentCardInMessages('align_ssr_01', {
+    ...(cad3Cards[0] as Extract<EditorAgentUiCard, { cardType: 'cad_alignment_preview' }>),
+    summary: '已刷新为 +90° 朝向偏置',
+  });
+
+  const storeAfter = agentStoreMod.useEditorAgentStore.getState();
+  assert.equal(storeAfter.confirmationStates['cfm_old_align'], 'CANCELLED');
+  const updatedAlignCard = storeAfter.messages[0].uiCards?.[0];
+  assert.equal(updatedAlignCard?.cardType, 'cad_alignment_preview');
+  assert.equal(
+    (updatedAlignCard as Extract<EditorAgentUiCard, { cardType: 'cad_alignment_preview' }>)
+      .confirmToken,
+    null,
+  );
+});

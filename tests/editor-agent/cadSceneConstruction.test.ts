@@ -1,0 +1,1047 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, sign, type KeyObject } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test, { after } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { build } from 'vite';
+import { AgentConfirmationService } from '../../electron/editor-agent/agentConfirmationService.ts';
+import { createAgentLicenseService } from '../../electron/editor-agent/agentLicenseService.ts';
+import type { AgentSafeStorageCipher } from '../../electron/editor-agent/agentLicenseStore.ts';
+import { AgentLicenseVerifier } from '../../electron/editor-agent/agentLicenseVerifier.ts';
+import { EditorMachineFingerprint } from '../../electron/license/editorMachineFingerprint.ts';
+import {
+  EDITOR_AGENT_FEATURES,
+  EDITOR_AGENT_LICENSE_PRODUCT_CODE,
+  EDITOR_AGENT_LICENSE_TOKEN_PREFIX,
+} from '../../electron/shared/editorAgent.ts';
+import type { AssetEntry } from '../../src/editor/assets/AssetDatabase.ts';
+import type { CadReferenceParseResult } from '../../src/editor/cad/cadReferenceCore.ts';
+import type { Entity } from '../../src/editor/model/Entity.ts';
+import type { SceneDocument } from '../../src/editor/model/SceneDocument.ts';
+
+// 轻量 Vite SSR 预打包，兼容 node --experimental-strip-types 与渲染进程无扩展名模块解析。
+const temporaryDir = await mkdtemp(path.join(os.tmpdir(), 'cad-scene-construction-test-'));
+after(() => rm(temporaryDir, { recursive: true, force: true }));
+
+const ssrEntries = [
+  'src/editor/agent/cad/index.ts',
+  'src/editor/agent/parametric/index.ts',
+  'src/editor/commands/CommandHistory.ts',
+  'src/editor/model/SceneDocument.ts',
+  'src/editor/model/builtInSlotBinding.ts',
+];
+
+const entryFile = path.join(temporaryDir, 'entry.ts');
+await writeFile(
+  entryFile,
+  ssrEntries
+    .map(
+      (entry, index) =>
+        `export * as mod${index} from ${JSON.stringify(path.resolve(entry).replace(/\\/g, '/'))};`,
+    )
+    .join('\n'),
+);
+
+await build({
+  configFile: false,
+  logLevel: 'error',
+  ssr: { noExternal: true },
+  build: {
+    ssr: entryFile,
+    outDir: path.join(temporaryDir, 'out'),
+    minify: false,
+    rollupOptions: { output: { entryFileNames: 'bundle.mjs' } },
+  },
+}).catch(async (error) => {
+  await rm(temporaryDir, { recursive: true, force: true });
+  throw error;
+});
+
+const bundle = await import(pathToFileURL(path.join(temporaryDir, 'out/bundle.mjs')).href);
+const cadMod = bundle.mod0 as typeof import('../../src/editor/agent/cad/index.ts');
+const paramMod = bundle.mod1 as typeof import('../../src/editor/agent/parametric/index.ts');
+const historyMod = bundle.mod2 as typeof import('../../src/editor/commands/CommandHistory.ts');
+const sceneDocMod = bundle.mod3 as typeof import('../../src/editor/model/SceneDocument.ts');
+const builtInSlotMod = bundle.mod4 as typeof import('../../src/editor/model/builtInSlotBinding.ts');
+
+function packPolylines(polylines: Array<Array<[number, number]>>): {
+  positions: Float32Array;
+  polylinePointCounts: Uint32Array;
+  pointCount: number;
+} {
+  const counts = polylines.map((p) => p.length);
+  const totalPoints = counts.reduce((sum, n) => sum + n, 0);
+  const positions = new Float32Array(totalPoints * 3);
+  let cursor = 0;
+  for (const poly of polylines) {
+    for (const [x, z] of poly) {
+      positions[cursor * 3] = x;
+      positions[cursor * 3 + 1] = 0.01;
+      positions[cursor * 3 + 2] = z;
+      cursor += 1;
+    }
+  }
+  return {
+    positions,
+    polylinePointCounts: Uint32Array.from(counts),
+    pointCount: totalPoints,
+  };
+}
+
+function makeRotatedRect(
+  cx: number,
+  cz: number,
+  lengthM: number,
+  depthM: number,
+  angleRad: number,
+): Array<[number, number]> {
+  const hl = lengthM / 2;
+  const hd = depthM / 2;
+  const cos = Math.cos(angleRad);
+  const sin = Math.sin(angleRad);
+  const corners: Array<[number, number]> = [
+    [-hl, -hd],
+    [hl, -hd],
+    [hl, hd],
+    [-hl, hd],
+    [-hl, -hd],
+  ];
+  return corners.map(([lx, lz]) => [cx + lx * cos - lz * sin, cz + lx * sin + lz * cos]);
+}
+
+function createInstanceMatrix(tx: number, tz: number, rotRad = 0, sx = 1, sz = 1): number[] {
+  const cos = Math.cos(rotRad);
+  const sin = Math.sin(rotRad);
+  return [
+    cos * sx,
+    0,
+    -sin * sx,
+    0,
+    0,
+    1,
+    0,
+    0,
+    sin * sz,
+    0,
+    cos * sz,
+    0,
+    tx,
+    0.01,
+    tz,
+    1,
+  ];
+}
+
+function createCadSceneWithDrawing(): {
+  scene: SceneDocument;
+  cadEntityId: string;
+  drawing: NonNullable<ReturnType<typeof cadMod.analyzeImportedCad>['primaryDrawing']>;
+} {
+  const scene = sceneDocMod.createEmptySceneDocument();
+  scene.id = 'scene_cad3_test';
+  scene.name = 'CAD 3.0 场景构建测试';
+
+  const cadEntityId = 'entity_cad_main';
+  const cadEntity: Entity = {
+    id: cadEntityId,
+    name: '智能立体库一期平面图',
+    isFolder: false,
+    visible: true,
+    locked: true,
+    parentId: null,
+    childrenIds: [],
+    components: {
+      transform: {
+        position: { x: 0, y: 0, z: 0 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+      },
+      cadReference: {
+        sourcePath: 'C:/Drawings/asrs_phase1.dxf',
+        sourceUrl: 'editor-asset://local/asrs_phase1.dxf',
+        sourceUnitCode: 4,
+        sourceUnitName: 'millimeter',
+        unitDetection: 'insunits',
+        unitScaleToMeters: 0.001,
+        lineColor: '#35d6ff',
+        opacity: 0.65,
+        layerStats: [
+          { name: 'A-WALL', entityCount: 1, polylineCount: 1, pointCount: 5 },
+          { name: 'EQ-RACK', entityCount: 2, polylineCount: 2, pointCount: 10 },
+          { name: 'EQ-CONVEYOR', entityCount: 1, polylineCount: 1, pointCount: 5 },
+          { name: 'EQ-CUSTOM', entityCount: 1, polylineCount: 1, pointCount: 5 },
+          { name: 'ZONE_AREA', entityCount: 1, polylineCount: 1, pointCount: 5 },
+        ],
+        bounds: {
+          min: { x: -20, y: 0, z: -15 },
+          max: { x: 20, y: 0, z: 15 },
+          size: { x: 40, y: 0, z: 30 },
+          center: { x: 0, y: 0, z: 0 },
+        },
+        polylineCount: 6,
+        pointCount: 30,
+      },
+    },
+  };
+
+  scene.entityIds.push(cadEntityId);
+  scene.entities[cadEntityId] = cadEntity;
+
+  const wallGeo = packPolylines([[[-20, -15], [20, -15], [20, 15], [-20, 15], [-20, -15]]]);
+  // 2 排水平高位货架：12m × 1.2m，分别位于 (-6, 0) 与 (-6, 5)
+  const rackGeo = packPolylines([
+    makeRotatedRect(-6, 0, 12, 1.2, 0),
+    makeRotatedRect(-6, 5, 12, 1.2, 0),
+  ]);
+  // 1 段斜放 30° 的未建块输送机轮廓：8m × 1.0m，位于 (8, -4)
+  const convAngleRad = Math.PI / 6;
+  const convGeo = packPolylines([makeRotatedRect(8, -4, 8, 1.0, convAngleRad)]);
+  // 1 个未匹配模型库的特殊设备（测试 A1 默认 skip）
+  const customGeo = packPolylines([makeRotatedRect(14, 9, 2.2, 1.8, 0)]);
+  // 功能分区：立库区覆盖 x∈[-16, 4], z∈[-4, 10]
+  const zoneGeo = packPolylines([[[-16, -4], [4, -4], [4, 10], [-16, 10], [-16, -4]]]);
+
+  // 2 台堆垛机 BLOCK 实例（透传原始 DXF blockName = 'EQ_SRM_STACKER'）
+  const srmGeo = packPolylines([makeRotatedRect(0, 0, 3.6, 1.6, 0)]);
+
+  const parseResult: CadReferenceParseResult = {
+    sourceUnitCode: 4,
+    sourceUnitName: 'millimeter',
+    unitDetection: 'insunits',
+    unitScaleToMeters: 0.001,
+    polylineCount: 6,
+    pointCount: 30,
+    budgetLimited: false,
+    bounds: {
+      min: { x: -20, y: 0, z: -15 },
+      max: { x: 20, y: 0, z: 15 },
+      size: { x: 40, y: 0, z: 30 },
+      center: { x: 0, y: 0, z: 0 },
+    },
+    layerStats: cadEntity.components.cadReference!.layerStats,
+    layers: [
+      {
+        name: 'A-WALL',
+        ...wallGeo,
+        entityCount: 1,
+        polylineCount: 1,
+      },
+      {
+        name: 'EQ-RACK',
+        ...rackGeo,
+        entityCount: 2,
+        polylineCount: 2,
+      },
+      {
+        name: 'EQ-CONVEYOR',
+        ...convGeo,
+        entityCount: 1,
+        polylineCount: 1,
+      },
+      {
+        name: 'EQ-CUSTOM',
+        ...customGeo,
+        entityCount: 1,
+        polylineCount: 1,
+      },
+      {
+        name: 'ZONE_AREA',
+        ...zoneGeo,
+        entityCount: 1,
+        polylineCount: 1,
+      },
+      {
+        name: 'EQ-SRM',
+        blockName: 'EQ_SRM_STACKER',
+        ...srmGeo,
+        entityCount: 2,
+        polylineCount: 1,
+        instanceCount: 2,
+        instanceMatrices: Float32Array.from([
+          ...createInstanceMatrix(-6, 2.5, 0),
+          ...createInstanceMatrix(2, 2.5, 0),
+        ]),
+      },
+    ],
+    annotations: [
+      {
+        layerName: 'ZONE_AREA',
+        text: '立库存储区',
+        x: -6,
+        y: 3,
+        height: 0.8,
+        rotationRadians: 0,
+        horizontalAlignment: 'left',
+        verticalAlignment: 'baseline',
+      },
+      {
+        layerName: 'EQ-RACK',
+        text: 'RACK-A01 L=12500 W=1200 H=8500 6层 10列',
+        x: -6,
+        y: 0.2,
+        height: 0.4,
+        rotationRadians: 0,
+        horizontalAlignment: 'left',
+        verticalAlignment: 'baseline',
+      },
+      {
+        layerName: 'EQ-RACK',
+        text: 'RACK-A02 5层',
+        x: -6,
+        y: 5.2,
+        height: 0.4,
+        rotationRadians: 0,
+        horizontalAlignment: 'left',
+        verticalAlignment: 'baseline',
+      },
+      {
+        layerName: 'EQ-SRM',
+        text: 'SRM-01',
+        x: -5.8,
+        y: 2.5,
+        height: 0.4,
+        rotationRadians: 0,
+        horizontalAlignment: 'left',
+        verticalAlignment: 'baseline',
+      },
+      {
+        layerName: 'EQ-SRM',
+        text: 'SRM-02',
+        x: 2.1,
+        y: 2.5,
+        height: 0.4,
+        rotationRadians: 0,
+        horizontalAlignment: 'left',
+        verticalAlignment: 'baseline',
+      },
+      {
+        layerName: 'EQ-CONVEYOR',
+        text: 'CV-102 L=8000 W=1000',
+        x: 8,
+        y: -3.8,
+        height: 0.4,
+        rotationRadians: 0,
+        horizontalAlignment: 'left',
+        verticalAlignment: 'baseline',
+      },
+      {
+        layerName: 'EQ-CUSTOM',
+        text: 'MYSTERY-X9',
+        x: 14,
+        y: 9.1,
+        height: 0.4,
+        rotationRadians: 0,
+        horizontalAlignment: 'left',
+        verticalAlignment: 'baseline',
+      },
+    ],
+  };
+
+  const analysisReport = cadMod.analyzeImportedCad(scene, {
+    cadEntityId,
+    parseResult,
+  });
+  const drawing = analysisReport.primaryDrawing!;
+
+  return { scene, cadEntityId, drawing };
+}
+
+function createLibraryAssetFixtures(): AssetEntry[] {
+  return [
+    {
+      name: '高位重型货架（带内置货格）',
+      path: 'Assets/Models/rack_heavy/model.glb',
+      sourceUrl: 'editor-asset://local/Assets/Models/rack_heavy/model.glb',
+      kind: 'model',
+      deviceType: 'rack',
+      defaultAssetCodePrefix: 'RACK',
+      lengthUnit: 'm',
+      unitScaleToMeters: 1,
+      parameterConfig: {
+        version: 1,
+        parameters: [
+          {
+            key: 'enableBuiltInSlots',
+            label: '启用内置货格',
+            type: 'boolean',
+            defaultValue: true,
+          },
+          {
+            key: 'length',
+            label: '货架总长度',
+            type: 'number',
+            defaultValue: 6,
+            min: 1,
+            max: 30,
+            step: 0.1,
+            unit: 'm',
+          },
+          {
+            key: 'depth',
+            label: '货架进深',
+            type: 'number',
+            defaultValue: 1.0,
+            min: 0.5,
+            max: 3.0,
+            step: 0.1,
+            unit: 'm',
+          },
+          {
+            key: 'height',
+            label: '货架总高度',
+            type: 'number',
+            defaultValue: 5.0,
+            min: 2.0,
+            max: 20.0,
+            step: 0.1,
+            unit: 'm',
+          },
+          {
+            key: 'columns',
+            label: '货格列数',
+            type: 'number',
+            defaultValue: 5,
+            min: 1,
+            max: 40,
+            step: 1,
+            unit: '列',
+          },
+          {
+            key: 'layers',
+            label: '货架层数',
+            type: 'number',
+            defaultValue: 4,
+            min: 1,
+            max: 16,
+            step: 1,
+            unit: '层',
+          },
+        ],
+      },
+      builtInSlotBindingConfig: {
+        enabledParam: 'enableBuiltInSlots',
+        dimensionMapping: {
+          columns: 'columns',
+          layers: 'layers',
+        },
+      },
+    } as AssetEntry,
+    {
+      name: '巷道堆垛机 SRM',
+      path: 'Assets/Models/stacker_srm/model.glb',
+      sourceUrl: 'editor-asset://local/Assets/Models/stacker_srm/model.glb',
+      kind: 'model',
+      deviceType: 'stacker',
+      defaultAssetCodePrefix: 'SRM',
+      lengthUnit: 'm',
+      unitScaleToMeters: 1,
+      dataDrivenConfig: {
+        device: {
+          device: 'SRM堆垛机',
+          devType: 'stacker',
+          defaultAssetCode: 'SRM',
+          modelForwardAxis: 'x',
+        },
+      },
+    } as AssetEntry,
+    {
+      name: '滚筒输送机 CV',
+      path: 'Assets/Models/conveyor_roller/model.glb',
+      sourceUrl: 'editor-asset://local/Assets/Models/conveyor_roller/model.glb',
+      kind: 'model',
+      deviceType: 'conveyor',
+      defaultAssetCodePrefix: 'CV',
+      lengthUnit: 'mm',
+      unitScaleToMeters: 0.001,
+      dataDrivenConfig: {
+        device: {
+          device: '滚筒输送机',
+          devType: 'conveyor',
+          defaultAssetCode: 'CV',
+        },
+      },
+      parameterConfig: {
+        version: 1,
+        parameters: [
+          {
+            key: 'conveyorLength',
+            label: '线体长度',
+            type: 'number',
+            defaultValue: 2000,
+            min: 500,
+            max: 20000,
+            step: 50,
+            unit: 'mm',
+          },
+          {
+            key: 'conveyorWidth',
+            label: '线体宽度',
+            type: 'number',
+            defaultValue: 800,
+            min: 400,
+            max: 2400,
+            step: 50,
+            unit: 'mm',
+          },
+        ],
+      },
+    } as AssetEntry,
+  ];
+}
+
+function createMockCipher(): AgentSafeStorageCipher {
+  const keyByte = 0x5a;
+  return {
+    isEncryptionAvailable: () => true,
+    encryptString: (plainText: string) => {
+      const buf = Buffer.from(plainText, 'utf8');
+      for (let i = 0; i < buf.length; i += 1) buf[i] ^= keyByte;
+      return buf;
+    },
+    decryptString: (encrypted: Buffer) => {
+      const buf = Buffer.from(encrypted);
+      for (let i = 0; i < buf.length; i += 1) buf[i] ^= keyByte;
+      return buf.toString('utf8');
+    },
+  };
+}
+
+function signTestAgentLicense(
+  privateKey: KeyObject,
+  overrides: Record<string, unknown> = {},
+): string {
+  const payload = {
+    schemaVersion: 2,
+    productCode: EDITOR_AGENT_LICENSE_PRODUCT_CODE,
+    licenseId: 'LIC-CAD3-TEST',
+    customerName: 'CAD3 测试工厂',
+    edition: 'AGENT_ENTERPRISE',
+    features: [...EDITOR_AGENT_FEATURES],
+    quotas: null,
+    machineBindingMode: 'UNBOUND',
+    machineCode: null,
+    machineCodes: [],
+    issuedAt: '2026-01-01T00:00:00.000Z',
+    notBefore: '2026-01-01T00:00:00.000Z',
+    expiresAt: '2028-01-01T00:00:00.000Z',
+    remark: 'CAD3 测试证',
+    ...overrides,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const signingInput = Buffer.from(`${EDITOR_AGENT_LICENSE_TOKEN_PREFIX}.${payloadB64}`, 'ascii');
+  const sigB64 = sign(null, signingInput, privateKey).toString('base64url');
+  return `${EDITOR_AGENT_LICENSE_TOKEN_PREFIX}.${payloadB64}.${sigB64}`;
+}
+
+test('DXF 块名透传与设备特征深度提取：支持 BLOCK 归组、旋转矩形 OBB 朝向、设备编号及尺寸/层列标注解析', () => {
+  // 1. 原始 DXF 文本提取：验证 INSERT 块名透传 + TEXT/MTEXT 标注提取
+  const rawDxf = [
+    '0', 'SECTION', '2', 'HEADER',
+    '9', '$INSUNITS', '70', '4',
+    '0', 'ENDSEC',
+    '0', 'SECTION', '2', 'BLOCKS',
+    '0', 'BLOCK', '2', 'EQ_STACKER_A', '10', '0', '20', '0',
+    '0', 'LWPOLYLINE', '8', 'EQ-SRM', '70', '1',
+    '10', '-1500', '20', '-750', '10', '1500', '20', '-750',
+    '10', '1500', '20', '750', '10', '-1500', '20', '750',
+    '0', 'ENDBLK',
+    '0', 'ENDSEC',
+    '0', 'SECTION', '2', 'ENTITIES',
+    '0', 'INSERT', '8', 'EQ-SRM', '2', 'EQ_STACKER_A', '10', '5000', '20', '3000',
+    '0', 'TEXT', '8', 'EQ-SRM', '10', '5100', '20', '3100', '40', '300', '1', 'SRM-01 L=3200 W=1500',
+    '0', 'ENDSEC', '0', 'EOF',
+  ].join('\n');
+
+  const parsedRaw = cadMod.parseRawDxfForCadAgent(rawDxf, { unitScaleToMeters: 0.001 });
+  const blockLayer = parsedRaw.layers.find((l) => l.blockName === 'EQ_STACKER_A');
+  assert.ok(blockLayer, 'parseRawDxfForCadAgent 必须保留 DXF 原始 BLOCK 块名 EQ_STACKER_A');
+  assert.equal(blockLayer.instanceCount, 1);
+  assert.ok(parsedRaw.annotations && parsedRaw.annotations.length === 1);
+  assert.match(parsedRaw.annotations[0].text, /SRM-01/);
+
+  // 2. 从完整分析图纸深度提取设备组、OBB 朝向、设备编号与尺寸标注
+  const { drawing } = createCadSceneWithDrawing();
+  const report = cadMod.extractCadEquipmentFeatures(drawing);
+
+  assert.ok(report.totalFeatures >= 6, `应至少提取 6 个设备特征，实际为 ${report.totalFeatures}`);
+  const srmGroup = report.groups.find((g) => g.category === 'stacker');
+  assert.ok(srmGroup, '必须通过透传的 blockName=EQ_SRM_STACKER 识别堆垛机组');
+  assert.equal(srmGroup.blockName, 'EQ_SRM_STACKER');
+  assert.equal(srmGroup.features.length, 2);
+  assert.ok(
+    srmGroup.features.some((f) => f.extractedAssetCode === 'SRM-01'),
+    '应就近关联 TEXT 标注中的设备编号 SRM-01',
+  );
+
+  // 验证货架组提取出 L=12500 / W=1200 / H=8500 / 6层 / 10列 与功能分区归属
+  const rackFeatures = report.features.filter((f) => f.category === 'rack');
+  assert.equal(rackFeatures.length, 2);
+  const rackA01 = rackFeatures.find((f) => f.extractedAssetCode === 'RACK-A01');
+  assert.ok(rackA01, '应提取 RACK-A01 编号');
+  assert.equal(rackA01.extractedDimensions?.lengthMeters, 12.5);
+  assert.equal(rackA01.extractedDimensions?.widthMeters, 1.2);
+  assert.equal(rackA01.extractedDimensions?.heightMeters, 8.5);
+  assert.equal(rackA01.extractedDimensions?.layers, 6);
+  assert.equal(rackA01.extractedDimensions?.columns, 10);
+  assert.equal(rackA01.zoneName, '立库存储区');
+
+  // 验证 30° 旋转输送机 OBB 长宽恢复精度（允许 0.05m 与 2° 误差）
+  const convFeature = report.features.find((f) => f.category === 'conveyor');
+  assert.ok(convFeature, '应提取未建块旋转输送机 OBB');
+  assert.equal(convFeature.extractedAssetCode, 'CV-102');
+  assert.ok(Math.abs(convFeature.lengthMeters - 8.0) < 0.05);
+  assert.ok(Math.abs(convFeature.depthMeters - 1.0) < 0.05);
+});
+
+test('模型 ↔ CAD 双向高精度对齐：偏心原点 worldBounds 补偿、A2 参数化优先与非参数化默认不缩放、CAD 反向对齐及单步撤销重做', () => {
+  const { scene, cadEntityId, drawing } = createCadSceneWithDrawing();
+  const assets = createLibraryAssetFixtures();
+  const rackAsset = assets[0];
+
+  // 1) 参数化货架实体（带偏心原点：transform.position 与 worldBounds.center 相差 (+1.5, 0.4, -0.5)，且初始离地 0.8m，长度仅 6m）
+  const paramRackEntity = sceneDocMod.createModelEntity(
+    rackAsset.path,
+    rackAsset.sourceUrl,
+    '待对齐货架_A01',
+    { lengthUnit: 'm', unitScaleToMeters: 1 },
+    { x: -4.2, y: 0.8, z: 0.6 },
+    rackAsset.parameterConfig,
+    undefined,
+    undefined,
+    undefined,
+    rackAsset.defaultAssetCodePrefix,
+    undefined,
+    undefined,
+    rackAsset.builtInSlotBindingConfig,
+  );
+  paramRackEntity.id = 'ent_param_rack_1';
+  scene.entityIds.push(paramRackEntity.id);
+  scene.entities[paramRackEntity.id] = paramRackEntity;
+
+  // 2) 非参数化固定尺寸堆垛机实体（尺寸与 CAD 轮廓差超过 30%，验证 A2 默认不动 scale 仅告警）
+  const staticSrmEntity: Entity = {
+    id: 'ent_static_srm_1',
+    name: '静态堆垛机_01',
+    isFolder: false,
+    visible: true,
+    locked: false,
+    parentId: null,
+    childrenIds: [],
+    components: {
+      transform: {
+        position: { x: -5.0, y: 0.5, z: 3.1 },
+        rotation: { x: 0, y: 0.4, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+      },
+      modelAsset: {
+        sourcePath: 'Assets/Models/stacker_static/model.glb',
+        sourceUrl: 'editor-asset://local/stacker_static.glb',
+        assetCode: 'SRM-STATIC',
+        deviceType: 'stacker',
+        lengthUnit: 'm',
+        unitScaleToMeters: 1,
+      },
+    },
+  };
+  scene.entityIds.push(staticSrmEntity.id);
+  scene.entities[staticSrmEntity.id] = staticSrmEntity;
+
+  // 注入 Babylon 视口实时世界包围盒：模拟偏心 Pivot（paramRack 的 Pivot 偏离几何中心，且底面浮空在 y=1.2m）
+  const runtimeTelemetry = {
+    collectedAt: new Date().toISOString(),
+    entities: {
+      [paramRackEntity.id]: {
+        worldBounds: {
+          min: { x: -5.7, y: 1.2, z: -0.5 },
+          max: { x: 0.3, y: 6.2, z: 0.7 },
+          center: { x: -2.7, y: 3.7, z: 0.1 },
+          size: { x: 6.0, y: 5.0, z: 1.2 },
+        },
+      },
+      [staticSrmEntity.id]: {
+        worldBounds: {
+          min: { x: -6.0, y: 0.5, z: 2.6 },
+          max: { x: -4.0, y: 4.5, z: 3.6 },
+          center: { x: -5.0, y: 2.5, z: 3.1 },
+          size: { x: 2.0, y: 4.0, z: 1.0 },
+        },
+      },
+    },
+  };
+
+  // L0 对齐偏差核验
+  const audit = cadMod.auditCadSceneAlignment({ scene, drawing, runtimeTelemetry });
+  assert.equal(audit.auditedModels, 2);
+  assert.ok(audit.misalignedModels >= 2, '初始两台设备均应检出明显对齐偏差');
+
+  // L1 预览对齐（默认遵循 A2：fitParametricOnAlign=true, applyScaleToMatchCad=false）
+  const preview = cadMod.previewAlignModelsToCad({
+    scene,
+    drawing,
+    mode: 'snap_models_to_cad_features',
+    runtimeTelemetry,
+  });
+  assert.equal(preview.card.cardType, 'cad_alignment_preview');
+  assert.ok(preview.frozenPlan && preview.frozenPlan.items.length === 2);
+
+  // 验证 A2：非参数化堆垛机默认 scale 严格保持 1:1:1，同时给出尺寸差异提示
+  const srmPlanItem = preview.frozenPlan.items.find((i) => i.entityId === staticSrmEntity.id);
+  const srmPreviewCardItem = preview.card.items.find((i) => i.entityId === staticSrmEntity.id);
+  assert.ok(srmPlanItem && srmPreviewCardItem);
+  assert.deepEqual(srmPlanItem.nextScale, { x: 1, y: 1, z: 1 });
+  assert.ok(srmPreviewCardItem.sizeMismatchWarning, '非参数化尺寸差 >15% 必须高亮尺寸提示');
+
+  // 当显式勾选 applyScaleToMatchCad=true 时，允许对非参数化堆垛机缩放贴齐 CAD
+  const previewWithScale = cadMod.previewAlignModelsToCad({
+    scene,
+    drawing,
+    mode: 'snap_models_to_cad_features',
+    applyScaleToMatchCad: true,
+    runtimeTelemetry,
+  });
+  const srmScaledItem = previewWithScale.frozenPlan!.items.find(
+    (i) => i.entityId === staticSrmEntity.id,
+  );
+  assert.ok(srmScaledItem && Math.abs(srmScaledItem.nextScale.x - 1) > 0.1, '显式开启后应允许缩放');
+
+  // 验证 L2 原子执行：偏心原点补偿 + 参数化自动拟合 + 内置货格派生副作用 + Ctrl+Z/Ctrl+Y
+  let history = historyMod.createCommandHistory();
+  const beforeCount = scene.entityIds.length;
+  const execRes = cadMod.applyCadModelAlignmentPlan(scene, history, preview.frozenPlan);
+  assert.equal(execRes.executionCard.ok, true);
+  assert.equal(execRes.executionCard.undoAvailable, true);
+  history = execRes.history;
+  const alignedScene = execRes.scene;
+
+  const alignedRack = alignedScene.entities[paramRackEntity.id];
+  // 原 Pivot(-4.2, 0.8, 0.6) 与原底面 y=1.2 差 0.4m -> 贴齐地面 y=0 后，Pivot.y 应补偿为 -0.4m（零浮空）
+  assert.ok(
+    Math.abs(alignedRack.components.transform.position.y - -0.4) < 0.02,
+    `偏心底面补偿后 position.y 应约为 -0.4m，实际为 ${alignedRack.components.transform.position.y}`,
+  );
+  // 参数化货架自动拟合 RACK-A01 标注（L=12.5m, 6层, 10列）
+  assert.equal(alignedRack.components.modelAsset?.parameterValues?.length, 12.5);
+  assert.equal(alignedRack.components.modelAsset?.parameterValues?.layers, 6);
+  assert.equal(alignedRack.components.modelAsset?.parameterValues?.columns, 10);
+  // 同步触发内置货格派生：场景中应已生成对应宿主货格实体且列/层同步为 10/6
+  const builtInSlots = builtInSlotMod.findBuiltInSlotEntities(alignedScene, paramRackEntity.id);
+  assert.ok(builtInSlots.length >= 1, '对齐联动调参后必须触发内置货格派生');
+  assert.equal(builtInSlots[0].components.locator?.columns, 10);
+  assert.equal(builtInSlots[0].components.locator?.layers, 6);
+
+  // 单步 Ctrl+Z 撤销：位置、参数与派生货格必须完整回退
+  const undone = historyMod.undoCommand(alignedScene, history);
+  assert.equal(undone.scene.entityIds.length, beforeCount);
+  assert.equal(undone.scene.entities[paramRackEntity.id].components.transform.position.y, 0.8);
+  assert.equal(undone.scene.entities[paramRackEntity.id].components.modelAsset?.parameterValues?.length, 6);
+
+  // 单步 Ctrl+Y 重做：完整恢复对齐与货格
+  const redone = historyMod.redoCommand(undone.scene, undone.history);
+  assert.equal(redone.scene.entities[paramRackEntity.id].components.modelAsset?.parameterValues?.length, 12.5);
+  assert.ok(builtInSlotMod.findBuiltInSlotEntities(redone.scene, paramRackEntity.id).length >= 1);
+
+  // 3) 反向模式 align_cad_to_model：把 CAD 参考图反向对齐已有主厂房模型
+  const shellModel: Entity = {
+    id: 'ent_factory_shell',
+    name: '一号厂房主体建筑',
+    isFolder: false,
+    visible: true,
+    locked: false,
+    parentId: null,
+    childrenIds: [],
+    components: {
+      transform: {
+        position: { x: 15, y: 0, z: -8 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+      },
+      modelAsset: {
+        sourcePath: 'Assets/Models/factory_shell/model.glb',
+        sourceUrl: 'editor-asset://local/factory_shell.glb',
+        lengthUnit: 'm',
+        unitScaleToMeters: 1,
+      },
+    },
+  };
+  const reverseScene = structuredClone(scene);
+  reverseScene.entityIds.push(shellModel.id);
+  reverseScene.entities[shellModel.id] = shellModel;
+
+  const reversePreview = cadMod.previewAlignModelsToCad({
+    scene: reverseScene,
+    drawing,
+    mode: 'align_cad_to_model',
+    targetEntityIds: [shellModel.id],
+    runtimeTelemetry: {
+      collectedAt: new Date().toISOString(),
+      entities: {
+        [shellModel.id]: {
+          worldBounds: {
+            min: { x: -5, y: 0, z: -23 },
+            max: { x: 35, y: 12, z: 7 },
+            center: { x: 15, y: 6, z: -8 },
+            size: { x: 40, y: 12, z: 30 },
+          },
+        },
+      },
+    },
+  });
+  assert.ok(reversePreview.frozenPlan && reversePreview.frozenPlan.items.length === 1);
+  assert.equal(reversePreview.frozenPlan.items[0].entityId, cadEntityId);
+  assert.equal(reversePreview.frozenPlan.items[0].targetKind, 'cad_to_model');
+  assert.ok(Math.abs(reversePreview.frozenPlan.items[0].nextPosition.x - 15) < 0.05);
+  assert.ok(Math.abs(reversePreview.frozenPlan.items[0].nextPosition.z - -8) < 0.05);
+});
+
+test('按 CAD 图纸摆放真实模型设备：A1 未匹配默认 skip、模型库多维打分、增量防重叠、createModelEntity 完整孪生元数据及恒定 ID 撤销重做', () => {
+  const { scene, drawing } = createCadSceneWithDrawing();
+  const libraryAssets = createLibraryAssetFixtures();
+
+  // 在第二排货架 (-6, 5) 放一台已有模型，验证增量防重叠自动跳过该点
+  const existingModel: Entity = {
+    id: 'ent_existing_rack_at_row2',
+    name: '已有货架_A02',
+    isFolder: false,
+    visible: true,
+    locked: false,
+    parentId: null,
+    childrenIds: [],
+    components: {
+      transform: {
+        position: { x: -6, y: 0, z: 5 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+      },
+      modelAsset: {
+        sourcePath: libraryAssets[0].path,
+        sourceUrl: libraryAssets[0].sourceUrl,
+        assetCode: 'SRM-01', // 故意占用 SRM-01，验证自动去重分配不冲突编码
+        lengthUnit: 'm',
+        unitScaleToMeters: 1,
+      },
+    },
+  };
+  scene.entityIds.push(existingModel.id);
+  scene.entities[existingModel.id] = existingModel;
+
+  // 1. 默认 L1 预览：命中货架/堆垛机/输送机真实模型，未匹配的 MYSTERY-X9 严格默认 skip（兑现 A1）
+  const preview = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing,
+    availableLibraryAssets: libraryAssets,
+    autoFitParameters: true,
+    skipExistingWithinMeters: 0.5,
+  });
+
+  assert.equal(preview.card.cardType, 'cad_equipment_placement_plan');
+  assert.ok(preview.frozenPlan, '应生成可冻结摆放方案');
+
+  const unmatchedGroup = preview.card.groups.find((g) => g.layerName === 'EQ-CUSTOM');
+  assert.ok(unmatchedGroup, '应保留未匹配模型库的设备组供卡片交互');
+  assert.equal(unmatchedGroup.placementMode, 'skip', 'A1 铁律：未匹配到真实 GLB 的设备组默认必须 skip');
+  assert.equal(unmatchedGroup.selectedAssetPath, null);
+  assert.equal(preview.card.counts.totalPlannedPlaceholders, 0, '默认不擅自塞入 3D 占位体块');
+
+  // 确认 (-6, 5) 已有货架点位被增量跳过
+  assert.equal(preview.frozenPlan.skippedExistingCount, 1);
+
+  // 2. 用户在卡片下拉把未匹配设备组切换为 3D 占位体块（placeholder），重算方案生效
+  const previewWithPlaceholder = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing,
+    availableLibraryAssets: libraryAssets,
+    autoFitParameters: true,
+    skipExistingWithinMeters: 0.5,
+    groupOverrides: {
+      [unmatchedGroup.groupKey]: {
+        placementMode: 'placeholder',
+        assetPath: null,
+      },
+    },
+  });
+  assert.equal(previewWithPlaceholder.card.counts.totalPlannedPlaceholders, 1);
+  assert.ok(previewWithPlaceholder.frozenPlan);
+
+  // 3. L2 原子落地执行：校验 createModelEntity 孪生字段完整保留 + 内置货格创建 + 输送机 mm 换算拟合 + assetCode 去重
+  const initialIds = [...scene.entityIds];
+  let history = historyMod.createCommandHistory();
+  const exec = cadMod.applyCadEquipmentPlacementPlan(
+    scene,
+    history,
+    previewWithPlaceholder.frozenPlan,
+  );
+  assert.equal(exec.executionCard.ok, true);
+  assert.equal(exec.executionCard.undoAvailable, true);
+  history = exec.history;
+  const builtScene = exec.scene;
+
+  const createdModels = builtScene.entityIds
+    .filter((id) => !initialIds.includes(id))
+    .map((id) => builtScene.entities[id])
+    .filter((e) => !e.isFolder && Boolean(e.components.modelAsset));
+
+  // 1 台未重叠货架 + 2 台堆垛机 + 1 台输送机 = 4 台真实模型
+  assert.equal(createdModels.length, 4);
+
+  // 验证堆垛机通过 createModelEntity 保留了 dataDrivenConfig 与自动初始化的 telemetryBinding，且 assetCode 不与已占用 SRM-01 冲突
+  const placedStackers = createdModels.filter(
+    (e) => e.components.modelAsset?.deviceType === 'stacker',
+  );
+  assert.equal(placedStackers.length, 2);
+  for (const srm of placedStackers) {
+    assert.equal(srm.components.modelAsset?.dataDrivenConfig?.device.devType, 'stacker');
+    assert.equal(srm.components.telemetryBinding?.deviceType, 'stacker');
+    assert.notEqual(srm.components.modelAsset?.assetCode, 'SRM-01', '禁止与场景已有 SRM-01 冲突');
+  }
+
+  // 验证货架落地即完成 CAD 标注自动拟合 (L=12.5m, 6层, 10列) 并自动创建内置货格
+  const placedRack = createdModels.find((e) => e.components.modelAsset?.deviceType === 'rack');
+  assert.ok(placedRack);
+  assert.equal(placedRack.components.modelAsset?.assetCode, 'RACK-A01');
+  assert.equal(placedRack.components.modelAsset?.parameterValues?.length, 12.5);
+  assert.equal(placedRack.components.modelAsset?.parameterValues?.layers, 6);
+  const rackSlots = builtInSlotMod.findBuiltInSlotEntities(builtScene, placedRack.id);
+  assert.ok(rackSlots.length >= 1, '按 CAD 摆放带内置货格货架必须自动派生货格实体');
+
+  // 验证输送机（参数单位 mm）按 CAD 标注 L=8000mm / W=1000mm 自动换算拟合
+  const placedConv = createdModels.find((e) => e.components.modelAsset?.deviceType === 'conveyor');
+  assert.ok(placedConv);
+  assert.equal(placedConv.components.modelAsset?.assetCode, 'CV-102');
+  assert.equal(placedConv.components.modelAsset?.parameterValues?.conveyorLength, 8000);
+  assert.equal(placedConv.components.modelAsset?.parameterValues?.conveyorWidth, 1000);
+
+  // 4. Ctrl+Z 撤销完整清空 + Ctrl+Y 重做实体 ID 100% 恒定
+  const builtIdsSnapshot = [...builtScene.entityIds];
+  const undone = historyMod.undoCommand(builtScene, history);
+  assert.deepEqual(undone.scene.entityIds, initialIds);
+  const redone = historyMod.redoCommand(undone.scene, undone.history);
+  assert.deepEqual(redone.scene.entityIds, builtIdsSnapshot);
+});
+
+test('按 CAD 轮廓与标注为场景已有模型拟合参数：校验 cadBasisText 溯源、mm 换算与单步撤销', () => {
+  const { scene, drawing } = createCadSceneWithDrawing();
+  const convAsset = createLibraryAssetFixtures()[2];
+
+  const convEntity = sceneDocMod.createModelEntity(
+    convAsset.path,
+    convAsset.sourceUrl,
+    '现有输送线_CV102',
+    { lengthUnit: 'mm', unitScaleToMeters: 0.001 },
+    { x: 8.1, y: 0, z: -3.9 },
+    convAsset.parameterConfig,
+  );
+  convEntity.id = 'ent_existing_conv_1';
+  scene.entityIds.push(convEntity.id);
+  scene.entities[convEntity.id] = convEntity;
+
+  const fitPreview = cadMod.previewFitSceneModelsToCad({
+    scene,
+    drawing,
+    entityIds: [convEntity.id],
+  });
+  assert.equal(fitPreview.card.cardType, 'parametric_adjustment_preview');
+  assert.equal(fitPreview.card.valid, true);
+  assert.ok(fitPreview.frozenBatch && fitPreview.frozenBatch.mutations.length === 2);
+
+  const lenChange = fitPreview.card.changes.find((c) => c.parameterKey === 'conveyorLength');
+  assert.ok(lenChange);
+  assert.equal(lenChange.oldValue, 2000);
+  assert.equal(lenChange.newValue, 8000);
+  assert.ok(lenChange.cadBasisText && lenChange.cadBasisText.includes('CV-102'));
+
+  // 交由统一参数执行器 applyParametricAdjustments 原子落地并验证 Ctrl+Z 回滚
+  let history = historyMod.createCommandHistory();
+  const applied = paramMod.applyParametricAdjustments({
+    scene,
+    history,
+    frozenBatch: fitPreview.frozenBatch,
+  });
+  assert.equal(applied.ok, true);
+  assert.equal(
+    applied.scene.entities[convEntity.id].components.modelAsset?.parameterValues?.conveyorLength,
+    8000,
+  );
+  history = applied.history;
+
+  const undone = historyMod.undoCommand(applied.scene, history);
+  assert.equal(
+    undone.scene.entities[convEntity.id].components.modelAsset?.parameterValues?.conveyorLength,
+    2000,
+  );
+});
+
+test('主进程 AgentConfirmationService 对 CAD 3.0 新增 L2 工具的权威功能码与 maxEntitiesPerConfirm 配额硬拦截', async () => {
+  const dir = await mkdtemp(path.join(temporaryDir, 'cad3-confirm-'));
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+
+  const licenseService = createAgentLicenseService({
+    userDataDir: dir,
+    safeStorage: createMockCipher(),
+    verifier: new AgentLicenseVerifier({ publicKey }),
+    machineFingerprint: EditorMachineFingerprint.fixedForTest('CDP-MC-V1-CAD3TEST00000001'),
+    clock: () => new Date('2026-06-01T00:00:00.000Z'),
+    envLicenseFilePath: null,
+    installDir: null,
+  });
+
+  // 1. 仅授权 agent.chat + agent.tools.write（无 agent.cad.build）：调用 apply_align_models_to_cad 即使伪造空 requiredFeatures 也必被拒绝
+  const noCadToken = signTestAgentLicense(privateKey, {
+    features: ['agent.chat', 'agent.tools.write'],
+    quotas: { maxEntitiesPerConfirm: 50 },
+  });
+  assert.equal(licenseService.activate(noCadToken).ok, true);
+
+  const confirmSvc = new AgentConfirmationService({ licenseService });
+  const deniedAlign = confirmSvc.issue({
+    sessionId: 'ses_cad3',
+    toolName: 'apply_align_models_to_cad',
+    title: '越权尝试对齐',
+    summary: '伪造空功能码',
+    requiredFeatures: [],
+    frozenArgs: { plan: { items: [{ entityId: 'e1' }] } },
+  });
+  assert.equal(deniedAlign.ok, false);
+  assert.match(deniedAlign.errorMessage ?? '', /agent\.cad\.build|权限|功能/);
+
+  // 2. 拥有全功能但 maxEntitiesPerConfirm = 3：摆放 5 台设备必须触发配额硬拦截
+  const quotaToken = signTestAgentLicense(privateKey, {
+    features: [...EDITOR_AGENT_FEATURES],
+    quotas: { maxEntitiesPerConfirm: 3 },
+  });
+  assert.equal(licenseService.activate(quotaToken).ok, true);
+
+  const deniedByQuota = confirmSvc.issue({
+    sessionId: 'ses_cad3',
+    toolName: 'apply_cad_equipment_placement',
+    title: '超配额摆放 5 台设备',
+    summary: '应被 maxEntitiesPerConfirm=3 拦截',
+    requiredFeatures: ['agent.tools.write', 'agent.cad.build'],
+    frozenArgs: {
+      plan: {
+        placements: [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }],
+      },
+    },
+  });
+  assert.equal(deniedByQuota.ok, false);
+  assert.equal(deniedByQuota.errorCode, 'EDITOR_AGENT_LICENSE_QUOTA_EXCEEDED');
+
+  // 3. 配额内（2 台设备）正常签发并单次核销成功
+  const okIssued = confirmSvc.issue({
+    sessionId: 'ses_cad3',
+    toolName: 'apply_cad_equipment_placement',
+    title: '配额内摆放 2 台设备',
+    summary: '应正常签发',
+    requiredFeatures: ['agent.tools.write', 'agent.cad.build'],
+    frozenArgs: {
+      plan: {
+        placements: [{ id: 1 }, { id: 2 }],
+      },
+    },
+  });
+  assert.equal(okIssued.ok, true);
+  assert.ok(okIssued.card?.confirmToken);
+  const consumed = confirmSvc.consume(okIssued.card!.confirmToken);
+  assert.equal(consumed.ok, true);
+});

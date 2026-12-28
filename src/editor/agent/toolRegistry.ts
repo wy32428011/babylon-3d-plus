@@ -1,5 +1,10 @@
 import type {
+  CadAlignmentAnchor,
+  CadAlignmentMode,
+  CadAlignmentPreviewCardPayload,
   CadEnvPlanCardPayload,
+  CadEquipmentCategory,
+  CadEquipmentPlacementPlanCardPayload,
   CadSemanticRole,
   EditorAgentApi,
   EditorAgentCopilotWorkflowId,
@@ -21,11 +26,24 @@ import { useEditorStore } from '../store/editorStore';
 import {
   analyzeImportedCad,
   applyCadEnvironmentPlan,
+  applyCadEquipmentPlacementPlan,
+  applyCadModelAlignmentPlan,
+  auditCadSceneAlignment,
+  buildCadAlignmentConfirmationPreviewItems,
+  buildCadEquipmentPlacementConfirmationPreviewItems,
   buildCadPlanConfirmationPreviewItems,
   CAD_AGENT_TOOL_DEFINITIONS,
+  extractCadEquipmentFeatures,
   generateCadEnvironmentPlan,
   loadCadParseResultsForScene,
+  matchModelAssetsForCadGroup,
+  previewAlignModelsToCad,
+  previewCadEquipmentPlacementPlan,
+  previewFitSceneModelsToCad,
+  type CadEquipmentGroupUserOverride,
   type GenerateCadEnvironmentPlanOptions,
+  type PreviewAlignModelsToCadOptions,
+  type PreviewCadEquipmentPlacementOptions,
 } from './cad/index';
 import {
   applyCinematicsAndPatrolPlan,
@@ -378,6 +396,70 @@ export async function recalculateCadEnvironmentPlanForCard(
   return card;
 }
 
+/** 供「模型 ↔ CAD 对齐」卡片在用户切换模式/锚点/旋转/参数拟合/缩放选项后原地无损刷新预览。 */
+export async function recalculateCadAlignmentPreviewForCard(
+  options: Omit<PreviewAlignModelsToCadOptions, 'scene' | 'drawing' | 'runtimeTelemetry'> & {
+    cadEntityId?: string;
+  },
+  adapter: EditorAgentHostAdapter = createDefaultEditorAgentHostAdapter(),
+): Promise<CadAlignmentPreviewCardPayload | null> {
+  const snapshot = adapter.getSnapshot();
+  const parseResultsByEntityId = adapter.loadCadParseResults
+    ? await adapter.loadCadParseResults(snapshot.scene, options.cadEntityId)
+    : {};
+  const analysis = analyzeImportedCad(snapshot.scene, {
+    cadEntityId: options.cadEntityId,
+    parseResultsByEntityId,
+  });
+  if (!analysis.primaryDrawing) return null;
+  const liveTelemetry = getSceneViewportDiagnosticBridge()?.collectRuntimeTelemetry() ?? null;
+  const selectedIds =
+    snapshot.hierarchySelectionIds.length > 0
+      ? snapshot.hierarchySelectionIds
+      : snapshot.scene.selectedEntityId
+        ? [snapshot.scene.selectedEntityId]
+        : [];
+  const { card } = previewAlignModelsToCad({
+    ...options,
+    scene: snapshot.scene,
+    drawing: analysis.primaryDrawing,
+    selectedEntityIds: options.selectedEntityIds ?? selectedIds,
+    runtimeTelemetry: liveTelemetry?.modelTelemetry ?? null,
+  });
+  return card;
+}
+
+/** 供「CAD 模型设备摆放」卡片在用户修改设备组模型绑定、摆放模式、朝向或参数适配开关后原地无损刷新方案。 */
+export async function recalculateCadEquipmentPlacementForCard(
+  options: Omit<
+    PreviewCadEquipmentPlacementOptions,
+    'scene' | 'drawing' | 'availableLibraryAssets'
+  > & {
+    cadEntityId?: string;
+  },
+  adapter: EditorAgentHostAdapter = createDefaultEditorAgentHostAdapter(),
+): Promise<CadEquipmentPlacementPlanCardPayload | null> {
+  const snapshot = adapter.getSnapshot();
+  const parseResultsByEntityId = adapter.loadCadParseResults
+    ? await adapter.loadCadParseResults(snapshot.scene, options.cadEntityId)
+    : {};
+  const analysis = analyzeImportedCad(snapshot.scene, {
+    cadEntityId: options.cadEntityId,
+    parseResultsByEntityId,
+  });
+  if (!analysis.primaryDrawing) return null;
+  const libraryAssets =
+    snapshot.projectAssets ??
+    (adapter.loadLibraryAssets ? await adapter.loadLibraryAssets() : undefined);
+  const { card } = previewCadEquipmentPlacementPlan({
+    ...options,
+    scene: snapshot.scene,
+    drawing: analysis.primaryDrawing,
+    availableLibraryAssets: libraryAssets,
+  });
+  return card;
+}
+
 /**
  * 响应主进程 Orchestrator 发起的 L0 / L1 渲染侧工具调用请求。
  * L0/L1 工具保持 100% 纯只读/预览，绝不直接写入 SceneDocument！
@@ -554,6 +636,316 @@ export async function invokeEditorAgentRendererTool(
             boundsMeters: plan.boundsMeters,
             counts: plan.counts,
             warnings: plan.warnings,
+          },
+          uiCards: [card],
+          pendingConfirmation,
+        };
+      }
+
+      case 'inspect_cad_equipment_features': {
+        const cadEntityId =
+          typeof args.cadEntityId === 'string' && args.cadEntityId.trim()
+            ? args.cadEntityId.trim()
+            : undefined;
+        const parseResultsByEntityId = adapter.loadCadParseResults
+          ? await adapter.loadCadParseResults(scene, cadEntityId)
+          : {};
+        const analysis = analyzeImportedCad(scene, {
+          cadEntityId,
+          parseResultsByEntityId,
+        });
+        if (!analysis.primaryDrawing) {
+          const msg =
+            analysis.warnings[0] ?? '当前场景尚未导入 CAD/DXF 参考图，请先导入 .dxf 图纸。';
+          return { invocationId, ok: false, summary: msg, errorMessage: msg };
+        }
+        const libraryAssets =
+          projectAssets ??
+          (adapter.loadLibraryAssets ? await adapter.loadLibraryAssets() : []);
+        const extraction = extractCadEquipmentFeatures(analysis.primaryDrawing, {
+          zoneNameFilter:
+            typeof args.zoneNameFilter === 'string' ? args.zoneNameFilter : null,
+          layerFilter: extractStringArray(args.layerFilter),
+          categoryFilter: extractStringArray(args.categoryFilter) as
+            | CadEquipmentCategory[]
+            | undefined,
+        });
+        const groupsWithMatches = extraction.groups.map((g) => ({
+          groupKey: g.groupKey,
+          displayName: g.displayName,
+          category: g.category,
+          layerName: g.layerName,
+          blockName: g.blockName,
+          count: g.features.length,
+          avgDimensionsMeters: `${g.avgLengthMeters.toFixed(2)}m × ${g.avgDepthMeters.toFixed(2)}m`,
+          sampleAssetCodes: g.sampleAssetCodes,
+          recommendedModels: matchModelAssetsForCadGroup(g, libraryAssets).slice(0, 3),
+        }));
+        return {
+          invocationId,
+          ok: true,
+          summary: `已从图纸「${extraction.drawingName}」提取 ${extraction.totalGroups} 类设备共 ${extraction.totalFeatures} 处图元（含块名、主轴朝向与邻近编号/尺寸标注）。`,
+          data: {
+            cadEntityId: extraction.cadEntityId,
+            drawingName: extraction.drawingName,
+            totalGroups: extraction.totalGroups,
+            totalFeatures: extraction.totalFeatures,
+            groups: groupsWithMatches,
+            warnings: extraction.warnings,
+          },
+        };
+      }
+
+      case 'audit_cad_scene_alignment': {
+        const cadEntityId =
+          typeof args.cadEntityId === 'string' && args.cadEntityId.trim()
+            ? args.cadEntityId.trim()
+            : undefined;
+        const parseResultsByEntityId = adapter.loadCadParseResults
+          ? await adapter.loadCadParseResults(scene, cadEntityId)
+          : {};
+        const analysis = analyzeImportedCad(scene, {
+          cadEntityId,
+          parseResultsByEntityId,
+        });
+        if (!analysis.primaryDrawing) {
+          const msg =
+            analysis.warnings[0] ?? '当前场景尚未导入 CAD/DXF 参考图，无法执行贴合度核验。';
+          return { invocationId, ok: false, summary: msg, errorMessage: msg };
+        }
+        const audit = auditCadSceneAlignment({
+          scene,
+          drawing: analysis.primaryDrawing,
+          runtimeTelemetry: liveTelemetry?.modelTelemetry ?? null,
+        });
+        return {
+          invocationId,
+          ok: true,
+          summary: audit.summary,
+          data: audit,
+        };
+      }
+
+      case 'preview_align_models_to_cad': {
+        const cadEntityId =
+          typeof args.cadEntityId === 'string' && args.cadEntityId.trim()
+            ? args.cadEntityId.trim()
+            : undefined;
+        const parseResultsByEntityId = adapter.loadCadParseResults
+          ? await adapter.loadCadParseResults(scene, cadEntityId)
+          : {};
+        const analysis = analyzeImportedCad(scene, {
+          cadEntityId,
+          parseResultsByEntityId,
+        });
+        if (!analysis.primaryDrawing) {
+          const msg =
+            analysis.warnings[0] ?? '当前场景尚未导入 CAD/DXF 参考图，无法执行模型对齐。';
+          return { invocationId, ok: false, summary: msg, errorMessage: msg };
+        }
+        const { card, frozenPlan } = previewAlignModelsToCad({
+          scene,
+          drawing: analysis.primaryDrawing,
+          ...(typeof args.mode === 'string' ? { mode: args.mode as CadAlignmentMode } : {}),
+          ...(typeof args.anchor === 'string' ? { anchor: args.anchor as CadAlignmentAnchor } : {}),
+          targetEntityIds: extractStringArray(args.targetEntityIds),
+          selectedEntityIds: selectedIds,
+          ...(typeof args.alignGround === 'boolean' ? { alignGround: args.alignGround } : {}),
+          ...(typeof args.autoMatchOrientation === 'boolean'
+            ? { autoMatchOrientation: args.autoMatchOrientation }
+            : {}),
+          ...(typeof args.rotationOffsetDeg === 'number'
+            ? { rotationOffsetDeg: args.rotationOffsetDeg }
+            : {}),
+          ...(typeof args.elevationOffsetMeters === 'number'
+            ? { elevationOffsetMeters: args.elevationOffsetMeters }
+            : {}),
+          ...(typeof args.fitParametricOnAlign === 'boolean'
+            ? { fitParametricOnAlign: args.fitParametricOnAlign }
+            : {}),
+          ...(typeof args.applyScaleToMatchCad === 'boolean'
+            ? { applyScaleToMatchCad: args.applyScaleToMatchCad }
+            : {}),
+          ...(typeof args.maxSnapDistanceMeters === 'number'
+            ? { maxSnapDistanceMeters: args.maxSnapDistanceMeters }
+            : {}),
+          ...(typeof args.targetZoneName === 'string'
+            ? { targetZoneName: args.targetZoneName }
+            : {}),
+          runtimeTelemetry: liveTelemetry?.modelTelemetry ?? null,
+        });
+
+        const pendingConfirmation: Omit<EditorAgentIssueConfirmationRequest, 'sessionId'> | null =
+          frozenPlan
+            ? {
+                sceneSessionId: sceneSessionId ?? null,
+                entityImpactCount: frozenPlan.items.length,
+                toolName: 'apply_align_models_to_cad',
+                title: `确认执行模型 ↔ CAD 对齐：${frozenPlan.drawingName}`,
+                summary: card.summary,
+                requiredFeatures: ['agent.tools.write', 'agent.cad.build'],
+                frozenArgs: { frozenPlan },
+                previewItems: buildCadAlignmentConfirmationPreviewItems(frozenPlan),
+                undoHint: '按 Ctrl+Z 可一步完整恢复所有对齐前位置、旋转与参数。',
+              }
+            : null;
+
+        return {
+          invocationId,
+          ok: true,
+          summary: card.summary,
+          data: {
+            previewId: card.previewId,
+            mode: card.mode,
+            metrics: card.metrics,
+            warnings: card.warnings,
+          },
+          uiCards: [card],
+          pendingConfirmation,
+        };
+      }
+
+      case 'preview_cad_equipment_placement': {
+        const cadEntityId =
+          typeof args.cadEntityId === 'string' && args.cadEntityId.trim()
+            ? args.cadEntityId.trim()
+            : undefined;
+        const parseResultsByEntityId = adapter.loadCadParseResults
+          ? await adapter.loadCadParseResults(scene, cadEntityId)
+          : {};
+        const analysis = analyzeImportedCad(scene, {
+          cadEntityId,
+          parseResultsByEntityId,
+        });
+        if (!analysis.primaryDrawing) {
+          const msg =
+            analysis.warnings[0] ?? '当前场景尚未导入 CAD/DXF 参考图，请先导入 .dxf 图纸。';
+          return { invocationId, ok: false, summary: msg, errorMessage: msg };
+        }
+        const libraryAssets =
+          projectAssets ??
+          (adapter.loadLibraryAssets ? await adapter.loadLibraryAssets() : []);
+        const rawOverrides =
+          args.groupOverrides &&
+          typeof args.groupOverrides === 'object' &&
+          !Array.isArray(args.groupOverrides)
+            ? (args.groupOverrides as Record<string, CadEquipmentGroupUserOverride>)
+            : undefined;
+
+        const { card, frozenPlan } = previewCadEquipmentPlacementPlan({
+          scene,
+          drawing: analysis.primaryDrawing,
+          availableLibraryAssets: libraryAssets,
+          zoneNameFilter:
+            typeof args.zoneNameFilter === 'string' ? args.zoneNameFilter : null,
+          layerFilter: extractStringArray(args.layerFilter),
+          categoryFilter: extractStringArray(args.categoryFilter) as
+            | CadEquipmentCategory[]
+            | undefined,
+          ...(typeof args.elevationOffsetMeters === 'number'
+            ? { elevationOffsetMeters: args.elevationOffsetMeters }
+            : {}),
+          ...(typeof args.autoFitParameters === 'boolean'
+            ? { autoFitParameters: args.autoFitParameters }
+            : {}),
+          ...(typeof args.skipExistingWithinMeters === 'number'
+            ? { skipExistingWithinMeters: args.skipExistingWithinMeters }
+            : {}),
+          groupOverrides: rawOverrides,
+        });
+
+        const pendingConfirmation: Omit<EditorAgentIssueConfirmationRequest, 'sessionId'> | null =
+          frozenPlan
+            ? {
+                sceneSessionId: sceneSessionId ?? null,
+                entityImpactCount: frozenPlan.placements.length,
+                toolName: 'apply_cad_equipment_placement',
+                title: `确认按 CAD 摆放模型设备：${frozenPlan.drawingName}`,
+                summary: card.summary,
+                requiredFeatures: ['agent.tools.write', 'agent.cad.build'],
+                frozenArgs: { frozenPlan },
+                previewItems: buildCadEquipmentPlacementConfirmationPreviewItems(frozenPlan),
+                undoHint:
+                  '按 createModelEntity 规范批量创建并自动维护货格/遥测元数据，按 Ctrl+Z 可一步撤销。',
+              }
+            : null;
+
+        return {
+          invocationId,
+          ok: true,
+          summary: card.summary,
+          data: {
+            planId: card.planId,
+            counts: card.counts,
+            warnings: card.warnings,
+          },
+          uiCards: [card],
+          pendingConfirmation,
+        };
+      }
+
+      case 'preview_fit_parameters_to_cad': {
+        const cadEntityId =
+          typeof args.cadEntityId === 'string' && args.cadEntityId.trim()
+            ? args.cadEntityId.trim()
+            : undefined;
+        const parseResultsByEntityId = adapter.loadCadParseResults
+          ? await adapter.loadCadParseResults(scene, cadEntityId)
+          : {};
+        const analysis = analyzeImportedCad(scene, {
+          cadEntityId,
+          parseResultsByEntityId,
+        });
+        if (!analysis.primaryDrawing) {
+          const msg =
+            analysis.warnings[0] ?? '当前场景尚未导入 CAD/DXF 参考图，无法按图纸拟合设备参数。';
+          return { invocationId, ok: false, summary: msg, errorMessage: msg };
+        }
+        const { card, frozenBatch } = previewFitSceneModelsToCad({
+          scene,
+          drawing: analysis.primaryDrawing,
+          entityIds: extractStringArray(args.entityIds),
+          selectedEntityIds: selectedIds,
+          zoneNameFilter:
+            typeof args.zoneNameFilter === 'string' ? args.zoneNameFilter : null,
+          ...(typeof args.maxMatchDistanceMeters === 'number'
+            ? { maxMatchDistanceMeters: args.maxMatchDistanceMeters }
+            : {}),
+          runtimeTelemetry: liveTelemetry?.modelTelemetry ?? null,
+        });
+
+        const pendingConfirmation: Omit<EditorAgentIssueConfirmationRequest, 'sessionId'> | null =
+          frozenBatch
+            ? {
+                sceneSessionId: sceneSessionId ?? null,
+                entityImpactCount: frozenBatch.mutations.length,
+                toolName: 'apply_parametric_adjustments',
+                title: `确认按 CAD 图纸调准设备参数（${frozenBatch.mutations.length} 项）`,
+                summary: card.summary,
+                requiredFeatures: ['agent.tools.write', 'agent.parametric'],
+                frozenArgs: {
+                  previewId: card.previewId,
+                  targetSystem: 'scene_entity',
+                  changes: card.changes,
+                  frozenAdjustments: frozenBatch,
+                },
+                previewItems: card.changes.slice(0, 5).map((ch) => ({
+                  label: `${ch.entityName} · ${ch.parameterLabel}`,
+                  value: `${String(ch.oldValue)} → ${String(ch.newValue)}${ch.unit ? ` ${ch.unit}` : ''}`,
+                })),
+                undoHint: '按 Ctrl+Z 可一步恢复所有拟合前的参数与关联货格状态。',
+              }
+            : null;
+
+        return {
+          invocationId,
+          ok: true,
+          summary: card.summary,
+          data: {
+            previewId: card.previewId,
+            valid: card.valid,
+            changeCount: card.changes.length,
+            warnings: card.warnings,
           },
           uiCards: [card],
           pendingConfirmation,
@@ -1390,6 +1782,60 @@ export async function executeConfirmedEditorAgentL2Tool(
     };
   }
 
+  if (toolName === 'apply_align_models_to_cad') {
+    const planCandidate = frozenArgs.frozenPlan ?? frozenArgs.plan ?? frozenArgs;
+    const applied = applyCadModelAlignmentPlan(
+      snapshot.scene,
+      snapshot.history,
+      planCandidate as never,
+      { confirmationId, toolName },
+    );
+    if (applied.executionCard.ok) {
+      adapter.commitSceneAndHistory({
+        scene: applied.scene,
+        history: applied.history,
+        affectedEntityIds: applied.affectedEntityIds,
+        logMessage: `[智能体 L2] ${applied.command.label}（可按 Ctrl+Z 撤销）`,
+      });
+    }
+    return {
+      ok: applied.executionCard.ok,
+      title: applied.executionCard.title,
+      summary: applied.executionCard.summary,
+      affectedEntityIds: applied.affectedEntityIds,
+      metrics: applied.executionCard.metrics,
+      undoAvailable: applied.executionCard.undoAvailable,
+      undoHint: applied.executionCard.undoHint,
+    };
+  }
+
+  if (toolName === 'apply_cad_equipment_placement') {
+    const planCandidate = frozenArgs.frozenPlan ?? frozenArgs.plan ?? frozenArgs;
+    const applied = applyCadEquipmentPlacementPlan(
+      snapshot.scene,
+      snapshot.history,
+      planCandidate as never,
+      { confirmationId, toolName },
+    );
+    if (applied.executionCard.ok) {
+      adapter.commitSceneAndHistory({
+        scene: applied.scene,
+        history: applied.history,
+        affectedEntityIds: [applied.rootFolderId, ...applied.createdEntityIds],
+        logMessage: `[智能体 L2] ${applied.command.label}（共创建 ${applied.createdEntityIds.length} 个节点，可按 Ctrl+Z 撤销）`,
+      });
+    }
+    return {
+      ok: applied.executionCard.ok,
+      title: applied.executionCard.title,
+      summary: applied.executionCard.summary,
+      affectedEntityIds: applied.createdEntityIds,
+      metrics: applied.executionCard.metrics,
+      undoAvailable: applied.executionCard.undoAvailable,
+      undoHint: applied.executionCard.undoHint,
+    };
+  }
+
   if (
     toolName === MODEL_OPTIMIZATION_TOOL_NAMES.applyAction ||
     (toolName === 'apply_safe_optimization_action' &&
@@ -1749,6 +2195,22 @@ export async function runLocalFallbackCopilotWorkflow(
   switch (input.workflowId) {
     case 'cad_env_build': {
       const res = await invoke('generate_cad_environment_plan');
+      return {
+        content: res.summary,
+        uiCards: res.uiCards ?? [],
+        pendingConfirmation: res.pendingConfirmation,
+      };
+    }
+    case 'cad_model_align': {
+      const res = await invoke('preview_align_models_to_cad');
+      return {
+        content: res.summary,
+        uiCards: res.uiCards ?? [],
+        pendingConfirmation: res.pendingConfirmation,
+      };
+    }
+    case 'cad_equipment_place': {
+      const res = await invoke('preview_cad_equipment_placement');
       return {
         content: res.summary,
         uiCards: res.uiCards ?? [],

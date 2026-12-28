@@ -223,7 +223,7 @@ function makeModelEntity(input: {
 test('11 项功能码平滑扩展、老证 6 项兼容及 maxEntitiesPerConfirm 配额拦截', async () => {
   assert.equal(EDITOR_AGENT_FEATURES.length, 11);
   assert.equal(uiUtilsMod.EDITOR_AGENT_FEATURE_CATALOG.length, 11);
-  assert.equal(uiUtilsMod.QUICK_COPILOT_ACTIONS.length, 10);
+  assert.equal(uiUtilsMod.QUICK_COPILOT_ACTIONS.length, 12);
 
   const dir = await mkdtemp(path.join(temporaryDir, 'lic-11-'));
   const { licenseService, privateKey } = createTestLicenseEnv(dir);

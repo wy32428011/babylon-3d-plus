@@ -20,6 +20,8 @@ const AUTHORITATIVE_L2_TOOL_REQUIRED_FEATURES: Readonly<
   Record<string, readonly EditorAgentFeatureCode[]>
 > = {
   apply_cad_environment_plan: ['agent.tools.write', 'agent.cad.build'],
+  apply_align_models_to_cad: ['agent.tools.write', 'agent.cad.build'],
+  apply_cad_equipment_placement: ['agent.tools.write', 'agent.cad.build'],
   apply_safe_optimization_action: ['agent.tools.write', 'agent.optimize'],
   apply_model_optimization_action: ['agent.tools.write', 'agent.optimize'],
   apply_scene_optimization_action: ['agent.tools.write', 'agent.optimize'],
@@ -128,6 +130,12 @@ function inferPayloadEntityImpactCount(frozenArgs: Record<string, unknown>): num
     pushIfFinite(plan.createdCount);
     if (Array.isArray(plan.entities)) {
       candidates.push(plan.entities.length);
+    }
+    if (Array.isArray(plan.placements)) {
+      candidates.push(plan.placements.length);
+    }
+    if (Array.isArray(plan.items)) {
+      candidates.push(plan.items.length);
     }
     if (Array.isArray(plan.entitiesToCreate) || Array.isArray(plan.entityUpdates)) {
       const createLen = Array.isArray(plan.entitiesToCreate) ? plan.entitiesToCreate.length : 0;

@@ -61,7 +61,7 @@ export const CAD_PLAN_GROUP_NAMES: Readonly<Record<CadPlanGroupKey, string>> = {
   zone: '功能分区',
 };
 
-/** 纯 JSON 可序列化的模型模板快照，用于跨 IPC confirmToken 冻结后在 L2 还原真实 modelAsset 实体。 */
+/** 纯 JSON 可序列化的模型模板快照，用于跨 IPC confirmToken 冻结后在 L2 还原完整 modelAsset 实体。 */
 export interface CadPlanModelAssetSpec {
   displayName: string;
   sourcePath: string;
@@ -72,8 +72,15 @@ export interface CadPlanModelAssetSpec {
   lengthUnit: ModelSourceLengthUnit;
   unitScaleToMeters: number;
   scriptAssets?: ModelScriptAsset[];
+  parameterScriptMetadata?: unknown[];
+  animationScriptMetadata?: unknown[];
+  runtimeCapabilities?: unknown;
   parameterConfig?: ModelParameterConfig;
   parameterValues?: ModelParameterValues;
+  dataDrivenConfig?: unknown;
+  builtInSlotBindingConfig?: unknown;
+  layerChangePlatformBindingConfig?: unknown;
+  metaExtensions?: unknown;
 }
 
 export type CadRoleAssetMapping =
@@ -314,7 +321,22 @@ export function createCadModelSpecFromAssetEntry(asset: AssetEntry): CadPlanMode
     lengthUnit: unitInfo.lengthUnit,
     unitScaleToMeters: unitInfo.unitScaleToMeters,
     ...(asset.scriptAssets?.length ? { scriptAssets: asset.scriptAssets } : {}),
+    ...(asset.parameterScriptMetadata?.length
+      ? { parameterScriptMetadata: asset.parameterScriptMetadata }
+      : {}),
+    ...(asset.animationScriptMetadata?.length
+      ? { animationScriptMetadata: asset.animationScriptMetadata }
+      : {}),
+    ...(asset.runtimeCapabilities ? { runtimeCapabilities: asset.runtimeCapabilities } : {}),
     ...(asset.parameterConfig ? { parameterConfig: asset.parameterConfig } : {}),
+    ...(asset.dataDrivenConfig ? { dataDrivenConfig: asset.dataDrivenConfig } : {}),
+    ...(asset.builtInSlotBindingConfig
+      ? { builtInSlotBindingConfig: asset.builtInSlotBindingConfig }
+      : {}),
+    ...(asset.layerChangePlatformBindingConfig
+      ? { layerChangePlatformBindingConfig: asset.layerChangePlatformBindingConfig }
+      : {}),
+    ...(asset.metaExtensions ? { metaExtensions: asset.metaExtensions } : {}),
   };
 }
 

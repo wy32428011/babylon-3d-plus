@@ -44,6 +44,7 @@ type BatchPlan = {
 type GeometryDescriptor = {
   key: string;
   name: string;
+  blockName?: string;
   bounds: Bounds2D | null;
   clusters: CadSpatialClusterAccumulator;
   batches: BatchPlan[];
@@ -125,7 +126,7 @@ export async function parseCadReferenceDxfStream(
     } : undefined,
     block(info) {
       reserveMetadata(1024 + info.name.length * 2);
-      blocks.set(info.name, { ...info, geometry: createDescriptor(`block:${info.index}`, '__BLOCK__'), inserts: [] });
+      blocks.set(info.name, { ...info, geometry: createDescriptor(`block:${info.index}`, '__BLOCK__', info.name), inserts: [] });
     },
     entity(entity, owner) {
       if (entity.type === 'INSERT') {
@@ -218,10 +219,11 @@ export async function parseCadReferenceDxfStream(
   return result;
 }
 
-function createDescriptor(key: string, name: string): GeometryDescriptor {
+function createDescriptor(key: string, name: string, blockName?: string): GeometryDescriptor {
   return {
     key,
     name,
+    ...(blockName ? { blockName } : {}),
     bounds: null,
     clusters: new CadSpatialClusterAccumulator(),
     batches: [],
@@ -466,7 +468,7 @@ function packLayers(descriptors: GeometryDescriptor[], center: CadReferencePoint
       const batch = descriptor.batches[index];
       for (const [name, matrices] of groups) {
         const instances = matrices ? matrices.length / 16 : 1;
-        layers.push({ name, positions: chunk.positions, polylinePointCounts: chunk.counts, geometryKey: `${descriptor.key}:${index}`, isChunk: true,
+        layers.push({ name, ...(descriptor.blockName ? { blockName: descriptor.blockName } : {}), positions: chunk.positions, polylinePointCounts: chunk.counts, geometryKey: `${descriptor.key}:${index}`, isChunk: true,
           ...(matrices ? { instanceMatrices: matrices, instanceCount: instances } : {}),
           entityCount: batch.entityCount * instances, polylineCount: batch.polylineCount * instances, pointCount: batch.pointCount * instances });
       }

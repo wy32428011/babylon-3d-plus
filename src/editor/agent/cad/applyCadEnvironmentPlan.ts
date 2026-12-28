@@ -10,11 +10,23 @@ import {
 } from '../../commands/CommandHistory.ts';
 import { createSceneUndoRecorder } from '../../commands/scenePatch.ts';
 import { createDefaultAgvMapComponent, sanitizeAgvMapDefinition } from '../../model/agvMap.ts';
+import {
+  getBuiltInSlotBindingConfig,
+  getLayerChangePlatformBindingConfig,
+} from '../../model/builtInSlotBinding.ts';
 import type { EntityComponents, MeshKind } from '../../model/components.ts';
 import type { Entity } from '../../model/Entity.ts';
 import { sanitizeLightWallFence } from '../../model/lightWallFence.ts';
 import { vector3, type Vector3Data } from '../../model/math.ts';
-import type { SceneDocument } from '../../model/SceneDocument.ts';
+import { createModelEntity, type SceneDocument } from '../../model/SceneDocument.ts';
+import {
+  createModelLengthUnitInfo,
+  DEFAULT_MODEL_LENGTH_UNIT_INFO,
+} from '../../model/sceneUnits.ts';
+import {
+  applyBuiltInSlotSideEffects,
+  applyLayerChangePlatformSideEffects,
+} from '../../store/slices/sceneHierarchyOperations.ts';
 import type {
   CadEnvironmentPlan,
   CadPlanGroupKey,
@@ -327,39 +339,51 @@ function createPlannedBusinessEntity(
   }
 
   const modelSpec = spec.modelSpec;
-  const components: EntityComponents = {
-    transform: {
-      position: { ...spec.position },
-      rotation: { ...spec.rotation },
-      scale: { ...spec.scale },
-    },
-    modelAsset: {
-      assetCode: spec.assetCode,
-      ...(modelSpec.deviceType ? { deviceType: modelSpec.deviceType } : {}),
-      sourcePath: modelSpec.sourcePath,
-      sourceUrl: modelSpec.sourceUrl,
-      ...(modelSpec.assetRevision ? { assetRevision: modelSpec.assetRevision } : {}),
-      lengthUnit: modelSpec.lengthUnit,
-      unitScaleToMeters: modelSpec.unitScaleToMeters,
-      ...(modelSpec.scriptAssets?.length
-        ? { scriptAssets: modelSpec.scriptAssets.map((item) => ({ ...item })) }
-        : {}),
-      ...(modelSpec.parameterConfig ? { parameterConfig: modelSpec.parameterConfig } : {}),
-      ...(modelSpec.parameterValues
-        ? { parameterValues: JSON.parse(JSON.stringify(modelSpec.parameterValues)) }
-        : {}),
-    },
-  };
-
+  let unitInfo = DEFAULT_MODEL_LENGTH_UNIT_INFO;
+  try {
+    unitInfo = createModelLengthUnitInfo(modelSpec.lengthUnit);
+  } catch {
+    // 非法源单位安全回退默认米制
+  }
+  const baseModelEntity = createModelEntity(
+    modelSpec.sourcePath,
+    modelSpec.sourceUrl,
+    spec.name,
+    unitInfo,
+    spec.position,
+    modelSpec.parameterConfig,
+    modelSpec.scriptAssets,
+    modelSpec.parameterScriptMetadata,
+    modelSpec.animationScriptMetadata,
+    modelSpec.defaultAssetCodePrefix,
+    modelSpec.assetRevision,
+    modelSpec.dataDrivenConfig,
+    modelSpec.builtInSlotBindingConfig,
+    modelSpec.layerChangePlatformBindingConfig,
+    modelSpec.runtimeCapabilities,
+    modelSpec.deviceType,
+    modelSpec.metaExtensions,
+  );
   return {
+    ...baseModelEntity,
     id: resolvedId,
     name: spec.name,
-    isFolder: false,
-    visible: true,
-    locked: false,
     parentId: parentFolderId,
-    childrenIds: [],
-    components,
+    components: {
+      ...baseModelEntity.components,
+      transform: {
+        position: { ...spec.position },
+        rotation: { ...spec.rotation },
+        scale: { ...spec.scale },
+      },
+      modelAsset: {
+        ...baseModelEntity.components.modelAsset!,
+        assetCode: spec.assetCode,
+        ...(modelSpec.parameterValues
+          ? { parameterValues: JSON.parse(JSON.stringify(modelSpec.parameterValues)) }
+          : {}),
+      },
+    },
   };
 }
 
@@ -473,11 +497,32 @@ export function createApplyCadEnvironmentPlanCommand(
   const validatedPlan = parseFrozenCadEnvironmentPlan(planInput);
   const recorder = createSceneUndoRecorder();
   let frozenGraph: CadBuiltEntityGraph | null = null;
+  let frozenFinalAddedOrder: string[] | null = null;
+  let frozenFinalAddedMap: Record<string, Entity> | null = null;
 
   return {
     label: `CAD 环境搭建：${validatedPlan.drawingName}`,
     getBuiltGraph: () => frozenGraph,
     execute: (scene: SceneDocument): SceneDocument => {
+      if (frozenFinalAddedOrder && frozenFinalAddedMap && frozenGraph) {
+        const nextEntities: Record<string, Entity> = { ...scene.entities };
+        const nextEntityIds = [...scene.entityIds];
+        for (const id of frozenFinalAddedOrder) {
+          if (!nextEntities[id]) {
+            nextEntityIds.push(id);
+          }
+          nextEntities[id] = structuredClone(frozenFinalAddedMap[id]);
+        }
+        const nextScene: SceneDocument = {
+          ...scene,
+          entityIds: nextEntityIds,
+          entities: nextEntities,
+          selectedEntityId: frozenGraph.rootFolder.id,
+        };
+        recorder.capture(scene, nextScene);
+        return nextScene;
+      }
+
       if (!frozenGraph) {
         frozenGraph = buildEntitiesFromCadEnvironmentPlan(
           validatedPlan,
@@ -500,12 +545,31 @@ export function createApplyCadEnvironmentPlanCommand(
         nextEntities[entity.id] = entity;
       }
 
-      const nextScene: SceneDocument = {
+      let nextScene: SceneDocument = {
         ...scene,
         entityIds: nextEntityIds,
         entities: nextEntities,
         selectedEntityId: frozenGraph.rootFolder.id,
       };
+      for (const ent of frozenGraph.businessEntities) {
+        if (getBuiltInSlotBindingConfig(ent)) {
+          nextScene = applyBuiltInSlotSideEffects(nextScene, ent.id);
+        }
+        if (getLayerChangePlatformBindingConfig(ent)) {
+          nextScene = applyLayerChangePlatformSideEffects(nextScene, ent.id);
+        }
+      }
+      const preExistingIds = new Set(scene.entityIds);
+      const addedOrder: string[] = [];
+      const addedMap: Record<string, Entity> = {};
+      for (const id of nextScene.entityIds) {
+        if (!preExistingIds.has(id) && nextScene.entities[id]) {
+          addedOrder.push(id);
+          addedMap[id] = structuredClone(nextScene.entities[id]);
+        }
+      }
+      frozenFinalAddedOrder = addedOrder;
+      frozenFinalAddedMap = addedMap;
       recorder.capture(scene, nextScene);
       return nextScene;
     },

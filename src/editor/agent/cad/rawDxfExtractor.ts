@@ -476,6 +476,7 @@ export function parseRawDxfForCadAgent(
     });
     layers.push({
       name: use.layerName,
+      blockName: use.blockName,
       positions,
       polylinePointCounts: counts,
       instanceMatrices,

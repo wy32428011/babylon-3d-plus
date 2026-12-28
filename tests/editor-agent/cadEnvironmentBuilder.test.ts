@@ -1,15 +1,45 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test, { after } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { build } from 'vite';
 import type { AssetEntry } from '../../src/editor/assets/AssetDatabase.ts';
 import type { CadReferenceParseResult } from '../../src/editor/cad/cadReferenceCore.ts';
-import {
-  createCommandHistory,
-  redoCommand,
-  undoCommand,
-} from '../../src/editor/commands/CommandHistory.ts';
 import type { Entity } from '../../src/editor/model/Entity.ts';
 import type { SceneDocument } from '../../src/editor/model/SceneDocument.ts';
-import {
+
+// 轻量 Vite SSR 预打包，兼容 node --experimental-strip-types 与无扩展名渲染进程模块图。
+const temporaryDir = await mkdtemp(path.join(os.tmpdir(), 'cad-env-builder-test-'));
+after(() => rm(temporaryDir, { recursive: true, force: true }));
+
+const ssrEntryFile = path.join(temporaryDir, 'entry.ts');
+await writeFile(
+  ssrEntryFile,
+  [
+    `export * as cadMod from ${JSON.stringify(path.resolve('src/editor/agent/cad/index.ts').replace(/\\/g, '/'))};`,
+    `export * as historyMod from ${JSON.stringify(path.resolve('src/editor/commands/CommandHistory.ts').replace(/\\/g, '/'))};`,
+  ].join('\n'),
+);
+
+await build({
+  configFile: false,
+  logLevel: 'error',
+  ssr: { noExternal: true },
+  build: {
+    ssr: ssrEntryFile,
+    outDir: path.join(temporaryDir, 'out'),
+    minify: false,
+    rollupOptions: { output: { entryFileNames: 'bundle.mjs' } },
+  },
+}).catch(async (error) => {
+  await rm(temporaryDir, { recursive: true, force: true });
+  throw error;
+});
+
+const loadedBundle = await import(pathToFileURL(path.join(temporaryDir, 'out/bundle.mjs')).href);
+const {
   analyzeImportedCad,
   applyCadEnvironmentPlan,
   CAD_AGENT_TOOL_DEFINITIONS,
@@ -20,7 +50,9 @@ import {
   loadCadParseResultsForScene,
   parseFrozenCadEnvironmentPlan,
   parseRawDxfForCadAgent,
-} from '../../src/editor/agent/cad/index.ts';
+} = loadedBundle.cadMod as typeof import('../../src/editor/agent/cad/index.ts');
+const { createCommandHistory, redoCommand, undoCommand } =
+  loadedBundle.historyMod as typeof import('../../src/editor/commands/CommandHistory.ts');
 
 function createBaseSceneFixture(): SceneDocument {
   const existingCamEntity: Entity = {
@@ -403,7 +435,7 @@ function assertValidSceneHierarchy(scene: SceneDocument): void {
 
 test('可扩展图层分类器：支持中英文惯例、XREF 前缀、无命名习惯时的几何启发式及自定义规则覆盖', () => {
   assert.ok(DEFAULT_CAD_SEMANTIC_RULES.length >= 6);
-  assert.equal(CAD_AGENT_TOOL_DEFINITIONS.length, 3);
+  assert.equal(CAD_AGENT_TOOL_DEFINITIONS.length, 10);
 
   // 中英文命名与外部参照前缀
   assert.equal(classifyCadLayer('XREF$0$A-WALL-EXT').role, 'wall');

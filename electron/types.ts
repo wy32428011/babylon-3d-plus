@@ -803,8 +803,17 @@ export type {
 } from './shared/editorLicense.js';
 export type {
   ActionConfirmationCardPayload,
+  CadAlignmentAnchor,
+  CadAlignmentMode,
+  CadAlignmentPreviewCardPayload,
+  CadAlignmentPreviewItem,
   CadEnvPlanCardPayload,
   CadEnvPlanPreviewItem,
+  CadEquipmentCategory,
+  CadEquipmentPlacementCandidateAsset,
+  CadEquipmentPlacementGroupSummary,
+  CadEquipmentPlacementMode,
+  CadEquipmentPlacementPlanCardPayload,
   CadSemanticRole,
   EditorAgentApi,
   EditorAgentAppendExecutionResultRequest,

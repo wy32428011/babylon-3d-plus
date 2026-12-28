@@ -3,10 +3,14 @@ import type { EditorAgentToolDefinition } from '../../../../electron/shared/edit
 export * from './cadLayerClassifier.ts';
 export * from './rawDxfExtractor.ts';
 export * from './analyzeImportedCad.ts';
+export * from './cadEquipmentExtractor.ts';
+export * from './cadParametricFittingEngine.ts';
+export * from './cadModelAlignmentEngine.ts';
+export * from './cadEquipmentPlacementEngine.ts';
 export * from './generateCadEnvironmentPlan.ts';
 export * from './applyCadEnvironmentPlan.ts';
 
-/** 供渲染进程 `toolRegistry` 直接注册的 CAD 环境搭建 L0 / L1 / L2 工具定义。 */
+/** 供渲染进程 `toolRegistry` 直接注册的 CAD 场景构建全套 L0 / L1 / L2 工具定义。 */
 export const CAD_AGENT_TOOL_DEFINITIONS: readonly EditorAgentToolDefinition[] = [
   {
     name: 'analyze_imported_cad',
@@ -16,6 +20,7 @@ export const CAD_AGENT_TOOL_DEFINITIONS: readonly EditorAgentToolDefinition[] = 
     riskTier: 'L0',
     requiredFeatures: ['agent.chat', 'agent.cad.build'],
     executesIn: 'renderer',
+    domain: 'cad',
     parametersSchema: {
       type: 'object',
       properties: {
@@ -25,7 +30,8 @@ export const CAD_AGENT_TOOL_DEFINITIONS: readonly EditorAgentToolDefinition[] = 
         },
         layerRoleOverrides: {
           type: 'object',
-          description: '可选图层名到语义角色（wall/column/floor_boundary/rack_storage/conveyor_path/zone_annotation/unclassified）的覆盖映射。',
+          description:
+            '可选图层名到语义角色（wall/column/floor_boundary/rack_storage/conveyor_path/zone_annotation/door_opening/agv_network/security_fence/unclassified）的覆盖映射。',
           additionalProperties: {
             type: 'string',
             enum: [
@@ -47,13 +53,227 @@ export const CAD_AGENT_TOOL_DEFINITIONS: readonly EditorAgentToolDefinition[] = 
     },
   },
   {
-    name: 'plan_cad_environment',
-    title: '生成 CAD 三维环境搭建方案',
+    name: 'inspect_cad_equipment_features',
+    title: '深度识别 CAD 图块设备与标注并匹配模型库',
     description:
-      '基于导入的 CAD 图纸生成只读预览方案（cad_env_plan 卡片，不修改场景），支持配置墙高、墙厚、立柱高、地面生成、图层角色映射与模型资产绑定。',
+      '只读提取 CAD 图纸中全部设备块（保留 DXF 原始块名）、封闭设备轮廓、主轴朝向、邻近设备编号与尺寸标注（如 L=12500 / 6层），并自动从项目模型库匹配候选 GLB 资产。',
+    riskTier: 'L0',
+    requiredFeatures: ['agent.chat', 'agent.cad.build'],
+    executesIn: 'renderer',
+    domain: 'cad',
+    parametersSchema: {
+      type: 'object',
+      properties: {
+        cadEntityId: { type: 'string', description: '可选目标 CAD 参考图实体 ID。' },
+        zoneNameFilter: { type: 'string', description: '可选按 CAD 功能分区名称过滤（如“立库区”“A区”）。' },
+        layerFilter: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选仅提取指定图层名列表。',
+        },
+        categoryFilter: {
+          type: 'array',
+          items: {
+            type: 'string',
+            enum: [
+              'stacker',
+              'conveyor',
+              'rack',
+              'lift',
+              'shuttle_rgv',
+              'agv_station',
+              'robot_workstation',
+              'building_shell',
+              'generic_equipment',
+            ],
+          },
+          description: '可选按设备语义大类过滤。',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'audit_cad_scene_alignment',
+    title: '核验场景模型与 CAD 图纸的贴合度与空缺',
+    description:
+      '结合 3D 视口真实世界包围盒，只读核验场景已有模型相对 CAD 图纸的中心偏差、朝向误差、离地偏差、尺寸比例偏差及图纸上尚未摆放设备的空缺数。',
+    riskTier: 'L0',
+    requiredFeatures: ['agent.chat', 'agent.cad.build'],
+    executesIn: 'renderer',
+    domain: 'cad',
+    parametersSchema: {
+      type: 'object',
+      properties: {
+        cadEntityId: { type: 'string', description: '可选目标 CAD 参考图实体 ID。' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'preview_align_models_to_cad',
+    title: '预览模型 ↔ CAD 双向高精度对齐方案',
+    description:
+      '零副作用生成模型与 CAD 图纸的双向高精度对齐方案（利用真实世界包围盒自动抵消偏心原点，支持厂房外框对齐、多台设备一对一吸附 CAD 轮廓、按分区对齐与 CAD 反向对齐主模型；优先调参数化参数匹配尺寸，非参数化模型默认保持原比例仅提示尺寸差），输出 cad_alignment_preview 卡片并签发一次性 confirmToken。',
     riskTier: 'L1',
     requiredFeatures: ['agent.chat', 'agent.cad.build'],
     executesIn: 'renderer',
+    domain: 'cad',
+    parametersSchema: {
+      type: 'object',
+      properties: {
+        cadEntityId: { type: 'string', description: '可选目标 CAD 参考图实体 ID。' },
+        mode: {
+          type: 'string',
+          enum: [
+            'align_building_to_cad',
+            'snap_models_to_cad_features',
+            'align_to_cad_zone',
+            'align_cad_to_model',
+          ],
+          description: '对齐模式：外框对齐 / 设备一对一吸附 / 按分区对齐 / CAD 反向对齐主模型。',
+        },
+        anchor: {
+          type: 'string',
+          enum: ['center', 'north', 'south', 'east', 'west', 'nw', 'ne', 'sw', 'se'],
+          description: '外框对齐时的平面锚点，默认 center。',
+        },
+        targetEntityIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选指定对齐的模型实体 ID 列表；省略时优先处理当前选中实体或全场景模型。',
+        },
+        alignGround: { type: 'boolean', description: '是否将底面自动贴齐 CAD 标高，默认 true。' },
+        autoMatchOrientation: { type: 'boolean', description: '是否自动匹配 CAD 主轴朝向，默认 true。' },
+        rotationOffsetDeg: { type: 'number', description: '额外绕 Y 轴旋转偏置角度（度，如 90 / -90 / 180），默认 0。' },
+        elevationOffsetMeters: { type: 'number', description: '相对 CAD 标高的竖向偏移（米），默认 0。' },
+        fitParametricOnAlign: { type: 'boolean', description: '对齐时是否优先通过调整参数化模型参数匹配 CAD 轮廓尺寸，默认 true。' },
+        applyScaleToMatchCad: { type: 'boolean', description: '对非参数化模型是否允许等比缩放 scale 贴齐 CAD，默认 false（仅提示尺寸差）。' },
+        maxSnapDistanceMeters: { type: 'number', description: '设备吸附搜索半径（米），默认 12。' },
+        targetZoneName: { type: 'string', description: '当 mode=align_to_cad_zone 时的目标 CAD 分区名称。' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'apply_align_models_to_cad',
+    title: '确认执行模型 ↔ CAD 双向对齐',
+    description:
+      '消费一次性 confirmToken 并通过 CommandHistory 单步原子写入模型↔CAD 对齐坐标、朝向、可选缩放及联动参数（支持 Ctrl+Z 撤销）。',
+    riskTier: 'L2',
+    requiredFeatures: ['agent.chat', 'agent.tools.write', 'agent.cad.build'],
+    executesIn: 'renderer',
+    domain: 'cad',
+    parametersSchema: {
+      type: 'object',
+      properties: {
+        confirmToken: { type: 'string' },
+        plan: { type: 'object' },
+      },
+      required: ['plan'],
+      additionalProperties: true,
+    },
+  },
+  {
+    name: 'preview_cad_equipment_placement',
+    title: '预览根据 CAD 图纸摆放真实模型设备方案',
+    description:
+      '零副作用分析 CAD 设备块/轮廓并智能匹配项目模型库中的真实 GLB 设备资产，自动提取唯一资产编码并按 CAD 轮廓与标注自动推算参数化模型尺寸（未匹配到真实模型的设备组默认跳过，可在卡片中指定模型或切换占位块），输出 cad_equipment_placement_plan 卡片并签发一次性 confirmToken。',
+    riskTier: 'L1',
+    requiredFeatures: ['agent.chat', 'agent.cad.build'],
+    executesIn: 'renderer',
+    domain: 'cad',
+    parametersSchema: {
+      type: 'object',
+      properties: {
+        cadEntityId: { type: 'string', description: '可选目标 CAD 参考图实体 ID。' },
+        zoneNameFilter: { type: 'string', description: '可选仅摆放指定 CAD 分区（如“立库区”）内的设备。' },
+        layerFilter: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选仅摆放指定 CAD 图层上的设备。',
+        },
+        categoryFilter: {
+          type: 'array',
+          items: {
+            type: 'string',
+            enum: [
+              'stacker',
+              'conveyor',
+              'rack',
+              'lift',
+              'shuttle_rgv',
+              'agv_station',
+              'robot_workstation',
+              'building_shell',
+              'generic_equipment',
+            ],
+          },
+          description: '可选仅摆放指定设备大类。',
+        },
+        elevationOffsetMeters: { type: 'number', description: '楼层标高偏移（米），默认 0。' },
+        autoFitParameters: { type: 'boolean', description: '摆放参数化模型时是否自动按 CAD 轮廓/标注尺寸适配参数，默认 true。' },
+        skipExistingWithinMeters: { type: 'number', description: '跳过已有邻近设备的去重半径（米），默认 0.5。' },
+        groupOverrides: {
+          type: 'object',
+          description: '可选按 groupKey 覆盖摆放模式（model_asset/placeholder/skip）、绑定模型路径、旋转偏置与参数适配开关。',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'apply_cad_equipment_placement',
+    title: '确认执行 CAD 模型设备批量摆放',
+    description:
+      '消费一次性 confirmToken 并按 createModelEntity 规范（完整保留遥测/货格/参数元数据）通过 CommandHistory 单步批量创建 CAD 摆放模型（支持 Ctrl+Z 撤销）。',
+    riskTier: 'L2',
+    requiredFeatures: ['agent.chat', 'agent.tools.write', 'agent.cad.build'],
+    executesIn: 'renderer',
+    domain: 'cad',
+    parametersSchema: {
+      type: 'object',
+      properties: {
+        confirmToken: { type: 'string' },
+        plan: { type: 'object' },
+      },
+      required: ['plan'],
+      additionalProperties: true,
+    },
+  },
+  {
+    name: 'preview_fit_parameters_to_cad',
+    title: '预览按 CAD 图纸尺寸拟合已有模型参数',
+    description:
+      '零副作用将场景中已有参数化模型与底下最近的 CAD 设备轮廓及文字尺寸标注对比，生成米制参数拟合清单（parametric_adjustment_preview 卡片，含 CAD 依据说明）并签发一次性 confirmToken。',
+    riskTier: 'L1',
+    requiredFeatures: ['agent.chat', 'agent.cad.build', 'agent.parametric'],
+    executesIn: 'renderer',
+    domain: 'cad',
+    parametersSchema: {
+      type: 'object',
+      properties: {
+        cadEntityId: { type: 'string', description: '可选目标 CAD 参考图实体 ID。' },
+        entityIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选指定需按 CAD 调参的模型实体 ID；省略时优先处理当前选中实体或全场景参数化模型。',
+        },
+        zoneNameFilter: { type: 'string', description: '可选仅对指定 CAD 分区内的设备模型进行参数拟合。' },
+        maxMatchDistanceMeters: { type: 'number', description: '模型与 CAD 轮廓最大关联距离（米），默认 6。' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'plan_cad_environment',
+    title: '生成 CAD 三维环境搭建方案',
+    description:
+      '基于导入的 CAD 图纸生成厂房建筑环境只读预览方案（cad_env_plan 卡片，含地面/墙体门洞/立柱/货架/输送线/AGV路网/安全光墙），支持配置墙高、墙厚、立柱高、地面生成、图层角色映射与模型资产绑定。',
+    riskTier: 'L1',
+    requiredFeatures: ['agent.chat', 'agent.cad.build'],
+    executesIn: 'renderer',
+    domain: 'cad',
     parametersSchema: {
       type: 'object',
       properties: {
@@ -106,6 +326,7 @@ export const CAD_AGENT_TOOL_DEFINITIONS: readonly EditorAgentToolDefinition[] = 
     riskTier: 'L2',
     requiredFeatures: ['agent.chat', 'agent.tools.write', 'agent.cad.build'],
     executesIn: 'renderer',
+    domain: 'cad',
     parametersSchema: {
       type: 'object',
       properties: {

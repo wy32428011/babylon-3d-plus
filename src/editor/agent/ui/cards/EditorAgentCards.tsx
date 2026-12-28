@@ -2,7 +2,12 @@ import { useEffect, useState } from 'react';
 import {
   hasEditorAgentFeature,
   type ActionConfirmationCardPayload,
+  type CadAlignmentAnchor,
+  type CadAlignmentMode,
+  type CadAlignmentPreviewCardPayload,
   type CadEnvPlanCardPayload,
+  type CadEquipmentPlacementMode,
+  type CadEquipmentPlacementPlanCardPayload,
   type CadSemanticRole,
   type CinematicsPatrolPreviewCardPayload,
   type EditorAgentUiCard,
@@ -691,6 +696,11 @@ export function ParametricAdjustmentPreviewCard({
                 </span>
               ) : null}
             </div>
+            {change.cadBasisText ? (
+              <span style={{ fontSize: 11, color: '#7dd3fc' }}>
+                CAD 尺寸依据：{change.cadBasisText}
+              </span>
+            ) : null}
             {!change.valid && change.validationMessage ? (
               <span style={{ color: '#fca5a5' }}>校验提示：{change.validationMessage}</span>
             ) : null}
@@ -1571,11 +1581,573 @@ export function ExecutionResultCard({ card }: { card: ExecutionResultCardPayload
   );
 }
 
-/** 统一分发渲染全部 13 种结构化智能体业务卡片。 */
+export function CadAlignmentPreviewCard({
+  card,
+}: {
+  card: CadAlignmentPreviewCardPayload;
+}) {
+  const licenseStatus = useAgentLicenseLiteStore((s) => s.licenseStatus);
+  const sceneSessionId = useEditorStore((s) => s.sceneSessionId);
+  const issueConfirmationForCadAlignment = useEditorAgentStore(
+    (s) => s.issueConfirmationForCadAlignment,
+  );
+  const updateCadAlignmentCardInMessages = useEditorAgentStore(
+    (s) => s.updateCadAlignmentCardInMessages,
+  );
+  const canExecute =
+    hasEditorAgentFeature(licenseStatus, 'agent.tools.write') &&
+    hasEditorAgentFeature(licenseStatus, 'agent.cad.build');
+
+  const [showTune, setShowTune] = useState(false);
+  const [isRecalculating, setRecalculating] = useState(false);
+  const [mode, setMode] = useState<CadAlignmentMode>(card.mode);
+  const [anchor, setAnchor] = useState<CadAlignmentAnchor>(card.anchor);
+  const [alignGround, setAlignGround] = useState(card.options.alignGround);
+  const [autoMatchOrientation, setAutoMatchOrientation] = useState(
+    card.options.autoMatchOrientation,
+  );
+  const [rotationOffsetDeg, setRotationOffsetDeg] = useState(card.options.rotationOffsetDeg);
+  const [elevationOffset, setElevationOffset] = useState(card.options.elevationOffsetMeters);
+  const [fitParametric, setFitParametric] = useState(card.options.fitParametricOnAlign);
+  const [allowScale, setAllowScale] = useState(card.options.applyScaleToMatchCad);
+  const [maxSnapDistance, setMaxSnapDistance] = useState(card.options.maxSnapDistanceMeters);
+
+  const handleRecalculate = async () => {
+    setRecalculating(true);
+    try {
+      const mod = await import('../../toolRegistry');
+      const updated = await mod.recalculateCadAlignmentPreviewForCard({
+        previewId: card.previewId,
+        cadEntityId: card.cadEntityId,
+        mode,
+        anchor,
+        alignGround,
+        autoMatchOrientation,
+        rotationOffsetDeg,
+        elevationOffsetMeters: elevationOffset,
+        fitParametricOnAlign: fitParametric,
+        applyScaleToMatchCad: allowScale,
+        maxSnapDistanceMeters: maxSnapDistance,
+        targetZoneName: card.options.targetZoneName,
+      });
+      if (updated) {
+        updateCadAlignmentCardInMessages(card.previewId, updated);
+      }
+    } finally {
+      setRecalculating(false);
+    }
+  };
+
+  return (
+    <section className={styles.card} data-agent-card="cad_alignment_preview">
+      <div className={styles.cardHeader}>
+        <div>
+          <div className={styles.cardTitle}>{card.title}</div>
+          <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
+            参考图纸：{card.drawingName} · 锚点：{card.anchor} · 标高偏移：
+            {card.options.elevationOffsetMeters >= 0 ? '+' : ''}
+            {card.options.elevationOffsetMeters}m
+          </div>
+        </div>
+        <span className={styles.cardTag}>L1 模型对齐 CAD</span>
+      </div>
+
+      <div className={styles.cardSummary}>{card.summary}</div>
+
+      <div className={styles.metricGrid}>
+        <div className={styles.metricCell}>
+          <span className={styles.metricLabel}>待对齐实体</span>
+          <span className={styles.metricValue}>{card.metrics.alignedCount} 个</span>
+        </div>
+        <div className={styles.metricCell}>
+          <span className={styles.metricLabel}>平均位移</span>
+          <span className={styles.metricValue}>{card.metrics.avgShiftMeters.toFixed(2)} m</span>
+        </div>
+        <div className={styles.metricCell}>
+          <span className={styles.metricLabel}>联动拟合参数</span>
+          <span className={styles.metricValue}>{card.metrics.parametricAdjustedCount} 台</span>
+        </div>
+        <div className={styles.metricCell}>
+          <span className={styles.metricLabel}>尺寸差异提示</span>
+          <span className={styles.metricValue}>{card.metrics.scaleMismatchCount} 台</span>
+        </div>
+      </div>
+
+      <div className={styles.itemRow}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <strong style={{ color: '#bae6fd' }}>对齐模式、90° 朝向偏置与尺寸策略微调</strong>
+          <button
+            className={styles.iconBtn}
+            onClick={() => setShowTune((v) => !v)}
+            type="button"
+          >
+            {showTune ? '收起微调' : '展开参数微调'}
+          </button>
+        </div>
+        {showTune ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 6, fontSize: 11 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                <span>对齐模式</span>
+                <select
+                  style={{ background: '#090e17', color: '#e0f2fe', colorScheme: 'dark', border: '1px solid #334155', borderRadius: 4, padding: '2px 4px' }}
+                  value={mode}
+                  onChange={(e) => setMode(e.target.value as CadAlignmentMode)}
+                >
+                  <option value="snap_models_to_cad_features">设备一对一吸附 CAD 轮廓</option>
+                  <option value="align_building_to_cad">主体外框对齐 CAD 边界</option>
+                  <option value="align_to_cad_zone">按 CAD 功能分区对齐</option>
+                  <option value="align_cad_to_model">反向：CAD 图纸对齐主模型</option>
+                </select>
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                <span>额外朝向偏置 (度)</span>
+                <select
+                  style={{ background: '#090e17', color: '#e0f2fe', colorScheme: 'dark', border: '1px solid #334155', borderRadius: 4, padding: '2px 4px' }}
+                  value={rotationOffsetDeg}
+                  onChange={(e) => setRotationOffsetDeg(Number(e.target.value))}
+                >
+                  <option value={0}>0°（按主轴默认）</option>
+                  <option value={90}>+90°</option>
+                  <option value={-90}>-90°</option>
+                  <option value={180}>180°（掉头反转）</option>
+                </select>
+              </label>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 6 }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                <span>外框锚点</span>
+                <select
+                  style={{ background: '#090e17', color: '#e0f2fe', colorScheme: 'dark', border: '1px solid #334155', borderRadius: 4, padding: '2px 4px' }}
+                  value={anchor}
+                  onChange={(e) => setAnchor(e.target.value as CadAlignmentAnchor)}
+                >
+                  <option value="center">中心 (center)</option>
+                  <option value="nw">西北角 (nw)</option>
+                  <option value="ne">东北角 (ne)</option>
+                  <option value="sw">西南角 (sw)</option>
+                  <option value="se">东南角 (se)</option>
+                  <option value="north">北边 (north)</option>
+                  <option value="south">南边 (south)</option>
+                  <option value="west">西边 (west)</option>
+                  <option value="east">东边 (east)</option>
+                </select>
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                <span>标高偏移 (m)</span>
+                <input
+                  step="0.1"
+                  style={{ background: '#090e17', color: '#f8fafc', border: '1px solid #334155', borderRadius: 4, padding: '2px 4px' }}
+                  type="number"
+                  value={elevationOffset}
+                  onChange={(e) => setElevationOffset(Number(e.target.value) || 0)}
+                />
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                <span>吸附半径 (m)</span>
+                <input
+                  min="1"
+                  max="200"
+                  step="1"
+                  style={{ background: '#090e17', color: '#f8fafc', border: '1px solid #334155', borderRadius: 4, padding: '2px 4px' }}
+                  type="number"
+                  value={maxSnapDistance}
+                  onChange={(e) => setMaxSnapDistance(Number(e.target.value) || 12)}
+                />
+              </label>
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                <input checked={alignGround} onChange={(e) => setAlignGround(e.target.checked)} type="checkbox" />
+                <span>底面自动贴齐 CAD 标高</span>
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                <input checked={autoMatchOrientation} onChange={(e) => setAutoMatchOrientation(e.target.checked)} type="checkbox" />
+                <span>自动匹配长短边朝向</span>
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                <input checked={fitParametric} onChange={(e) => setFitParametric(e.target.checked)} type="checkbox" />
+                <span>优先拟合参数化尺寸</span>
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 4, color: '#fde68a' }}>
+                <input checked={allowScale} onChange={(e) => setAllowScale(e.target.checked)} type="checkbox" />
+                <span>非参数化模型允许等比缩放贴齐</span>
+              </label>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <button
+                className={styles.secondaryBtn}
+                disabled={isRecalculating}
+                onClick={() => void handleRecalculate()}
+                type="button"
+              >
+                {isRecalculating ? '重算对齐中…' : '刷新对齐预览'}
+              </button>
+            </div>
+          </div>
+        ) : null}
+      </div>
+
+      {card.items.length > 0 ? (
+        <div className={styles.itemList}>
+          {card.items.map((item) => (
+            <div key={item.entityId} className={styles.itemRow}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                <strong style={{ color: '#e0f2fe' }}>{item.entityName}</strong>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <code style={{ fontSize: 10.5, color: '#7dd3fc' }}>
+                    位移 {item.distanceMovedMeters.toFixed(2)}m · 旋转 {item.deltaRotationYDeg >= 0 ? '+' : ''}
+                    {item.deltaRotationYDeg.toFixed(0)}°
+                  </code>
+                  <button
+                    className={styles.iconBtn}
+                    onClick={() => focusEntitiesInScene([item.entityId])}
+                    type="button"
+                  >
+                    定位
+                  </button>
+                </div>
+              </div>
+              <span style={{ color: '#94a3b8' }}>
+                目标：{item.matchedFeatureLabel} · 精度：
+                {item.boundsSource === 'babylon_world_bounds' ? 'Babylon 实时包围盒' : '变换估算'}
+              </span>
+              {item.parametricSummary ? (
+                <span style={{ color: '#6ee7b7' }}>联动调参：{item.parametricSummary}</span>
+              ) : null}
+              {item.sizeMismatchWarning ? (
+                <span style={{ color: '#fde68a' }}>尺寸提示：{item.sizeMismatchWarning}</span>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {card.warnings.length > 0 ? (
+        <div className={styles.warningBox}>
+          {card.warnings.map((w, idx) => (
+            <span key={idx}>• {w}</span>
+          ))}
+        </div>
+      ) : null}
+
+      <div className={styles.cardActions}>
+        <span style={{ fontSize: 11, color: '#94a3b8' }}>
+          {card.confirmToken
+            ? '已在下方附带 L2 二次确认卡片，点击确认即可执行（支持 Ctrl+Z 一步撤销）'
+            : '核对无误后点击生成确认单写入场景'}
+        </span>
+        <button
+          className={styles.primaryBtn}
+          disabled={!canExecute || card.items.length === 0}
+          onClick={() => void issueConfirmationForCadAlignment(card, sceneSessionId)}
+          type="button"
+        >
+          {card.confirmToken ? '重新生成确认单' : '申请执行对齐确认单'}
+        </button>
+      </div>
+    </section>
+  );
+}
+
+export function CadEquipmentPlacementPlanCard({
+  card,
+}: {
+  card: CadEquipmentPlacementPlanCardPayload;
+}) {
+  const licenseStatus = useAgentLicenseLiteStore((s) => s.licenseStatus);
+  const sceneSessionId = useEditorStore((s) => s.sceneSessionId);
+  const issueConfirmationForCadEquipmentPlacement = useEditorAgentStore(
+    (s) => s.issueConfirmationForCadEquipmentPlacement,
+  );
+  const updateCadEquipmentPlacementCardInMessages = useEditorAgentStore(
+    (s) => s.updateCadEquipmentPlacementCardInMessages,
+  );
+  const canExecute =
+    hasEditorAgentFeature(licenseStatus, 'agent.tools.write') &&
+    hasEditorAgentFeature(licenseStatus, 'agent.cad.build');
+
+  const [isRecalculating, setRecalculating] = useState(false);
+  const [groupOverrides, setGroupOverrides] = useState<
+    Record<
+      string,
+      {
+        placementMode: CadEquipmentPlacementMode;
+        assetPath: string | null;
+        rotationOffsetDeg: number;
+        autoFitParameters: boolean;
+      }
+    >
+  >(() => {
+    const initial: Record<
+      string,
+      {
+        placementMode: CadEquipmentPlacementMode;
+        assetPath: string | null;
+        rotationOffsetDeg: number;
+        autoFitParameters: boolean;
+      }
+    > = {};
+    for (const g of card.groups) {
+      initial[g.groupKey] = {
+        placementMode: g.placementMode,
+        assetPath: g.selectedAssetPath,
+        rotationOffsetDeg: g.rotationOffsetDeg,
+        autoFitParameters: g.autoFitParameters,
+      };
+    }
+    return initial;
+  });
+
+  const handleRecalculate = async () => {
+    setRecalculating(true);
+    try {
+      const mod = await import('../../toolRegistry');
+      const updated = await mod.recalculateCadEquipmentPlacementForCard({
+        planId: card.planId,
+        cadEntityId: card.cadEntityId,
+        elevationOffsetMeters: card.elevationOffsetMeters,
+        autoFitParameters: card.options.autoFitParameters,
+        skipExistingWithinMeters: card.options.skipExistingWithinMeters,
+        zoneNameFilter: card.options.zoneNameFilter,
+        layerFilter: card.options.layerFilter,
+        groupOverrides,
+      });
+      if (updated) {
+        updateCadEquipmentPlacementCardInMessages(card.planId, updated);
+      }
+    } finally {
+      setRecalculating(false);
+    }
+  };
+
+  const totalToCreate = card.counts.totalPlannedModels + card.counts.totalPlannedPlaceholders;
+
+  return (
+    <section className={styles.card} data-agent-card="cad_equipment_placement_plan">
+      <div className={styles.cardHeader}>
+        <div>
+          <div className={styles.cardTitle}>{card.title}</div>
+          <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
+            图纸：{card.drawingName} · 单位：{card.sourceUnitName}（×{card.unitScaleToMeters}）
+            {card.options.zoneNameFilter ? ` · 分区筛选：${card.options.zoneNameFilter}` : ''}
+          </div>
+        </div>
+        <span className={styles.cardTag}>L1 CAD 设备摆放</span>
+      </div>
+
+      <div className={styles.cardSummary}>{card.summary}</div>
+
+      <div className={styles.metricGrid}>
+        <div className={styles.metricCell}>
+          <span className={styles.metricLabel}>识别设备组</span>
+          <span className={styles.metricValue}>{card.counts.totalGroups} 类</span>
+        </div>
+        <div className={styles.metricCell}>
+          <span className={styles.metricLabel}>已配真模 / 待指定</span>
+          <span className={styles.metricValue}>
+            {card.counts.matchedGroups} / {card.counts.unmatchedGroups}
+          </span>
+        </div>
+        <div className={styles.metricCell}>
+          <span className={styles.metricLabel}>待摆真模 / 占位</span>
+          <span className={styles.metricValue}>
+            {card.counts.totalPlannedModels} / {card.counts.totalPlannedPlaceholders}
+          </span>
+        </div>
+        <div className={styles.metricCell}>
+          <span className={styles.metricLabel}>自动参数拟合</span>
+          <span className={styles.metricValue}>{card.counts.totalParametricFitted} 台</span>
+        </div>
+      </div>
+
+      {card.groups.length > 0 ? (
+        <div className={styles.itemList}>
+          {card.groups.map((g) => {
+            const ov = groupOverrides[g.groupKey] ?? {
+              placementMode: g.placementMode,
+              assetPath: g.selectedAssetPath,
+              rotationOffsetDeg: g.rotationOffsetDeg,
+              autoFitParameters: g.autoFitParameters,
+            };
+            const selectVal =
+              ov.placementMode === 'skip'
+                ? '__skip__'
+                : ov.placementMode === 'placeholder'
+                  ? '__placeholder__'
+                  : ov.assetPath || '__skip__';
+
+            return (
+              <div key={g.groupKey} className={styles.itemRow}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                  <strong style={{ color: '#e0f2fe' }}>{g.displayName}</strong>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <code style={{ fontSize: 10.5, color: '#7dd3fc' }}>
+                      {g.featureCount} 处 · {g.avgDimensionsMeters}
+                    </code>
+                    <span
+                      className={`${styles.cardTag} ${
+                        ov.placementMode === 'model_asset'
+                          ? styles.cardTagSuccess
+                          : ov.placementMode === 'placeholder'
+                            ? styles.cardTagWarning
+                            : ''
+                      }`}
+                    >
+                      {ov.placementMode === 'model_asset'
+                        ? '真实模型'
+                        : ov.placementMode === 'placeholder'
+                          ? '3D 占位体块'
+                          : '待指定(跳过)'}
+                    </span>
+                  </div>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 90px', gap: 6, marginTop: 4, fontSize: 11 }}>
+                  <select
+                    aria-label={`为 ${g.displayName} 选择模型或摆放模式`}
+                    style={{ background: '#090e17', color: '#e0f2fe', colorScheme: 'dark', border: '1px solid #334155', borderRadius: 4, padding: '3px 6px' }}
+                    value={selectVal}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setGroupOverrides((prev) => ({
+                        ...prev,
+                        [g.groupKey]: {
+                          ...ov,
+                          placementMode:
+                            val === '__skip__'
+                              ? 'skip'
+                              : val === '__placeholder__'
+                                ? 'placeholder'
+                                : 'model_asset',
+                          assetPath:
+                            val === '__skip__' || val === '__placeholder__' ? null : val,
+                        },
+                      }));
+                    }}
+                  >
+                    <option value="__skip__">待指定模型（默认跳过不摆放）</option>
+                    <option value="__placeholder__">生成带尺寸 3D 占位体块</option>
+                    {g.recommendedAssets.length > 0 ? (
+                      <optgroup label="智能推荐真实模型">
+                        {g.recommendedAssets.map((rec) => (
+                          <option key={`rec_${rec.assetPath}`} value={rec.assetPath}>
+                            ★ {rec.displayName} ({rec.matchScore}分)
+                          </option>
+                        ))}
+                      </optgroup>
+                    ) : null}
+                    {card.availableModelAssets && card.availableModelAssets.length > 0 ? (
+                      <optgroup label="项目模型库全部资产">
+                        {card.availableModelAssets.map((asset) => (
+                          <option key={`all_${asset.assetPath}`} value={asset.assetPath}>
+                            {asset.displayName}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ) : null}
+                  </select>
+
+                  <select
+                    aria-label={`${g.displayName} 朝向偏置`}
+                    style={{ background: '#090e17', color: '#e0f2fe', colorScheme: 'dark', border: '1px solid #334155', borderRadius: 4, padding: '3px 4px' }}
+                    value={ov.rotationOffsetDeg}
+                    onChange={(e) =>
+                      setGroupOverrides((prev) => ({
+                        ...prev,
+                        [g.groupKey]: { ...ov, rotationOffsetDeg: Number(e.target.value) },
+                      }))
+                    }
+                  >
+                    <option value={0}>朝向 0°</option>
+                    <option value={90}>+90°</option>
+                    <option value={-90}>-90°</option>
+                    <option value={180}>180°</option>
+                  </select>
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6, fontSize: 11, color: '#94a3b8' }}>
+                  <span>
+                    图层：{g.layerName}
+                    {g.sampleAssetCodes.length > 0
+                      ? ` · 编码样例：${g.sampleAssetCodes.slice(0, 3).join(', ')}`
+                      : ''}
+                  </span>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 4, color: '#cbd5e1' }}>
+                    <input
+                      checked={ov.autoFitParameters}
+                      onChange={(e) =>
+                        setGroupOverrides((prev) => ({
+                          ...prev,
+                          [g.groupKey]: { ...ov, autoFitParameters: e.target.checked },
+                        }))
+                      }
+                      type="checkbox"
+                    />
+                    <span>按 CAD 自动调参</span>
+                  </label>
+                </div>
+
+                {g.parameterPreviewText ? (
+                  <span style={{ fontSize: 11, color: '#6ee7b7' }}>
+                    参数适配预览：{g.parameterPreviewText}
+                  </span>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+
+      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+        <button
+          className={styles.secondaryBtn}
+          disabled={isRecalculating}
+          onClick={() => void handleRecalculate()}
+          type="button"
+        >
+          {isRecalculating ? '重算摆放方案中…' : '刷新摆放方案与参数预览'}
+        </button>
+      </div>
+
+      {card.warnings.length > 0 ? (
+        <div className={styles.warningBox}>
+          {card.warnings.map((w, idx) => (
+            <span key={idx}>• {w}</span>
+          ))}
+        </div>
+      ) : null}
+
+      <div className={styles.cardActions}>
+        <span style={{ fontSize: 11, color: '#94a3b8' }}>
+          {card.confirmToken
+            ? '已在下方附带 L2 二次确认卡片，确认后单步写入场景（支持 Ctrl+Z 撤销）'
+            : totalToCreate > 0
+              ? '确认后将按 createModelEntity 规范完整创建并保留遥测与货格能力'
+              : '请先为上方设备组挑选真实模型或占位体块并点击「刷新摆放方案」'}
+        </span>
+        <button
+          className={styles.primaryBtn}
+          disabled={!canExecute || totalToCreate === 0}
+          onClick={() => void issueConfirmationForCadEquipmentPlacement(card, sceneSessionId)}
+          type="button"
+        >
+          {card.confirmToken ? '重新生成确认单' : '申请设备摆放确认单'}
+        </button>
+      </div>
+    </section>
+  );
+}
+
+/** 统一分发渲染全部 15 种结构化智能体业务卡片。 */
 export function EditorAgentCardRenderer({ card }: { card: EditorAgentUiCard }) {
   switch (card.cardType) {
     case 'cad_env_plan':
       return <CadEnvPlanCard card={card} />;
+    case 'cad_alignment_preview':
+      return <CadAlignmentPreviewCard card={card} />;
+    case 'cad_equipment_placement_plan':
+      return <CadEquipmentPlacementPlanCard card={card} />;
     case 'model_optimization_report':
       return <ModelOptimizationReportCard card={card} />;
     case 'scene_optimization_report':

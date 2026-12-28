@@ -54,6 +54,8 @@ export type CadReferencePoint2D = {
 
 export type CadReferenceGeometryLayer = {
   name: string;
+  /** 可选 DXF 块定义原名（仅块实例图层存在），供智能体识别具体设备型号与图块语义。 */
+  blockName?: string;
   positions: Float32Array;
   polylinePointCounts: Uint32Array;
   instanceMatrices?: Float32Array;

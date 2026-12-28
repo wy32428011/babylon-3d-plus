@@ -1,7 +1,9 @@
 import { create } from 'zustand';
 import type {
   ActionConfirmationCardPayload,
+  CadAlignmentPreviewCardPayload,
   CadEnvPlanCardPayload,
+  CadEquipmentPlacementPlanCardPayload,
   CinematicsPatrolPreviewCardPayload,
   EditorAgentApi,
   EditorAgentChatMessage,
@@ -537,6 +539,16 @@ export interface EditorAgentStoreState extends AgentStreamReductionSlice {
     nextCard: CadEnvPlanCardPayload,
     api?: EditorAgentApi | null,
   ) => void;
+  updateCadAlignmentCardInMessages: (
+    previewId: string,
+    nextCard: CadAlignmentPreviewCardPayload,
+    api?: EditorAgentApi | null,
+  ) => void;
+  updateCadEquipmentPlacementCardInMessages: (
+    planId: string,
+    nextCard: CadEquipmentPlacementPlanCardPayload,
+    api?: EditorAgentApi | null,
+  ) => void;
 
   issueCardConfirmation: (
     request: Omit<EditorAgentIssueConfirmationRequest, 'sessionId'> & {
@@ -547,6 +559,16 @@ export interface EditorAgentStoreState extends AgentStreamReductionSlice {
   ) => Promise<ActionConfirmationCardPayload | null>;
   issueConfirmationForCadPlan: (
     card: CadEnvPlanCardPayload,
+    sceneSessionId?: string | null,
+    api?: EditorAgentApi | null,
+  ) => Promise<ActionConfirmationCardPayload | null>;
+  issueConfirmationForCadAlignment: (
+    card: CadAlignmentPreviewCardPayload,
+    sceneSessionId?: string | null,
+    api?: EditorAgentApi | null,
+  ) => Promise<ActionConfirmationCardPayload | null>;
+  issueConfirmationForCadEquipmentPlacement: (
+    card: CadEquipmentPlacementPlanCardPayload,
     sceneSessionId?: string | null,
     api?: EditorAgentApi | null,
   ) => Promise<ActionConfirmationCardPayload | null>;
@@ -1194,6 +1216,132 @@ export const useEditorAgentStore = create<EditorAgentStoreState>((set, get) => (
     }
   },
 
+  updateCadAlignmentCardInMessages: (previewId, nextCard, explicitApi) => {
+    const api = explicitApi ?? getWindowEditorAgentApi();
+    const tokensToCancel = new Set<string>();
+    const confirmationIdsToCancel = new Set<string>();
+
+    set((state) => {
+      const nextMessages = state.messages.map((msg) => {
+        const hasTarget = (msg.uiCards ?? []).some(
+          (c) => c.cardType === 'cad_alignment_preview' && c.previewId === previewId,
+        );
+        if (!hasTarget) return msg;
+
+        for (const c of msg.uiCards ?? []) {
+          if (
+            c.cardType === 'cad_alignment_preview' &&
+            c.previewId === previewId &&
+            c.confirmToken
+          ) {
+            tokensToCancel.add(c.confirmToken);
+          }
+          if (
+            c.cardType === 'action_confirmation' &&
+            c.toolName === 'apply_align_models_to_cad' &&
+            c.status === 'PENDING' &&
+            state.confirmationStates[c.confirmationId] !== 'CONFIRMED'
+          ) {
+            if (c.confirmToken) tokensToCancel.add(c.confirmToken);
+            confirmationIdsToCancel.add(c.confirmationId);
+          }
+        }
+
+        return {
+          ...msg,
+          uiCards: msg.uiCards?.map((c) => {
+            if (c.cardType === 'cad_alignment_preview' && c.previewId === previewId) {
+              return { ...nextCard, confirmToken: null, confirmationExpiresAt: null };
+            }
+            if (
+              c.cardType === 'action_confirmation' &&
+              (confirmationIdsToCancel.has(c.confirmationId) ||
+                (c.confirmToken && tokensToCancel.has(c.confirmToken)))
+            ) {
+              return { ...c, status: 'CANCELLED' as const };
+            }
+            return c;
+          }),
+        };
+      });
+
+      const nextConfirmationStates = { ...state.confirmationStates };
+      for (const cid of confirmationIdsToCancel) {
+        nextConfirmationStates[cid] = 'CANCELLED';
+      }
+      return { messages: nextMessages, confirmationStates: nextConfirmationStates };
+    });
+
+    if (api && tokensToCancel.size > 0) {
+      for (const tok of tokensToCancel) {
+        void api.cancelConfirmation({ confirmToken: tok }).catch(() => null);
+      }
+    }
+  },
+
+  updateCadEquipmentPlacementCardInMessages: (planId, nextCard, explicitApi) => {
+    const api = explicitApi ?? getWindowEditorAgentApi();
+    const tokensToCancel = new Set<string>();
+    const confirmationIdsToCancel = new Set<string>();
+
+    set((state) => {
+      const nextMessages = state.messages.map((msg) => {
+        const hasTarget = (msg.uiCards ?? []).some(
+          (c) => c.cardType === 'cad_equipment_placement_plan' && c.planId === planId,
+        );
+        if (!hasTarget) return msg;
+
+        for (const c of msg.uiCards ?? []) {
+          if (
+            c.cardType === 'cad_equipment_placement_plan' &&
+            c.planId === planId &&
+            c.confirmToken
+          ) {
+            tokensToCancel.add(c.confirmToken);
+          }
+          if (
+            c.cardType === 'action_confirmation' &&
+            c.toolName === 'apply_cad_equipment_placement' &&
+            c.status === 'PENDING' &&
+            state.confirmationStates[c.confirmationId] !== 'CONFIRMED'
+          ) {
+            if (c.confirmToken) tokensToCancel.add(c.confirmToken);
+            confirmationIdsToCancel.add(c.confirmationId);
+          }
+        }
+
+        return {
+          ...msg,
+          uiCards: msg.uiCards?.map((c) => {
+            if (c.cardType === 'cad_equipment_placement_plan' && c.planId === planId) {
+              return { ...nextCard, confirmToken: null, confirmationExpiresAt: null };
+            }
+            if (
+              c.cardType === 'action_confirmation' &&
+              (confirmationIdsToCancel.has(c.confirmationId) ||
+                (c.confirmToken && tokensToCancel.has(c.confirmToken)))
+            ) {
+              return { ...c, status: 'CANCELLED' as const };
+            }
+            return c;
+          }),
+        };
+      });
+
+      const nextConfirmationStates = { ...state.confirmationStates };
+      for (const cid of confirmationIdsToCancel) {
+        nextConfirmationStates[cid] = 'CANCELLED';
+      }
+      return { messages: nextMessages, confirmationStates: nextConfirmationStates };
+    });
+
+    if (api && tokensToCancel.size > 0) {
+      for (const tok of tokensToCancel) {
+        void api.cancelConfirmation({ confirmToken: tok }).catch(() => null);
+      }
+    }
+  },
+
   issueCardConfirmation: async (request, explicitApi) => {
     const api = explicitApi ?? getWindowEditorAgentApi();
     if (!api) {
@@ -1353,6 +1501,69 @@ export const useEditorAgentStore = create<EditorAgentStoreState>((set, get) => (
           },
         ],
         undoHint: '执行后作为单个原子命令写入 CommandHistory，按 Ctrl+Z 可一键完整撤销全部生成的 CAD 环境对象。',
+      },
+      explicitApi,
+    );
+  },
+
+  issueConfirmationForCadAlignment: async (card, sceneSessionId, explicitApi) => {
+    if (!card.frozenPlan || card.items.length === 0) {
+      set({ lastError: '当前对齐方案无可执行的实体变更项。' });
+      return null;
+    }
+    return get().issueCardConfirmation(
+      {
+        supersedeConfirmToken: card.confirmToken ?? null,
+        sourcePreviewId: card.previewId,
+        sceneSessionId: sceneSessionId ?? null,
+        entityImpactCount: card.items.length,
+        toolName: 'apply_align_models_to_cad',
+        title: `确认执行模型 ↔ CAD 对齐（${card.drawingName}）`,
+        summary: card.summary,
+        requiredFeatures: ['agent.tools.write', 'agent.cad.build'],
+        frozenArgs: { frozenPlan: card.frozenPlan },
+        previewItems: [
+          { label: '目标图纸', value: card.drawingName },
+          { label: '对齐实体数', value: `${card.items.length} 个` },
+          { label: '平均位移', value: `${card.metrics.avgShiftMeters.toFixed(2)} m` },
+          ...(card.metrics.parametricAdjustedCount > 0
+            ? [{ label: '联动参数拟合', value: `${card.metrics.parametricAdjustedCount} 台` }]
+            : []),
+        ],
+        undoHint: '按 Ctrl+Z 可一步完整恢复对齐前坐标、旋转与参数。',
+      },
+      explicitApi,
+    );
+  },
+
+  issueConfirmationForCadEquipmentPlacement: async (card, sceneSessionId, explicitApi) => {
+    const totalCount = card.counts.totalPlannedModels + card.counts.totalPlannedPlaceholders;
+    if (!card.frozenPlan || totalCount === 0) {
+      set({ lastError: '当前摆放方案无可创建的设备实体，请先在卡片中为未匹配设备组选择模型或切换占位体块后刷新。' });
+      return null;
+    }
+    return get().issueCardConfirmation(
+      {
+        supersedeConfirmToken: card.confirmToken ?? null,
+        sourcePreviewId: card.planId,
+        sceneSessionId: sceneSessionId ?? null,
+        entityImpactCount: totalCount,
+        toolName: 'apply_cad_equipment_placement',
+        title: `确认按 CAD 摆放模型设备（${card.drawingName}）`,
+        summary: card.summary,
+        requiredFeatures: ['agent.tools.write', 'agent.cad.build'],
+        frozenArgs: { frozenPlan: card.frozenPlan },
+        previewItems: [
+          { label: '目标图纸', value: card.drawingName },
+          { label: '真实模型设备', value: `${card.counts.totalPlannedModels} 台` },
+          ...(card.counts.totalPlannedPlaceholders > 0
+            ? [{ label: '3D 占位体块', value: `${card.counts.totalPlannedPlaceholders} 个` }]
+            : []),
+          ...(card.counts.totalParametricFitted > 0
+            ? [{ label: '自动参数拟合', value: `${card.counts.totalParametricFitted} 台` }]
+            : []),
+        ],
+        undoHint: '按 createModelEntity 规范单步写入场景（含遥测与货格元数据），按 Ctrl+Z 可一步撤销。',
       },
       explicitApi,
     );

@@ -550,6 +550,154 @@ export type CadSemanticRole =
   | 'security_fence'
   | 'unclassified';
 
+export type CadEquipmentCategory =
+  | 'stacker'
+  | 'conveyor'
+  | 'rack'
+  | 'lift'
+  | 'shuttle_rgv'
+  | 'agv_station'
+  | 'robot_workstation'
+  | 'building_shell'
+  | 'generic_equipment';
+
+export type CadAlignmentMode =
+  | 'align_building_to_cad'
+  | 'snap_models_to_cad_features'
+  | 'align_to_cad_zone'
+  | 'align_cad_to_model';
+
+export type CadAlignmentAnchor =
+  | 'center'
+  | 'north'
+  | 'south'
+  | 'east'
+  | 'west'
+  | 'nw'
+  | 'ne'
+  | 'sw'
+  | 'se';
+
+export interface CadAlignmentPreviewItem {
+  entityId: string;
+  entityName: string;
+  targetKind: 'model_to_cad' | 'cad_to_model';
+  matchedFeatureLabel: string;
+  boundsSource: 'babylon_world_bounds' | 'estimated_transform';
+  beforePosition: [number, number, number];
+  afterPosition: [number, number, number];
+  deltaPositionMeters: [number, number, number];
+  distanceMovedMeters: number;
+  beforeRotationYDeg: number;
+  afterRotationYDeg: number;
+  deltaRotationYDeg: number;
+  groundAligned: boolean;
+  scaleChanged: boolean;
+  afterScale?: [number, number, number];
+  sizeMismatchWarning?: string | null;
+  parametricChangesCount: number;
+  parametricSummary?: string | null;
+}
+
+export interface CadAlignmentPreviewCardPayload {
+  cardType: 'cad_alignment_preview';
+  previewId: string;
+  title: string;
+  summary: string;
+  cadEntityId: string;
+  drawingName: string;
+  mode: CadAlignmentMode;
+  anchor: CadAlignmentAnchor;
+  options: {
+    alignGround: boolean;
+    autoMatchOrientation: boolean;
+    rotationOffsetDeg: number;
+    elevationOffsetMeters: number;
+    fitParametricOnAlign: boolean;
+    applyScaleToMatchCad: boolean;
+    maxSnapDistanceMeters: number;
+    targetZoneName?: string | null;
+  };
+  metrics: {
+    alignedCount: number;
+    skippedCount: number;
+    avgShiftMeters: number;
+    parametricAdjustedCount: number;
+    scaleMismatchCount: number;
+  };
+  items: CadAlignmentPreviewItem[];
+  warnings: string[];
+  frozenPlan?: Record<string, unknown> | unknown;
+  confirmToken?: string | null;
+  confirmationExpiresAt?: string | null;
+}
+
+export type CadEquipmentPlacementMode = 'model_asset' | 'placeholder' | 'skip';
+
+export interface CadEquipmentPlacementCandidateAsset {
+  assetPath: string;
+  sourceUrl: string;
+  displayName: string;
+  deviceType?: string;
+  hasParameters?: boolean;
+  matchScore: number;
+  matchReason: string;
+}
+
+export interface CadEquipmentPlacementGroupSummary {
+  groupKey: string;
+  displayName: string;
+  category: CadEquipmentCategory;
+  categoryLabel: string;
+  layerName: string;
+  blockName: string | null;
+  featureCount: number;
+  plannedCreateCount: number;
+  skippedExistingCount: number;
+  avgDimensionsMeters: string;
+  placementMode: CadEquipmentPlacementMode;
+  selectedAssetPath: string | null;
+  selectedAssetName: string | null;
+  rotationOffsetDeg: number;
+  autoFitParameters: boolean;
+  sampleAssetCodes: string[];
+  parameterPreviewText?: string | null;
+  recommendedAssets: CadEquipmentPlacementCandidateAsset[];
+}
+
+export interface CadEquipmentPlacementPlanCardPayload {
+  cardType: 'cad_equipment_placement_plan';
+  planId: string;
+  title: string;
+  summary: string;
+  cadEntityId: string;
+  drawingName: string;
+  sourceUnitName: string;
+  unitScaleToMeters: number;
+  elevationOffsetMeters: number;
+  options: {
+    autoFitParameters: boolean;
+    skipExistingWithinMeters: number;
+    zoneNameFilter?: string | null;
+    layerFilter?: string[];
+  };
+  counts: {
+    totalGroups: number;
+    matchedGroups: number;
+    unmatchedGroups: number;
+    totalPlannedModels: number;
+    totalPlannedPlaceholders: number;
+    totalSkippedExisting: number;
+    totalParametricFitted: number;
+  };
+  groups: CadEquipmentPlacementGroupSummary[];
+  availableModelAssets?: CadEnvPlanModelAssetOption[];
+  warnings: string[];
+  frozenPlan?: Record<string, unknown> | unknown;
+  confirmToken?: string | null;
+  confirmationExpiresAt?: string | null;
+}
+
 export interface CadEnvPlanPreviewItem {
   id: string;
   category:
@@ -728,6 +876,7 @@ export interface ParametricChangePreviewItem {
   oldValue: unknown;
   newValue: unknown;
   convertedFromUnit?: string | null;
+  cadBasisText?: string | null;
   valid: boolean;
   validationMessage?: string | null;
 }
@@ -955,6 +1104,8 @@ export interface ExecutionResultCardPayload {
 
 export type EditorAgentUiCard =
   | CadEnvPlanCardPayload
+  | CadAlignmentPreviewCardPayload
+  | CadEquipmentPlacementPlanCardPayload
   | ModelOptimizationReportCardPayload
   | SceneOptimizationReportCardPayload
   | ParametricAdjustmentPreviewCardPayload
@@ -972,6 +1123,8 @@ export type EditorAgentUiCardType = EditorAgentUiCard['cardType'];
 
 export type EditorAgentCopilotWorkflowId =
   | 'cad_env_build'
+  | 'cad_model_align'
+  | 'cad_equipment_place'
   | 'model_optimize'
   | 'scene_optimize'
   | 'parametric_adjust'

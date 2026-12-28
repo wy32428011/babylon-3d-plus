@@ -55,6 +55,7 @@ export interface CadPolylineElementMeters {
 
 export interface CadBlockInstanceElementMeters {
   index: number;
+  blockName?: string;
   centerX: number;
   centerZ: number;
   widthMeters: number;
@@ -988,6 +989,7 @@ function analyzeSingleCadEntity(
 
           bucket.instances.push({
             index: bucket.instances.length,
+            ...(geoLayer.blockName ? { blockName: geoLayer.blockName } : {}),
             centerX: worldCenter.x,
             centerZ: worldCenter.z,
             widthMeters: roundMeters(protoWidth * scaleAxisA),
