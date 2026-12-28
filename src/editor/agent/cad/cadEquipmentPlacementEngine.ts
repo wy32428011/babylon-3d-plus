@@ -9,6 +9,7 @@ import type {
   CadPlacementHighlightRegionPayload,
   CadPlacementHighlightSpot,
   CadPlacementRecommendationConfidence,
+  CadSelectionRegionBoundsMeters,
   EditorAgentConfirmationPreviewItem,
   ExecutionResultCardPayload,
 } from '../../../../electron/shared/editorAgent.ts';
@@ -107,6 +108,7 @@ export interface FrozenCadEquipmentPlacementPlan {
   drawingName: string;
   rootFolderId: string;
   rootFolderName: string;
+  regionBounds?: CadSelectionRegionBoundsMeters | null;
   placements: FrozenCadEquipmentPlacementItem[];
   skippedExistingCount: number;
   parametricFittedCount: number;
@@ -126,6 +128,7 @@ export interface PreviewCadEquipmentPlacementOptions {
   layerFilter?: readonly string[];
   zoneNameFilter?: string | null;
   categoryFilter?: readonly CadEquipmentCategory[];
+  regionBounds?: CadSelectionRegionBoundsMeters | null;
   elevationOffsetMeters?: number;
   autoFitParameters?: boolean;
   skipExistingWithinMeters?: number;
@@ -658,9 +661,46 @@ function formatBoundsRangeText(bounds: {
   return `X: ${bounds.minX.toFixed(1)}~${bounds.maxX.toFixed(1)}m, Z: ${bounds.minZ.toFixed(1)}~${bounds.maxZ.toFixed(1)}m`;
 }
 
+function normalizePlacementRegionBounds(
+  raw: CadSelectionRegionBoundsMeters | null | undefined,
+  drawing: CadDrawingAnalysis,
+  groundY: number,
+): CadSelectionRegionBoundsMeters | null {
+  if (!raw || typeof raw !== 'object') return null;
+  if (
+    !Number.isFinite(raw.minX) ||
+    !Number.isFinite(raw.maxX) ||
+    !Number.isFinite(raw.minZ) ||
+    !Number.isFinite(raw.maxZ)
+  ) {
+    return null;
+  }
+  const minX = roundMeters(Math.min(raw.minX, raw.maxX));
+  const maxX = roundMeters(Math.max(raw.minX, raw.maxX));
+  const minZ = roundMeters(Math.min(raw.minZ, raw.maxZ));
+  const maxZ = roundMeters(Math.max(raw.minZ, raw.maxZ));
+  const widthMeters = roundMeters(maxX - minX);
+  const depthMeters = roundMeters(maxZ - minZ);
+  if (widthMeters < 0.05 || depthMeters < 0.05) return null;
+  return {
+    cadEntityId: raw.cadEntityId ?? drawing.cadEntityId,
+    drawingName: raw.drawingName ?? drawing.drawingName,
+    minX,
+    maxX,
+    minZ,
+    maxZ,
+    groundYMeters: Number.isFinite(raw.groundYMeters) ? roundMeters(raw.groundYMeters) : groundY,
+    widthMeters,
+    depthMeters,
+    centerX: roundMeters((minX + maxX) / 2),
+    centerZ: roundMeters((minZ + maxZ) / 2),
+    label: raw.label?.trim() || '框选区域',
+  };
+}
+
 /**
  * L1 零副作用 CAD 真实模型设备摆放与参数适配方案生成器：
- * - 自动识别图纸中的设备块、闭合轮廓与输送段，划分明确空间区域并关联邻近编号与尺寸标注；
+ * - 自动识别图纸（或用户框选的局部 CAD 区域）中的设备块、闭合轮廓与输送段，划分明确空间区域并关联邻近编号与尺寸标注；
  * - 合并项目模型库 + 本地工程资产 + 当前场景已有模型模板，为每个设备组自动选出最佳推荐模型（支持在卡片中手动替换并同步高亮核对）；
  * - 命中参数化模型且开启 `autoFitParameters` 时，落地前即自动按 CAD 轮廓与标注尺寸推算精准参数值！
  */
@@ -682,11 +722,17 @@ export function previewCadEquipmentPlacementPlan(
   );
   const maxPlacements = Math.max(1, Math.min(1000, options.maxPlacements ?? 300));
   const groundY = roundMeters(drawing.groundYMeters + elevationOffsetMeters);
+  const normalizedRegionBounds = normalizePlacementRegionBounds(
+    options.regionBounds,
+    drawing,
+    groundY,
+  );
 
   const extracted = extractCadEquipmentFeatures(drawing, {
     layerFilter: options.layerFilter,
     zoneNameFilter: options.zoneNameFilter ?? null,
     categoryFilter: options.categoryFilter,
+    regionBounds: normalizedRegionBounds,
     includeConveyorSegments: true,
     maxFeatures: maxPlacements * 2,
   });
@@ -698,11 +744,20 @@ export function previewCadEquipmentPlacementPlan(
     assetByPath.set(a.path.trim().toLowerCase(), a);
   }
 
+  const regionHashPart = normalizedRegionBounds
+    ? `:rect:${normalizedRegionBounds.minX.toFixed(2)},${normalizedRegionBounds.maxX.toFixed(2)},${normalizedRegionBounds.minZ.toFixed(2)},${normalizedRegionBounds.maxZ.toFixed(2)}`
+    : '';
+  const filterHashPart = `${options.zoneNameFilter ? `:z:${options.zoneNameFilter}` : ''}${
+    options.layerFilter?.length ? `:l:${options.layerFilter.join(',')}` : ''
+  }`;
   const planId =
     options.planId?.trim() ||
-    `cadplace_${createShortStableHash(`${drawing.cadEntityId}:${drawing.drawingName}:${elevationOffsetMeters}`)}`;
+    `cadplace_${createShortStableHash(`${drawing.cadEntityId}:${drawing.drawingName}:${elevationOffsetMeters}${regionHashPart}${filterHashPart}`)}`;
   const rootFolderId = `folder_${planId}_root`;
-  const rootFolderName = `CAD设备摆放_${drawing.drawingName}${
+  const regionFolderSuffix = normalizedRegionBounds
+    ? `_框选区(${normalizedRegionBounds.widthMeters.toFixed(1)}×${normalizedRegionBounds.depthMeters.toFixed(1)}m)`
+    : '';
+  const rootFolderName = `CAD设备摆放_${drawing.drawingName}${regionFolderSuffix}${
     Math.abs(elevationOffsetMeters) > 1e-4 ? `_+${elevationOffsetMeters}m` : ''
   }`;
 
@@ -953,7 +1008,7 @@ export function previewCadEquipmentPlacementPlan(
     {
       regionId: string;
       regionName: string;
-      regionSource: 'cad_zone' | 'cad_annotation' | 'spatial_quadrant';
+      regionSource: 'cad_zone' | 'cad_annotation' | 'spatial_quadrant' | 'user_selection';
       groupKeys: string[];
       features: CadEquipmentFeatureMeters[];
     }
@@ -1023,6 +1078,7 @@ export function previewCadEquipmentPlacementPlan(
           drawingName: drawing.drawingName,
           rootFolderId,
           rootFolderName,
+          ...(normalizedRegionBounds ? { regionBounds: normalizedRegionBounds } : {}),
           placements,
           skippedExistingCount: totalSkippedExisting,
           parametricFittedCount: totalParametricFitted,
@@ -1040,14 +1096,20 @@ export function previewCadEquipmentPlacementPlan(
       hasParameters: Boolean(a.parameterConfig?.parameters.length),
     }));
 
+  const scopePrefixText = normalizedRegionBounds
+    ? `已在框选 CAD 区域（${normalizedRegionBounds.widthMeters.toFixed(1)}m × ${normalizedRegionBounds.depthMeters.toFixed(1)}m，${formatBoundsRangeText(normalizedRegionBounds)}）内`
+    : `已在 ${regions.length} 个空间区域`;
+
   const card: CadEquipmentPlacementPlanCardPayload = {
     cardType: 'cad_equipment_placement_plan',
     planId,
-    title: `CAD 模型设备摆放与参数适配方案：${drawing.drawingName}`,
+    title: normalizedRegionBounds
+      ? `CAD 框选区域模型设备摆放方案：${drawing.drawingName}（${normalizedRegionBounds.widthMeters.toFixed(1)}×${normalizedRegionBounds.depthMeters.toFixed(1)}m）`
+      : `CAD 模型设备摆放与参数适配方案：${drawing.drawingName}`,
     summary:
       placements.length > 0
-        ? `已在 ${regions.length} 个空间区域识别出 ${extracted.groups.length} 类设备（共 ${extracted.totalFeatures} 处），自动选出并预计摆放 ${totalPlannedModels} 台真实模型${totalPlannedPlaceholders > 0 ? ` + ${totalPlannedPlaceholders} 个 3D 占位块` : ''}${totalParametricFitted > 0 ? `（含 ${totalParametricFitted} 台自动按 CAD 拟合参数）` : ''}。点击下方区域可在 3D 场景高亮定位并随时手动替换模型。`
-        : `已在 ${regions.length} 个空间区域识别出 ${extracted.groups.length} 类设备（共 ${extracted.totalFeatures} 处），当前暂无待创建项；可在下方下拉挑选模型或切换 3D 占位体块。`,
+        ? `${scopePrefixText}识别出 ${extracted.groups.length} 类设备（共 ${extracted.totalFeatures} 处），自动选出并预计摆放 ${totalPlannedModels} 台真实模型${totalPlannedPlaceholders > 0 ? ` + ${totalPlannedPlaceholders} 个 3D 占位块` : ''}${totalParametricFitted > 0 ? `（含 ${totalParametricFitted} 台自动按 CAD 拟合参数）` : ''}。点击下方区域可在 3D 场景高亮定位并随时手动替换模型。`
+        : `${scopePrefixText}识别出 ${extracted.groups.length} 类设备（共 ${extracted.totalFeatures} 处），当前暂无待创建项；可在下方下拉挑选模型、切换 3D 占位体块或调整框选范围。`,
     cadEntityId: drawing.cadEntityId,
     drawingName: drawing.drawingName,
     sourceUnitName: drawing.unitInfo.sourceUnitName,
@@ -1058,6 +1120,7 @@ export function previewCadEquipmentPlacementPlan(
       skipExistingWithinMeters,
       ...(options.zoneNameFilter ? { zoneNameFilter: options.zoneNameFilter } : {}),
       ...(options.layerFilter?.length ? { layerFilter: [...options.layerFilter] } : {}),
+      ...(normalizedRegionBounds ? { regionBounds: normalizedRegionBounds } : {}),
     },
     counts: {
       totalGroups: extracted.groups.length,
@@ -1107,6 +1170,14 @@ export function buildCadEquipmentPlacementConfirmationPreviewItems(
   const placeholderCount = plan.placements.filter((p) => p.kind === 'placeholder').length;
   return [
     { label: '目标图纸', value: plan.drawingName },
+    ...(plan.regionBounds
+      ? [
+          {
+            label: '框选范围',
+            value: `${plan.regionBounds.widthMeters.toFixed(1)}m × ${plan.regionBounds.depthMeters.toFixed(1)}m (${formatBoundsRangeText(plan.regionBounds)})`,
+          },
+        ]
+      : []),
     { label: '归属分组', value: plan.rootFolderName },
     { label: '待摆放真实模型', value: `${modelCount} 台` },
     ...(placeholderCount > 0 ? [{ label: '3D 占位体块', value: `${placeholderCount} 个` }] : []),

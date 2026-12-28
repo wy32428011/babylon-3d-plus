@@ -17,6 +17,7 @@ import {
   type EditorAgentSceneContextSummary,
 } from '../../../../electron/shared/editorAgent';
 import type { SceneDocument } from '../../model/SceneDocument';
+import { getCadRegionSelectionSnapshot } from '../cadRegionSelectionState';
 import { getRegisteredParametricWorkbenchSessionHook } from '../workbenchSessionBridge';
 
 export type AgentStatusTone = 'neutral' | 'success' | 'warning' | 'danger';
@@ -622,6 +623,15 @@ export function buildEditorSceneContextSummary(
       ? wbProject.name
       : scene.name || '未命名场景';
 
+  const cadSel = getCadRegionSelectionSnapshot();
+  const activeCadSelectionRegion =
+    !activeWorkbench &&
+    cadSel.phase === 'selected' &&
+    cadSel.regionBounds &&
+    (!cadSel.cadEntityId || Boolean(scene.entities[cadSel.cadEntityId]?.components.cadReference))
+      ? cadSel.regionBounds
+      : null;
+
   return {
     sceneId: effectiveSceneId,
     ...(opts.sceneSessionId ? { sceneSessionId: opts.sceneSessionId } : {}),
@@ -634,6 +644,7 @@ export function buildEditorSceneContextSummary(
     parametricEntityCount,
     modelEntityCount,
     activeParametricWorkbench: activeWorkbench,
+    ...(activeCadSelectionRegion ? { activeCadSelectionRegion } : {}),
   };
 }
 

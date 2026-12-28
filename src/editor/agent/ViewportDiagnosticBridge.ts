@@ -1,4 +1,7 @@
-import type { CadPlacementHighlightRegionPayload } from '../../../electron/shared/editorAgent';
+import type {
+  CadPlacementHighlightRegionPayload,
+  CadSelectionRegionBoundsMeters,
+} from '../../../electron/shared/editorAgent';
 import type { ModelRuntimeTelemetrySnapshot } from './diagnostics/modelOptimizationAdvisor';
 import type { SceneRuntimeTelemetrySnapshot } from './diagnostics/sceneOptimizationAdvisor';
 
@@ -41,6 +44,10 @@ export interface SceneViewportDiagnosticBridge {
   clearCadPlacementHighlight?: () => void;
   /** 读取当前正处于高亮状态的区域/设备组 highlightKey。 */
   getActiveCadPlacementHighlightKey?: () => string | null;
+  /** 将 3D 相机平滑切至俯视视角并聚焦目标 CAD 图纸，方便精确拉框选择。 */
+  focusCadDrawingTopView?: (cadEntityId?: string | null) => boolean;
+  /** 将 3D 相机平滑聚焦至当前已框选的 CAD 矩形区域。 */
+  focusCadRegionBounds?: (bounds: CadSelectionRegionBoundsMeters) => boolean;
 }
 
 let activeViewportBridge: SceneViewportDiagnosticBridge | null = null;
@@ -89,6 +96,14 @@ export function triggerCadPlacementRegionHighlight(
 export function clearActiveCadPlacementRegionHighlight(): void {
   activeViewportBridge?.clearCadPlacementHighlight?.();
   emitCadHighlightChange(null);
+}
+
+export function triggerFocusCadDrawingTopView(cadEntityId?: string | null): boolean {
+  return Boolean(activeViewportBridge?.focusCadDrawingTopView?.(cadEntityId));
+}
+
+export function triggerFocusCadRegionBounds(bounds: CadSelectionRegionBoundsMeters): boolean {
+  return Boolean(activeViewportBridge?.focusCadRegionBounds?.(bounds));
 }
 
 /**

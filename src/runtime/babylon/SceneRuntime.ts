@@ -1070,6 +1070,16 @@ export class SceneRuntime {
     canvas: HTMLCanvasElement,
   ): { locatorEntityId: string; hostEntityId: string; row: number; column: number; layer: number; distance: number } | null { return this.selection.pickBuiltInSlotCellAtCanvasPoint(clientX, clientY, canvas); }
 
+  getHorizontalPlanePointAtCanvasPoint(
+    clientX: number,
+    clientY: number,
+    canvas: HTMLCanvasElement,
+    planeY = 0,
+    options?: { clampToCanvas?: boolean },
+  ): Vector3Data | null {
+    return this.selection.getHorizontalPlanePointAtCanvasPoint(clientX, clientY, canvas, planeY, options);
+  }
+
   getGroundPointAtCanvasPoint(clientX: number, clientY: number, canvas: HTMLCanvasElement): Vector3Data | null { return this.selection.getGroundPointAtCanvasPoint(clientX, clientY, canvas); }
 
   getModelMeasurement(entityId: string): ModelMeasurementResult { return this.bounds.getModelMeasurement(entityId); }

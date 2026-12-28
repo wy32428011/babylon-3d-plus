@@ -407,7 +407,12 @@ function detectPromptRelevantDomains(
   if (sceneContext?.activeParametricWorkbench || /(参数|尺寸|工作台|拉伸|stretch|长宽高|mm|毫米|厘米)/.test(lower)) {
     domains.add('parametric');
   }
-  if (/(cad|dxf|图纸|墙|门洞|立柱|安全光墙|车间搭建|环境搭建|对齐cad|模型对齐|摆放设备|摆放模型|按图摆放|按图纸)/.test(lower)) {
+  if (
+    sceneContext?.activeCadSelectionRegion ||
+    /(cad|dxf|图纸|框选|选区|墙|门洞|立柱|安全光墙|车间搭建|环境搭建|对齐cad|模型对齐|摆放设备|摆放模型|按图摆放|按图纸)/.test(
+      lower,
+    )
+  ) {
     domains.add('cad');
   }
   if (/(浮空|贴地|悬空|重叠|幽灵|穿模|干涉|碰撞)/.test(lower)) {
@@ -464,6 +469,14 @@ function buildTurnArtifactDigest(msg: EditorAgentChatMessage): string | null {
         .join(', ');
       parts.push(
         `[cad_env_plan] cadEntityId=${card.cadEntityId ?? ''} drawing=${card.drawingName} entities=${card.counts.totalEntities}${layers ? ` layers(${layers})` : ''}`,
+      );
+    } else if (card.cardType === 'cad_equipment_placement_plan') {
+      const rb = card.options.regionBounds;
+      const rbText = rb
+        ? ` regionBounds=[X:${rb.minX.toFixed(1)}~${rb.maxX.toFixed(1)},Z:${rb.minZ.toFixed(1)}~${rb.maxZ.toFixed(1)}]`
+        : '';
+      parts.push(
+        `[cad_equipment_placement_plan] planId=${card.planId} cadEntityId=${card.cadEntityId} drawing=${card.drawingName} groups=${card.counts.totalGroups} plannedModels=${card.counts.totalPlannedModels}${rbText}`,
       );
     } else if (
       card.cardType === 'model_optimization_report' ||
@@ -1003,19 +1016,37 @@ export class AgentOrchestratorService {
           '已基于真实 3D 世界包围盒完成模型 ↔ CAD 双向高精度对齐方案预览（优先联动参数化尺寸拟合，非参数化模型默认保留原比例仅提示尺寸差）。核对后点击确认即可单步可撤销执行。',
         );
       } else if (workflowId === 'cad_equipment_place') {
+        const effectiveArgs = { ...params.params };
+        if (
+          !effectiveArgs.regionBounds &&
+          effectiveArgs.ignoreActiveRegionSelection !== true &&
+          params.sceneContext?.activeCadSelectionRegion
+        ) {
+          effectiveArgs.regionBounds = params.sceneContext.activeCadSelectionRegion;
+          if (
+            !effectiveArgs.cadEntityId &&
+            params.sceneContext.activeCadSelectionRegion.cadEntityId
+          ) {
+            effectiveArgs.cadEntityId =
+              params.sceneContext.activeCadSelectionRegion.cadEntityId;
+          }
+        }
         await this.runSingleToolStep(
           streamId,
           session,
           assistantMessage,
           'preview_cad_equipment_placement',
-          params.params,
+          effectiveArgs,
           signal,
         );
+        const hasRegion = Boolean(effectiveArgs.regionBounds);
         this.appendDelta(
           streamId,
           session,
           assistantMessage,
-          '已深度提取 CAD 设备图块、轮廓主轴朝向与邻近设备编号/尺寸标注，并完成项目模型库智能匹配与参数自适应方案预览。未匹配组默认跳过，您可在卡片中手动指定真实模型或切换占位体块后刷新确认。',
+          hasRegion
+            ? '已仅针对您框选的 CAD 区域提取设备图块、闭合轮廓与输送线段，并完成模型库智能推荐与参数自适应方案预览。您可在卡片内高亮核对点位、手动替换模型，或随时重框/切回全图后确认写入场景。'
+            : '已深度提取 CAD 设备图块、轮廓主轴朝向与邻近设备编号/尺寸标注，并完成项目模型库智能匹配与参数自适应方案预览。您可在卡片内高亮定位区域、手动替换模型或框选局部区域后确认写入场景。',
         );
       } else if (workflowId === 'model_optimize') {
         const scope =
@@ -1599,16 +1630,33 @@ export class AgentOrchestratorService {
       return;
     }
 
+    const wantsFullCadDrawing =
+      /(全图|整张图|整张\s*cad|全部图纸|忽略框选|不要框选|取消框选|不限区域|整图)/.test(lower);
+
     if (
       this.licenseService.hasFeature('agent.cad.build') &&
-      /(按.*cad.*摆|根据.*cad.*摆|cad.*摆放|摆放.*模型|摆放.*设备|按图摆放)/.test(lower)
+      (/(按.*cad.*摆|根据.*cad.*摆|cad.*摆放|摆放.*模型|摆放.*设备|按图摆放)/.test(lower) ||
+        (Boolean(sceneContext?.activeCadSelectionRegion) &&
+          /(框选|选区|该区域|这个区域|此区域|区域内|这里).*(摆|摆放|放置|布置|铺设|生成.*(?:模型|设备)|放.*(?:模型|设备))|(摆|摆放|放置|布置|铺设|放).*(模型|设备)/.test(
+            lower,
+          )))
     ) {
+      const regionBounds = wantsFullCadDrawing
+        ? undefined
+        : (sceneContext?.activeCadSelectionRegion ?? undefined);
       await this.runSingleToolStep(
         streamId,
         session,
         assistantMessage,
         'preview_cad_equipment_placement',
-        {},
+        wantsFullCadDrawing
+          ? { ignoreActiveRegionSelection: true }
+          : regionBounds
+            ? {
+                regionBounds,
+                ...(regionBounds.cadEntityId ? { cadEntityId: regionBounds.cadEntityId } : {}),
+              }
+            : {},
         signal,
         projectScopeId,
         sceneContext,
@@ -1617,7 +1665,48 @@ export class AgentOrchestratorService {
         streamId,
         session,
         assistantMessage,
-        '已通过本地 CAD 设备识别与资产库匹配引擎生成真实模型设备摆放与参数适配方案预览。',
+        regionBounds
+          ? `已针对当前框选的 CAD 区域（${regionBounds.widthMeters.toFixed(1)}m × ${regionBounds.depthMeters.toFixed(1)}m）生成真实模型设备摆放与参数适配方案预览。`
+          : '已通过本地 CAD 设备识别与资产库匹配引擎生成整张图纸的真实模型设备摆放与参数适配方案预览。',
+      );
+      return;
+    }
+
+    if (
+      this.licenseService.hasFeature('agent.cad.build') &&
+      ((Boolean(sceneContext?.activeCadSelectionRegion) &&
+        /(框选|选区|该区域|这个区域|此区域|区域内|这里).*(有哪些|有什么|查看|检查|识别|分析|统计|列出|设备|图块|模型)/.test(
+          lower,
+        )) ||
+        /(识别|查看|检查|列出|统计).*(cad|dxf|图纸|框选|选区).*(设备|图块)/.test(lower))
+    ) {
+      const regionBounds = wantsFullCadDrawing
+        ? undefined
+        : (sceneContext?.activeCadSelectionRegion ?? undefined);
+      await this.runSingleToolStep(
+        streamId,
+        session,
+        assistantMessage,
+        'inspect_cad_equipment_features',
+        wantsFullCadDrawing
+          ? { ignoreActiveRegionSelection: true }
+          : regionBounds
+            ? {
+                regionBounds,
+                ...(regionBounds.cadEntityId ? { cadEntityId: regionBounds.cadEntityId } : {}),
+              }
+            : {},
+        signal,
+        projectScopeId,
+        sceneContext,
+      );
+      this.appendDelta(
+        streamId,
+        session,
+        assistantMessage,
+        regionBounds
+          ? `已识别当前框选 CAD 区域（${regionBounds.widthMeters.toFixed(1)}m × ${regionBounds.depthMeters.toFixed(1)}m）内的设备图块、闭合轮廓与推荐模型候选。`
+          : '已识别 CAD 图纸中的设备图块、闭合轮廓、标注尺寸与推荐模型候选。',
       );
       return;
     }
@@ -2489,6 +2578,10 @@ export class AgentOrchestratorService {
     ];
 
     if (sceneContext) {
+      const region = sceneContext.activeCadSelectionRegion;
+      const regionText = region
+        ? `，已框选 CAD 目标区域=${region.drawingName ?? 'CAD图纸'} ${region.widthMeters.toFixed(1)}m×${region.depthMeters.toFixed(1)}m (X:${region.minX.toFixed(2)}~${region.maxX.toFixed(2)}m, Z:${region.minZ.toFixed(2)}~${region.maxZ.toFixed(2)}m, Y=${region.groundYMeters.toFixed(2)}m${region.cadEntityId ? `, cadEntityId=${region.cadEntityId}` : ''})——当用户要求在该区域/选区/这里摆放或分析模型时，必须传入 regionBounds；当用户明确要求“全图/整张图纸/忽略框选”时，必须传入 ignoreActiveRegionSelection: true`
+        : '';
       sections.push(
         `当前编辑器上下文：场景名=${sceneContext.sceneName ?? '未命名'}，` +
           `运行模式=${sceneContext.runtimeMode ?? 'edit'}，` +
@@ -2496,7 +2589,7 @@ export class AgentOrchestratorService {
           `选中实体=${sceneContext.selectedEntityNames?.join(', ') || sceneContext.selectedEntityIds?.join(', ') || '无'}，` +
           `CAD 图纸实体=${sceneContext.cadEntityCount ?? 0}，` +
           `参数化实体=${sceneContext.parametricEntityCount ?? 0}，` +
-          `活跃参数化工作台=${sceneContext.activeParametricWorkbench ? '是' : '否'}。`,
+          `活跃参数化工作台=${sceneContext.activeParametricWorkbench ? '是' : '否'}${regionText}。`,
       );
     }
 

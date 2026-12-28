@@ -668,10 +668,25 @@ export interface CadPlacementHighlightRegionPayload {
   spots: CadPlacementHighlightSpot[];
 }
 
+export interface CadSelectionRegionBoundsMeters {
+  cadEntityId?: string | null;
+  drawingName?: string | null;
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  groundYMeters: number;
+  widthMeters: number;
+  depthMeters: number;
+  centerX: number;
+  centerZ: number;
+  label?: string | null;
+}
+
 export interface CadEquipmentPlacementRegionSummary {
   regionId: string;
   regionName: string;
-  regionSource: 'cad_zone' | 'cad_annotation' | 'spatial_quadrant';
+  regionSource: 'cad_zone' | 'cad_annotation' | 'spatial_quadrant' | 'user_selection';
   boundsText: string;
   groupCount: number;
   featureCount: number;
@@ -731,6 +746,7 @@ export interface CadEquipmentPlacementPlanCardPayload {
     skipExistingWithinMeters: number;
     zoneNameFilter?: string | null;
     layerFilter?: string[];
+    regionBounds?: CadSelectionRegionBoundsMeters | null;
   };
   counts: {
     totalGroups: number;
@@ -1201,6 +1217,7 @@ export interface EditorAgentSceneContextSummary {
   parametricEntityCount?: number;
   modelEntityCount?: number;
   activeParametricWorkbench?: boolean;
+  activeCadSelectionRegion?: CadSelectionRegionBoundsMeters | null;
 }
 
 export type EditorAgentMessageRole = 'user' | 'assistant' | 'system' | 'tool';

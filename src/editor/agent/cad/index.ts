@@ -56,7 +56,7 @@ export const CAD_AGENT_TOOL_DEFINITIONS: readonly EditorAgentToolDefinition[] = 
     name: 'inspect_cad_equipment_features',
     title: '深度识别 CAD 图块设备与标注并匹配模型库',
     description:
-      '只读提取 CAD 图纸中全部设备块（保留 DXF 原始块名）、封闭设备轮廓、主轴朝向、邻近设备编号与尺寸标注（如 L=12500 / 6层），并自动从项目模型库匹配候选 GLB 资产。',
+      '只读提取 CAD 图纸（支持按用户框选的矩形区域 regionBounds 精确裁剪）中全部设备块（保留 DXF 原始块名）、封闭设备轮廓、主轴朝向、邻近设备编号与尺寸标注（如 L=12500 / 6层），并自动从项目模型库匹配候选 GLB 资产。',
     riskTier: 'L0',
     requiredFeatures: ['agent.chat', 'agent.cad.build'],
     executesIn: 'renderer',
@@ -88,6 +88,24 @@ export const CAD_AGENT_TOOL_DEFINITIONS: readonly EditorAgentToolDefinition[] = 
             ],
           },
           description: '可选按设备语义大类过滤。',
+        },
+        regionBounds: {
+          type: 'object',
+          description:
+            '可选用户在 CAD 图纸上框选的世界 XZ 平面米制矩形区域；省略时若存在活跃框选区域将自动采用。',
+          properties: {
+            minX: { type: 'number' },
+            maxX: { type: 'number' },
+            minZ: { type: 'number' },
+            maxZ: { type: 'number' },
+            groundYMeters: { type: 'number' },
+            label: { type: 'string' },
+          },
+          required: ['minX', 'maxX', 'minZ', 'maxZ'],
+        },
+        ignoreActiveRegionSelection: {
+          type: 'boolean',
+          description: '设为 true 时忽略当前视口已框选区域，强制扫描整张 CAD 图纸。',
         },
       },
       additionalProperties: false,
@@ -178,7 +196,7 @@ export const CAD_AGENT_TOOL_DEFINITIONS: readonly EditorAgentToolDefinition[] = 
     name: 'preview_cad_equipment_placement',
     title: '预览根据 CAD 图纸摆放真实模型设备方案',
     description:
-      '零副作用分析 CAD 设备块/轮廓并智能匹配项目模型库中的真实 GLB 设备资产，自动提取唯一资产编码并按 CAD 轮廓与标注自动推算参数化模型尺寸（未匹配到真实模型的设备组默认跳过，可在卡片中指定模型或切换占位块），输出 cad_equipment_placement_plan 卡片并签发一次性 confirmToken。',
+      '零副作用分析整张 CAD 图纸或用户框选的 CAD 局部区域（regionBounds）内的设备块/轮廓/输送线段，智能匹配项目模型库中的真实 GLB 设备资产，自动提取唯一资产编码并按 CAD 轮廓与标注自动推算参数化模型尺寸，输出 cad_equipment_placement_plan 卡片并签发一次性 confirmToken。',
     riskTier: 'L1',
     requiredFeatures: ['agent.chat', 'agent.cad.build'],
     executesIn: 'renderer',
@@ -210,6 +228,24 @@ export const CAD_AGENT_TOOL_DEFINITIONS: readonly EditorAgentToolDefinition[] = 
             ],
           },
           description: '可选仅摆放指定设备大类。',
+        },
+        regionBounds: {
+          type: 'object',
+          description:
+            '可选用户在 CAD 图纸上框选的世界 XZ 平面米制矩形区域；传入后仅针对该框选区域内的设备生成摆放方案（省略且未设置 ignoreActiveRegionSelection 时自动采用视口当前已框选区域）。',
+          properties: {
+            minX: { type: 'number' },
+            maxX: { type: 'number' },
+            minZ: { type: 'number' },
+            maxZ: { type: 'number' },
+            groundYMeters: { type: 'number' },
+            label: { type: 'string' },
+          },
+          required: ['minX', 'maxX', 'minZ', 'maxZ'],
+        },
+        ignoreActiveRegionSelection: {
+          type: 'boolean',
+          description: '设为 true 时忽略视口当前已框选区域，对整张 CAD 图纸生成摆放方案。',
         },
         elevationOffsetMeters: { type: 'number', description: '楼层标高偏移（米），默认 0。' },
         autoFitParameters: { type: 'boolean', description: '摆放参数化模型时是否自动按 CAD 轮廓/标注尺寸适配参数，默认 true。' },

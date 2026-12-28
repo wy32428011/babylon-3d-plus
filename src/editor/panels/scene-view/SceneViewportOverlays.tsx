@@ -7,6 +7,7 @@ import { type SceneRuntime } from '../../../runtime/babylon/SceneRuntime';
 import { type AutoPatrolPlaybackController, type AutoPatrolPlaybackRoute } from '../../../runtime/babylon/AutoPatrolPlaybackController';
 import { type SceneDocument } from '../../model/SceneDocument';
 import { ViewportOrientationCompass } from '../../ui/ViewportOrientationCompass';
+import { CadRegionSelectionHud } from './CadRegionSelectionHud';
 import { AutoPatrolControls } from '../../../shared/ui/AutoPatrolControls';
 import { DataPlatformScreenOverlay } from '../../../runtime/babylon/DataPlatformScreenOverlay';
 import { DataPlatformViewportScreenOverlay } from '../../../runtime/babylon/DataPlatformViewportScreenOverlay';
@@ -163,6 +164,7 @@ export function SceneViewportOverlays({
             正在调整环境（Esc 结束）
           </span>
         ) : null}
+        <CadRegionSelectionHud isRuntimePreview={isRuntimePreview} />
         {viewportError ? (
           <div className="scene-error" role="alert">
             <strong>Scene View 暂时不可用</strong>

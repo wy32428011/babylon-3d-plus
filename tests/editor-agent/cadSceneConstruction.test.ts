@@ -23,6 +23,7 @@ import type { CadReferenceParseResult } from '../../src/editor/cad/cadReferenceC
 import type { Entity } from '../../src/editor/model/Entity.ts';
 import type { SceneDocument } from '../../src/editor/model/SceneDocument.ts';
 import { CadPlacementRegionHighlightRuntime } from '../../src/runtime/babylon/overlays/CadPlacementRegionHighlightRuntime.ts';
+import { CadRegionSelectionRuntime } from '../../src/runtime/babylon/overlays/CadRegionSelectionRuntime.ts';
 
 // 轻量 Vite SSR 预打包，兼容 node --experimental-strip-types 与渲染进程无扩展名模块解析。
 const temporaryDir = await mkdtemp(path.join(os.tmpdir(), 'cad-scene-construction-test-'));
@@ -1145,6 +1146,471 @@ test('Babylon NullEngine 3D 视口区域高亮覆盖层：绘制地垫/围栏/�
         true,
     );
     assert.equal(remaining.length, 0, 'dispose 后必须彻底清除所有高亮网格零残留');
+  } finally {
+    bjsScene.dispose();
+    engine.dispose();
+  }
+});
+
+test('CAD 框选区域裁剪与定向摆放：OBB 区域过滤、Liang-Barsky 输送线截短去超长标注、连续分区域摆放独立撤销与空区域诊断', () => {
+  const { scene, drawing } = createCadSceneWithDrawing();
+  const libraryAssets = createLibraryAssetFixtures();
+
+  // 1. 纯几何裁剪函数测试：Liang-Barsky 线段裁剪与 OBB 重叠比例判定
+  const clippedCross = cadMod.clipSegmentToRegionBoundsXZ(
+    { x: -20, z: 0 },
+    { x: 20, z: 0 },
+    { minX: -5, maxX: 5, minZ: -2, maxZ: 2 },
+  );
+  assert.ok(clippedCross);
+  assert.ok(Math.abs(clippedCross[0].x - -5.05) < 0.1 && Math.abs(clippedCross[1].x - 5.05) < 0.1);
+  assert.equal(
+    cadMod.clipSegmentToRegionBoundsXZ(
+      { x: -20, z: 10 },
+      { x: 20, z: 10 },
+      { minX: -5, maxX: 5, minZ: -2, maxZ: 2 },
+    ),
+    null,
+    '完全在选框外的线段必须返回 null',
+  );
+
+  // 中心点略在框外但 >= 40% 面积落入框内 => 命中；仅擦边 < 40% => 不误捞
+  assert.equal(
+    cadMod.isEquipmentFeatureInsideRegionBounds(
+      { center: { x: 5.5, z: 0 }, lengthMeters: 4, depthMeters: 1, rotationY: 0 },
+      { minX: 0, maxX: 4.5, minZ: -2, maxZ: 2 },
+    ),
+    false,
+    '仅擦边不足 40%（25%）且中心在框外时不得误捞',
+  );
+  assert.equal(
+    cadMod.isEquipmentFeatureInsideRegionBounds(
+      { center: { x: 4.2, z: 0 }, lengthMeters: 4, depthMeters: 1, rotationY: 0 },
+      { minX: 0, maxX: 4.0, minZ: -2, maxZ: 2 },
+    ),
+    true,
+    '超过 40% 重叠面积（45%）落入框内时应视为命中',
+  );
+
+  // 真实旋转 OBB 精确交集面积回归（45° 斜放 16m × 1.2m 狭长设备，沿 (cos45°, -sin45°) 走向）：
+  // 1) 框住东南半段实体 [0.2, 6.0] × [-6.0, -0.2] 覆盖近 48% 真实面积（旧 AABB 近似会误算为 22.7% 返回 false）=> 必须命中
+  assert.equal(
+    cadMod.isEquipmentFeatureInsideRegionBounds(
+      { center: { x: 0, z: 0 }, lengthMeters: 16, depthMeters: 1.2, rotationY: Math.PI / 4 },
+      { minX: 0.2, maxX: 6.0, minZ: -6.0, maxZ: -0.2 },
+    ),
+    true,
+    '45° 斜放狭长设备有近半实体落入框选区时必须按真实旋转 OBB 命中',
+  );
+  // 2) 框在东北空白象限 [0.2, 6.0] × [0.2, 6.0] 与真实斜放设备零相交 => 必须拒绝
+  assert.equal(
+    cadMod.isEquipmentFeatureInsideRegionBounds(
+      { center: { x: 0, z: 0 }, lengthMeters: 16, depthMeters: 1.2, rotationY: Math.PI / 4 },
+      { minX: 0.2, maxX: 6.0, minZ: 0.2, maxZ: 6.0 },
+    ),
+    false,
+    '与 45° 斜放设备实体零相交的空白象限不得因外接 AABB 被误抓',
+  );
+  // 3) 框在设备北侧 [-6.0, 6.0] × [1.5, 6.5] 虽覆盖外接 AABB > 40%，但真实重叠仅 ~32% => 必须拒绝
+  assert.equal(
+    cadMod.isEquipmentFeatureInsideRegionBounds(
+      { center: { x: 0, z: 0 }, lengthMeters: 16, depthMeters: 1.2, rotationY: Math.PI / 4 },
+      { minX: -6.0, maxX: 6.0, minZ: 1.5, maxZ: 6.5 },
+    ),
+    false,
+    '真实 OBB 重叠不足 40% 时即使外接 AABB 重叠超 40% 也不得误抓',
+  );
+
+  // 框外设备绝不得抢占 usedCodeSet 导致框内设备丢失编号（回归验证）：
+  const sharedCodeDrawing = structuredClone(drawing);
+  sharedCodeDrawing.annotations.push({
+    text: 'EQ-99',
+    layerName: 'EQ_CUSTOM',
+    x: 0,
+    z: 0,
+    heightMeters: 0.6,
+  });
+  sharedCodeDrawing.layers.push({
+    layerName: 'EQ_SHARED_CODE_TEST',
+    classification: {
+      role: 'equipment_block',
+      confidence: 0.9,
+      matchedBy: 'layer_name_rule',
+      reason: '测试层',
+    },
+    metrics: {
+      entityCount: 2,
+      polylineCount: 0,
+      closedPolylineCount: 0,
+      rectLikeCount: 0,
+      circleLikeCount: 0,
+      instanceCount: 2,
+      annotationCount: 0,
+      totalLengthMeters: 0,
+      maxPolylineLengthMeters: 0,
+      avgPolylineLengthMeters: 0,
+      gridRegularityScore: 0,
+    },
+    polylines: [],
+    instances: [
+      // 排在前面但位于框选区域之外（x=-1.6）
+      {
+        blockName: 'TEST_DEVICE',
+        centerX: -1.6,
+        centerZ: 0,
+        widthMeters: 1.2,
+        depthMeters: 1.2,
+        rotationY: 0,
+      },
+      // 排在后面且位于框选区域之内（x=+1.6）
+      {
+        blockName: 'TEST_DEVICE',
+        centerX: 1.6,
+        centerZ: 0,
+        widthMeters: 1.2,
+        depthMeters: 1.2,
+        rotationY: 0,
+      },
+    ],
+  });
+  const sharedCodeExtracted = cadMod.extractCadEquipmentFeatures(sharedCodeDrawing, {
+    layerFilter: ['EQ_SHARED_CODE_TEST'],
+    regionBounds: {
+      minX: 0.2,
+      maxX: 4,
+      minZ: -2,
+      maxZ: 2,
+      groundYMeters: 0,
+      widthMeters: 3.8,
+      depthMeters: 4,
+      centerX: 2.1,
+      centerZ: 0,
+    },
+  });
+  assert.equal(sharedCodeExtracted.features.length, 1);
+  assert.equal(
+    sharedCodeExtracted.features[0].extractedAssetCode,
+    'EQ-99',
+    '框外被过滤的设备不得抢占 usedCodeSet，框内设备必须成功认领编号 EQ-99',
+  );
+
+  // 2. 框选区域 A：仅框住左侧立库货架与一台堆垛机 (x∈[-13, -1], z∈[-2, 7])
+  const regionA = {
+    cadEntityId: drawing.cadEntityId,
+    drawingName: drawing.drawingName,
+    minX: -13,
+    maxX: -1,
+    minZ: -2,
+    maxZ: 7,
+    groundYMeters: 0,
+    widthMeters: 12,
+    depthMeters: 9,
+    centerX: -7,
+    centerZ: 2.5,
+    label: '立库西半区',
+  };
+  const previewA = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing,
+    availableLibraryAssets: libraryAssets,
+    regionBounds: regionA,
+    autoFitParameters: true,
+  });
+  assert.ok(previewA.frozenPlan, '框选区域 A 应产出冻结方案');
+  assert.equal(previewA.card.options.regionBounds?.minX, -13);
+  assert.equal(previewA.card.options.regionBounds?.maxX, -1);
+  assert.match(previewA.card.title, /框选区域/);
+  assert.match(previewA.card.summary, /框选 CAD 区域/);
+  // 区域 A 仅包含 2 排货架 (-6,0)/(-6,5) + 1 台堆垛机 (-6,2.5) = 3 台模型，不含右侧堆垛机 (2,2.5)、输送机 (8,-4) 和自定义设备 (14,9)
+  assert.equal(previewA.frozenPlan.placements.length, 3);
+  assert.equal(
+    previewA.frozenPlan.placements.every(
+      (p) => p.position.x >= -13.1 && p.position.x <= -0.9 && p.position.z >= -2.1 && p.position.z <= 7.1,
+    ),
+    true,
+    '区域 A 摆放出的全部模型坐标必须严格位于框选区域内',
+  );
+  const confirmItemsA = cadMod.buildCadEquipmentPlacementConfirmationPreviewItems(previewA.frozenPlan);
+  assert.ok(
+    confirmItemsA.some((item) => item.label === '框选范围' && item.value.includes('12.0m × 9.0m')),
+    'L2 确认单预览必须展示框选范围',
+  );
+
+  // 3. 框选区域 B：仅框住右下角斜放输送机 (x∈[3, 13], z∈[-8, 0])
+  const regionB = {
+    cadEntityId: drawing.cadEntityId,
+    drawingName: drawing.drawingName,
+    minX: 3,
+    maxX: 13,
+    minZ: -8,
+    maxZ: 0,
+    groundYMeters: 0,
+    widthMeters: 10,
+    depthMeters: 8,
+    centerX: 8,
+    centerZ: -4,
+    label: '输送线区域',
+  };
+  const previewB = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing,
+    availableLibraryAssets: libraryAssets,
+    regionBounds: regionB,
+    autoFitParameters: true,
+  });
+  assert.ok(previewB.frozenPlan);
+  assert.notEqual(previewA.card.planId, previewB.card.planId, '不同框选区域必须生成独立 planId');
+  assert.notEqual(
+    previewA.frozenPlan.rootFolderId,
+    previewB.frozenPlan.rootFolderId,
+    '不同框选区域必须生成独立 rootFolderId',
+  );
+  assert.equal(previewB.frozenPlan.placements.length, 1);
+  assert.equal(previewB.frozenPlan.placements[0].category, 'conveyor');
+
+  // 4. 连续分区域落地摆放 A -> B，并验证两次独立 Ctrl+Z 撤销与 Ctrl+Y 恒定 ID 重做
+  let history = historyMod.createCommandHistory();
+  const baseIds = [...scene.entityIds];
+  const execA = cadMod.applyCadEquipmentPlacementPlan(scene, history, previewA.frozenPlan);
+  assert.equal(execA.executionCard.ok, true);
+  history = execA.history;
+  const afterAIds = [...execA.scene.entityIds];
+
+  // 在已落地 A 的场景上继续摆放 B
+  const previewBOnA = cadMod.previewCadEquipmentPlacementPlan({
+    scene: execA.scene,
+    drawing,
+    availableLibraryAssets: libraryAssets,
+    regionBounds: regionB,
+    autoFitParameters: true,
+  });
+  assert.ok(previewBOnA.frozenPlan);
+  const execB = cadMod.applyCadEquipmentPlacementPlan(execA.scene, history, previewBOnA.frozenPlan);
+  assert.equal(execB.executionCard.ok, true);
+  history = execB.history;
+  const afterBIds = [...execB.scene.entityIds];
+  assert.ok(afterBIds.length > afterAIds.length);
+
+  // 第一次 Ctrl+Z 仅撤销区域 B，区域 A 完好保留
+  const undoB = historyMod.undoCommand(execB.scene, history);
+  assert.deepEqual(undoB.scene.entityIds, afterAIds);
+  // 第二次 Ctrl+Z 撤销区域 A，回到空场景基线
+  const undoA = historyMod.undoCommand(undoB.scene, undoB.history);
+  assert.deepEqual(undoA.scene.entityIds, baseIds);
+  // Ctrl+Y 依次恢复 A、B，实体 ID 100% 恒定
+  const redoA = historyMod.redoCommand(undoA.scene, undoA.history);
+  assert.deepEqual(redoA.scene.entityIds, afterAIds);
+  const redoB = historyMod.redoCommand(redoA.scene, redoA.history);
+  assert.deepEqual(redoB.scene.entityIds, afterBIds);
+
+  // 5. 框选空白区域：必须 0 待建项并产出带框外统计的明确提示
+  const emptyRegionPreview = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing,
+    availableLibraryAssets: libraryAssets,
+    regionBounds: {
+      minX: -19,
+      maxX: -15,
+      minZ: -14,
+      maxZ: -10,
+      groundYMeters: 0,
+      widthMeters: 4,
+      depthMeters: 4,
+      centerX: -17,
+      centerZ: -12,
+    },
+  });
+  assert.equal(emptyRegionPreview.frozenPlan, null);
+  assert.equal(emptyRegionPreview.card.counts.totalGroups, 0);
+  assert.ok(
+    emptyRegionPreview.card.warnings.some((w) => /区域外存在 \d+ 处图纸设备/.test(w)),
+    '框选空白区必须提示区域外存在设备并建议调整选框',
+  );
+
+  // 6. 穿越框选区的开放长输送线（30m，旁有 L=30000 W=1000 标注）：裁剪后必须按截短的 10m 拟合而非 30m！
+  const longConvDrawing = structuredClone(drawing);
+  longConvDrawing.layers.push({
+    layerName: 'CONV_OPEN_PATH',
+    classification: {
+      role: 'conveyor_path',
+      confidence: 0.95,
+      matchedBy: 'layer_name_rule',
+      reason: '输送路径层',
+    },
+    metrics: {
+      entityCount: 1,
+      polylineCount: 1,
+      closedPolylineCount: 0,
+      rectLikeCount: 0,
+      circleLikeCount: 0,
+      instanceCount: 0,
+      annotationCount: 0,
+      totalLengthMeters: 30,
+      maxPolylineLengthMeters: 30,
+      avgPolylineLengthMeters: 30,
+      gridRegularityScore: 0,
+    },
+    polylines: [
+      {
+        points: [
+          { x: -15, z: -12 },
+          { x: 15, z: -12 },
+        ],
+        closed: false,
+        isCircleLike: false,
+        isRectangleLike: false,
+        lengthMeters: 30,
+        minX: -15,
+        maxX: 15,
+        minZ: -12,
+        maxZ: -12,
+        widthMeters: 30,
+        depthMeters: 0,
+        centerX: 0,
+        centerZ: -12,
+      },
+    ],
+    instances: [],
+    annotations: [],
+  });
+  longConvDrawing.annotations.push({
+    text: 'CV-LONG L=30000 W=1000',
+    layerName: 'CONV_OPEN_PATH',
+    x: 1,
+    z: -11.8,
+    heightMeters: 0.4,
+    rotationY: 0,
+  });
+
+  const clippedConvPreview = cadMod.previewCadEquipmentPlacementPlan({
+    scene,
+    drawing: longConvDrawing,
+    availableLibraryAssets: libraryAssets,
+    regionBounds: {
+      minX: -4,
+      maxX: 6,
+      minZ: -14,
+      maxZ: -10,
+      groundYMeters: 0,
+      widthMeters: 10,
+      depthMeters: 4,
+      centerX: 1,
+      centerZ: -12,
+    },
+    autoFitParameters: true,
+  });
+  assert.ok(clippedConvPreview.frozenPlan && clippedConvPreview.frozenPlan.placements.length === 1);
+  const clippedConvItem = clippedConvPreview.frozenPlan.placements[0];
+  assert.equal(clippedConvItem.kind, 'model');
+  // 截短长度约 10.1m（含 0.05m 边界容差），绝不能被整线标注 30000mm 覆写
+  const fittedLenMm = Number(clippedConvItem.modelSpec.parameterValues?.conveyorLength);
+  assert.ok(
+    fittedLenMm >= 9900 && fittedLenMm <= 10200,
+    `截短后输送机长度应约 10000mm（非原整线 30000mm），实际为 ${fittedLenMm}mm`,
+  );
+  assert.equal(
+    clippedConvItem.modelSpec.parameterValues?.conveyorWidth,
+    1000,
+    '截短后仍应保留横截面宽度标注 W=1000mm',
+  );
+});
+
+test('Babylon NullEngine 3D 视口 CAD 框选覆盖层（CadRegionSelectionRuntime）：拖拽零重建、锁定态切换、editorOverlay 隔离及 dispose 零残留', () => {
+  const engine = new NullEngine();
+  const bjsScene = new Scene(engine);
+  try {
+    const selectionRuntime = new CadRegionSelectionRuntime(bjsScene);
+    assert.equal(selectionRuntime.isVisible(), false);
+
+    // 1. 拖拽阶段高频连续更新：必须复用相同基础 Mesh（零重建）
+    selectionRuntime.update(
+      {
+        minX: -5,
+        maxX: 3,
+        minZ: -2,
+        maxZ: 4,
+        groundYMeters: 6,
+        widthMeters: 8,
+        depthMeters: 6,
+        centerX: -1,
+        centerZ: 1,
+      },
+      'dragging',
+    );
+    assert.equal(selectionRuntime.isVisible(), true);
+    assert.equal(selectionRuntime.getMode(), 'dragging');
+
+    const meshesAfterDrag1 = bjsScene.meshes.filter(
+      (m) =>
+        (m.metadata as { cadAgentRegionSelection?: boolean } | null)?.cadAgentRegionSelection ===
+        true,
+    );
+    assert.equal(meshesAfterDrag1.length, 2, '拖拽阶段应创建 2 个基础复用网格（地垫 + 立体围栏）');
+
+    selectionRuntime.update(
+      {
+        minX: -8,
+        maxX: 6,
+        minZ: -4,
+        maxZ: 6,
+        groundYMeters: 6,
+        widthMeters: 14,
+        depthMeters: 10,
+        centerX: -1,
+        centerZ: 1,
+      },
+      'dragging',
+    );
+    const meshesAfterDrag2 = bjsScene.meshes.filter(
+      (m) =>
+        (m.metadata as { cadAgentRegionSelection?: boolean } | null)?.cadAgentRegionSelection ===
+        true,
+    );
+    assert.equal(meshesAfterDrag2.length, 2, '连续拖拽更新不得重复新建网格');
+    assert.strictEqual(meshesAfterDrag2[0], meshesAfterDrag1[0], '地垫网格实例必须原地复用');
+    assert.strictEqual(meshesAfterDrag2[1], meshesAfterDrag1[1], '围栏网格实例必须原地复用');
+
+    // 2. 切换至锁定态：验证所有 Mesh 严格隔离且标高位于 y=6m 以上
+    selectionRuntime.update(
+      {
+        minX: -8,
+        maxX: 6,
+        minZ: -4,
+        maxZ: 6,
+        groundYMeters: 6,
+        widthMeters: 14,
+        depthMeters: 10,
+        centerX: -1,
+        centerZ: 1,
+      },
+      'selected',
+    );
+    assert.equal(selectionRuntime.getMode(), 'selected');
+    const overlayRootNode = bjsScene.transformNodes.find(
+      (n) => n.name === '__cadAgentRegionSelectionRoot',
+    );
+    assert.ok(overlayRootNode, '应存在选区覆盖层 TransformNode 根节点');
+    assert.equal(overlayRootNode.doNotSerialize, true, '选区覆盖层根节点同样必须标记 doNotSerialize=true');
+    for (const mesh of meshesAfterDrag2) {
+      const meta = mesh.metadata as Record<string, unknown>;
+      assert.equal(meta.editorOverlay, true);
+      assert.equal(mesh.isPickable, false);
+      assert.equal(mesh.checkCollisions, false);
+      assert.equal(mesh.receiveShadows, false);
+      assert.equal(mesh.doNotSerialize, true);
+      assert.ok(mesh.position.y > 6, '二楼 CAD (Y=6m) 的框选覆盖层应位于 6m 标高之上');
+    }
+
+    // 3. clear & dispose 后 0 残留
+    selectionRuntime.dispose();
+    assert.equal(selectionRuntime.isVisible(), false);
+    assert.equal(selectionRuntime.getMode(), null);
+    const remaining = bjsScene.meshes.filter(
+      (m) =>
+        (m.metadata as { cadAgentRegionSelection?: boolean } | null)?.cadAgentRegionSelection ===
+        true,
+    );
+    assert.equal(remaining.length, 0, 'dispose 后必须彻底清除所有框选覆盖层网格零残留');
   } finally {
     bjsScene.dispose();
     engine.dispose();

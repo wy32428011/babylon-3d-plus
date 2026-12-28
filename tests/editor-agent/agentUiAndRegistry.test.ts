@@ -30,6 +30,8 @@ const ssrEntries = [
   'src/editor/model/SceneDocument.ts',
   'src/editor/commands/CommandHistory.ts',
   'src/editor/agent/ViewportDiagnosticBridge.ts',
+  'src/editor/agent/cadRegionSelectionState.ts',
+  'src/editor/panels/scene-view/CadRegionSelectionHud.tsx',
 ];
 
 const helperEntryPath = path.join(temporaryDir, 'entry.tsx');
@@ -70,6 +72,8 @@ const bundle = (await import(
   mod6: typeof import('../../src/editor/model/SceneDocument.ts');
   mod7: typeof import('../../src/editor/commands/CommandHistory.ts');
   mod8: typeof import('../../src/editor/agent/ViewportDiagnosticBridge.ts');
+  mod9: typeof import('../../src/editor/agent/cadRegionSelectionState.ts');
+  mod10: typeof import('../../src/editor/panels/scene-view/CadRegionSelectionHud.tsx');
 };
 
 const {
@@ -82,6 +86,8 @@ const {
   mod6: sceneDocMod,
   mod7: historyMod,
   mod8: viewportBridgeMod,
+  mod9: cadRegionSelMod,
+  mod10: cadRegionHudMod,
 } = bundle;
 
 function makeLicenseSnapshot(
@@ -1355,4 +1361,493 @@ test('CAD 驱动场景构建 3.0：新卡片 SSR 零虚假健康分、快捷按�
       .confirmToken,
     null,
   );
+});
+
+test('CAD 框选区域全链路闭环：状态机、sceneContext 透传、ToolRegistry 自动继承与切回全图、Drawer/Card/HUD 三端 SSR', async () => {
+  const { generateKeyPairSync, sign } = await import('node:crypto');
+  const { AgentConfirmationService } = await import(
+    '../../electron/editor-agent/agentConfirmationService.ts'
+  );
+  const { AgentKnowledgeBase } = await import(
+    '../../electron/editor-agent/agentKnowledgeBase.ts'
+  );
+  const { createAgentLicenseService } = await import(
+    '../../electron/editor-agent/agentLicenseService.ts'
+  );
+  const { AgentLicenseVerifier } = await import(
+    '../../electron/editor-agent/agentLicenseVerifier.ts'
+  );
+  const { AgentModelConfigStore } = await import(
+    '../../electron/editor-agent/agentModelConfigStore.ts'
+  );
+  const { AgentOrchestratorService } = await import(
+    '../../electron/editor-agent/agentOrchestratorService.ts'
+  );
+  const { EditorMachineFingerprint } = await import(
+    '../../electron/license/editorMachineFingerprint.ts'
+  );
+  const {
+    EDITOR_AGENT_FEATURES,
+    EDITOR_AGENT_LICENSE_PRODUCT_CODE,
+    EDITOR_AGENT_LICENSE_TOKEN_PREFIX,
+  } = await import('../../electron/shared/editorAgent.ts');
+
+  const scene = sceneDocMod.createEmptySceneDocument();
+  scene.id = 'scene_cad_region_e2e';
+  scene.name = 'CAD 框选测试车间';
+  const cadEntityId = 'cad_floor2';
+  scene.entityIds.push(cadEntityId);
+  scene.entities[cadEntityId] = {
+    id: cadEntityId,
+    name: '二层输送线平面图',
+    isFolder: false,
+    visible: true,
+    locked: true,
+    parentId: null,
+    childrenIds: [],
+    components: {
+      transform: {
+        position: { x: 10, y: 6, z: -4 },
+        rotation: { x: 0, y: Math.PI / 2, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+      },
+      cadReference: {
+        sourcePath: 'C:/Drawings/floor2.dxf',
+        sourceUrl: 'editor-asset://local/floor2.dxf',
+        sourceFileSizeBytes: 1024,
+        importMode: 'standard',
+        sourceUnitCode: 4,
+        sourceUnitName: '毫米 (mm)',
+        unitDetection: 'insunits',
+        unitScaleToMeters: 0.001,
+        originMode: 'centered',
+        lineColor: '#35d6ff',
+        opacity: 0.8,
+        layerStats: [{ name: 'EQ-RACK', entityCount: 2, polylineCount: 2, pointCount: 10 }],
+        bounds: {
+          min: { x: -10, y: 0, z: -8 },
+          max: { x: 10, y: 0, z: 8 },
+          center: { x: 0, y: 0, z: 0 },
+          size: { x: 20, y: 0, z: 16 },
+        },
+        polylineCount: 2,
+        pointCount: 10,
+      },
+    },
+  };
+
+  try {
+    // 1. 解析旋转/抬高后的 CAD 目标实体（验证标高 Y=6m 与旋转后世界范围）
+    const resolvedTarget = cadRegionSelMod.resolveTargetCadEntityForSelection(scene);
+    assert.ok(resolvedTarget);
+    assert.equal(resolvedTarget.cadEntityId, cadEntityId);
+    assert.equal(resolvedTarget.groundYMeters, 6);
+    assert.equal(resolvedTarget.worldBounds.widthMeters, 16, '旋转 90° 后 X/Z 跨度互换');
+    assert.equal(resolvedTarget.worldBounds.depthMeters, 20);
+
+    // 2. 状态机：启动框选 -> 过小区域被拒绝 -> 反向拖拽自动 normalize 并自动触发摆放事件
+    const triggeredEvents: Array<{ width: number; depth: number; source: string }> = [];
+    const unsubTrigger = cadRegionSelMod.subscribeCadRegionPlacementRequest((ev) => {
+      triggeredEvents.push({
+        width: ev.regionBounds.widthMeters,
+        depth: ev.regionBounds.depthMeters,
+        source: ev.source,
+      });
+    });
+    try {
+      cadRegionSelMod.startCadRegionSelection({
+        cadEntityId,
+        drawingName: resolvedTarget.drawingName,
+        groundYMeters: resolvedTarget.groundYMeters,
+        autoLaunchPlacementOnComplete: true,
+      });
+      assert.equal(cadRegionSelMod.getCadRegionSelectionSnapshot().phase, 'selecting');
+
+      // 过小拖拽 (< 0.25m) 必须退回 selecting 并给出提示
+      assert.equal(cadRegionSelMod.beginCadRegionDrag({ x: 10, z: 0 }), true);
+      cadRegionSelMod.updateCadRegionDrag({ x: 10.1, z: 0.1 });
+      const tooSmall = cadRegionSelMod.completeCadRegionDrag({ x: 10.1, z: 0.1 });
+      assert.equal(tooSmall, null);
+      assert.equal(cadRegionSelMod.getCadRegionSelectionSnapshot().phase, 'selecting');
+      assert.match(cadRegionSelMod.getCadRegionSelectionSnapshot().notice ?? '', /过小/);
+
+      // 反向拖拽（从大坐标向小坐标）自动归一化 min <= max，并自动触发 drag_complete 事件
+      assert.equal(cadRegionSelMod.beginCadRegionDrag({ x: 18, z: 4 }), true);
+      cadRegionSelMod.updateCadRegionDrag({ x: 4, z: -8 });
+      const locked = cadRegionSelMod.completeCadRegionDrag({ x: 4, z: -8 });
+      assert.ok(locked);
+      assert.equal(locked.minX, 4);
+      assert.equal(locked.maxX, 18);
+      assert.equal(locked.minZ, -8);
+      assert.equal(locked.maxZ, 4);
+      assert.equal(locked.widthMeters, 14);
+      assert.equal(locked.depthMeters, 12);
+      assert.equal(locked.groundYMeters, 6);
+      assert.equal(cadRegionSelMod.getCadRegionSelectionSnapshot().phase, 'selected');
+      assert.equal(triggeredEvents.length, 1);
+      assert.equal(triggeredEvents[0].source, 'drag_complete');
+
+      // 3. sceneContext 自动透传 activeCadSelectionRegion
+      const ctx = uiUtilsMod.buildEditorSceneContextSummary(scene, []);
+      assert.ok(ctx.activeCadSelectionRegion);
+      assert.equal(ctx.activeCadSelectionRegion.minX, 4);
+      assert.equal(ctx.activeCadSelectionRegion.maxX, 18);
+      assert.equal(ctx.activeCadSelectionRegion.groundYMeters, 6);
+
+      // 4. ToolRegistry 自动继承活跃框选区域，传 ignoreActiveRegionSelection=true 时强制全图
+      // 两排货架在局部坐标 (0, -4) 和 (0, 4)，绕 Y 旋转 +90° 且平移 (10, 6, -4) 后世界坐标分别为 (6, -4) 与 (14, -4)
+      const mockParse: CadReferenceParseResult = {
+        sourceUnitCode: 4,
+        sourceUnitName: '毫米 (mm)',
+        unitDetection: 'insunits',
+        unitScaleToMeters: 0.001,
+        polylineCount: 2,
+        pointCount: 10,
+        budgetLimited: false,
+        bounds: {
+          min: { x: -10, y: 0, z: -8 },
+          max: { x: 10, y: 0, z: 8 },
+          center: { x: 0, y: 0, z: 0 },
+          size: { x: 20, y: 0, z: 16 },
+        },
+        layerStats: [{ name: 'EQ-RACK', entityCount: 2, polylineCount: 2, pointCount: 10 }],
+        layers: [
+          {
+            name: 'EQ-RACK',
+            positions: new Float32Array([
+              // 局部货架 1: x∈[-2,2], z∈[-5,-3] -> 旋转+90°后 (z,-x) -> (-4, 0) + (10,-4) = 世界 (6, -4)（落在 x∈[4,18],z∈[-8,4] 内）
+              -2, 0, -5, 2, 0, -5, 2, 0, -3, -2, 0, -3, -2, 0, -5,
+              // 局部货架 2: x∈[-2,2], z∈[-16,-14] -> 旋转+90°后 (-15, 0) + (10,-4) = 世界 (-5, -4)（落在选框外）
+              -2, 0, -16, 2, 0, -16, 2, 0, -14, -2, 0, -14, -2, 0, -16,
+            ]),
+            polylinePointCounts: new Uint32Array([5, 5]),
+            entityCount: 2,
+            polylineCount: 2,
+            pointCount: 10,
+          },
+        ],
+      };
+
+      const testAdapter: import('../../src/editor/agent/toolRegistry.ts').EditorAgentHostAdapter = {
+        getSnapshot: () => ({
+          scene,
+          history: historyMod.createCommandHistory(),
+          hierarchySelectionIds: [],
+          runtimeMode: 'edit',
+          projectAssets: [
+            {
+              id: 'asset_rack_1',
+              name: '高位货架.glb',
+              displayName: '高位重型货架',
+              path: 'Assets/Models/rack/model.glb',
+              sourceUrl: 'editor-asset://local/rack.glb',
+              kind: 'model',
+              libraryKind: 'model',
+              deviceType: 'rack',
+              lengthUnit: 'm',
+              unitScaleToMeters: 1,
+            },
+          ],
+        }),
+        commitSceneAndHistory: () => undefined,
+        loadCadParseResults: async () => ({ [cadEntityId]: mockParse }),
+      };
+
+      const inheritedRes = await registryMod.invokeEditorAgentRendererTool(
+        {
+          invocationId: 'inv_region_auto',
+          sessionId: 'ses_region',
+          toolName: 'preview_cad_equipment_placement',
+          args: {},
+        },
+        testAdapter,
+      );
+      assert.equal(inheritedRes.ok, true);
+      const inheritedCard = inheritedRes.uiCards?.[0] as Extract<
+        EditorAgentUiCard,
+        { cardType: 'cad_equipment_placement_plan' }
+      >;
+      assert.ok(inheritedCard.options.regionBounds, '未显式传参时应自动继承视口活跃框选区域');
+      assert.equal(inheritedCard.counts.totalPlannedModels, 1, '框选区内仅应识别出 1 台货架');
+
+      // 4.5 多张 CAD 场景下：即使第一张 CAD 排在前面且未选中第二张 CAD，无参调用工具仍应自动命中框选所属 CAD 及其选区
+      const multiCadScene = structuredClone(scene);
+      const firstCadId = 'cad_floor1';
+      multiCadScene.entityIds = [firstCadId, cadEntityId];
+      multiCadScene.selectedEntityId = null;
+      multiCadScene.entities[firstCadId] = {
+        ...structuredClone(scene.entities[cadEntityId]),
+        id: firstCadId,
+        name: '一层总平面图',
+        components: {
+          ...structuredClone(scene.entities[cadEntityId].components),
+          transform: {
+            position: { x: 0, y: 0, z: 0 },
+            rotation: { x: 0, y: 0, z: 0 },
+            scale: { x: 1, y: 1, z: 1 },
+          },
+        },
+      };
+      const multiCadAdapter = {
+        ...testAdapter,
+        getSnapshot: () => ({
+          ...testAdapter.getSnapshot(),
+          scene: multiCadScene,
+        }),
+        loadCadParseResults: async () => ({
+          [firstCadId]: mockParse,
+          [cadEntityId]: mockParse,
+        }),
+      };
+      const multiInspectRes = await registryMod.invokeEditorAgentRendererTool(
+        {
+          invocationId: 'inv_multi_cad_inspect',
+          sessionId: 'ses_region',
+          toolName: 'inspect_cad_equipment_features',
+          args: {},
+        },
+        multiCadAdapter,
+      );
+      assert.equal(multiInspectRes.ok, true);
+      assert.equal(
+        (multiInspectRes.data as { cadEntityId?: string }).cadEntityId,
+        cadEntityId,
+        '多张 CAD 场景下未传 cadEntityId 时必须自动锁定当前活跃框选所属的 CAD 实体（cad_floor2）而非第一张 CAD',
+      );
+      assert.equal(
+        (multiInspectRes.data as { totalFeatures?: number }).totalFeatures,
+        1,
+        '多张 CAD 自动继承活跃选区时只应提取框选区内的 1 台设备',
+      );
+
+      // 卡片切回全图重算（不复用旧框选 planId，验证会产出独立的全图 planId）
+      const fullRecalcCard = await registryMod.recalculateCadEquipmentPlacementForCard(
+        {
+          cadEntityId,
+          regionBounds: null,
+          ignoreActiveRegionSelection: true,
+        },
+        testAdapter,
+      );
+      assert.ok(fullRecalcCard);
+      assert.equal(fullRecalcCard.options.regionBounds, undefined);
+      assert.notEqual(
+        fullRecalcCard.planId,
+        inheritedCard.planId,
+        '切回全图摆放时应重新计算全图 planId，不与旧框选方案共享 planId',
+      );
+      assert.equal(fullRecalcCard.counts.totalPlannedModels, 2, '切回全图后应识别出全部 2 台货架');
+
+      // 卡片重签 L2 确认单必须保留“框选区域”标题及“框选范围/归属分组”预览项
+      let issuedConfirmationReq: Record<string, unknown> | null = null;
+      const mockIssueApi = {
+        issueConfirmation: async (req: Record<string, unknown>) => {
+          issuedConfirmationReq = req;
+          return { ok: true, card: null };
+        },
+      } as unknown as Parameters<
+        ReturnType<typeof agentStoreMod.useEditorAgentStore.getState>['issueConfirmationForCadEquipmentPlacement']
+      >[2];
+      await agentStoreMod.useEditorAgentStore
+        .getState()
+        .issueConfirmationForCadEquipmentPlacement(inheritedCard, 'ses_region', mockIssueApi);
+      assert.ok(issuedConfirmationReq);
+      assert.match(String(issuedConfirmationReq['title'] ?? ''), /框选区域/);
+      const issuedPreviewItems = (issuedConfirmationReq['previewItems'] ?? []) as Array<{
+        label: string;
+        value: string;
+      }>;
+      assert.ok(
+        issuedPreviewItems.some((item) => item.label === '框选范围' && item.value.includes('14.0m × 12.0m')),
+        '重签框选方案确认单必须展示框选范围',
+      );
+      assert.ok(
+        issuedPreviewItems.some((item) => item.label === '归属分组'),
+        '重签框选方案确认单必须展示归属分组',
+      );
+
+      // 5. 主进程 Orchestrator 区域路由：对话“在这个区域摆模型”与 cad_equipment_place 均透传 regionBounds
+      const orchDir = await mkdtemp(path.join(temporaryDir, 'cad-region-orch-'));
+      const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+      const payload = {
+        schemaVersion: 2,
+        licenseId: 'lic_region_test',
+        productCode: EDITOR_AGENT_LICENSE_PRODUCT_CODE,
+        customerName: '框选测试',
+        edition: 'AGENT_ENTERPRISE',
+        features: [...EDITOR_AGENT_FEATURES],
+        quotas: null,
+        machineBindingMode: 'UNBOUND',
+        machineCode: null,
+        machineCodes: [],
+        issuedAt: '2026-01-01T00:00:00.000Z',
+        notBefore: '2026-01-01T00:00:00.000Z',
+        expiresAt: '2027-01-01T00:00:00.000Z',
+        remark: '框选测试证',
+      };
+      const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+      const signingInput = Buffer.from(
+        `${EDITOR_AGENT_LICENSE_TOKEN_PREFIX}.${payloadB64}`,
+        'ascii',
+      );
+      const sigB64 = sign(null, signingInput, privateKey).toString('base64url');
+      const token = `${EDITOR_AGENT_LICENSE_TOKEN_PREFIX}.${payloadB64}.${sigB64}`;
+      const mockCipher = {
+        isEncryptionAvailable: () => false,
+        encryptString: (s: string) => Buffer.from(s, 'utf8'),
+        decryptString: (b: Buffer) => b.toString('utf8'),
+      };
+      const licenseSvc = createAgentLicenseService({
+        userDataDir: orchDir,
+        safeStorage: mockCipher,
+        verifier: new AgentLicenseVerifier({ publicKey }),
+        machineFingerprint: EditorMachineFingerprint.fixedForTest('CDP-MC-V1-REG1000000000001'),
+        clock: () => new Date('2026-06-01T00:00:00.000Z'),
+        envLicenseFilePath: null,
+        installDir: null,
+      });
+      assert.equal(licenseSvc.activate(token).ok, true);
+
+      const modelStore = new AgentModelConfigStore({
+        userDataDir: orchDir,
+        safeStorage: mockCipher,
+      });
+      const kb = new AgentKnowledgeBase({ userDataDir: orchDir });
+      const confirmSvc = new AgentConfirmationService({ licenseService: licenseSvc });
+      const orchestrator = new AgentOrchestratorService({
+        userDataDir: orchDir,
+        licenseService: licenseSvc,
+        modelConfigStore: modelStore,
+        knowledgeBase: kb,
+        confirmationService: confirmSvc,
+      });
+      orchestrator.registerRendererTools([...registryMod.EDITOR_AGENT_RENDERER_TOOL_DEFINITIONS]);
+
+      const capturedToolArgs: Array<{ toolName: string; args: Record<string, unknown> }> = [];
+      orchestrator.setRendererToolDispatcher((req) => {
+        capturedToolArgs.push({ toolName: req.toolName, args: req.args });
+        void registryMod.invokeEditorAgentRendererTool(req, testAdapter).then((resp) => {
+          orchestrator.handleRendererToolResponse(resp);
+        });
+      });
+
+      const donePromise = new Promise<void>((resolve) => {
+        orchestrator.setStreamEventHandler((ev) => {
+          if (ev.type === 'done' || ev.type === 'error') resolve();
+        });
+      });
+      const chatRes = orchestrator.sendChatStream({
+        prompt: '请在这个区域摆放模型',
+        sceneContext: ctx,
+      });
+      assert.equal(chatRes.ok, true);
+      await donePromise;
+      assert.ok(
+        capturedToolArgs.some(
+          (call) =>
+            call.toolName === 'preview_cad_equipment_placement' &&
+            (call.args.regionBounds as { minX?: number } | undefined)?.minX === 4,
+        ),
+        '本地确定性对话在已有 activeCadSelectionRegion 时必须透传 regionBounds 给 preview_cad_equipment_placement',
+      );
+
+      // 5.2 已有活跃框选区域，但用户明确要求“不用管框选，按整张 CAD 图纸摆放模型” => 必须传 ignoreActiveRegionSelection: true
+      capturedToolArgs.length = 0;
+      const doneFullPromise = new Promise<void>((resolve) => {
+        orchestrator.setStreamEventHandler((ev) => {
+          if (ev.type === 'done' || ev.type === 'error') resolve();
+        });
+      });
+      const fullChatRes = orchestrator.sendChatStream({
+        prompt: '不用管框选，按整张 CAD 图纸摆放模型',
+        sceneContext: ctx,
+      });
+      assert.equal(fullChatRes.ok, true);
+      await doneFullPromise;
+      assert.ok(
+        capturedToolArgs.some(
+          (call) =>
+            call.toolName === 'preview_cad_equipment_placement' &&
+            call.args.ignoreActiveRegionSelection === true &&
+            call.args.regionBounds === undefined,
+        ),
+        '用户明确指令全图/忽略框选时，本地路由必须传 ignoreActiveRegionSelection=true 而不得强行套用旧框选区域',
+      );
+
+      // 5.3 已有活跃框选区域，用户问“查看这个框选区域里有哪些设备” => 必须路由到 inspect_cad_equipment_features 而非建墙
+      capturedToolArgs.length = 0;
+      const doneInspectPromise = new Promise<void>((resolve) => {
+        orchestrator.setStreamEventHandler((ev) => {
+          if (ev.type === 'done' || ev.type === 'error') resolve();
+        });
+      });
+      const inspectChatRes = orchestrator.sendChatStream({
+        prompt: '查看这个框选区域里有哪些设备',
+        sceneContext: ctx,
+      });
+      assert.equal(inspectChatRes.ok, true);
+      await doneInspectPromise;
+      assert.ok(
+        capturedToolArgs.some(
+          (call) =>
+            call.toolName === 'inspect_cad_equipment_features' &&
+            (call.args.regionBounds as { minX?: number } | undefined)?.minX === 4,
+        ),
+        '询问框选区域内有哪些设备时必须路由到 inspect_cad_equipment_features 并透传 regionBounds',
+      );
+      orchestrator.dispose();
+
+      // 6. SSR 验证：Drawer / Card（含与不含 regionBounds）/ 3D 视口 HUD（编辑态与预览态）
+      liteStoreMod.useAgentLicenseLiteStore.getState().setLicenseStatus(makeLicenseSnapshot('ACTIVE'));
+      liteStoreMod.useAgentLicenseLiteStore.getState().setDrawerOpen(true);
+      Object.assign(
+        liteStoreMod.useAgentLicenseLiteStore.getInitialState(),
+        liteStoreMod.useAgentLicenseLiteStore.getState(),
+      );
+      const drawerWithRegionHtml = renderToStaticMarkup(React.createElement(hostMod.EditorAgentHost));
+      assert.match(drawerWithRegionHtml, /data-cad-region-select-btn="true"/);
+      assert.match(drawerWithRegionHtml, /data-cad-selected-region-bar="true"/);
+      assert.match(drawerWithRegionHtml, /data-cad-selected-place-btn="true"/);
+      assert.match(drawerWithRegionHtml, /14\.0m × 12\.0m/);
+
+      const hudSelectedHtml = renderToStaticMarkup(
+        React.createElement(cadRegionHudMod.CadRegionSelectionHud, { isRuntimePreview: false }),
+      );
+      assert.match(hudSelectedHtml, /data-cad-region-selection-hud="selected"/);
+      assert.match(hudSelectedHtml, /data-cad-hud-place-btn="true"/);
+      assert.match(hudSelectedHtml, /用智能体在此区域摆模型/);
+
+      // 流式生成忙碌态与选区提示文案在 selected 态也必须正确呈现
+      cadRegionSelMod.setCadRegionPlacementBusy(true);
+      cadRegionSelMod.setCadRegionSelectionNotice('智能体正在执行上一个任务');
+      const hudBusyHtml = renderToStaticMarkup(
+        React.createElement(cadRegionHudMod.CadRegionSelectionHud, { isRuntimePreview: false }),
+      );
+      assert.match(hudBusyHtml, /智能体生成中…/);
+      assert.match(hudBusyHtml, /智能体正在执行上一个任务/);
+      cadRegionSelMod.setCadRegionPlacementBusy(false);
+      cadRegionSelMod.setCadRegionSelectionNotice(null);
+
+      const hudPreviewHtml = renderToStaticMarkup(
+        React.createElement(cadRegionHudMod.CadRegionSelectionHud, { isRuntimePreview: true }),
+      );
+      assert.equal(hudPreviewHtml, '', '运行预览态严禁渲染 CAD 区域框选 HUD');
+
+      const cardWithRegionHtml = renderToStaticMarkup(
+        React.createElement(cardsMod.EditorAgentCardRenderer, { card: inheritedCard }),
+      );
+      assert.match(cardWithRegionHtml, /data-cad-card-region-bounds="true"/);
+      assert.match(cardWithRegionHtml, /data-cad-card-reselect-region="true"/);
+      assert.match(cardWithRegionHtml, /data-cad-card-reset-full-drawing="true"/);
+
+      const cardFullHtml = renderToStaticMarkup(
+        React.createElement(cardsMod.EditorAgentCardRenderer, { card: fullRecalcCard }),
+      );
+      assert.match(cardFullHtml, /data-cad-card-start-region-select="true"/);
+    } finally {
+      unsubTrigger();
+    }
+  } finally {
+    cadRegionSelMod.clearCadRegionSelection();
+  }
 });

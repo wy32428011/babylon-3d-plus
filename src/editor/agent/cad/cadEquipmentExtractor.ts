@@ -1,5 +1,6 @@
 import type {
   CadEquipmentCategory,
+  CadSelectionRegionBoundsMeters,
   CadSemanticRole,
 } from '../../../../electron/shared/editorAgent.ts';
 import type {
@@ -34,7 +35,11 @@ export interface CadExtractedDimensionsMeters {
   sourceAnnotationText?: string;
 }
 
-export type CadEquipmentRegionSource = 'cad_zone' | 'cad_annotation' | 'spatial_quadrant';
+export type CadEquipmentRegionSource =
+  | 'cad_zone'
+  | 'cad_annotation'
+  | 'spatial_quadrant'
+  | 'user_selection';
 
 export interface CadEquipmentFeatureMeters {
   featureId: string;
@@ -637,10 +642,226 @@ function shouldInspectLayerForEquipment(layer: CadAnalyzedLayer): boolean {
   );
 }
 
+const REGION_BOUND_EPSILON_METERS = 0.05;
+
+function normalizeExtractorRegionBounds(
+  raw: CadSelectionRegionBoundsMeters | null | undefined,
+): { minX: number; maxX: number; minZ: number; maxZ: number; label: string } | null {
+  if (!raw || typeof raw !== 'object') return null;
+  if (
+    !Number.isFinite(raw.minX) ||
+    !Number.isFinite(raw.maxX) ||
+    !Number.isFinite(raw.minZ) ||
+    !Number.isFinite(raw.maxZ)
+  ) {
+    return null;
+  }
+  const minX = roundMeters(Math.min(raw.minX, raw.maxX));
+  const maxX = roundMeters(Math.max(raw.minX, raw.maxX));
+  const minZ = roundMeters(Math.min(raw.minZ, raw.maxZ));
+  const maxZ = roundMeters(Math.max(raw.minZ, raw.maxZ));
+  if (maxX - minX < 0.05 || maxZ - minZ < 0.05) return null;
+  return {
+    minX,
+    maxX,
+    minZ,
+    maxZ,
+    label: raw.label?.trim() || '框选区域',
+  };
+}
+
+/**
+ * Liang-Barsky 2D 线段裁剪算法：将穿越框选区域的开放输送线段精确裁剪到 XZ 矩形内。
+ * 若线段完全在框外则返回 null；否则返回裁剪后的新起止点。
+ */
+export function clipSegmentToRegionBoundsXZ(
+  a: CadPointXZMeters,
+  b: CadPointXZMeters,
+  bounds: Pick<CadSelectionRegionBoundsMeters, 'minX' | 'maxX' | 'minZ' | 'maxZ'>,
+): [CadPointXZMeters, CadPointXZMeters] | null {
+  const minX = Math.min(bounds.minX, bounds.maxX) - REGION_BOUND_EPSILON_METERS;
+  const maxX = Math.max(bounds.minX, bounds.maxX) + REGION_BOUND_EPSILON_METERS;
+  const minZ = Math.min(bounds.minZ, bounds.maxZ) - REGION_BOUND_EPSILON_METERS;
+  const maxZ = Math.max(bounds.minZ, bounds.maxZ) + REGION_BOUND_EPSILON_METERS;
+
+  const dx = b.x - a.x;
+  const dz = b.z - a.z;
+  let t0 = 0;
+  let t1 = 1;
+
+  const p = [-dx, dx, -dz, dz];
+  const q = [a.x - minX, maxX - a.x, a.z - minZ, maxZ - a.z];
+
+  for (let i = 0; i < 4; i += 1) {
+    if (Math.abs(p[i]) < 1e-12) {
+      if (q[i] < 0) return null;
+    } else {
+      const r = q[i] / p[i];
+      if (p[i] < 0) {
+        if (r > t1) return null;
+        if (r > t0) t0 = r;
+      } else {
+        if (r < t0) return null;
+        if (r < t1) t1 = r;
+      }
+    }
+  }
+
+  if (t1 < t0) return null;
+  return [
+    { x: roundMeters(a.x + t0 * dx), z: roundMeters(a.z + t0 * dz) },
+    { x: roundMeters(a.x + t1 * dx), z: roundMeters(a.z + t1 * dz) },
+  ];
+}
+
+function clipPolygonByHalfPlane(
+  poly: readonly CadPointXZMeters[],
+  isInside: (p: CadPointXZMeters) => boolean,
+  intersect: (a: CadPointXZMeters, b: CadPointXZMeters) => CadPointXZMeters,
+): CadPointXZMeters[] {
+  if (poly.length === 0) return [];
+  const out: CadPointXZMeters[] = [];
+  let prev = poly[poly.length - 1];
+  let prevIn = isInside(prev);
+  for (let i = 0; i < poly.length; i += 1) {
+    const cur = poly[i];
+    const curIn = isInside(cur);
+    if (curIn) {
+      if (!prevIn) out.push(intersect(prev, cur));
+      out.push(cur);
+    } else if (prevIn) {
+      out.push(intersect(prev, cur));
+    }
+    prev = cur;
+    prevIn = curIn;
+  }
+  return out;
+}
+
+function computePolygonAreaXZ(poly: readonly CadPointXZMeters[]): number {
+  if (poly.length < 3) return 0;
+  let sum = 0;
+  for (let i = 0; i < poly.length; i += 1) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    sum += a.x * b.z - b.x * a.z;
+  }
+  return Math.abs(sum) / 2;
+}
+
+/**
+ * 判断设备真实旋转 OBB 是否命中用户框选的 CAD 矩形区域：
+ * - 设备中心点位于选框内（带 0.05m 边界浮点容差），或
+ * - 设备真实旋转 OBB 与选框矩形的精确交集面积（Sutherland-Hodgman 裁剪）占设备自身面积 >= 40%。
+ */
+export function isEquipmentFeatureInsideRegionBounds(
+  feature: {
+    center: CadPointXZMeters;
+    lengthMeters: number;
+    depthMeters: number;
+    rotationY: number;
+  },
+  bounds: Pick<CadSelectionRegionBoundsMeters, 'minX' | 'maxX' | 'minZ' | 'maxZ'>,
+): boolean {
+  const minX = Math.min(bounds.minX, bounds.maxX);
+  const maxX = Math.max(bounds.minX, bounds.maxX);
+  const minZ = Math.min(bounds.minZ, bounds.maxZ);
+  const maxZ = Math.max(bounds.minZ, bounds.maxZ);
+
+  if (
+    feature.center.x >= minX - REGION_BOUND_EPSILON_METERS &&
+    feature.center.x <= maxX + REGION_BOUND_EPSILON_METERS &&
+    feature.center.z >= minZ - REGION_BOUND_EPSILON_METERS &&
+    feature.center.z <= maxZ + REGION_BOUND_EPSILON_METERS
+  ) {
+    return true;
+  }
+
+  const hl = Math.max(0.05, feature.lengthMeters) / 2;
+  const hd = Math.max(0.05, feature.depthMeters) / 2;
+  const featureArea = 4 * hl * hd;
+  if (featureArea <= 1e-6) return false;
+
+  const cos = Math.cos(feature.rotationY);
+  const sin = Math.sin(feature.rotationY);
+
+  // 快速外接 AABB 粗排，避免对完全远离选框的设备执行多边形裁剪
+  const halfSpanX = hl * Math.abs(cos) + hd * Math.abs(sin);
+  const halfSpanZ = hl * Math.abs(sin) + hd * Math.abs(cos);
+  if (
+    feature.center.x + halfSpanX < minX ||
+    feature.center.x - halfSpanX > maxX ||
+    feature.center.z + halfSpanZ < minZ ||
+    feature.center.z - halfSpanZ > maxZ
+  ) {
+    return false;
+  }
+
+  // Babylon 左手坐标系绕 +Y 旋转：outX = lx*cos + lz*sin, outZ = -lx*sin + lz*cos
+  const toWorld = (lx: number, lz: number): CadPointXZMeters => ({
+    x: feature.center.x + lx * cos + lz * sin,
+    z: feature.center.z - lx * sin + lz * cos,
+  });
+
+  let poly: CadPointXZMeters[] = [
+    toWorld(-hl, -hd),
+    toWorld(hl, -hd),
+    toWorld(hl, hd),
+    toWorld(-hl, hd),
+  ];
+
+  poly = clipPolygonByHalfPlane(
+    poly,
+    (p) => p.x >= minX,
+    (a, b) => {
+      const denom = b.x - a.x;
+      const t = Math.abs(denom) < 1e-12 ? 0 : (minX - a.x) / denom;
+      return { x: minX, z: a.z + t * (b.z - a.z) };
+    },
+  );
+  if (poly.length < 3) return false;
+
+  poly = clipPolygonByHalfPlane(
+    poly,
+    (p) => p.x <= maxX,
+    (a, b) => {
+      const denom = b.x - a.x;
+      const t = Math.abs(denom) < 1e-12 ? 0 : (maxX - a.x) / denom;
+      return { x: maxX, z: a.z + t * (b.z - a.z) };
+    },
+  );
+  if (poly.length < 3) return false;
+
+  poly = clipPolygonByHalfPlane(
+    poly,
+    (p) => p.z >= minZ,
+    (a, b) => {
+      const denom = b.z - a.z;
+      const t = Math.abs(denom) < 1e-12 ? 0 : (minZ - a.z) / denom;
+      return { x: a.x + t * (b.x - a.x), z: minZ };
+    },
+  );
+  if (poly.length < 3) return false;
+
+  poly = clipPolygonByHalfPlane(
+    poly,
+    (p) => p.z <= maxZ,
+    (a, b) => {
+      const denom = b.z - a.z;
+      const t = Math.abs(denom) < 1e-12 ? 0 : (maxZ - a.z) / denom;
+      return { x: a.x + t * (b.x - a.x), z: maxZ };
+    },
+  );
+  if (poly.length < 3) return false;
+
+  const interArea = computePolygonAreaXZ(poly);
+  return interArea / featureArea >= 0.4;
+}
+
 /**
  * L0 深度 CAD 设备特征提取器：
  * 从已分析的 `CadDrawingAnalysis` 中提取全部块实例设备、未建块设备闭合轮廓与输送线段，
- * 自动完成 OBB 主轴角解算、邻近编号/尺寸标注关联、功能分区归属与同类设备归组。
+ * 自动完成 OBB 主轴角解算、邻近编号/尺寸标注关联、功能分区归属、可选框选区域裁剪与同类设备归组。
  */
 export function extractCadEquipmentFeatures(
   drawing: CadDrawingAnalysis,
@@ -648,6 +869,7 @@ export function extractCadEquipmentFeatures(
     layerFilter?: readonly string[];
     zoneNameFilter?: string | null;
     categoryFilter?: readonly CadEquipmentCategory[];
+    regionBounds?: CadSelectionRegionBoundsMeters | null;
     includeConveyorSegments?: boolean;
     maxFeatures?: number;
   } = {},
@@ -661,8 +883,10 @@ export function extractCadEquipmentFeatures(
     ? new Set(options.categoryFilter)
     : null;
   const zoneNeedle = options.zoneNameFilter?.trim().toLowerCase() || null;
+  const activeRegionBounds = normalizeExtractorRegionBounds(options.regionBounds);
 
   const features: CadEquipmentFeatureMeters[] = [];
+  let filteredOutByRegionCount = 0;
   const usedCodeSet = new Set<string>();
   const annotationZoneSeeds = extractAnnotationZoneSeeds(drawing.annotations, drawing.zones);
 
@@ -675,7 +899,31 @@ export function extractCadEquipmentFeatures(
     return null;
   };
 
-  const pushFeature = (feature: CadEquipmentFeatureMeters) => {
+  const applyRegionOverride = (regionInfo: {
+    zoneName: string | null;
+    regionName: string;
+    regionSource: CadEquipmentRegionSource;
+  }): {
+    zoneName: string | null;
+    regionName: string;
+    regionSource: CadEquipmentRegionSource;
+  } => {
+    if (activeRegionBounds && !regionInfo.zoneName) {
+      return {
+        zoneName: null,
+        regionName: activeRegionBounds.label,
+        regionSource: 'user_selection',
+      };
+    }
+    return regionInfo;
+  };
+
+  const pushFeature = (
+    feature: Omit<CadEquipmentFeatureMeters, 'featureId' | 'extractedAssetCode' | 'displayLabel'> & {
+      rawExtractedCode: string | null;
+      formatDisplayLabel: (claimedCode: string | null) => string;
+    },
+  ) => {
     if (features.length >= maxFeatures) return;
     if (categoryAllowSet && !categoryAllowSet.has(feature.category)) return;
     if (zoneNeedle) {
@@ -685,7 +933,14 @@ export function extractCadEquipmentFeatures(
         return;
       }
     }
-    features.push(feature);
+    const { rawExtractedCode, formatDisplayLabel, ...rest } = feature;
+    const claimedCode = claimAssetCode(rawExtractedCode);
+    features.push({
+      ...rest,
+      featureId: `cad_eq_${features.length + 1}`,
+      extractedAssetCode: claimedCode,
+      displayLabel: formatDisplayLabel(claimedCode),
+    });
   };
 
   for (const layer of drawing.layers) {
@@ -704,6 +959,22 @@ export function extractCadEquipmentFeatures(
       const swapped = inst.depthMeters > inst.widthMeters;
       const rotY = normalizeAngleRad(swapped ? inst.rotationY - Math.PI / 2 : inst.rotationY);
       const center: CadPointXZMeters = { x: inst.centerX, z: inst.centerZ };
+      // 空间框选过滤前置到标注检索与编号认领之前，既加速又彻底防止框外设备抢占编号
+      if (
+        activeRegionBounds &&
+        !isEquipmentFeatureInsideRegionBounds(
+          {
+            center,
+            lengthMeters: roundMeters(major),
+            depthMeters: roundMeters(minor),
+            rotationY: rotY,
+          },
+          activeRegionBounds,
+        )
+      ) {
+        filteredOutByRegionCount += 1;
+        continue;
+      }
       const nearby = findNearbyAnnotations(
         center,
         major / 2,
@@ -718,13 +989,14 @@ export function extractCadEquipmentFeatures(
         layerRole: layer.classification.role,
         nearbyTexts: nearby,
       });
-      const extractedCode = claimAssetCode(extractAssetCodeFromAnnotations(nearby));
+      const rawExtractedCode = extractAssetCodeFromAnnotations(nearby);
       const extractedDimensions = parseCadAnnotationDimensions(nearby);
-      const regionInfo = resolveFeatureRegionInfo(center, drawing, annotationZoneSeeds);
+      const regionInfo = applyRegionOverride(
+        resolveFeatureRegionInfo(center, drawing, annotationZoneSeeds),
+      );
       const blockLabel = inst.blockName?.trim() || layer.layerName;
 
       pushFeature({
-        featureId: `cad_eq_${features.length + 1}`,
         groupKey: buildBlockGroupKey(
           layer.layerName,
           inst.blockName ?? null,
@@ -735,13 +1007,13 @@ export function extractCadEquipmentFeatures(
         sourceKind: 'block_instance',
         layerName: layer.layerName,
         blockName: inst.blockName?.trim() || null,
-        displayLabel: extractedCode ? `${blockLabel} (${extractedCode})` : blockLabel,
+        rawExtractedCode,
+        formatDisplayLabel: (code) => (code ? `${blockLabel} (${code})` : blockLabel),
         center,
         groundYMeters: drawing.groundYMeters,
         lengthMeters: roundMeters(major),
         depthMeters: roundMeters(minor),
         rotationY: rotY,
-        extractedAssetCode: extractedCode,
         extractedDimensions,
         nearbyAnnotations: nearby,
         zoneName: regionInfo.zoneName,
@@ -770,6 +1042,10 @@ export function extractCadEquipmentFeatures(
       ) {
         continue;
       }
+      if (activeRegionBounds && !isEquipmentFeatureInsideRegionBounds(obb, activeRegionBounds)) {
+        filteredOutByRegionCount += 1;
+        continue;
+      }
 
       const nearby = findNearbyAnnotations(
         obb.center,
@@ -785,12 +1061,13 @@ export function extractCadEquipmentFeatures(
         layerRole: layer.classification.role,
         nearbyTexts: nearby,
       });
-      const extractedCode = claimAssetCode(extractAssetCodeFromAnnotations(nearby));
+      const rawExtractedCode = extractAssetCodeFromAnnotations(nearby);
       const extractedDimensions = parseCadAnnotationDimensions(nearby);
-      const regionInfo = resolveFeatureRegionInfo(obb.center, drawing, annotationZoneSeeds);
+      const regionInfo = applyRegionOverride(
+        resolveFeatureRegionInfo(obb.center, drawing, annotationZoneSeeds),
+      );
 
       pushFeature({
-        featureId: `cad_eq_${features.length + 1}`,
         groupKey: buildSizeClusterKey(
           layer.layerName,
           obb.lengthMeters,
@@ -802,15 +1079,16 @@ export function extractCadEquipmentFeatures(
         sourceKind: 'polyline_footprint',
         layerName: layer.layerName,
         blockName: null,
-        displayLabel: extractedCode
-          ? `${layer.layerName} (${extractedCode})`
-          : `${layer.layerName} (${obb.lengthMeters.toFixed(1)}×${obb.depthMeters.toFixed(1)}m)`,
+        rawExtractedCode,
+        formatDisplayLabel: (code) =>
+          code
+            ? `${layer.layerName} (${code})`
+            : `${layer.layerName} (${obb.lengthMeters.toFixed(1)}×${obb.depthMeters.toFixed(1)}m)`,
         center: obb.center,
         groundYMeters: drawing.groundYMeters,
         lengthMeters: obb.lengthMeters,
         depthMeters: obb.depthMeters,
         rotationY: obb.rotationY,
-        extractedAssetCode: extractedCode,
         extractedDimensions,
         nearbyAnnotations: nearby,
         zoneName: regionInfo.zoneName,
@@ -828,8 +1106,19 @@ export function extractCadEquipmentFeatures(
         if (poly.closed || features.length >= maxFeatures) continue;
         for (let i = 0; i < poly.points.length - 1; i += 1) {
           if (features.length >= maxFeatures) break;
-          const a = poly.points[i];
-          const b = poly.points[i + 1];
+          let a = poly.points[i];
+          let b = poly.points[i + 1];
+          const origSegLen = roundMeters(Math.hypot(b.x - a.x, b.z - a.z));
+          let wasClippedToShorter = false;
+          if (activeRegionBounds) {
+            const clipped = clipSegmentToRegionBoundsXZ(a, b, activeRegionBounds);
+            if (!clipped) {
+              filteredOutByRegionCount += 1;
+              continue;
+            }
+            [a, b] = clipped;
+            wasClippedToShorter = roundMeters(Math.hypot(b.x - a.x, b.z - a.z)) < origSegLen - 0.1;
+          }
           const dx = b.x - a.x;
           const dz = b.z - a.z;
           const segLen = roundMeters(Math.hypot(dx, dz));
@@ -847,30 +1136,41 @@ export function extractCadEquipmentFeatures(
             layer.layerName,
             drawing.annotations,
           );
-          const extractedCode = claimAssetCode(extractAssetCodeFromAnnotations(nearby));
-          const extractedDimensions = parseCadAnnotationDimensions(nearby);
-          const regionInfo = resolveFeatureRegionInfo(center, drawing, annotationZoneSeeds);
+          const rawExtractedCode = extractAssetCodeFromAnnotations(nearby);
+          const rawExtractedDims = parseCadAnnotationDimensions(nearby);
+          // 输送线段已被用户框选区域截短时，丢弃大于裁剪长度的整线原总长标注，防止拟合结果超出选框
+          const extractedDimensions =
+            wasClippedToShorter &&
+            rawExtractedDims?.lengthMeters !== undefined &&
+            rawExtractedDims.lengthMeters > segLen + 0.25
+              ? (() => {
+                  const rest = { ...rawExtractedDims };
+                  delete rest.lengthMeters;
+                  return Object.keys(rest).some((k) => k !== 'sourceAnnotationText') ? rest : null;
+                })()
+              : rawExtractedDims;
+          const regionInfo = applyRegionOverride(
+            resolveFeatureRegionInfo(center, drawing, annotationZoneSeeds),
+          );
           const convZoneSuffix = regionInfo.zoneName
             ? `::zone:${regionInfo.zoneName.trim().toLowerCase()}`
             : '';
 
           pushFeature({
-            featureId: `cad_eq_${features.length + 1}`,
             groupKey: `conv_line::${layer.layerName.trim().toLowerCase()}${convZoneSuffix}`,
             category: 'conveyor',
             categoryLabel: CAD_EQUIPMENT_CATEGORY_LABELS.conveyor,
             sourceKind: 'conveyor_segment',
             layerName: layer.layerName,
             blockName: null,
-            displayLabel: extractedCode
-              ? `输送段 (${extractedCode})`
-              : `${layer.layerName} 输送段`,
+            rawExtractedCode,
+            formatDisplayLabel: (code) =>
+              code ? `输送段 (${code})` : `${layer.layerName} 输送段`,
             center,
             groundYMeters: drawing.groundYMeters,
             lengthMeters: segLen,
             depthMeters: extractedDimensions?.widthMeters ?? 0.9,
             rotationY: rotY,
-            extractedAssetCode: extractedCode,
             extractedDimensions,
             nearbyAnnotations: nearby,
             zoneName: regionInfo.zoneName,
@@ -949,9 +1249,17 @@ export function extractCadEquipmentFeatures(
   groups.sort((a, b) => b.features.length - a.features.length);
 
   if (features.length === 0) {
-    warnings.push(
-      `未在图纸「${drawing.drawingName}」中提取到可识别的设备块或封闭设备轮廓；请确认 DXF 包含设备块 (INSERT) 或封闭多段线，或在对话中指定图层名。`,
-    );
+    if (activeRegionBounds) {
+      const spanW = roundMeters(activeRegionBounds.maxX - activeRegionBounds.minX);
+      const spanD = roundMeters(activeRegionBounds.maxZ - activeRegionBounds.minZ);
+      warnings.push(
+        `在框选区域「${activeRegionBounds.label}」（${spanW.toFixed(1)}m × ${spanD.toFixed(1)}m，X: ${activeRegionBounds.minX.toFixed(1)}~${activeRegionBounds.maxX.toFixed(1)}m, Z: ${activeRegionBounds.minZ.toFixed(1)}~${activeRegionBounds.maxZ.toFixed(1)}m）内未提取到可识别的设备块、闭合轮廓或输送段${filteredOutByRegionCount > 0 ? `（区域外存在 ${filteredOutByRegionCount} 处图纸设备）` : ''}；请扩大或调整框选范围，或切回全图识别。`,
+      );
+    } else {
+      warnings.push(
+        `未在图纸「${drawing.drawingName}」中提取到可识别的设备块或封闭设备轮廓；请确认 DXF 包含设备块 (INSERT) 或封闭多段线，或在对话中指定图层名。`,
+      );
+    }
   }
 
   return {

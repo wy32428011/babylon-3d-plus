@@ -1,5 +1,10 @@
 import { prepareSkyboxEnvironment } from '../assets/skyboxPreparationService.ts';
 import { registerSceneViewportDiagnosticBridge } from '../agent/ViewportDiagnosticBridge';
+import {
+  isCadRegionSelectionInteractive,
+  resolveTargetCadEntityForSelection,
+} from '../agent/cadRegionSelectionState';
+import { useCadRegionSelection } from './scene-view/useCadRegionSelection';
 import { skyboxRuntimeStatus } from '../loading/skyboxRuntimeStatus';
 import { createScenePerformanceReportHandlers } from './scene-view/scenePerformanceReports';
 import { getSceneProjectOpenContext, getSceneProjectOpenRecorder, finishProjectOpenTrace } from '../loading/projectOpenTrace';
@@ -390,6 +395,19 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
     gizmoRef,
     clickSnapshotRef,
     effectDrawingPointerRef,
+  });
+
+  useCadRegionSelection({
+    sceneSessionId,
+    runtimeMode,
+    entities: sceneDocument.entities,
+    runtimeReady,
+    runtimeReadyGeneration,
+    canvasRef,
+    viewportRef,
+    runtimeRef,
+    gizmoRef,
+    clickSnapshotRef,
   });
   const transformTool = useEditorStore((state) => state.transformTool);
   const transformSpace = useEditorStore((state) => state.transformSpace);
@@ -1742,6 +1760,63 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
         cadPlacementHighlightRuntime?.clear();
       },
       getActiveCadPlacementHighlightKey: () => activeCadHighlightKey,
+      focusCadDrawingTopView: (cadEntityId) => {
+        const curViewport = viewportRef.current;
+        const curScene = sceneDocumentRef.current;
+        if (!curViewport || curViewport.scene.isDisposed || !curScene) return false;
+        const target = resolveTargetCadEntityForSelection(curScene, cadEntityId);
+        if (!target) return false;
+        manualRoamRef.current?.setEnabled(false);
+        const span = Math.max(target.worldBounds.widthMeters, target.worldBounds.depthMeters, 4);
+        const radiusMeters = Math.max(6, span * 1.15);
+        const baseViewDist = curScene.sceneSettings.camera.viewDistance ?? 2000;
+        curViewport.setViewDistance(
+          Math.min(20000, Math.max(baseViewDist, Math.ceil(radiusMeters * 4))),
+        );
+        curViewport.applyCameraPose(
+          {
+            alpha: -Math.PI / 2,
+            beta: 0.08,
+            radius: radiusMeters,
+            target: {
+              x: target.worldBounds.centerX,
+              y: target.groundYMeters,
+              z: target.worldBounds.centerZ,
+            },
+          },
+          { animate: true },
+        );
+        return true;
+      },
+      focusCadRegionBounds: (bounds) => {
+        const curViewport = viewportRef.current;
+        if (!curViewport || curViewport.scene.isDisposed) return false;
+        manualRoamRef.current?.setEnabled(false);
+        const span = Math.max(bounds.widthMeters, bounds.depthMeters, 2.5);
+        const radiusMeters = Math.max(2.5, span * 0.72);
+        const curScene = sceneDocumentRef.current;
+        const baseViewDist = curScene?.sceneSettings.camera.viewDistance ?? 2000;
+        curViewport.setViewDistance(
+          Math.min(20000, Math.max(baseViewDist, Math.ceil(radiusMeters * 5))),
+        );
+        curViewport.focusOnBounds(
+          {
+            center: {
+              x: bounds.centerX,
+              y: Number.isFinite(bounds.groundYMeters) ? bounds.groundYMeters : 0,
+              z: bounds.centerZ,
+            },
+            radiusMeters,
+          },
+          {
+            animate: true,
+            maxRadiusMeters: Number.POSITIVE_INFINITY,
+            useModelFocusAngle: false,
+            ensureBoundsVisible: true,
+          },
+        );
+        return true;
+      },
     });
     const initializedPerformanceMonitor = performanceMonitor;
     const canvas = canvasRef.current;
@@ -2892,7 +2967,7 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
           onPointerDownCapture={handleEffectPathPointerDownCapture}
           onPointerMoveCapture={handleEffectPathPointerMoveCapture}
           onPointerUpCapture={handleEffectPathPointerUpCapture}
-          onDoubleClickCapture={event => { if (getEffectPathDrawing()) { event.preventDefault(); event.stopPropagation(); event.nativeEvent.stopImmediatePropagation(); } }}
+          onDoubleClickCapture={event => { if (getEffectPathDrawing() || isCadRegionSelectionInteractive()) { event.preventDefault(); event.stopPropagation(); event.nativeEvent.stopImmediatePropagation(); } }}
           onPointerDown={handleCanvasPointerDown}
           onPointerMove={handleCanvasPointerMove}
           onPointerUp={handleCanvasPointerUp}

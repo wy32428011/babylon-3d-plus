@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
@@ -13,6 +14,16 @@ import {
 } from '../../../../electron/shared/editorAgent';
 import { useEditorStore } from '../../store/editorStore';
 import { IconAgentSpark } from '../../ui/PrismIcons';
+import {
+  clearCadRegionSelection,
+  formatCadSelectionRegionText,
+  getCadRegionSelectionSnapshot,
+  requestCadRegionPlacement,
+  resolveTargetCadEntityForSelection,
+  startCadRegionSelection,
+  stopCadRegionSelectionMode,
+  subscribeCadRegionSelection,
+} from '../cadRegionSelectionState';
 import { useAgentLicenseLiteStore } from '../store/agentLicenseLiteStore';
 import {
   AGENT_DOCKED_DEFAULT_WIDTH,
@@ -28,6 +39,10 @@ import {
   type AgentResizeDirection,
 } from '../store/editorAgentStore';
 import { subscribeParametricWorkbenchSession } from '../workbenchSessionBridge';
+import {
+  triggerFocusCadDrawingTopView,
+  triggerFocusCadRegionBounds,
+} from '../ViewportDiagnosticBridge';
 import {
   buildEditorSceneContextSummary,
   formatAgentRemainingDays,
@@ -119,6 +134,11 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
   const sceneSessionId = useEditorStore((s) => s.sceneSessionId);
   const runtimeMode = useEditorStore((s) => s.runtimeMode);
   const hierarchySelectionIds = useEditorStore((s) => s.hierarchySelectionIds);
+  const cadRegionSelection = useSyncExternalStore(
+    subscribeCadRegionSelection,
+    getCadRegionSelectionSnapshot,
+    getCadRegionSelectionSnapshot,
+  );
   const [wbTick, setWbTick] = useState(0);
   useEffect(() => subscribeParametricWorkbenchSession(() => setWbTick((v) => v + 1)), []);
 
@@ -128,16 +148,27 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
   const sceneContext = useMemo(
     () => {
       void wbTick;
+      void cadRegionSelection.phase;
+      void cadRegionSelection.regionBounds;
       return buildEditorSceneContextSummary(scene, hierarchySelectionIds, {
         sceneSessionId,
         runtimeMode,
       });
     },
-    [hierarchySelectionIds, runtimeMode, scene, sceneSessionId, wbTick],
+    [
+      cadRegionSelection.phase,
+      cadRegionSelection.regionBounds,
+      hierarchySelectionIds,
+      runtimeMode,
+      scene,
+      sceneSessionId,
+      wbTick,
+    ],
   );
 
   const [showAllWorkflows, setShowAllWorkflows] = useState(true);
   const [showCadQuickOptions, setShowCadQuickOptions] = useState(false);
+  const [cadRegionNotice, setCadRegionNotice] = useState<string | null>(null);
   const [cadWallHeight, setCadWallHeight] = useState(6);
   const [cadWallThickness, setCadWallThickness] = useState(0.24);
   const [cadGenerateFloor, setCadGenerateFloor] = useState(true);
@@ -472,6 +503,51 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
     setLiveA11yAnnouncement('智能体悬浮窗口尺寸已调整');
   }, []);
 
+  const handleStartCadRegionSelect = useCallback(
+    (autoLaunchPlacementOnComplete: boolean) => {
+      if (!hasEditorAgentFeature(licenseStatus, 'agent.cad.build')) {
+        setLicenseDialogOpen(true);
+        return;
+      }
+      if (runtimeMode !== 'edit') {
+        setCadRegionNotice('请先退出运行预览回到编辑模式，再在 CAD 图纸上框选区域。');
+        return;
+      }
+      if (
+        cadRegionSelection.phase === 'selecting' ||
+        cadRegionSelection.phase === 'dragging'
+      ) {
+        stopCadRegionSelectionMode();
+        setCadRegionNotice(null);
+        return;
+      }
+      const target = resolveTargetCadEntityForSelection(scene);
+      if (!target) {
+        setCadRegionNotice('当前场景尚未导入 CAD/DXF 参考图，请先从工具栏导入 CAD 图纸。');
+        return;
+      }
+      setCadRegionNotice(null);
+      if (panelMaximized) {
+        setPanelMaximized(false);
+      }
+      startCadRegionSelection({
+        cadEntityId: target.cadEntityId,
+        drawingName: target.drawingName,
+        groundYMeters: target.groundYMeters,
+        autoLaunchPlacementOnComplete,
+      });
+    },
+    [
+      cadRegionSelection.phase,
+      licenseStatus,
+      panelMaximized,
+      runtimeMode,
+      scene,
+      setLicenseDialogOpen,
+      setPanelMaximized,
+    ],
+  );
+
   const handleTriggerQuickAction = useCallback(
     (workflowId: EditorAgentCopilotWorkflowId, prompt: string, requiredFeature: Parameters<typeof hasEditorAgentFeature>[1]) => {
       if (!hasEditorAgentFeature(licenseStatus, requiredFeature)) {
@@ -479,10 +555,23 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
         return;
       }
       const params: Record<string, unknown> = {};
+      let effectivePrompt = prompt;
       if (workflowId === 'cad_env_build') {
         params.wallHeightMeters = cadWallHeight;
         params.wallThicknessMeters = cadWallThickness;
         params.generateFloor = cadGenerateFloor;
+      } else if (
+        workflowId === 'cad_equipment_place' &&
+        cadRegionSelection.phase === 'selected' &&
+        cadRegionSelection.regionBounds
+      ) {
+        params.regionBounds = cadRegionSelection.regionBounds;
+        if (cadRegionSelection.cadEntityId) {
+          params.cadEntityId = cadRegionSelection.cadEntityId;
+        }
+        effectivePrompt = `请在已框选的 CAD 区域（${formatCadSelectionRegionText(
+          cadRegionSelection.regionBounds,
+        )}）内识别设备，匹配项目模型库并生成带参数自适应的模型摆放方案。`;
       } else if (workflowId === 'model_optimize') {
         params.scope = (sceneContext.selectedEntityIds?.length ?? 0) > 0 ? 'selected' : 'scene';
         params.selectedEntityIds = sceneContext.selectedEntityIds ?? [];
@@ -492,10 +581,13 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
         params.operationMode =
           (sceneContext.selectedEntityIds?.length ?? 0) > 0 ? 'grid_array' : 'orthogonal_align';
       }
-      void runQuickWorkflow(workflowId, prompt, params, sceneContext);
+      void runQuickWorkflow(workflowId, effectivePrompt, params, sceneContext);
     },
     [
       cadGenerateFloor,
+      cadRegionSelection.cadEntityId,
+      cadRegionSelection.phase,
+      cadRegionSelection.regionBounds,
       cadWallHeight,
       cadWallThickness,
       licenseStatus,
@@ -565,6 +657,11 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
     licenseStatus?.status === 'EXPIRING_SOON' || Boolean(licenseStatus?.expiringSoon);
   const knowledgeUnlocked = hasEditorAgentFeature(licenseStatus, 'agent.knowledge');
   const visionUnlocked = hasEditorAgentFeature(licenseStatus, 'agent.vision');
+  const cadBuildUnlocked = hasEditorAgentFeature(licenseStatus, 'agent.cad.build');
+  const isSelectingCadRegion =
+    cadRegionSelection.phase === 'selecting' || cadRegionSelection.phase === 'dragging';
+  const hasLockedCadRegion =
+    cadRegionSelection.phase === 'selected' && Boolean(cadRegionSelection.regionBounds);
   const visibleWorkflows = showAllWorkflows
     ? QUICK_COPILOT_ACTIONS
     : QUICK_COPILOT_ACTIONS.filter((a) => a.primary);
@@ -833,6 +930,28 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
           </span>
           <div style={{ display: 'flex', gap: 4 }}>
             <button
+              className={
+                isSelectingCadRegion || hasLockedCadRegion
+                  ? `${styles.iconBtn} ${styles.iconBtnActive}`
+                  : styles.iconBtn
+              }
+              data-cad-region-select-btn="true"
+              disabled={streaming}
+              onClick={() => handleStartCadRegionSelect(true)}
+              title={
+                cadBuildUnlocked
+                  ? '在 3D 视口导入的 CAD 图纸上直接按住左键框选目标区域，松手后自动针对该区域调用智能体摆放模型'
+                  : '需开通 agent.cad.build 功能包'
+              }
+              type="button"
+            >
+              {isSelectingCadRegion
+                ? '取消框选'
+                : hasLockedCadRegion
+                  ? '📐 重框CAD区域'
+                  : '📐 框选CAD区域摆模型'}
+            </button>
+            <button
               className={styles.iconBtn}
               onClick={() => setShowCadQuickOptions((v) => !v)}
               type="button"
@@ -944,6 +1063,7 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
               您可以直接点击上方全链路工作流，或用自然语言下达建厂、阵列、装配、巡检与发布验收指令：
             </span>
             <span>• “按 CAD 图纸生成 8 米车间（含门洞切分、AGV 仿真路网与安全光墙）”</span>
+            <span>• 点击上方「📐 框选CAD区域摆模型」，在图纸上直接拉出矩形区域即可定向摆放模型</span>
             <span>• “将选中的货架生成 2 排 × 6 列矩阵阵列，巷道净宽 1.8 米并自动递增唯一资产编码”</span>
             <span>• “一键配对堆垛机与两侧货格巷道号，并挂载本地已同步的中台大屏点击交互”</span>
             <span>• “生成全工段黄金区域视角、平滑自动巡检航线，并执行烘焙与发布前合规体检”</span>
@@ -1065,6 +1185,132 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
       </div>
 
       <footer className={styles.composerArea}>
+        {cadRegionNotice ? (
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 6,
+              padding: '5px 8px',
+              borderRadius: 6,
+              background: 'rgba(120, 53, 15, 0.36)',
+              border: '1px solid rgba(251, 191, 36, 0.45)',
+              color: '#fde68a',
+              fontSize: 11,
+            }}
+          >
+            <span>{cadRegionNotice}</span>
+            <button
+              className={styles.iconBtn}
+              onClick={() => setCadRegionNotice(null)}
+              type="button"
+            >
+              关闭
+            </button>
+          </div>
+        ) : null}
+
+        {isSelectingCadRegion ? (
+          <div
+            data-cad-selecting-banner="true"
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: 6,
+              padding: '6px 8px',
+              borderRadius: 6,
+              background: 'rgba(14, 116, 144, 0.24)',
+              border: '1px solid rgba(56, 189, 248, 0.55)',
+              color: '#e0f2fe',
+              fontSize: 11,
+            }}
+          >
+            <span>
+              📐 正在图纸「{cadRegionSelection.drawingName ?? 'CAD图纸'}」上框选区域：请在 3D 视口按住左键拖拽矩形
+              {cadRegionSelection.phase === 'dragging' && cadRegionSelection.regionBounds
+                ? `（${cadRegionSelection.regionBounds.widthMeters.toFixed(1)}×${cadRegionSelection.regionBounds.depthMeters.toFixed(1)}m）`
+                : ''}
+            </span>
+            <div style={{ display: 'flex', gap: 4 }}>
+              <button
+                className={styles.iconBtn}
+                onClick={() => triggerFocusCadDrawingTopView(cadRegionSelection.cadEntityId)}
+                type="button"
+              >
+                俯视CAD
+              </button>
+              <button
+                className={styles.iconBtn}
+                onClick={() => stopCadRegionSelectionMode()}
+                type="button"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {hasLockedCadRegion && cadRegionSelection.regionBounds ? (
+          <div
+            data-cad-selected-region-bar="true"
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: 6,
+              padding: '6px 8px',
+              borderRadius: 6,
+              background: 'rgba(6, 78, 59, 0.34)',
+              border: '1px solid rgba(16, 185, 129, 0.55)',
+              color: '#d1fae5',
+              fontSize: 11,
+            }}
+          >
+            <span>
+              ✦ 已框选 CAD 区域：{formatCadSelectionRegionText(cadRegionSelection.regionBounds)}
+            </span>
+            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+              <button
+                className={`${styles.iconBtn} ${styles.iconBtnActive}`}
+                data-cad-selected-place-btn="true"
+                disabled={streaming}
+                onClick={() =>
+                  requestCadRegionPlacement('drawer_button', cadRegionSelection.regionBounds)
+                }
+                type="button"
+              >
+                在此区域摆模型
+              </button>
+              <button
+                className={styles.iconBtn}
+                disabled={streaming}
+                onClick={() => handleStartCadRegionSelect(false)}
+                type="button"
+              >
+                重框
+              </button>
+              <button
+                className={styles.iconBtn}
+                onClick={() => triggerFocusCadRegionBounds(cadRegionSelection.regionBounds!)}
+                type="button"
+              >
+                聚焦
+              </button>
+              <button
+                className={styles.iconBtn}
+                onClick={() => clearCadRegionSelection()}
+                type="button"
+              >
+                清除
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         <div className={styles.contextBar}>
           <span>
             {sceneContext.activeParametricWorkbench
@@ -1074,6 +1320,21 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
                 } CAD · ${sceneContext.parametricEntityCount ?? 0} 参数化）`}
           </span>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {(sceneContext.cadEntityCount ?? 0) > 0 && !sceneContext.activeParametricWorkbench ? (
+              <button
+                className={
+                  isSelectingCadRegion || hasLockedCadRegion
+                    ? `${styles.iconBtn} ${styles.iconBtnActive}`
+                    : styles.iconBtn
+                }
+                disabled={streaming}
+                onClick={() => handleStartCadRegionSelect(false)}
+                title="在 3D 视口 CAD 图纸上框选区域，后续发送指令或点击摆放按钮将自动限定在该区域内"
+                type="button"
+              >
+                {isSelectingCadRegion ? '框选中…' : hasLockedCadRegion ? '已框CAD区' : '框选CAD区'}
+              </button>
+            ) : null}
             <button
               className={
                 attachViewportScreenshot

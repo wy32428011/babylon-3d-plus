@@ -8,6 +8,7 @@ import {
   type CadEnvPlanCardPayload,
   type CadEquipmentPlacementMode,
   type CadEquipmentPlacementPlanCardPayload,
+  type CadSelectionRegionBoundsMeters,
   type CadSemanticRole,
   type CinematicsPatrolPreviewCardPayload,
   type EditorAgentUiCard,
@@ -26,6 +27,12 @@ import {
   type WorkbenchAuthoringPreviewCardPayload,
 } from '../../../../../electron/shared/editorAgent';
 import { useEditorStore } from '../../../store/editorStore';
+import {
+  clearCadRegionSelection,
+  formatCadSelectionRegionText,
+  resolveTargetCadEntityForSelection,
+  startCadRegionSelection,
+} from '../../cadRegionSelectionState';
 import { useAgentLicenseLiteStore } from '../../store/agentLicenseLiteStore';
 import { useEditorAgentStore } from '../../store/editorAgentStore';
 import {
@@ -35,6 +42,7 @@ import {
   openAgentHostDialog,
   subscribeCadPlacementHighlightChange,
   triggerCadPlacementRegionHighlight,
+  triggerFocusCadRegionBounds,
 } from '../../ViewportDiagnosticBridge';
 import {
   getRegisteredParametricWorkbenchSessionHook,
@@ -1921,22 +1929,46 @@ export function CadEquipmentPlacementPlanCard({
     });
   }, [card.groups]);
 
-  const runRecalculate = async (nextOverrides: Record<string, GroupOverrideEntry>) => {
+  useEffect(() => {
+    setSelectedRegionFilterId((prev) => {
+      if (!prev) return null;
+      return (card.regions ?? []).some((reg) => reg.regionId === prev) ? prev : null;
+    });
+  }, [card.regions]);
+
+  const runRecalculate = async (
+    nextOverrides: Record<string, GroupOverrideEntry>,
+    extra?: {
+      regionBoundsOverride?: CadSelectionRegionBoundsMeters | null;
+      ignoreActiveRegionSelection?: boolean;
+    },
+  ) => {
     const seq = ++recalcSeqRef.current;
     setRecalculating(true);
     try {
       const mod = await import('../../toolRegistry');
+      const scopeChanged = Boolean(extra && 'regionBoundsOverride' in extra);
+      const effectiveRegionBounds = scopeChanged
+        ? (extra?.regionBoundsOverride ?? null)
+        : (card.options.regionBounds ?? null);
       const updated = await mod.recalculateCadEquipmentPlacementForCard({
-        planId: card.planId,
+        ...(scopeChanged ? {} : { planId: card.planId }),
         cadEntityId: card.cadEntityId,
         elevationOffsetMeters: card.elevationOffsetMeters,
         autoFitParameters: card.options.autoFitParameters,
         skipExistingWithinMeters: card.options.skipExistingWithinMeters,
         zoneNameFilter: card.options.zoneNameFilter,
         layerFilter: card.options.layerFilter,
+        regionBounds: effectiveRegionBounds,
+        ignoreActiveRegionSelection:
+          extra?.ignoreActiveRegionSelection ?? !effectiveRegionBounds,
         groupOverrides: nextOverrides,
       });
       if (updated && seq === recalcSeqRef.current) {
+        if (scopeChanged) {
+          setSelectedRegionFilterId(null);
+          clearActiveCadPlacementRegionHighlight();
+        }
         updateCadEquipmentPlacementCardInMessages(card.planId, updated);
       }
     } finally {
@@ -1944,6 +1976,21 @@ export function CadEquipmentPlacementPlanCard({
         setRecalculating(false);
       }
     }
+  };
+
+  const handleStartRegionSelectionFromCard = () => {
+    const editorState = useEditorStore.getState();
+    const target = resolveTargetCadEntityForSelection(editorState.scene, card.cadEntityId);
+    if (!target) return;
+    if (useEditorAgentStore.getState().panelMaximized) {
+      useEditorAgentStore.getState().setPanelMaximized(false);
+    }
+    startCadRegionSelection({
+      cadEntityId: target.cadEntityId,
+      drawingName: target.drawingName,
+      groundYMeters: target.groundYMeters,
+      autoLaunchPlacementOnComplete: true,
+    });
   };
 
   const applyGroupOverridePatch = (
@@ -1985,6 +2032,87 @@ export function CadEquipmentPlacementPlanCard({
       </div>
 
       <div className={styles.cardSummary}>{card.summary}</div>
+
+      {card.options.regionBounds ? (
+        <div
+          className={styles.itemRow}
+          data-cad-card-region-bounds="true"
+          style={{
+            background: 'rgba(6, 78, 59, 0.28)',
+            border: '1px solid rgba(16, 185, 129, 0.48)',
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: 6,
+            }}
+          >
+            <strong style={{ color: '#a7f3d0', fontSize: 11.5 }}>
+              📐 框选 CAD 范围：{formatCadSelectionRegionText(card.options.regionBounds)}
+            </strong>
+            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+              <button
+                className={styles.iconBtn}
+                onClick={() => triggerFocusCadRegionBounds(card.options.regionBounds!)}
+                type="button"
+              >
+                聚焦选区
+              </button>
+              <button
+                className={styles.iconBtn}
+                data-cad-card-reselect-region="true"
+                disabled={isRecalculating}
+                onClick={handleStartRegionSelectionFromCard}
+                type="button"
+              >
+                重新框选区域
+              </button>
+              <button
+                className={styles.iconBtn}
+                data-cad-card-reset-full-drawing="true"
+                disabled={isRecalculating}
+                onClick={() => {
+                  clearCadRegionSelection();
+                  void runRecalculate(groupOverrides, {
+                    regionBoundsOverride: null,
+                    ignoreActiveRegionSelection: true,
+                  });
+                }}
+                type="button"
+              >
+                切回全图摆放
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 6,
+            flexWrap: 'wrap',
+          }}
+        >
+          <span style={{ fontSize: 11, color: '#94a3b8' }}>
+            当前按整张 CAD 图纸规划；如需仅在局部区域摆放，可直接到图纸上框选：
+          </span>
+          <button
+            className={styles.iconBtn}
+            data-cad-card-start-region-select="true"
+            disabled={isRecalculating}
+            onClick={handleStartRegionSelectionFromCard}
+            type="button"
+          >
+            📐 在 CAD 上框选局部区域
+          </button>
+        </div>
+      )}
 
       <div className={styles.metricGrid}>
         <div className={styles.metricCell}>

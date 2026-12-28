@@ -1,5 +1,14 @@
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { hasEditorAgentFeature } from '../../../../electron/shared/editorAgent';
+import { useEditorStore } from '../../store/editorStore';
+import {
+  clearCadRegionSelection,
+  formatCadSelectionRegionText,
+  setCadRegionPlacementBusy,
+  setCadRegionSelectionNotice,
+  subscribeCadRegionPlacementRequest,
+} from '../cadRegionSelectionState';
 import {
   getWindowEditorAgentApi,
   resolveAgentEntryVisibility,
@@ -7,6 +16,7 @@ import {
 } from '../store/agentLicenseLiteStore';
 import { useEditorAgentStore } from '../store/editorAgentStore';
 import { clearActiveCadPlacementRegionHighlight } from '../ViewportDiagnosticBridge';
+import { buildEditorSceneContextSummary } from './agentUiUtils';
 import { EditorAgentDrawer } from './EditorAgentDrawer';
 import { EditorAgentFloatingOrb } from './EditorAgentFloatingOrb';
 import { EditorAgentKnowledgeDialog } from './EditorAgentKnowledgeDialog';
@@ -23,9 +33,11 @@ export function EditorAgentHost() {
   const licenseStatus = useAgentLicenseLiteStore((s) => s.licenseStatus);
   const drawerOpen = useAgentLicenseLiteStore((s) => s.drawerOpen);
   const setDrawerOpen = useAgentLicenseLiteStore((s) => s.setDrawerOpen);
+  const setLicenseDialogOpen = useAgentLicenseLiteStore((s) => s.setLicenseDialogOpen);
   const toggleDrawer = useAgentLicenseLiteStore((s) => s.toggleDrawer);
 
   const displayMode = useEditorAgentStore((s) => s.displayMode);
+  const streaming = useEditorAgentStore((s) => s.streaming);
   const modelConfigDialogOpen = useEditorAgentStore((s) => s.modelConfigDialogOpen);
   const setModelConfigDialogOpen = useEditorAgentStore((s) => s.setModelConfigDialogOpen);
   const knowledgeDialogOpen = useEditorAgentStore((s) => s.knowledgeDialogOpen);
@@ -88,6 +100,64 @@ export function EditorAgentHost() {
     if (typeof document === 'undefined') return;
     setDockTarget(document.getElementById(EDITOR_AGENT_DOCK_SLOT_ID));
   }, [displayMode, drawerOpen]);
+
+  useEffect(() => {
+    setCadRegionPlacementBusy(streaming);
+    return () => {
+      setCadRegionPlacementBusy(false);
+    };
+  }, [streaming]);
+
+  useEffect(() => {
+    if (!visibility.licensed) {
+      clearCadRegionSelection();
+      return undefined;
+    }
+
+    const unsubPlacement = subscribeCadRegionPlacementRequest((event) => {
+      const latestLicense = useAgentLicenseLiteStore.getState().licenseStatus;
+      if (!hasEditorAgentFeature(latestLicense, 'agent.cad.build')) {
+        setLicenseDialogOpen(true);
+        return;
+      }
+      const editorState = useEditorStore.getState();
+      if (editorState.runtimeMode !== 'edit') {
+        setCadRegionSelectionNotice('请先退出运行预览回到编辑模式，再调用智能体在此区域摆放模型。');
+        return;
+      }
+      setDrawerOpen(true);
+      const agentState = useEditorAgentStore.getState();
+      if (agentState.streaming) {
+        setCadRegionSelectionNotice('智能体正在执行上一个任务，请稍候完成后再点击“用智能体在此区域摆模型”。');
+        return;
+      }
+      setCadRegionSelectionNotice(null);
+      const sceneContext = buildEditorSceneContextSummary(
+        editorState.scene,
+        editorState.hierarchySelectionIds,
+        {
+          sceneSessionId: editorState.sceneSessionId,
+          runtimeMode: editorState.runtimeMode,
+        },
+      );
+      const regionText = formatCadSelectionRegionText(event.regionBounds);
+      const promptLabel = `请在已框选的 CAD 区域（${regionText}）内识别设备，自动匹配模型库并生成带参数自适应的模型摆放方案。`;
+      void agentState.runQuickWorkflow(
+        'cad_equipment_place',
+        promptLabel,
+        {
+          regionBounds: event.regionBounds,
+          ...(event.cadEntityId ? { cadEntityId: event.cadEntityId } : {}),
+        },
+        sceneContext,
+      );
+    });
+
+    return () => {
+      unsubPlacement();
+      clearCadRegionSelection();
+    };
+  }, [setDrawerOpen, setLicenseDialogOpen, visibility.licensed]);
 
   useEffect(() => {
     if (!visibility.showDrawer) {

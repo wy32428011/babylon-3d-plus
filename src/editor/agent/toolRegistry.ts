@@ -5,6 +5,7 @@ import type {
   CadEnvPlanCardPayload,
   CadEquipmentCategory,
   CadEquipmentPlacementPlanCardPayload,
+  CadSelectionRegionBoundsMeters,
   CadSemanticRole,
   EditorAgentApi,
   EditorAgentCopilotWorkflowId,
@@ -23,6 +24,10 @@ import type { SceneDocument } from '../model/SceneDocument';
 import type { SceneModelEntranceEffect } from '../model/sceneModelEntrance';
 import type { SceneModelStatisticsSnapshot } from '../model/sceneModelStatistics';
 import { useEditorStore } from '../store/editorStore';
+import {
+  getCadRegionSelectionSnapshot,
+  normalizeCadSelectionRegionBounds,
+} from './cadRegionSelectionState';
 import {
   analyzeImportedCad,
   applyCadEnvironmentPlan,
@@ -438,6 +443,69 @@ export async function recalculateCadAlignmentPreviewForCard(
   return card;
 }
 
+function resolveEffectiveCadEntityIdForRegionTool(
+  args: Record<string, unknown>,
+  scene: SceneDocument,
+): string | undefined {
+  if (typeof args.cadEntityId === 'string' && args.cadEntityId.trim()) {
+    return args.cadEntityId.trim();
+  }
+  if (args.regionBounds && typeof args.regionBounds === 'object' && !Array.isArray(args.regionBounds)) {
+    const rbCadId = (args.regionBounds as Record<string, unknown>).cadEntityId;
+    if (typeof rbCadId === 'string' && rbCadId.trim() && scene.entities[rbCadId.trim()]?.components.cadReference) {
+      return rbCadId.trim();
+    }
+  }
+  if (args.ignoreActiveRegionSelection !== true) {
+    const activeSelection = getCadRegionSelectionSnapshot();
+    if (
+      activeSelection.phase === 'selected' &&
+      activeSelection.regionBounds &&
+      activeSelection.cadEntityId &&
+      scene.entities[activeSelection.cadEntityId]?.components.cadReference
+    ) {
+      return activeSelection.cadEntityId;
+    }
+  }
+  return undefined;
+}
+
+function resolveEffectiveCadRegionBounds(
+  rawArg: unknown,
+  ignoreActiveSelection: boolean,
+  targetCadEntityId: string,
+  targetDrawingName: string,
+  groundYMeters: number,
+): CadSelectionRegionBoundsMeters | null {
+  if (rawArg && typeof rawArg === 'object' && !Array.isArray(rawArg)) {
+    const rec = rawArg as Record<string, unknown>;
+    const normalized = normalizeCadSelectionRegionBounds({
+      minX: typeof rec.minX === 'number' ? rec.minX : undefined,
+      maxX: typeof rec.maxX === 'number' ? rec.maxX : undefined,
+      minZ: typeof rec.minZ === 'number' ? rec.minZ : undefined,
+      maxZ: typeof rec.maxZ === 'number' ? rec.maxZ : undefined,
+      groundYMeters: typeof rec.groundYMeters === 'number' ? rec.groundYMeters : groundYMeters,
+      cadEntityId: typeof rec.cadEntityId === 'string' ? rec.cadEntityId : targetCadEntityId,
+      drawingName: typeof rec.drawingName === 'string' ? rec.drawingName : targetDrawingName,
+      label: typeof rec.label === 'string' ? rec.label : null,
+    });
+    if (normalized) return normalized;
+  }
+
+  if (ignoreActiveSelection) return null;
+  const activeSelection = getCadRegionSelectionSnapshot();
+  if (activeSelection.phase !== 'selected' || !activeSelection.regionBounds) {
+    return null;
+  }
+  if (
+    activeSelection.cadEntityId &&
+    activeSelection.cadEntityId !== targetCadEntityId
+  ) {
+    return null;
+  }
+  return activeSelection.regionBounds;
+}
+
 /** 供「CAD 模型设备摆放」卡片在用户修改设备组模型绑定、摆放模式、朝向或参数适配开关后原地无损刷新方案。 */
 export async function recalculateCadEquipmentPlacementForCard(
   options: Omit<
@@ -445,6 +513,7 @@ export async function recalculateCadEquipmentPlacementForCard(
     'scene' | 'drawing' | 'availableLibraryAssets'
   > & {
     cadEntityId?: string;
+    ignoreActiveRegionSelection?: boolean;
   },
   adapter: EditorAgentHostAdapter = createDefaultEditorAgentHostAdapter(),
 ): Promise<CadEquipmentPlacementPlanCardPayload | null> {
@@ -460,8 +529,14 @@ export async function recalculateCadEquipmentPlacementForCard(
   const libraryAssets =
     snapshot.projectAssets ??
     (adapter.loadLibraryAssets ? await adapter.loadLibraryAssets() : undefined);
+  const resolvedRegionBounds = options.ignoreActiveRegionSelection
+    ? null
+    : options.regionBounds !== undefined
+      ? options.regionBounds
+      : null;
   const { card } = previewCadEquipmentPlacementPlan({
     ...options,
+    regionBounds: resolvedRegionBounds,
     scene: snapshot.scene,
     drawing: analysis.primaryDrawing,
     availableLibraryAssets: libraryAssets,
@@ -652,10 +727,7 @@ export async function invokeEditorAgentRendererTool(
       }
 
       case 'inspect_cad_equipment_features': {
-        const cadEntityId =
-          typeof args.cadEntityId === 'string' && args.cadEntityId.trim()
-            ? args.cadEntityId.trim()
-            : undefined;
+        const cadEntityId = resolveEffectiveCadEntityIdForRegionTool(args, scene);
         const parseResultsByEntityId = adapter.loadCadParseResults
           ? await adapter.loadCadParseResults(scene, cadEntityId)
           : {};
@@ -671,6 +743,13 @@ export async function invokeEditorAgentRendererTool(
         const libraryAssets =
           projectAssets ??
           (adapter.loadLibraryAssets ? await adapter.loadLibraryAssets() : []);
+        const effectiveRegionBounds = resolveEffectiveCadRegionBounds(
+          args.regionBounds,
+          args.ignoreActiveRegionSelection === true,
+          analysis.primaryDrawing.cadEntityId,
+          analysis.primaryDrawing.drawingName,
+          analysis.primaryDrawing.groundYMeters,
+        );
         const extraction = extractCadEquipmentFeatures(analysis.primaryDrawing, {
           zoneNameFilter:
             typeof args.zoneNameFilter === 'string' ? args.zoneNameFilter : null,
@@ -678,6 +757,7 @@ export async function invokeEditorAgentRendererTool(
           categoryFilter: extractStringArray(args.categoryFilter) as
             | CadEquipmentCategory[]
             | undefined,
+          regionBounds: effectiveRegionBounds,
         });
         const groupsWithMatches = extraction.groups.map((g) => ({
           groupKey: g.groupKey,
@@ -693,10 +773,13 @@ export async function invokeEditorAgentRendererTool(
         return {
           invocationId,
           ok: true,
-          summary: `已从图纸「${extraction.drawingName}」提取 ${extraction.totalGroups} 类设备共 ${extraction.totalFeatures} 处图元（含块名、主轴朝向与邻近编号/尺寸标注）。`,
+          summary: effectiveRegionBounds
+            ? `已从图纸「${extraction.drawingName}」框选区域（${effectiveRegionBounds.widthMeters.toFixed(1)}×${effectiveRegionBounds.depthMeters.toFixed(1)}m）提取 ${extraction.totalGroups} 类设备共 ${extraction.totalFeatures} 处图元。`
+            : `已从图纸「${extraction.drawingName}」提取 ${extraction.totalGroups} 类设备共 ${extraction.totalFeatures} 处图元（含块名、主轴朝向与邻近编号/尺寸标注）。`,
           data: {
             cadEntityId: extraction.cadEntityId,
             drawingName: extraction.drawingName,
+            ...(effectiveRegionBounds ? { regionBounds: effectiveRegionBounds } : {}),
             totalGroups: extraction.totalGroups,
             totalFeatures: extraction.totalFeatures,
             groups: groupsWithMatches,
@@ -815,10 +898,7 @@ export async function invokeEditorAgentRendererTool(
       }
 
       case 'preview_cad_equipment_placement': {
-        const cadEntityId =
-          typeof args.cadEntityId === 'string' && args.cadEntityId.trim()
-            ? args.cadEntityId.trim()
-            : undefined;
+        const cadEntityId = resolveEffectiveCadEntityIdForRegionTool(args, scene);
         const parseResultsByEntityId = adapter.loadCadParseResults
           ? await adapter.loadCadParseResults(scene, cadEntityId)
           : {};
@@ -841,6 +921,14 @@ export async function invokeEditorAgentRendererTool(
             ? (args.groupOverrides as Record<string, CadEquipmentGroupUserOverride>)
             : undefined;
 
+        const effectiveRegionBounds = resolveEffectiveCadRegionBounds(
+          args.regionBounds,
+          args.ignoreActiveRegionSelection === true,
+          analysis.primaryDrawing.cadEntityId,
+          analysis.primaryDrawing.drawingName,
+          analysis.primaryDrawing.groundYMeters,
+        );
+
         const { card, frozenPlan } = previewCadEquipmentPlacementPlan({
           scene,
           drawing: analysis.primaryDrawing,
@@ -851,6 +939,7 @@ export async function invokeEditorAgentRendererTool(
           categoryFilter: extractStringArray(args.categoryFilter) as
             | CadEquipmentCategory[]
             | undefined,
+          regionBounds: effectiveRegionBounds,
           ...(typeof args.elevationOffsetMeters === 'number'
             ? { elevationOffsetMeters: args.elevationOffsetMeters }
             : {}),
@@ -869,7 +958,9 @@ export async function invokeEditorAgentRendererTool(
                 sceneSessionId: sceneSessionId ?? null,
                 entityImpactCount: frozenPlan.placements.length,
                 toolName: 'apply_cad_equipment_placement',
-                title: `确认按 CAD 摆放模型设备：${frozenPlan.drawingName}`,
+                title: effectiveRegionBounds
+                  ? `确认在 CAD 框选区域摆放模型设备：${frozenPlan.drawingName}`
+                  : `确认按 CAD 摆放模型设备：${frozenPlan.drawingName}`,
                 summary: card.summary,
                 requiredFeatures: ['agent.tools.write', 'agent.cad.build'],
                 frozenArgs: { frozenPlan },
@@ -885,6 +976,7 @@ export async function invokeEditorAgentRendererTool(
           summary: card.summary,
           data: {
             planId: card.planId,
+            ...(effectiveRegionBounds ? { regionBounds: effectiveRegionBounds } : {}),
             counts: card.counts,
             warnings: card.warnings,
           },

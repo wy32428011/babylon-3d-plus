@@ -1542,6 +1542,18 @@ export const useEditorAgentStore = create<EditorAgentStoreState>((set, get) => (
       set({ lastError: '当前摆放方案无可创建的设备实体，请先在卡片中为未匹配设备组选择模型或切换占位体块后刷新。' });
       return null;
     }
+    const frozenRecord = card.frozenPlan as {
+      rootFolderName?: string;
+      regionBounds?: {
+        minX: number;
+        maxX: number;
+        minZ: number;
+        maxZ: number;
+        widthMeters: number;
+        depthMeters: number;
+      } | null;
+    };
+    const regionBounds = card.options.regionBounds ?? frozenRecord.regionBounds ?? null;
     return get().issueCardConfirmation(
       {
         supersedeConfirmToken: card.confirmToken ?? null,
@@ -1549,12 +1561,25 @@ export const useEditorAgentStore = create<EditorAgentStoreState>((set, get) => (
         sceneSessionId: sceneSessionId ?? null,
         entityImpactCount: totalCount,
         toolName: 'apply_cad_equipment_placement',
-        title: `确认按 CAD 摆放模型设备（${card.drawingName}）`,
+        title: regionBounds
+          ? `确认在 CAD 框选区域摆放模型设备（${card.drawingName}）`
+          : `确认按 CAD 摆放模型设备（${card.drawingName}）`,
         summary: card.summary,
         requiredFeatures: ['agent.tools.write', 'agent.cad.build'],
         frozenArgs: { frozenPlan: card.frozenPlan },
         previewItems: [
           { label: '目标图纸', value: card.drawingName },
+          ...(regionBounds
+            ? [
+                {
+                  label: '框选范围',
+                  value: `${regionBounds.widthMeters.toFixed(1)}m × ${regionBounds.depthMeters.toFixed(1)}m (X: ${regionBounds.minX.toFixed(1)}~${regionBounds.maxX.toFixed(1)}m, Z: ${regionBounds.minZ.toFixed(1)}~${regionBounds.maxZ.toFixed(1)}m)`,
+                },
+              ]
+            : []),
+          ...(typeof frozenRecord.rootFolderName === 'string' && frozenRecord.rootFolderName.trim()
+            ? [{ label: '归属分组', value: frozenRecord.rootFolderName.trim() }]
+            : []),
           { label: '真实模型设备', value: `${card.counts.totalPlannedModels} 台` },
           ...(card.counts.totalPlannedPlaceholders > 0
             ? [{ label: '3D 占位体块', value: `${card.counts.totalPlannedPlaceholders} 个` }]
