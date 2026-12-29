@@ -2782,7 +2782,8 @@ export class AgentOrchestratorService {
         '6. CAD 场景构建与立库建模工作流指引（严格遵循 ZENDING 立库建模五步规范：确定基底→识别校准→摆放补齐→加载复核→诚实交付）：\n' +
         '   - 已有模型对齐 CAD 或 CAD 对齐模型：调用 preview_align_models_to_cad；\n' +
         '   - 按 CAD 摆放真实模型设备（含横梁式货架排/双深识别、双立柱堆垛机导轨识别、链条机 7 顶点箭头流向与 4 位数字编号、未匹配证据项 unresolved）：调用 preview_cad_equipment_placement；\n' +
-        '   - 【交接站台必查红线】堆垛机上下架交接站台链条机默认必须关闭「显示挡板A」(showPlateA=false) 与「显示挡板B」(showPlateB=false)，生成后仍须提醒用户逐台复核；普通输送段按各自设计保留不误关。对已有场景核查或批量关闭交接站台挡板时，优先调用 audit_warehouse_cad_scene 与 preview_fix_handoff_baffles；\n' +
+        '   - 【交接站台必查红线】双立柱堆垛机无 modelForwardAxis 时轨道默认沿局部 +Z 从端头延伸；交接站台链条机兼容「双侧全关（showPlateA=false, showPlateB=false）」与「靠堆垛机一侧关闭、外侧保留防滑落」两种真实立库工况，普通输送段按各自设计保留不误关。对已有场景核查或批量关闭交接站台挡板时，优先调用 audit_warehouse_cad_scene 与 preview_fix_handoff_baffles；\n' +
+        '   - 【参考样板场景校准】用户要求参考一份已搭好的 .scene.json 或用当前成品场景校准 CAD 识别/选模/落地标高/缩放/参数默认值时，调用 load_cad_reference_scene 或 inspect_cad_reference_scene；\n' +
         '   - 按 CAD 轮廓/标注调准已有设备参数：调用 preview_fit_parameters_to_cad；搭建厂房围护/门洞/AGV路网/安全光墙：调用 plan_cad_environment；核验模型与 CAD 贴合度：调用 audit_cad_scene_alignment；\n' +
         '   - 遇到 digital-twin-publish:recoverModels 或模型发布缺项时调用 audit_bake_and_publish_readiness 并结合五步规范指导；\n' +
         '   - 【诚实交付原则】仅报告能从图纸/场景数据确认的结论，满载入库扫掠、RGV 短停、翻转线运动包络、LED 门架净口、绕库巡检完整一圈净空等未在运行预览实测的项目必须明确标注为「待视口/运行预览实测核验」。',
@@ -2793,6 +2794,10 @@ export class AgentOrchestratorService {
       const regionText = region
         ? `，已框选 CAD 目标区域=${region.drawingName ?? 'CAD图纸'} ${region.widthMeters.toFixed(1)}m×${region.depthMeters.toFixed(1)}m (X:${region.minX.toFixed(2)}~${region.maxX.toFixed(2)}m, Z:${region.minZ.toFixed(2)}~${region.maxZ.toFixed(2)}m, Y=${region.groundYMeters.toFixed(2)}m${region.cadEntityId ? `, cadEntityId=${region.cadEntityId}` : ''})——当用户要求在该区域/选区/这里摆放或分析模型时，必须传入 regionBounds（若用户已指定具体模型或类型，可传入 preferredAssetPath / preferredPlacementMode / categoryFilter）；当用户尚未说明放入什么模型且仅询问建议时，应先结合模型库询问或推荐候选用模；当用户明确要求“全图/整张图纸/忽略框选”时，必须传入 ignoreActiveRegionSelection: true`
         : '';
+      const refScene = sceneContext.activeCadReferenceScene;
+      const refSceneText = refScene
+        ? `，已关联参考样板场景=「${refScene.sceneName}」（${refScene.modelGroupCount} 类官方模型、主标高 Y=${refScene.dominantGroundYMeters.toFixed(3)}m、${refScene.textAnchorCount} 条中文锚点${refScene.nonUnitScaleModels.length > 0 ? `、非单位缩放：${refScene.nonUnitScaleModels.map((m) => `${m.officialName}(${m.scale.join(',')})`).join('、')}` : ''}）——CAD 识别、选模与摆放会自动复用该样板的官方名、参数默认值、落地标高与缩放比例`
+        : '';
       sections.push(
         `当前编辑器上下文：场景名=${sceneContext.sceneName ?? '未命名'}，` +
           `运行模式=${sceneContext.runtimeMode ?? 'edit'}，` +
@@ -2800,7 +2805,7 @@ export class AgentOrchestratorService {
           `选中实体=${sceneContext.selectedEntityNames?.join(', ') || sceneContext.selectedEntityIds?.join(', ') || '无'}，` +
           `CAD 图纸实体=${sceneContext.cadEntityCount ?? 0}，` +
           `参数化实体=${sceneContext.parametricEntityCount ?? 0}，` +
-          `活跃参数化工作台=${sceneContext.activeParametricWorkbench ? '是' : '否'}${regionText}。`,
+          `活跃参数化工作台=${sceneContext.activeParametricWorkbench ? '是' : '否'}${regionText}${refSceneText}。`,
       );
     }
 

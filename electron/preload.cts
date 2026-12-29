@@ -496,6 +496,7 @@ if (isTrustedPreloadPage()) contextBridge.exposeInMainWorld('editorApi', {
       ipcRenderer.invoke('editor-agent:confirm:consume', request),
     cancelConfirmation: (request: EditorAgentCancelConfirmationRequest) =>
       ipcRenderer.invoke('editor-agent:confirm:cancel', request),
+    pickReferenceSceneFile: () => ipcRenderer.invoke('editor-agent:cad:pickReferenceSceneFile'),
   } satisfies EditorAgentApi,
   openNewEditorInstance: (): Promise<OpenNewEditorInstanceResult> => ipcRenderer.invoke('app:openNewEditorInstance'),
   getGpuProcessMemoryMetrics: (): Promise<import('./ipc/gpuProcessMemoryIpc.js').GpuProcessMemoryMetrics> =>

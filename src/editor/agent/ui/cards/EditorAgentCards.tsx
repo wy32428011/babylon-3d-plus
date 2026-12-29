@@ -2050,6 +2050,9 @@ export function CadEquipmentPlacementPlanCard({
             图纸：{card.drawingName} · 单位：{card.sourceUnitName}（×{card.unitScaleToMeters}）
             {regions.length > 0 ? ` · 共划分 ${regions.length} 个空间区域` : ''}
             {card.options.zoneNameFilter ? ` · 分区筛选：${card.options.zoneNameFilter}` : ''}
+            {card.referenceSceneName
+              ? ` · 参考样板：${card.referenceSceneName}${card.referenceSceneCalibratedCount ? `（已校准 ${card.referenceSceneCalibratedCount} 台）` : ''}`
+              : ''}
           </div>
         </div>
         <span className={styles.cardTag}>

@@ -1,9 +1,11 @@
 import type { EditorAgentToolDefinition } from '../../../../electron/shared/editorAgent.ts';
 
 export * from '../managedAssetPath.ts';
+export * from '../cadReferenceSceneState.ts';
 export * from './cadLayerClassifier.ts';
 export * from './rawDxfExtractor.ts';
 export * from './analyzeImportedCad.ts';
+export * from './cadReferenceSceneCalibrator.ts';
 export * from './cadWarehouseRecognizer.ts';
 export * from './cadEquipmentExtractor.ts';
 export * from './cadParametricFittingEngine.ts';
@@ -12,6 +14,62 @@ export * from './cadEquipmentPlacementEngine.ts';
 export * from './cadWarehouseAudit.ts';
 export * from './generateCadEnvironmentPlan.ts';
 export * from './applyCadEnvironmentPlan.ts';
+
+/** 供渲染进程 `toolRegistry` 注册的 CAD 参考样板场景校准 L0 工具定义。 */
+export const CAD_REFERENCE_SCENE_TOOL_DEFINITIONS: readonly EditorAgentToolDefinition[] = [
+  {
+    name: 'load_cad_reference_scene',
+    title: '加载或关联参考样板场景（.scene.json）校准配置',
+    description:
+      '只读学习一份已搭好的 .scene.json 场景（或当前已打开的成品场景）作为参考样板，自动提取常用模型官方名、参数默认值、落地标高 Y、非单位缩放（如 0.01）、堆垛机朝向习惯与中文文字锚点映射，并立即用于后续 CAD 识别、选模推荐与摆放参数拟合（支持全图与 3D 视口 CAD 框选区域）。',
+    riskTier: 'L0',
+    requiredFeatures: ['agent.chat', 'agent.cad.build'],
+    executesIn: 'renderer',
+    domain: 'cad',
+    parametersSchema: {
+      type: 'object',
+      properties: {
+        useCurrentScene: {
+          type: 'boolean',
+          description: '设为 true 时直接将当前已打开的场景学习为参考样板。',
+        },
+        sceneJson: {
+          type: 'string',
+          description: '可选直接传入参考样板 .scene.json 文本内容。',
+        },
+        sourceLabel: {
+          type: 'string',
+          description: '可选样板显示名称或来源文件名。',
+        },
+        openFileDialog: {
+          type: 'boolean',
+          description: '设为 true（或未传 useCurrentScene/sceneJson）时在桌面端弹出本地 .scene.json 只读选择对话框。',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'inspect_cad_reference_scene',
+    title: '查看或清除当前关联的 CAD 参考样板校准档案',
+    description:
+      '查看当前已关联参考样板学到的模型配置（官方名、参数默认值、落地标高 Y、缩放、朝向与文字锚点映射），或传入 clear=true 清除参考样板关联。',
+    riskTier: 'L0',
+    requiredFeatures: ['agent.chat', 'agent.cad.build'],
+    executesIn: 'renderer',
+    domain: 'cad',
+    parametersSchema: {
+      type: 'object',
+      properties: {
+        clear: {
+          type: 'boolean',
+          description: '设为 true 时解除当前参考样板场景关联。',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+];
 
 /** 供渲染进程 `toolRegistry` 直接注册的 CAD 场景构建全套 L0 / L1 / L2 工具定义。 */
 export const CAD_AGENT_TOOL_DEFINITIONS: readonly EditorAgentToolDefinition[] = [

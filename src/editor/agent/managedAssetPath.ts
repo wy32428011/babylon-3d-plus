@@ -352,3 +352,138 @@ export function inspectManagedAssetReference(
   }
   return { status: 'managed', pathKind, urlKind, externalTarget: null };
 }
+
+/** 匹配受控模型包目录 `Model-<数字ID>-<官方中文模型名>(-<hash>)?`。 */
+const MODEL_PACKAGE_DIR_NAME_REGEX = /^Model-(\d+)-(.+?)(?:-[a-f0-9]{6,24})?$/i;
+
+/** 明显是纯实例编号、排号或无语义工位代号的名称（不应优先于官方模型名）。 */
+const INSTANCE_CODE_ONLY_NAME_REGEX =
+  /^(?:\d{1,6}(?:排|列|号|层)?|[A-Z]{1,4}[-_ ]?\d{1,6}[A-Z]?|HCTS|DDJ\d*|RGV\d*|AGV\d*|SRM\d*|WL\d+|K\d+|S\d+|D\d+|H\d+)$/i;
+
+function safeDecodePathSegment(seg: string): string {
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    return seg;
+  }
+}
+
+/**
+ * 从受控路径或 URL 的目录段 `Model-<id>-<官方模型名>-<hash>` 中解析官方模型名称。
+ * 支持 `Assets/Models/Model-2080102679034175490-辊道输送线-24f433ce69f0/EQ_GD有电机_修改.glb`
+ * 以及无哈希后缀或 URL 编码目录格式。
+ */
+export function extractOfficialModelNameFromPath(
+  rawPath: string | undefined | null,
+): string | null {
+  if (!rawPath || !rawPath.trim()) return null;
+  let normalized = rawPath.trim();
+  if (/^editor-asset:/i.test(normalized)) {
+    try {
+      const parsed = new URL(normalized);
+      normalized = safeDecodePathSegment(parsed.pathname.slice(1));
+    } catch {
+      // 保持原始字符串兜底分段扫描
+    }
+  }
+  const segments = normalized.replace(/\\/g, '/').split('/').filter(Boolean);
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    let seg = safeDecodePathSegment(segments[i]).trim();
+    if (i === segments.length - 1) {
+      seg = seg.replace(/\.(?:gltf|glb)$/i, '').trim();
+    }
+    const match = MODEL_PACKAGE_DIR_NAME_REGEX.exec(seg);
+    if (match?.[2]) {
+      const candidate = match[2].trim();
+      if (candidate && !/^[a-f0-9]{8,}$/i.test(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+function extractDeviceNameFromScriptMetadata(parameterScriptMetadata: unknown): string | null {
+  if (!Array.isArray(parameterScriptMetadata)) return null;
+  for (const item of parameterScriptMetadata) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const values = rec.values as Record<string, unknown> | undefined;
+    const valueDeviceName = values?.deviceName as { value?: unknown } | string | undefined;
+    if (typeof valueDeviceName === 'string' && valueDeviceName.trim()) {
+      return valueDeviceName.trim();
+    }
+    if (
+      valueDeviceName &&
+      typeof valueDeviceName === 'object' &&
+      typeof valueDeviceName.value === 'string' &&
+      valueDeviceName.value.trim()
+    ) {
+      return valueDeviceName.value.trim();
+    }
+    const fields = rec.fields;
+    if (Array.isArray(fields)) {
+      for (const field of fields) {
+        if (!field || typeof field !== 'object') continue;
+        const f = field as Record<string, unknown>;
+        if (f.key === 'deviceName' && typeof f.defaultValue === 'string' && f.defaultValue.trim()) {
+          return f.defaultValue.trim();
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/** 判断名称是否更像人工改过的纯编号/排号（如 `1178`、`1排`、`WL1`、`S3`），而非官方设备模型名。 */
+export function isLikelyInstanceCodeName(name: string | undefined | null): boolean {
+  if (!name) return true;
+  const trimmed = name.trim();
+  if (!trimmed) return true;
+  return INSTANCE_CODE_ONLY_NAME_REGEX.test(trimmed);
+}
+
+/**
+ * 统一解析模型的官方中文名称（避免被场景实例改名如 `1178`、`1排`、`WL1` 误导）：
+ * 1. 受控路径/URL 中的 `Model-<id>-<官方模型名>-<hash>` 目录名；
+ * 2. 模型参数脚本元数据 `parameterScriptMetadata` 中的 `deviceName`；
+ * 3. 非纯编号的显式 `displayName`；
+ * 4. 清理前缀/后缀后的 GLB 文件名（非纯编号/哈希）；
+ * 5. 回退 `entityName` / `fallbackName`。
+ */
+export function resolveOfficialModelName(params: {
+  sourcePath?: string | null;
+  sourceUrl?: string | null;
+  displayName?: string | null;
+  entityName?: string | null;
+  parameterScriptMetadata?: unknown;
+  fallbackName?: string;
+}): string {
+  const fromPath =
+    extractOfficialModelNameFromPath(params.sourcePath) ??
+    extractOfficialModelNameFromPath(params.sourceUrl);
+  if (fromPath) return fromPath;
+
+  const fromMeta = extractDeviceNameFromScriptMetadata(params.parameterScriptMetadata);
+  if (fromMeta && !isLikelyInstanceCodeName(fromMeta)) return fromMeta;
+
+  const explicitDisplay = params.displayName?.trim();
+  if (explicitDisplay && !isLikelyInstanceCodeName(explicitDisplay)) {
+    return explicitDisplay.replace(/\.(gltf|glb)$/i, '').trim();
+  }
+
+  const rawFileSource = (params.sourcePath || params.sourceUrl || '').replace(/\\/g, '/');
+  const rawFileName = safeDecodePathSegment(rawFileSource.split('/').pop() ?? '')
+    .replace(/\.(gltf|glb)$/i, '')
+    .replace(/^(?:EQ|Shelf|Model)[_-]+/i, '')
+    .replace(/[_-]*(?:修改|新版|v\d+)$/iu, '')
+    .trim();
+  if (rawFileName && !isLikelyInstanceCodeName(rawFileName) && !/^[a-f0-9]{8,}$/i.test(rawFileName)) {
+    return rawFileName;
+  }
+
+  const cleanEntity = params.entityName?.replace(/[_-][A-Z0-9]{2,12}$/i, '').trim();
+  if (cleanEntity) return cleanEntity;
+  if (explicitDisplay) return explicitDisplay;
+  return params.fallbackName ?? '模型';
+}

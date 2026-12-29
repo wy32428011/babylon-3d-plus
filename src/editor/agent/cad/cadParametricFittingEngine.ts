@@ -18,6 +18,10 @@ import type {
 } from '../parametric/parametricAdjustmentEngine.ts';
 import type { CadDrawingAnalysis } from './analyzeImportedCad.ts';
 import {
+  findReferenceTemplateForAsset,
+  type CadReferenceSceneProfile,
+} from './cadReferenceSceneCalibrator.ts';
+import {
   extractCadEquipmentFeatures,
   type CadEquipmentFeatureMeters,
   type CadExtractedDimensionsMeters,
@@ -29,20 +33,40 @@ export interface CadTargetDimensionsForParamFitting {
   heightMeters?: number;
   columns?: number;
   layers?: number;
-  /** 横梁式货架单跨净宽（米，对应 `cellWidth`）。 */
+  /** 横梁式/新能源货架单跨净宽（米，对应 `cellWidth`）。 */
   cellWidthMeters?: number;
-  /** 横梁式货架货格净深（米，对应 `cellDepth`）。 */
+  /** 横梁式/新能源货架货格净深（米，对应 `cellDepth`）。 */
   cellDepthMeters?: number;
-  /** 横梁式货架背靠背双深开关（对应 `doubleDeepEnabled`）。 */
+  /** 横梁式/新能源货架背靠背双深开关（对应 `doubleDeepEnabled`）。 */
   doubleDeepEnabled?: boolean;
-  /** 横梁式货架背靠背双深净间隔（米，对应 `deepSlotGap`）。 */
+  /** 横梁式/新能源货架背靠背双深净间隔（米，对应 `deepSlotGap`）。 */
   deepSlotGapMeters?: number;
+  /** 多穿货架单货格长度（米，对应 `slotLength`）。 */
+  slotLengthMeters?: number;
+  /** 多穿货架单货格宽度（米，对应 `slotWidth`）。 */
+  slotWidthMeters?: number;
+  /** 多穿货架过道宽度（米，对应 `aisleWidth`）。 */
+  aisleWidthMeters?: number;
+  /** 多穿货架隐藏对侧货架开关（对应 `hideOppositeShelf`）。 */
+  hideOppositeShelf?: boolean;
+  /** 新能源货架防火板开关（对应 `showFireproofBoard`）。 */
+  showFireproofBoard?: boolean;
   /** 双立柱堆垛机导轨有效长度（米，对应 `bodyLength`）。 */
   railLengthMeters?: number;
+  /** RGV 轨道长度（米，对应 `trackLength`）。 */
+  trackLengthMeters?: number;
+  /** RGV 小车长度（米，对应 `carLength`）。 */
+  carLengthMeters?: number;
+  /** RGV 小车宽度（米，对应 `carWidth`）。 */
+  carWidthMeters?: number;
+  /** RGV 显示挡条开关（对应 `showGuardStrip`）。 */
+  showGuardStrip?: boolean;
   /** 是否为堆垛机上下架交接站台链条机（触发自动关闭 `showPlateA`/`showPlateB` 显示挡板A/B）。 */
   isStackerHandoffStation?: boolean;
   handoffReason?: string | null;
   annotationDimensions?: CadExtractedDimensionsMeters | null;
+  /** 可选参考样板学习到的该模型常用参数默认值底板（非轮廓参数如颜色/层高/开关可直接继承）。 */
+  referenceParameterDefaults?: ModelParameterValues | null;
   sourceLabel?: string;
 }
 
@@ -71,6 +95,7 @@ export interface PreviewFitSceneModelsToCadOptions {
   zoneNameFilter?: string | null;
   maxMatchDistanceMeters?: number;
   runtimeTelemetry?: ModelRuntimeTelemetrySnapshot | null;
+  referenceProfile?: CadReferenceSceneProfile | null;
   previewId?: string;
 }
 
@@ -122,11 +147,84 @@ function clampToParameterConstraints(
   };
 }
 
+function normalizeParamLabelForMatching(label: string | undefined): string {
+  return (label ?? '')
+    .replace(/[（(][^）)]*[）)]/gu, '')
+    .replace(/\s+/gu, '')
+    .trim()
+    .toLowerCase();
+}
+
 /**
- * CAD 轮廓 + 文字标注 + 立库专项拓扑 → 模型参数多级精准推算器：
- * 1. 优先采信 CAD 显式文字尺寸/层列标注与立库专项实测规格（`columnCount`/`cellWidth`/`cellDepth`/`doubleDeepEnabled`/`bodyLength`）；
- * 2. 对堆垛机上下架交接站台链条机按立库硬规范默认关闭两侧挡板（`showPlateA`/`showPlateB` = `false`），普通输送段保留各自设计；
- * 3. 其次采信 CAD OBB 几何轮廓长边与宽边（米制），按参数单位（m/mm/cm/列/层）精确换算并按 `[min, max, step]` 收敛，且严格保护货箱/电机/支腿等附属尺寸不被误改。
+ * 按「中文/显式标签优先、英文键名兜底」解析主体几何维度角色，
+ * 彻底解决真实模型中 `width(长度)` / `depth(宽度)` 键值与中文长宽语义相反的问题。
+ */
+function classifyPrimaryDimensionRoleByLabelFirst(
+  param: ModelParameterDefinition,
+): 'length' | 'width_or_depth' | 'height' | null {
+  const cleanLabel = normalizeParamLabelForMatching(param.label);
+  const keyLower = param.key.trim().toLowerCase();
+
+  if (cleanLabel) {
+    if (
+      /^(?:长|长度|主体长度|总长|线长|轨长|轨道长度|跨长|小车长度|有效长度|length|totallength|bodylength|tracklength)$/iu.test(
+        cleanLabel,
+      ) ||
+      (/长度|总长|线长|轨长/u.test(cleanLabel) &&
+        !/货格|单格|单跨|站台|货箱|载货台|暂存台|换层|距离|间距/u.test(cleanLabel))
+    ) {
+      return 'length';
+    }
+    if (
+      /^(?:宽|深|宽度|进深|深度|有效宽|有效宽度|线宽|小车宽度|width|depth)$/iu.test(cleanLabel) ||
+      (/宽度|进深|深度|线宽/u.test(cleanLabel) &&
+        !/货格|单格|单跨|站台|货箱|载货台|暂存台|载货板|过道|巷道|间距/u.test(cleanLabel))
+    ) {
+      return 'width_or_depth';
+    }
+    if (
+      /^(?:高|高度|主体高度|总高|提升高度|线体高度|小车高度|height|totalheight|bodyheight)$/iu.test(
+        cleanLabel,
+      ) ||
+      (/高度|总高/u.test(cleanLabel) &&
+        !/层高|单格|货格|高度a|高度b|站台|货箱|支撑脚|防火板|底层|轨道高度|logo/u.test(cleanLabel))
+    ) {
+      return 'height';
+    }
+  }
+
+  if (
+    /(?:^|[_-])(?:body_?length|length|len|total_?length|straight_?length|run_?length|track_?length|car_?length|vehicle_?length)(?:$|[_-])/i.test(
+      keyLower,
+    )
+  ) {
+    return 'length';
+  }
+  if (
+    /(?:^|[_-])(?:width|depth|belt_?width|roller_?width|rack_?depth|car_?width|vehicle_?width)(?:$|[_-])/i.test(
+      keyLower,
+    )
+  ) {
+    return 'width_or_depth';
+  }
+  if (
+    /(?:^|[_-])(?:body_?height|height|total_?height|lift_?height|car_?height|elevation)(?:$|[_-])/i.test(
+      keyLower,
+    ) &&
+    !/height[ab]|layer_?height|cell_?height|slot_?height|base_?height|track_?height|fireproof/i.test(
+      keyLower,
+    )
+  ) {
+    return 'height';
+  }
+  return null;
+}
+
+/**
+ * CAD 轮廓 + 文字标注 + 立库专项拓扑 + 参考样板 → 模型参数多级精准推算器：
+ * 1. 优先按参数中文标签语义匹配（解决辊道输送线 `width[长度]` / `depth[宽度]` 键值与中文长宽相反问题）；
+ * 2. 完整支持横梁式货架、多穿货架（`slotCountLength`/`slotLength`/`slotWidth`/`aisleWidth`）、新能源货架（`columnCount`/`cellWidth`/`cellDepth`/`showFireproofBoard`）、RGV（`trackLength`/`carLength`/`carWidth`/`showGuardStrip`）、围栏（`length`/`height` 护栏薄宽防误改）、提升机（`width`/`depth` 长短边独立配对）、辊筒移载机与双立柱堆垛机等真实设备模板；
+ * 3. 对堆垛机上下架交接站台链条机按立库规范默认关闭挡板（`showPlateA`/`showPlateB` = `false`），并严格保护货箱/电机/支腿/暂存台/密度/间距等附属尺寸不被误改。
  */
 export function fitModelParametersToCadFeature(
   parameterConfig: ModelParameterConfig | undefined,
@@ -138,22 +236,93 @@ export function fitModelParametersToCadFeature(
     return { nextValues, changes: [], warnings: [] };
   }
 
+  // 先预检参数全集，识别专用机型组合（如 RGV 同时含 trackLength+carLength、提升机仅含 width+depth、围栏含 gridGap+极薄 width）
+  const paramKeysLower = new Set(parameterConfig.parameters.map((p) => p.key.toLowerCase()));
+  const hasTrackLengthParam = paramKeysLower.has('tracklength');
+  const hasGridGapFenceSignature =
+    paramKeysLower.has('gridgap') &&
+    paramKeysLower.has('length') &&
+    paramKeysLower.has('width');
+  const hasAnyLengthRoleParam = parameterConfig.parameters.some(
+    (p) => p.type === 'number' && classifyPrimaryDimensionRoleByLabelFirst(p) === 'length',
+  );
+  const widthAndDepthOnlyPair = !hasAnyLengthRoleParam
+    ? parameterConfig.parameters.filter(
+        (p): p is ModelNumberParameterDefinition =>
+          p.type === 'number' && classifyPrimaryDimensionRoleByLabelFirst(p) === 'width_or_depth',
+      )
+    : [];
+  // 提升机（width + depth 无 length）：默认较大值分配 CAD 长边，较小值分配 CAD 短边
+  let dualAxisLongKey: string | null = null;
+  let dualAxisShortKey: string | null = null;
+  if (widthAndDepthOnlyPair.length === 2) {
+    const [pA, pB] = widthAndDepthOnlyPair;
+    const defA =
+      typeof nextValues[pA.key] === 'number' ? (nextValues[pA.key] as number) : pA.defaultValue;
+    const defB =
+      typeof nextValues[pB.key] === 'number' ? (nextValues[pB.key] as number) : pB.defaultValue;
+    if (defB >= defA) {
+      dualAxisLongKey = pB.key;
+      dualAxisShortKey = pA.key;
+    } else {
+      dualAxisLongKey = pA.key;
+      dualAxisShortKey = pB.key;
+    }
+  }
+
+  const refDefaults = target.referenceParameterDefaults ?? null;
   const ann = target.annotationDimensions ?? null;
-  const effLengthM = target.railLengthMeters ?? ann?.lengthMeters ?? target.lengthMeters;
+  const effLengthM =
+    target.trackLengthMeters ??
+    target.railLengthMeters ??
+    ann?.lengthMeters ??
+    target.lengthMeters;
   const effDepthM = ann?.widthMeters ?? target.depthMeters;
   const effHeightM = ann?.heightMeters ?? target.heightMeters;
+  const slotLengthParamDef = parameterConfig.parameters.find(
+    (p): p is ModelNumberParameterDefinition =>
+      p.type === 'number' &&
+      (p.key.toLowerCase() === 'slotlength' || p.key.toLowerCase() === 'cellwidth'),
+  );
+  const slotPitchUnitToMeters = slotLengthParamDef
+    ? 1 / resolveParameterUnitMultiplierFromMeters(slotLengthParamDef).multiplier
+    : 1;
+  const toSlotPitchMeters = (raw: unknown): number | undefined => {
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return undefined;
+    const meters = raw * slotPitchUnitToMeters;
+    return meters > 0.2 ? meters : undefined;
+  };
+  const refSlotLengthVal =
+    toSlotPitchMeters(refDefaults?.slotLength) ?? toSlotPitchMeters(refDefaults?.cellWidth);
+  const currentSlotLengthVal = slotLengthParamDef
+    ? toSlotPitchMeters(nextValues[slotLengthParamDef.key])
+    : undefined;
+  const defaultSlotLengthVal = slotLengthParamDef
+    ? toSlotPitchMeters(slotLengthParamDef.defaultValue)
+    : undefined;
+  const effectiveSlotPitchM =
+    target.slotLengthMeters ??
+    target.cellWidthMeters ??
+    currentSlotLengthVal ??
+    refSlotLengthVal ??
+    defaultSlotLengthVal ??
+    1.2;
   const effColumns =
     ann?.columns ??
     target.columns ??
-    (effLengthM >= 1.2 ? Math.max(1, Math.round(effLengthM / 1.2)) : undefined);
+    (effLengthM >= 1.2
+      ? Math.max(1, Math.round(effLengthM / Math.max(0.5, effectiveSlotPitchM)))
+      : undefined);
   const effLayers = ann?.layers ?? target.layers;
 
   const lengthBasis =
-    target.railLengthMeters !== undefined
-      ? `CAD堆垛机导轨有效长 ${target.railLengthMeters.toFixed(2)}m`
-      : ann?.lengthMeters !== undefined
-        ? `CAD标注 ${ann.sourceAnnotationText ?? `${effLengthM}m`}`
-        : `CAD轮廓长 ${effLengthM.toFixed(2)}m`;
+    target.trackLengthMeters !== undefined
+      ? `CAD RGV 轨道长度 ${target.trackLengthMeters.toFixed(2)}m`
+      : target.railLengthMeters !== undefined
+        ? `CAD堆垛机导轨有效长 ${target.railLengthMeters.toFixed(2)}m`
+        : ann?.lengthMeters !== undefined
+          ? `CAD标注 ${ann.sourceAnnotationText ?? `${effLengthM}m`}`
+          : `CAD轮廓长 ${effLengthM.toFixed(2)}m`;
   const depthBasis =
     ann?.widthMeters !== undefined
       ? `CAD标注 ${ann.sourceAnnotationText ?? `${effDepthM}m`}`
@@ -175,9 +344,11 @@ export function fitModelParametersToCadFeature(
       nextValues[param.key] = param.defaultValue;
     }
 
+    const keyLower = param.key.trim().toLowerCase();
+    const cleanLabel = normalizeParamLabelForMatching(param.label);
     const semanticText = `${param.key} ${param.label}`.toLowerCase();
 
-    // A. Boolean 类型专项立库规则：交接站台显示挡板 A/B 强制默认关闭、横梁式货架对侧双深开关
+    // A. Boolean 类型专项立库与真实设备规则
     if (param.type === 'boolean') {
       const oldBool =
         typeof existingVal === 'boolean' ? existingVal : Boolean(param.defaultValue);
@@ -206,7 +377,8 @@ export function fitModelParametersToCadFeature(
 
       if (
         target.doubleDeepEnabled !== undefined &&
-        (/double_?deep/i.test(param.key) || /对侧货架|双深/iu.test(param.label))
+        (/double_?deep/i.test(param.key) || /对侧货架|双深/iu.test(param.label)) &&
+        !/hide_?opposite|隐藏对侧/iu.test(semanticText)
       ) {
         if (oldBool !== target.doubleDeepEnabled) {
           nextValues[param.key] = target.doubleDeepEnabled;
@@ -222,7 +394,90 @@ export function fitModelParametersToCadFeature(
               : 'CAD 识别为单排货架',
           });
         }
+        continue;
       }
+
+      // 新能源货架：防火板开关（showFireproofBoard）
+      if (
+        (keyLower === 'showfireproofboard' || /防火板/u.test(cleanLabel)) &&
+        (target.showFireproofBoard !== undefined || typeof refDefaults?.[param.key] === 'boolean')
+      ) {
+        const desired =
+          target.showFireproofBoard !== undefined
+            ? target.showFireproofBoard
+            : (refDefaults![param.key] as boolean);
+        if (oldBool !== desired) {
+          nextValues[param.key] = desired;
+          changes.push({
+            parameterKey: param.key,
+            parameterLabel: param.label,
+            parameterType: 'boolean',
+            unit: null,
+            oldValue: oldBool,
+            newValue: desired,
+            cadBasisText:
+              target.showFireproofBoard !== undefined
+                ? '新能源货架防火板配置按 CAD 要求设置'
+                : '继承参考样板新能源货架防火板配置',
+          });
+        }
+        continue;
+      }
+
+      // RGV：显示挡条开关（showGuardStrip）
+      if (
+        (keyLower === 'showguardstrip' || /显示挡条|挡条/u.test(cleanLabel)) &&
+        (target.showGuardStrip !== undefined || typeof refDefaults?.[param.key] === 'boolean')
+      ) {
+        const desired =
+          target.showGuardStrip !== undefined
+            ? target.showGuardStrip
+            : (refDefaults![param.key] as boolean);
+        if (oldBool !== desired) {
+          nextValues[param.key] = desired;
+          changes.push({
+            parameterKey: param.key,
+            parameterLabel: param.label,
+            parameterType: 'boolean',
+            unit: null,
+            oldValue: oldBool,
+            newValue: desired,
+            cadBasisText:
+              target.showGuardStrip !== undefined
+                ? 'RGV 挡条配置按 CAD 要求设置'
+                : '继承参考样板 RGV 挡条配置',
+          });
+        }
+        continue;
+      }
+
+      // 多穿货架：隐藏对侧货架开关（hideOppositeShelf）
+      if (
+        (keyLower === 'hideoppositeshelf' || /隐藏对侧货架/u.test(cleanLabel)) &&
+        (target.hideOppositeShelf !== undefined || typeof refDefaults?.[param.key] === 'boolean')
+      ) {
+        const desired =
+          target.hideOppositeShelf !== undefined
+            ? target.hideOppositeShelf
+            : (refDefaults![param.key] as boolean);
+        if (oldBool !== desired) {
+          nextValues[param.key] = desired;
+          changes.push({
+            parameterKey: param.key,
+            parameterLabel: param.label,
+            parameterType: 'boolean',
+            unit: null,
+            oldValue: oldBool,
+            newValue: desired,
+            cadBasisText:
+              target.hideOppositeShelf !== undefined
+                ? '多穿货架单/双侧排布配置'
+                : '继承参考样板多穿货架对侧配置',
+          });
+        }
+        continue;
+      }
+
       continue;
     }
 
@@ -239,9 +494,9 @@ export function fitModelParametersToCadFeature(
     let candidateRaw: number | null = null;
     let basisText = '';
 
-    // 1. 排除货箱/支腿/电机/密度/速度/偏移类非主体尺寸参数，防止整机总长误改载货台 `platformLength`/`platformwidth`
+    // 1. 排除货箱/支腿/电机/密度/速度/偏移/暂存台/换层站台/克隆间距/移载间距/防火板高度/网格间距等非主体尺寸参数
     if (
-      /(?:platform|cargo_?box|support_?leg|post_?ext|motor_?dist|elevator_?density|speed|velocity|offset|delay|angle|radius|pitch|spacing|货箱|载货台|支撑脚|立柱延长|电机距离|电梯密度|间距|速度|角度|偏移)/iu.test(
+      /(?:platform|cargo_?box|cargo_?plate|support_?leg|post_?ext|motor_?dist|elevator_?density|roller_?density|beam_?density|beam_?dist|clone_?spacing|transfer_?spacing|transfer_?pos|grid_?gap|buffer_?station|front_?lift|base_?height|track_?pos|track_?height|fireproof_?board_?height|built_?in_?slot_?row_?gap|layer_?change_?platform|font_?size|logo_?height|logo_?rot|fork_?spacing|dual_?work_?spacing|speed|velocity|offset|delay|angle|radius|pitch|spacing|货箱|载货台|载货板|站台|支撑脚|立柱延长|电机距离|电梯密度|滚筒密度|辊筒密度|货梁密度|克隆间距|移栽间距|移栽位置|移载间距|移载位置|网格间距|暂存台|前提升机|底层高度|轨道位置|轨道高度|防火板高度|排间距|横梁距离|字体大小|货叉间距|双工间距|间距|速度|角度|偏移)/iu.test(
         semanticText,
       )
     ) {
@@ -262,7 +517,39 @@ export function fitModelParametersToCadFeature(
     else if (/(?:gap)/iu.test(semanticText)) {
       continue;
     }
-    // 2. 横梁式货架单跨净宽（cellWidth / 列宽）
+    // 2. 多穿货架专项参数（slotLength / slotWidth / slotCountLength / slotCountHeight / aisleWidth）
+    else if (keyLower === 'slotlength' || cleanLabel === '货格长度') {
+      const slotLen = target.slotLengthMeters ?? target.cellWidthMeters;
+      if (slotLen !== undefined && slotLen > 0.1) {
+        candidateRaw = slotLen * multiplier;
+        basisText = `CAD 多穿货格长度 ${slotLen.toFixed(3)}m`;
+      }
+    } else if (keyLower === 'slotwidth' || cleanLabel === '货格宽度') {
+      const slotWid = target.slotWidthMeters ?? target.cellDepthMeters;
+      if (slotWid !== undefined && slotWid > 0.1) {
+        candidateRaw = slotWid * multiplier;
+        basisText = `CAD 多穿货格宽度 ${slotWid.toFixed(3)}m`;
+      }
+    } else if (keyLower === 'aislewidth' || cleanLabel === '过道宽度') {
+      if (target.aisleWidthMeters !== undefined && target.aisleWidthMeters > 0.2) {
+        candidateRaw = target.aisleWidthMeters * multiplier;
+        basisText = `CAD 多穿过道宽度 ${target.aisleWidthMeters.toFixed(3)}m`;
+      }
+    } else if (keyLower === 'slotcountlength' || /长度方向货格个数/u.test(cleanLabel)) {
+      if (effColumns !== undefined && effColumns >= 1) {
+        candidateRaw = effColumns;
+        basisText =
+          target.columns !== undefined
+            ? `CAD 多穿货架实测 ${effColumns} 列货格`
+            : `按 CAD 长度 ${effLengthM.toFixed(2)}m ÷ 货格长 ${effectiveSlotPitchM.toFixed(2)}m 推算 ${effColumns} 个`;
+      }
+    } else if (keyLower === 'slotcountheight' || /高度方向货格个数/u.test(cleanLabel)) {
+      if (effLayers !== undefined && effLayers >= 1) {
+        candidateRaw = effLayers;
+        basisText = `CAD/规划多穿货架 ${effLayers} 层`;
+      }
+    }
+    // 2b. 横梁式/新能源货架单跨净宽（cellWidth / 列宽）与货格净深（cellDepth / 货格深度）
     else if (
       target.cellWidthMeters !== undefined &&
       target.cellWidthMeters > 0.1 &&
@@ -270,9 +557,7 @@ export function fitModelParametersToCadFeature(
     ) {
       candidateRaw = target.cellWidthMeters * multiplier;
       basisText = `CAD 货架单跨净宽 ${target.cellWidthMeters.toFixed(3)}m`;
-    }
-    // 2b. 横梁式货架货格净深（cellDepth / 货格深度）
-    else if (
+    } else if (
       target.cellDepthMeters !== undefined &&
       target.cellDepthMeters > 0.1 &&
       (/cell_?depth|货格深度/iu.test(semanticText))
@@ -310,49 +595,74 @@ export function fitModelParametersToCadFeature(
           ann?.layers !== undefined ? `CAD标注 ${effLayers} 层` : `规划 ${effLayers} 层`;
       }
     }
-    // 5. 总长 / 线长 / 主体长度（length / bodyLength）
-    else if (
-      /(?:body_?length|length|len|total_?length|straight_?length|run_?length|长度|主体长度|总长|线长|轨长|跨长)/iu.test(
-        semanticText,
-      ) &&
-      !/(?:cell|single|unit|bay|单格|单跨)/iu.test(semanticText)
-    ) {
+    // 4b. RGV 专项：轨道长度 `trackLength` 与小车长度 `carLength` / 小车宽度 `carWidth` 严格分流，防止 10m 轨道拉爆小车车身
+    else if (keyLower === 'tracklength' || cleanLabel === '轨道长度') {
+      const trackLen = target.trackLengthMeters ?? target.railLengthMeters ?? effLengthM;
+      if (trackLen > 0.5) {
+        candidateRaw = trackLen * multiplier;
+        basisText = `CAD RGV 轨道长度 ${trackLen.toFixed(2)}m`;
+      }
+    } else if (keyLower === 'carlength' || keyLower === 'vehiclelength') {
+      if (target.carLengthMeters !== undefined && target.carLengthMeters > 0.2) {
+        candidateRaw = target.carLengthMeters * multiplier;
+        basisText = `CAD 车体长度 ${target.carLengthMeters.toFixed(2)}m`;
+      } else if (!hasTrackLengthParam && effLengthM >= 0.4 && effLengthM <= 4.5) {
+        candidateRaw = effLengthM * multiplier;
+        basisText = lengthBasis;
+      }
+    } else if (keyLower === 'carwidth' || keyLower === 'vehiclewidth') {
+      const carW = target.carWidthMeters ?? (effDepthM >= 0.35 && effDepthM <= 3.5 ? effDepthM : undefined);
+      if (carW !== undefined) {
+        candidateRaw = carW * multiplier;
+        basisText =
+          target.carWidthMeters !== undefined
+            ? `CAD 车体宽度 ${carW.toFixed(2)}m`
+            : depthBasis;
+      }
+    }
+    // 5. 提升机等仅有 width + depth（无 length 参数）的双轴设备：按长短边精准分配，避免 width 与 depth 被写成同一个值
+    else if (dualAxisLongKey && param.key === dualAxisLongKey) {
       if (effLengthM > 0.05) {
         candidateRaw = effLengthM * multiplier;
         basisText = lengthBasis;
       }
-    }
-    // 6. 宽度 / 进深 / 有效宽（width / depth；双深货架优先采用单排实测净深而非背靠背合体总深）
-    else if (
-      /(?:width|depth|belt_?width|roller_?width|rack_?depth|宽度|进深|深度|有效宽|线宽)/iu.test(
-        semanticText,
-      ) &&
-      !/(?:cell|single|aisle|单格|巷道)/iu.test(semanticText)
-    ) {
-      const effectiveDepth =
-        target.doubleDeepEnabled === true &&
-        target.cellDepthMeters !== undefined &&
-        /depth|rack|shelf|进深|深度/iu.test(semanticText)
-          ? target.cellDepthMeters
-          : effDepthM;
-      if (effectiveDepth > 0.05) {
-        candidateRaw = effectiveDepth * multiplier;
-        basisText =
-          effectiveDepth === target.cellDepthMeters
-            ? `CAD 货架单排净深 ${effectiveDepth.toFixed(3)}m`
-            : depthBasis;
+    } else if (dualAxisShortKey && param.key === dualAxisShortKey) {
+      if (effDepthM > 0.05) {
+        candidateRaw = effDepthM * multiplier;
+        basisText = depthBasis;
       }
     }
-    // 7. 总高 / 提升高度 / 线体高度（仅在 CAD 显式给出高度标注或显式传入 target.heightMeters 时调整）
-    else if (
-      /(?:body_?height|height|total_?height|lift_?height|elevation|高度|主体高度|总高|提升高度|线体高度)/iu.test(
-        semanticText,
-      ) &&
-      !/(?:layer_?height|cell_?height|层高|单格高|高度a|高度b|heighta|heightb)/iu.test(semanticText)
-    ) {
-      if (effHeightM !== undefined && effHeightM > 0.05) {
-        candidateRaw = effHeightM * multiplier;
-        basisText = heightBasis;
+    // 6. 主体长度 / 宽度 / 高度 —— 严格优先依据中文标签（解决辊道输送线 `width[长度]` / `depth[宽度]` 键值与标签相反）
+    else {
+      const dimRole = classifyPrimaryDimensionRoleByLabelFirst(param);
+      if (dimRole === 'length') {
+        if (effLengthM > 0.05) {
+          candidateRaw = effLengthM * multiplier;
+          basisText = lengthBasis;
+        }
+      } else if (dimRole === 'width_or_depth') {
+        // 围栏类薄片模型（含 gridGap 且型材默认宽度或当前宽度 <= 0.35m）只按 CAD 长度拟合 length，保护立柱/网片厚度不被 CAD 外框宽度改写
+        if (hasGridGapFenceSignature && (param.defaultValue <= 0.35 || oldNum <= 0.35)) {
+          continue;
+        }
+        const effectiveDepth =
+          target.doubleDeepEnabled === true &&
+          target.cellDepthMeters !== undefined &&
+          /depth|rack|shelf|进深|深度/iu.test(semanticText)
+            ? target.cellDepthMeters
+            : effDepthM;
+        if (effectiveDepth > 0.05) {
+          candidateRaw = effectiveDepth * multiplier;
+          basisText =
+            effectiveDepth === target.cellDepthMeters
+              ? `CAD 货架单排净深 ${effectiveDepth.toFixed(3)}m`
+              : depthBasis;
+        }
+      } else if (dimRole === 'height') {
+        if (effHeightM !== undefined && effHeightM > 0.05) {
+          candidateRaw = effHeightM * multiplier;
+          basisText = heightBasis;
+        }
       }
     }
 
@@ -367,7 +677,7 @@ export function fitModelParametersToCadFeature(
     const isIntCount =
       param.unit === '列' ||
       param.unit === '层' ||
-      /^(?:columns?|cols?|bays?|col_?count|column_?count|layers?|levels?|tiers?|layer_?count)$/i.test(
+      /^(?:columns?|cols?|bays?|col_?count|column_?count|layers?|levels?|tiers?|layer_?count|slot_?count_?length|slot_?count_?height)$/i.test(
         param.key,
       );
     const minDelta = multiplier >= 100 ? 5 : isIntCount ? 0.5 : 0.01;
@@ -448,6 +758,7 @@ export function previewFitSceneModelsToCad(
   const extracted = extractCadEquipmentFeatures(drawing, {
     zoneNameFilter: options.zoneNameFilter ?? null,
     includeConveyorSegments: true,
+    referenceProfile: options.referenceProfile ?? null,
   });
 
   const explicitIds = options.entityIds?.length
@@ -499,6 +810,12 @@ export function previewFitSceneModelsToCad(
     matchedEntities += 1;
 
     const wm = hit.feature.warehouseMeta;
+    const refTpl = findReferenceTemplateForAsset(options.referenceProfile, {
+      path: modelAsset.sourcePath,
+      sourceUrl: modelAsset.sourceUrl,
+      name: ent.name,
+      parameterScriptMetadata: modelAsset.parameterScriptMetadata,
+    });
     const fitted = fitModelParametersToCadFeature(
       modelAsset.parameterConfig,
       modelAsset.parameterValues,
@@ -514,6 +831,7 @@ export function previewFitSceneModelsToCad(
         isStackerHandoffStation: wm?.isStackerHandoffStation,
         handoffReason: wm?.handoffReason,
         annotationDimensions: hit.feature.extractedDimensions,
+        referenceParameterDefaults: refTpl?.parameterDefaults ?? null,
         sourceLabel: `${hit.feature.displayLabel} (距 ${hit.distanceMeters.toFixed(2)}m)`,
       },
     );

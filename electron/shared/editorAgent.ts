@@ -114,6 +114,7 @@ export const EDITOR_AGENT_IPC_CHANNELS = {
   issueConfirmation: 'editor-agent:confirm:issue',
   consumeConfirmation: 'editor-agent:confirm:consume',
   cancelConfirmation: 'editor-agent:confirm:cancel',
+  pickReferenceSceneFile: 'editor-agent:cad:pickReferenceSceneFile',
 } as const;
 
 export interface EditorAgentLicenseStatusSnapshot {
@@ -780,6 +781,29 @@ export interface CadEquipmentPlacementGroupSummary {
   highlightPayload?: CadPlacementHighlightRegionPayload;
 }
 
+export interface EditorAgentPickReferenceSceneFileResult {
+  canceled: boolean;
+  fileName: string | null;
+  content: string | null;
+  errorMessage: string | null;
+}
+
+export interface CadReferenceSceneProfileSummary {
+  profileId: string;
+  sceneName: string;
+  sourceLabel: string;
+  loadedAt: string;
+  entityCount: number;
+  modelEntityCount: number;
+  modelGroupCount: number;
+  dominantGroundYMeters: number;
+  elevationTiersMeters: number[];
+  nonUnitScaleModels: Array<{ officialName: string; scale: [number, number, number] }>;
+  textAnchorCount: number;
+  handoffBaffleHabit: 'both_closed' | 'stacker_side_closed' | 'mixed' | 'unknown';
+  sampleOfficialNames: string[];
+}
+
 export interface CadEquipmentPlacementPlanCardPayload {
   cardType: 'cad_equipment_placement_plan';
   planId: string;
@@ -790,6 +814,8 @@ export interface CadEquipmentPlacementPlanCardPayload {
   sourceUnitName: string;
   unitScaleToMeters: number;
   elevationOffsetMeters: number;
+  referenceSceneName?: string | null;
+  referenceSceneCalibratedCount?: number;
   options: {
     autoFitParameters: boolean;
     skipExistingWithinMeters: number;
@@ -1237,6 +1263,8 @@ export interface WarehouseCadAuditHandoffItem {
   reason: string;
   openBaffleLabels: string[];
   compliant: boolean;
+  baffleMode?: 'both_closed' | 'stacker_side_closed' | 'non_compliant';
+  stackerSide?: 'A' | 'B' | 'unknown';
 }
 
 export interface WarehouseCadAuditCheckCardItem {
@@ -1327,6 +1355,7 @@ export interface EditorAgentSceneContextSummary {
   modelEntityCount?: number;
   activeParametricWorkbench?: boolean;
   activeCadSelectionRegion?: CadSelectionRegionBoundsMeters | null;
+  activeCadReferenceScene?: CadReferenceSceneProfileSummary | null;
 }
 
 export type EditorAgentMessageRole = 'user' | 'assistant' | 'system' | 'tool';
@@ -1569,6 +1598,8 @@ export interface EditorAgentApi {
   cancelConfirmation: (
     request: EditorAgentCancelConfirmationRequest,
   ) => Promise<EditorAgentCancelConfirmationResult>;
+
+  pickReferenceSceneFile: () => Promise<EditorAgentPickReferenceSceneFileResult>;
 }
 
 const BASE64URL_SEGMENT_REGEX = /^[A-Za-z0-9_-]+$/;

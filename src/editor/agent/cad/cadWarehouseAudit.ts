@@ -23,8 +23,17 @@ import type {
   FrozenParametricMutationItem,
 } from '../parametric/parametricAdjustmentEngine.ts';
 import { transformCadLocalToSceneMeters, type CadDrawingAnalysis } from './analyzeImportedCad.ts';
+import {
+  findReferenceTemplateForAsset,
+  type CadReferenceSceneProfile,
+} from './cadReferenceSceneCalibrator.ts';
 import { extractCadEquipmentFeatures } from './cadEquipmentExtractor.ts';
 import { auditCadSceneAlignment } from './cadModelAlignmentEngine.ts';
+
+export type WarehouseHandoffBaffleComplianceMode =
+  | 'both_closed'
+  | 'stacker_side_closed'
+  | 'non_compliant';
 
 export interface WarehouseHandoffBaffleFinding {
   entityId: string;
@@ -35,6 +44,8 @@ export interface WarehouseHandoffBaffleFinding {
   reason: string;
   openBaffleKeys: Array<{ key: string; label: string; currentValue: boolean }>;
   compliant: boolean;
+  baffleMode: WarehouseHandoffBaffleComplianceMode;
+  stackerSide: 'A' | 'B' | 'unknown';
 }
 
 export interface WarehouseAuditCheckItem {
@@ -69,6 +80,8 @@ export interface WarehouseCadSceneAuditReport {
 export interface PreviewFixHandoffBafflesOptions {
   scene: SceneDocument;
   entityIds?: readonly string[];
+  baffleMode?: 'close_both' | 'close_stacker_side_only';
+  referenceProfile?: CadReferenceSceneProfile | null;
   previewId?: string;
 }
 
@@ -156,19 +169,149 @@ function resolveParamLengthUnitScaleToMeters(unit: string | undefined): number {
   return 1;
 }
 
-function resolveStackerLocalAxisAngle(entity: Entity): number {
-  const axis: string | undefined =
-    entity.components.modelAsset?.dataDrivenConfig?.device?.modelForwardAxis;
-  if (axis === '-x') return Math.PI;
-  if (axis === 'z' || axis === '+z') return Math.PI / 2;
-  if (axis === '-z') return -Math.PI / 2;
-  return 0;
+function hasStandardPlusZEndOriginStackerSignature(entity: Entity): boolean {
+  const ma = entity.components.modelAsset;
+  if (!ma) return false;
+  const pathText = `${ma.sourcePath ?? ''} ${ma.sourceUrl ?? ''}`;
+  if (/EQ_双立柱单工堆垛机|EQ_双立柱堆垛机/iu.test(pathText)) {
+    return true;
+  }
+  if (ma.dataDrivenConfig?.specializedMotion?.travel) {
+    return true;
+  }
+  if (Array.isArray(ma.parameterScriptMetadata)) {
+    for (const item of ma.parameterScriptMetadata) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const scriptName = String(rec.scriptFilename ?? '');
+      const modelFile = String(rec.modelFilename ?? '');
+      const values = rec.values as Record<string, { value?: unknown } | unknown> | undefined;
+      const modelKeyRaw = values?.modelKey;
+      const modelKey =
+        typeof modelKeyRaw === 'string'
+          ? modelKeyRaw
+          : modelKeyRaw && typeof modelKeyRaw === 'object'
+            ? String((modelKeyRaw as { value?: unknown }).value ?? '')
+            : '';
+      if (
+        /EQ_双立柱单工堆垛机/iu.test(modelFile) ||
+        /^newstacker$/i.test(modelKey) ||
+        /^stacker\.model\.ts$/i.test(scriptName)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function resolveStackerLocalAxisAndOrigin(
+  entity: Entity,
+  entities: Readonly<Record<string, Entity>>,
+  worldPose: { x: number; z: number; yaw: number },
+  lengthMeters: number,
+  referenceProfile?: CadReferenceSceneProfile | null,
+): { localAxisAngle: number; originMode: 'center' | 'start_end' } {
+  const ma = entity.components.modelAsset;
+  const hasStartEndSig = hasStandardPlusZEndOriginStackerSignature(entity);
+  const declaredAxis: string | undefined = ma?.dataDrivenConfig?.device?.modelForwardAxis;
+  if (declaredAxis === 'x' || declaredAxis === '+x') {
+    return { localAxisAngle: 0, originMode: 'center' };
+  }
+  if (declaredAxis === '-x') {
+    return { localAxisAngle: Math.PI, originMode: 'center' };
+  }
+  if (declaredAxis === 'z' || declaredAxis === '+z') {
+    return { localAxisAngle: Math.PI / 2, originMode: hasStartEndSig ? 'start_end' : 'center' };
+  }
+  if (declaredAxis === '-z') {
+    return { localAxisAngle: -Math.PI / 2, originMode: 'center' };
+  }
+
+  // 1. 标准双立柱单工堆垛机资产签名：modelForwardAxis 为空时默认局部 +Z + 端头基准 [0, +bodyLength]
+  if (hasStartEndSig) {
+    return { localAxisAngle: Math.PI / 2, originMode: 'start_end' };
+  }
+
+  // 2. 采信参考样板学到的该型号堆垛机真实前进轴与端头基准
+  const refTpl = findReferenceTemplateForAsset(referenceProfile, {
+    path: ma?.sourcePath,
+    sourceUrl: ma?.sourceUrl,
+    name: entity.name,
+    parameterScriptMetadata: ma?.parameterScriptMetadata,
+  });
+  if (refTpl?.inferredForwardAxis) {
+    const angle =
+      refTpl.inferredForwardAxis === '-x'
+        ? Math.PI
+        : refTpl.inferredForwardAxis === '+z'
+          ? Math.PI / 2
+          : refTpl.inferredForwardAxis === '-z'
+            ? -Math.PI / 2
+            : 0;
+    return {
+      localAxisAngle: angle,
+      originMode: refTpl.railOriginMode ?? (refTpl.inferredForwardAxis === '+z' ? 'start_end' : 'center'),
+    };
+  }
+
+  // 3. 通用场景货架巷道拓扑自适应：若场景中存在夹在堆垛机两侧的平行货架排，自动锁定真实轨道轴向与端头基准
+  const racks = Object.values(entities).filter((e) => {
+    if (!e || e.isFolder || e.id === entity.id || !e.components.modelAsset) return false;
+    const text = `${e.name} ${e.components.modelAsset.deviceType ?? ''} ${e.components.modelAsset.sourcePath}`;
+    return /货架|rack|shelf|asrs/iu.test(text) && !/工作台/u.test(text);
+  });
+  if (racks.length > 0) {
+    const cos = Math.cos(worldPose.yaw);
+    const sin = Math.sin(worldPose.yaw);
+    const zUx = sin;
+    const zUz = cos;
+    const zVx = -zUz;
+    const zVz = zUx;
+    const xUx = cos;
+    const xUz = -sin;
+    const xVx = -xUz;
+    const xVz = xUx;
+
+    let scoreZEnd = 0;
+    let scoreZCenter = 0;
+    let scoreXCenter = 0;
+    for (const r of racks) {
+      const rp = resolveEntityWorldPoseXZ(r, entities);
+      const dx = rp.x - worldPose.x;
+      const dz = rp.z - worldPose.z;
+
+      const zu = dx * zUx + dz * zUz;
+      const zv = Math.abs(dx * zVx + dz * zVz);
+      if (zv >= 0.8 && zv <= 4.2) {
+        if (zu >= -4 && zu <= lengthMeters + 4) scoreZEnd += 1;
+        if (zu >= -4 && zu <= 6) scoreZEnd += 1.5;
+        if (zu >= -lengthMeters / 2 - 4 && zu <= lengthMeters / 2 + 4) scoreZCenter += 1;
+        if (zu < -4 && zu >= -lengthMeters / 2 - 4) scoreZCenter += 1.5;
+      }
+
+      const xu = dx * xUx + dz * xUz;
+      const xv = Math.abs(dx * xVx + dz * xVz);
+      if (xv >= 0.8 && xv <= 4.2 && xu >= -lengthMeters / 2 - 4 && xu <= lengthMeters / 2 + 4) {
+        scoreXCenter += 1;
+      }
+    }
+    if (Math.max(scoreZEnd, scoreZCenter) > scoreXCenter) {
+      return {
+        localAxisAngle: Math.PI / 2,
+        originMode: scoreZEnd >= scoreZCenter ? 'start_end' : 'center',
+      };
+    }
+  }
+
+  return { localAxisAngle: 0, originMode: 'center' };
 }
 
 function estimateStackerRailSegmentXZ(
   entity: Entity,
   entities: Readonly<Record<string, Entity>>,
   runtimeTelemetry?: ModelRuntimeTelemetrySnapshot | null,
+  referenceProfile?: CadReferenceSceneProfile | null,
 ): {
   startX: number;
   startZ: number;
@@ -176,6 +319,32 @@ function estimateStackerRailSegmentXZ(
   endZ: number;
   lengthMeters: number;
 } {
+  const wb = runtimeTelemetry?.entities?.[entity.id]?.worldBounds;
+  if (
+    wb &&
+    Number.isFinite(wb.size.x) &&
+    Number.isFinite(wb.size.z) &&
+    Math.max(wb.size.x, wb.size.z) >= 4 &&
+    Math.max(wb.size.x, wb.size.z) / Math.max(0.2, Math.min(wb.size.x, wb.size.z)) >= 2.0
+  ) {
+    if (wb.size.x >= wb.size.z) {
+      return {
+        startX: wb.min.x,
+        startZ: wb.center.z,
+        endX: wb.max.x,
+        endZ: wb.center.z,
+        lengthMeters: wb.size.x,
+      };
+    }
+    return {
+      startX: wb.center.x,
+      startZ: wb.min.z,
+      endX: wb.center.x,
+      endZ: wb.max.z,
+      lengthMeters: wb.size.z,
+    };
+  }
+
   const worldPose = resolveEntityWorldPoseXZ(entity, entities, runtimeTelemetry);
   const ma = entity.components.modelAsset;
   const bodyLenParam = ma?.parameterConfig?.parameters.find((p) => p.key === 'bodyLength');
@@ -188,14 +357,31 @@ function estimateStackerRailSegmentXZ(
     typeof bodyLenDef === 'number' && Number.isFinite(bodyLenDef) ? bodyLenDef * unitScale : 0;
   const lengthMeters = scaledRaw > 1 ? scaledRaw : scaledDef > 1 ? scaledDef : 18;
 
-  // 尊重模型前进轴 modelForwardAxis，并按 Babylon 左手系 R_y(yaw) 旋转得到轨道世界方向向量
-  const localAxis = resolveStackerLocalAxisAngle(entity);
-  const lx = Math.cos(localAxis);
-  const lz = Math.sin(localAxis);
+  // 尊重显式 modelForwardAxis / 参考样板 / 双立柱堆垛机局部 +Z 端头基准，按 Babylon 左手系 R_y(yaw) 旋转
+  const { localAxisAngle, originMode } = resolveStackerLocalAxisAndOrigin(
+    entity,
+    entities,
+    worldPose,
+    lengthMeters,
+    referenceProfile,
+  );
+  const lx = Math.cos(localAxisAngle);
+  const lz = Math.sin(localAxisAngle);
   const cos = Math.cos(worldPose.yaw);
   const sin = Math.sin(worldPose.yaw);
   const ux = lx * cos + lz * sin;
   const uz = -lx * sin + lz * cos;
+
+  if (originMode === 'start_end') {
+    return {
+      startX: worldPose.x,
+      startZ: worldPose.z,
+      endX: worldPose.x + ux * lengthMeters,
+      endZ: worldPose.z + uz * lengthMeters,
+      lengthMeters,
+    };
+  }
+
   const half = lengthMeters / 2;
   return {
     startX: worldPose.x - ux * half,
@@ -206,9 +392,60 @@ function estimateStackerRailSegmentXZ(
   };
 }
 
+/**
+ * 判定堆垛机位于链条机的哪一侧挡板（按 ZENDING 链条机参数规范：`showPlateA = 局部 +Z`，`showPlateB = 局部 -Z`）。
+ * 若链条机机身与堆垛机轨道平行（局部 +X 输送轴与轨道夹角 <= 25°），优先采用中心到轨道中心延长线的垂足向量判定左右侧，
+ * 避免端头延申段（如 `u = -4m, v = 1.5m`）因斜向端点距离导致余弦偏小而误判为 `'unknown'`。
+ */
+function resolveStackerFacingBaffleSide(
+  chainPose: { x: number; z: number; yaw: number },
+  nearestRailPoint: { x: number; z: number },
+  railAxisPoint: { x: number; z: number },
+  railUnitDir: { ux: number; uz: number },
+): 'A' | 'B' | 'unknown' {
+  // Babylon 左手系 R_y(yaw): 局部 +X -> (cos(yaw), -sin(yaw))，局部 +Z (A侧) -> (sin(yaw), cos(yaw))
+  const cTx = Math.cos(chainPose.yaw);
+  const cTz = -Math.sin(chainPose.yaw);
+  const nAx = Math.sin(chainPose.yaw);
+  const nAz = Math.cos(chainPose.yaw);
+
+  const parallelCos = Math.abs(cTx * railUnitDir.ux + cTz * railUnitDir.uz);
+  let dx: number;
+  let dz: number;
+  if (parallelCos >= 0.9) {
+    // 链条机平行于堆垛机轨道：直接取链条机中心到堆垛机轨道中心线的垂足向量
+    const relX = chainPose.x - railAxisPoint.x;
+    const relZ = chainPose.z - railAxisPoint.z;
+    const projU = relX * railUnitDir.ux + relZ * railUnitDir.uz;
+    const footX = railAxisPoint.x + railUnitDir.ux * projU;
+    const footZ = railAxisPoint.z + railUnitDir.uz * projU;
+    dx = footX - chainPose.x;
+    dz = footZ - chainPose.z;
+  } else {
+    dx = nearestRailPoint.x - chainPose.x;
+    dz = nearestRailPoint.z - chainPose.z;
+  }
+
+  const dist = Math.hypot(dx, dz);
+  if (dist < 0.15) return 'unknown';
+  const cosA = (dx * nAx + dz * nAz) / dist;
+  if (cosA >= 0.45) return 'A';
+  if (cosA <= -0.45) return 'B';
+  return 'unknown';
+}
+
+function isPlateAKey(param: ModelParameterDefinition): boolean {
+  return /show_?plate_?a|show_?baffle_?a|side_?guard_?a/i.test(param.key) || /挡板\s*a/iu.test(param.label);
+}
+
+function isPlateBKey(param: ModelParameterDefinition): boolean {
+  return /show_?plate_?b|show_?baffle_?b|side_?guard_?b/i.test(param.key) || /挡板\s*b/iu.test(param.label);
+}
+
 function inspectStackerHandoffStations(
   scene: SceneDocument,
   runtimeTelemetry?: ModelRuntimeTelemetrySnapshot | null,
+  referenceProfile?: CadReferenceSceneProfile | null,
 ): WarehouseHandoffBaffleFinding[] {
   const stackers = scene.entityIds
     .map((id) => scene.entities[id])
@@ -221,11 +458,22 @@ function inspectStackerHandoffStations(
   const findings: WarehouseHandoffBaffleFinding[] = [];
   for (const chain of chains) {
     const pos = resolveEntityWorldPoseXZ(chain, scene.entities, runtimeTelemetry);
-    let matchedStacker: Entity | null = null;
-    let matchedReason: string | null = null;
+    let bestMatch: {
+      stacker: Entity;
+      reason: string;
+      nearestRailPoint: { x: number; z: number };
+      railAxisPoint: { x: number; z: number };
+      railUnitDir: { ux: number; uz: number };
+      score: number;
+    } | null = null;
 
     for (const srm of stackers) {
-      const seg = estimateStackerRailSegmentXZ(srm, scene.entities, runtimeTelemetry);
+      const seg = estimateStackerRailSegmentXZ(
+        srm,
+        scene.entities,
+        runtimeTelemetry,
+        referenceProfile,
+      );
       const rx = seg.endX - seg.startX;
       const rz = seg.endZ - seg.startZ;
       const rLen = Math.max(0.5, Math.hypot(rx, rz));
@@ -239,19 +487,45 @@ function inspectStackerHandoffStations(
       const u = dx * ux + dz * uz;
       const v = Math.abs(dx * vx + dz * vz);
 
+      const clampedU = Math.max(0, Math.min(rLen, u));
+      const nearestRailPoint = {
+        x: seg.startX + ux * clampedU,
+        z: seg.startZ + uz * clampedU,
+      };
+      const railAxisPoint = { x: seg.startX, z: seg.startZ };
+      const railUnitDir = { ux, uz };
+
       const distPastStart = -u;
       const distPastEnd = u - rLen;
-      if (v <= 2.8 && distPastStart >= -1.8 && distPastStart <= 5.5) {
-        matchedStacker = srm;
-        matchedReason = `位于堆垛机「${srm.name}」轨道起点端交接区（纵距 ${Math.max(0, distPastStart).toFixed(2)}m、横偏 ${v.toFixed(2)}m）`;
-        break;
-      }
-      if (v <= 2.8 && distPastEnd >= -1.8 && distPastEnd <= 5.5) {
-        matchedStacker = srm;
-        matchedReason = `位于堆垛机「${srm.name}」轨道末端交接区（纵距 ${Math.max(0, distPastEnd).toFixed(2)}m、横偏 ${v.toFixed(2)}m）`;
-        break;
+      if (v <= 3.2 && distPastStart >= -4.5 && distPastStart <= 5.8) {
+        const score = v + Math.abs(distPastStart) * 0.35;
+        if (!bestMatch || score < bestMatch.score) {
+          bestMatch = {
+            stacker: srm,
+            reason: `位于堆垛机「${srm.name}」轨道起点端交接区（纵距 ${Math.max(0, distPastStart).toFixed(2)}m、横偏 ${v.toFixed(2)}m）`,
+            nearestRailPoint,
+            railAxisPoint,
+            railUnitDir,
+            score,
+          };
+        }
+      } else if (v <= 3.2 && distPastEnd >= -4.5 && distPastEnd <= 5.8) {
+        const score = v + Math.abs(distPastEnd) * 0.35;
+        if (!bestMatch || score < bestMatch.score) {
+          bestMatch = {
+            stacker: srm,
+            reason: `位于堆垛机「${srm.name}」轨道末端交接区（纵距 ${Math.max(0, distPastEnd).toFixed(2)}m、横偏 ${v.toFixed(2)}m）`,
+            nearestRailPoint,
+            railAxisPoint,
+            railUnitDir,
+            score,
+          };
+        }
       }
     }
+
+    const matchedStacker = bestMatch?.stacker ?? null;
+    let matchedReason = bestMatch?.reason ?? null;
 
     if (!matchedStacker && HANDOFF_ENTITY_HINT_REGEX.test(chain.name)) {
       matchedReason = '实体命名明确标注为堆垛机上下架交接站台';
@@ -259,12 +533,26 @@ function inspectStackerHandoffStations(
 
     if (!matchedReason) continue;
 
+    const stackerSide: 'A' | 'B' | 'unknown' = bestMatch
+      ? resolveStackerFacingBaffleSide(
+          pos,
+          bestMatch.nearestRailPoint,
+          bestMatch.railAxisPoint,
+          bestMatch.railUnitDir,
+        )
+      : 'unknown';
+
     const baffleParams = getBaffleBooleanParameters(chain);
     const paramValues = chain.components.modelAsset?.parameterValues ?? {};
     const openBaffleKeys: Array<{ key: string; label: string; currentValue: boolean }> = [];
+    let plateAOpen: boolean | null = null;
+    let plateBOpen: boolean | null = null;
+
     for (const param of baffleParams) {
       const rawVal = param.key in paramValues ? paramValues[param.key] : param.defaultValue;
       const curBool = typeof rawVal === 'boolean' ? rawVal : Boolean(param.defaultValue);
+      if (isPlateAKey(param)) plateAOpen = curBool;
+      if (isPlateBKey(param)) plateBOpen = curBool;
       if (curBool !== false) {
         openBaffleKeys.push({
           key: param.key,
@@ -274,6 +562,42 @@ function inspectStackerHandoffStations(
       }
     }
 
+    let baffleMode: WarehouseHandoffBaffleComplianceMode = 'non_compliant';
+    let compliant = false;
+    let effectiveOpenKeys = openBaffleKeys;
+
+    if (openBaffleKeys.length === 0) {
+      baffleMode = 'both_closed';
+      compliant = true;
+    } else if (
+      stackerSide === 'A' &&
+      plateAOpen === false &&
+      plateBOpen === true
+    ) {
+      // 靠堆垛机一侧（A侧）已关闭、外侧（B侧）保留防滑落 —— 符合真实立库单侧交接工况
+      baffleMode = 'stacker_side_closed';
+      compliant = true;
+      effectiveOpenKeys = [];
+      matchedReason = `${matchedReason} · 靠堆垛机侧（A侧）挡板已关闭，外侧（B侧）保留防滑落`;
+    } else if (
+      stackerSide === 'B' &&
+      plateBOpen === false &&
+      plateAOpen === true
+    ) {
+      // 靠堆垛机一侧（B侧）已关闭、外侧（A侧）保留防滑落 —— 符合真实立库单侧交接工况
+      baffleMode = 'stacker_side_closed';
+      compliant = true;
+      effectiveOpenKeys = [];
+      matchedReason = `${matchedReason} · 靠堆垛机侧（B侧）挡板已关闭，外侧（A侧）保留防滑落`;
+    } else if (
+      (stackerSide === 'A' && plateAOpen === true && plateBOpen === false) ||
+      (stackerSide === 'B' && plateBOpen === true && plateAOpen === false)
+    ) {
+      baffleMode = 'non_compliant';
+      compliant = false;
+      matchedReason = `${matchedReason} · 警示：靠堆垛机侧（${stackerSide}侧）挡板未关闭，疑似 A/B 侧配反`;
+    }
+
     findings.push({
       entityId: chain.id,
       entityName: chain.name,
@@ -281,8 +605,10 @@ function inspectStackerHandoffStations(
       nearStackerEntityId: matchedStacker?.id ?? null,
       nearStackerName: matchedStacker?.name ?? null,
       reason: matchedReason,
-      openBaffleKeys,
-      compliant: openBaffleKeys.length === 0,
+      openBaffleKeys: effectiveOpenKeys,
+      compliant,
+      baffleMode,
+      stackerSide,
     });
   }
 
@@ -303,16 +629,25 @@ export function auditWarehouseCadScene(options: {
   drawing?: CadDrawingAnalysis | null;
   runtimeTelemetry?: ModelRuntimeTelemetrySnapshot | null;
   projectRoot?: string | null;
+  referenceProfile?: CadReferenceSceneProfile | null;
 }): WarehouseCadSceneAuditReport {
-  const { scene, drawing = null, projectRoot = null } = options;
+  const { scene, drawing = null, projectRoot = null, referenceProfile = null } = options;
   const pathOptions: ManagedAssetPathOptions | undefined = projectRoot
     ? { projectRoot }
     : undefined;
   const checks: WarehouseAuditCheckItem[] = [];
 
-  // 1. 交接站台挡板 A/B 必查
-  const handoffStations = inspectStackerHandoffStations(scene, options.runtimeTelemetry);
+  // 1. 交接站台挡板 A/B 必查（兼容双侧全关与靠堆垛机单侧关/外侧防滑落两种真实立库工况）
+  const handoffStations = inspectStackerHandoffStations(
+    scene,
+    options.runtimeTelemetry,
+    referenceProfile,
+  );
   const nonCompliantHandoffs = handoffStations.filter((h) => !h.compliant);
+  const bothClosedCount = handoffStations.filter((h) => h.baffleMode === 'both_closed').length;
+  const singleSideClosedCount = handoffStations.filter(
+    (h) => h.baffleMode === 'stacker_side_closed',
+  ).length;
   const nonCompliantHandoffEntityIds = nonCompliantHandoffs.map((h) => h.entityId);
 
   if (nonCompliantHandoffs.length > 0) {
@@ -323,12 +658,16 @@ export function auditWarehouseCadScene(options: {
           `${h.entityName}(${h.openBaffleKeys.map((k) => k.label).join('/')}=开)`,
       )
       .join('、');
+    const okBreakdown =
+      bothClosedCount > 0 || singleSideClosedCount > 0
+        ? `（另有 ${bothClosedCount} 台双侧全关、${singleSideClosedCount} 台靠堆垛机单侧关已合规）`
+        : '';
     checks.push({
       id: 'wh_chk_handoff_baffle',
       category: 'handoff_baffle',
       severity: 'blocker',
-      title: '堆垛机交接站台链条机未关闭两侧挡板（显示挡板A/B）',
-      detail: `检出 ${nonCompliantHandoffs.length} / ${handoffStations.length} 台堆垛机上下架交接站台链条机仍开启挡板：${sampleNames}。按立库规范交接站台默认须同时关闭「显示挡板A」(showPlateA) 与「显示挡板B」(showPlateB)，避免堆垛机叉货干涉；可调用 preview_fix_handoff_baffles 一键生成可撤销修复预览。`,
+      title: '堆垛机交接站台链条机未关闭交接侧挡板（显示挡板A/B）',
+      detail: `检出 ${nonCompliantHandoffs.length} / ${handoffStations.length} 台堆垛机上下架交接站台链条机存在交接侧挡板未关闭：${sampleNames}${okBreakdown}。按立库规范交接站台须双侧全关或至少关闭靠堆垛机一侧挡板（外侧可保留防滑落），避免叉货干涉；可调用 preview_fix_handoff_baffles 一键生成可撤销修复预览。`,
       entityIds: nonCompliantHandoffEntityIds,
     });
   } else if (handoffStations.length > 0) {
@@ -336,8 +675,8 @@ export function auditWarehouseCadScene(options: {
       id: 'wh_chk_handoff_baffle_ok',
       category: 'handoff_baffle',
       severity: 'pass',
-      title: '堆垛机交接站台链条机两侧挡板均已关闭',
-      detail: `已复核 ${handoffStations.length} 台堆垛机上下架交接站台链条机，「显示挡板A」与「显示挡板B」均为关闭状态。`,
+      title: '堆垛机交接站台链条机挡板配置符合规范',
+      detail: `已复核 ${handoffStations.length} 台堆垛机上下架交接站台链条机（${bothClosedCount} 台双侧全关、${singleSideClosedCount} 台靠堆垛机单侧关闭且外侧保留防滑落），均无叉货干涉风险。`,
       entityIds: handoffStations.map((h) => h.entityId),
     });
   } else {
@@ -616,12 +955,16 @@ export function auditWarehouseCadScene(options: {
       });
     }
 
-    const extracted = extractCadEquipmentFeatures(drawing, { includeConveyorSegments: true });
+    const extracted = extractCadEquipmentFeatures(drawing, {
+      includeConveyorSegments: true,
+      referenceProfile,
+    });
     unresolvedEvidence = extracted.unresolved ?? [];
     const alignAudit = auditCadSceneAlignment({
       scene,
       drawing,
       runtimeTelemetry: options.runtimeTelemetry,
+      referenceProfile,
     });
     if (unresolvedEvidence.length > 0 || alignAudit.misalignedModels > 0 || alignAudit.unplacedCadFeatures > 0) {
       checks.push({
@@ -702,6 +1045,8 @@ export function buildWarehouseCadAuditReportCard(
       reason: st.reason,
       openBaffleLabels: st.openBaffleKeys.map((k) => k.label || k.key),
       compliant: st.compliant,
+      baffleMode: st.baffleMode,
+      stackerSide: st.stackerSide,
     })),
     nonCompliantHandoffEntityIds: [...report.nonCompliantHandoffEntityIds],
     checks: report.checks.map((c) => ({
@@ -726,14 +1071,30 @@ export function previewFixHandoffBaffles(
   options: PreviewFixHandoffBafflesOptions,
 ): PreviewFixHandoffBafflesResult {
   const { scene } = options;
+  const baffleMode = options.baffleMode ?? 'close_both';
   const explicitIds = options.entityIds?.length ? new Set(options.entityIds) : null;
-  const handoffs = inspectStackerHandoffStations(scene);
+  const handoffs = inspectStackerHandoffStations(scene, null, options.referenceProfile);
   const targets: Array<{
     entity: Entity;
     reason: string;
     openKeys: Array<{ key: string; label: string; currentValue: boolean }>;
   }> = [];
   const skippedLockedNames: string[] = [];
+
+  const filterKeysByMode = (
+    keys: Array<{ key: string; label: string; currentValue: boolean }>,
+    stackerSide: 'A' | 'B' | 'unknown',
+  ) => {
+    if (baffleMode !== 'close_stacker_side_only' || stackerSide === 'unknown') {
+      return keys;
+    }
+    const matching = keys.filter((k) =>
+      stackerSide === 'A'
+        ? /plate_?a|baffle_?a|guard_?a|挡板\s*a/iu.test(`${k.key} ${k.label}`)
+        : /plate_?b|baffle_?b|guard_?b|挡板\s*b/iu.test(`${k.key} ${k.label}`),
+    );
+    return matching.length > 0 ? matching : keys;
+  };
 
   if (explicitIds) {
     for (const id of explicitIds) {
@@ -752,12 +1113,13 @@ export function previewFixHandoffBaffles(
           openKeys.push({ key: p.key, label: p.label, currentValue: cur });
         }
       }
-      if (openKeys.length > 0) {
-        const found = handoffs.find((h) => h.entityId === id);
+      const found = handoffs.find((h) => h.entityId === id);
+      const selectedKeys = filterKeysByMode(openKeys, found?.stackerSide ?? 'unknown');
+      if (selectedKeys.length > 0) {
         targets.push({
           entity: ent,
-          reason: found?.reason ?? '用户指定关闭堆垛机交接站台两侧挡板',
-          openKeys,
+          reason: found?.reason ?? '用户指定关闭堆垛机交接站台挡板',
+          openKeys: selectedKeys,
         });
       }
     }
@@ -770,11 +1132,14 @@ export function previewFixHandoffBaffles(
         skippedLockedNames.push(ent.name);
         continue;
       }
-      targets.push({
-        entity: ent,
-        reason: h.reason,
-        openKeys: h.openBaffleKeys,
-      });
+      const selectedKeys = filterKeysByMode(h.openBaffleKeys, h.stackerSide);
+      if (selectedKeys.length > 0) {
+        targets.push({
+          entity: ent,
+          reason: h.reason,
+          openKeys: selectedKeys,
+        });
+      }
     }
   }
 
@@ -787,6 +1152,7 @@ export function previewFixHandoffBaffles(
     );
   }
 
+  const isSingleSideMode = baffleMode === 'close_stacker_side_only';
   for (const t of targets) {
     for (const bk of t.openKeys) {
       changes.push({
@@ -798,7 +1164,9 @@ export function previewFixHandoffBaffles(
         unit: null,
         oldValue: bk.currentValue,
         newValue: false,
-        cadBasisText: `${t.reason} · 规范关闭两侧挡板`,
+        cadBasisText: isSingleSideMode
+          ? `${t.reason} · 规范关闭靠堆垛机一侧挡板（保留外侧防滑落）`
+          : `${t.reason} · 规范关闭两侧挡板`,
         valid: true,
       });
       mutations.push({
@@ -813,11 +1181,13 @@ export function previewFixHandoffBaffles(
 
   if (mutations.length === 0) {
     warnings.push(
-      '当前范围内所有识别到的堆垛机交接站台链条机两侧挡板均已关闭（或未检测到含「显示挡板A/B」参数的未锁定链条机）。',
+      '当前范围内所有识别到的堆垛机交接站台链条机挡板均已符合关闭规范（或未检测到含「显示挡板A/B」参数的未锁定链条机）。',
     );
   } else {
     warnings.push(
-      '仅针对堆垛机上下架交接站台关闭「显示挡板A」「显示挡板B」，其他普通输送段不受影响；执行后请在视口逐台复核。',
+      isSingleSideMode
+        ? '仅关闭堆垛机交接站台靠堆垛机一侧挡板、保留外侧挡板防滑落，其他普通输送段不受影响；执行后请在视口逐台复核。'
+        : '仅针对堆垛机上下架交接站台关闭「显示挡板A」「显示挡板B」，其他普通输送段不受影响；执行后请在视口逐台复核。',
     );
   }
 
@@ -836,11 +1206,15 @@ export function previewFixHandoffBaffles(
   const card: ParametricAdjustmentPreviewCardPayload = {
     cardType: 'parametric_adjustment_preview',
     previewId,
-    title: '批量关闭堆垛机交接站台两侧挡板（显示挡板A/B）',
+    title: isSingleSideMode
+      ? '批量关闭堆垛机交接站台靠堆垛机一侧挡板'
+      : '批量关闭堆垛机交接站台两侧挡板（显示挡板A/B）',
     summary:
       mutations.length > 0
-        ? `将关闭 ${targets.length} 台堆垛机交接站台链条机共 ${mutations.length} 项挡板开关（showPlateA / showPlateB → 关），确认后单步原子执行并支持 Ctrl+Z 撤销。`
-        : '所有堆垛机交接站台两侧挡板均已符合关闭规范，无需修改。',
+        ? isSingleSideMode
+          ? `将关闭 ${targets.length} 台堆垛机交接站台链条机靠堆垛机一侧共 ${mutations.length} 项挡板开关（保留外侧防滑落），确认后单步原子执行并支持 Ctrl+Z 撤销。`
+          : `将关闭 ${targets.length} 台堆垛机交接站台链条机共 ${mutations.length} 项挡板开关（showPlateA / showPlateB → 关），确认后单步原子执行并支持 Ctrl+Z 撤销。`
+        : '所有堆垛机交接站台挡板均已符合关闭规范，无需修改。',
     targetSystem: 'scene_entity',
     valid: mutations.length > 0,
     changes,
@@ -886,6 +1260,11 @@ export const CAD_WAREHOUSE_TOOL_DEFINITIONS: readonly EditorAgentToolDefinition[
           type: 'array',
           items: { type: 'string' },
           description: '可选指定待关闭挡板的交接站台链条机实体 ID；留空时自动检测全场堆垛机交接站台。',
+        },
+        baffleMode: {
+          type: 'string',
+          enum: ['close_both', 'close_stacker_side_only'],
+          description: '关闭模式：close_both（默认，双侧全关）或 close_stacker_side_only（仅关闭靠堆垛机一侧、保留外侧防滑落）。',
         },
       },
       additionalProperties: false,

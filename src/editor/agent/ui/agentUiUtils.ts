@@ -17,6 +17,7 @@ import {
   type EditorAgentSceneContextSummary,
 } from '../../../../electron/shared/editorAgent';
 import type { SceneDocument } from '../../model/SceneDocument';
+import { getActiveCadReferenceSceneSummary } from '../cadReferenceSceneState';
 import { getCadRegionSelectionSnapshot } from '../cadRegionSelectionState';
 import { getRegisteredParametricWorkbenchSessionHook } from '../workbenchSessionBridge';
 
@@ -676,6 +677,10 @@ export function buildEditorSceneContextSummary(
       ? cadSel.regionBounds
       : null;
 
+  const activeCadReferenceScene = !activeWorkbench
+    ? getActiveCadReferenceSceneSummary()
+    : null;
+
   return {
     sceneId: effectiveSceneId,
     ...(opts.sceneSessionId ? { sceneSessionId: opts.sceneSessionId } : {}),
@@ -689,6 +694,7 @@ export function buildEditorSceneContextSummary(
     modelEntityCount,
     activeParametricWorkbench: activeWorkbench,
     ...(activeCadSelectionRegion ? { activeCadSelectionRegion } : {}),
+    ...(activeCadReferenceScene ? { activeCadReferenceScene } : {}),
   };
 }
 

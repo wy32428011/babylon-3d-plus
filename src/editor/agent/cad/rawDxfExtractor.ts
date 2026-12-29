@@ -1,5 +1,6 @@
 import type { CadReferenceAnnotation } from '../../cad/cadReferenceAnnotations.ts';
 import type {
+  CadReferenceBlockEnvelope,
   CadReferenceGeometryLayer,
   CadReferenceParseResult,
 } from '../../cad/cadReferenceCore.ts';
@@ -27,17 +28,31 @@ interface RawNestedInsertSpec {
   transforms: Affine2D[];
 }
 
+interface RawBlockAnnotation {
+  text: string;
+  layerName: string;
+  x: number;
+  y: number;
+  height: number;
+  rotationRadians: number;
+}
+
 interface RawBlockDef {
   name: string;
   baseX: number;
   baseY: number;
   polylines: RawPoint2D[][];
+  innerLayerCounts: Map<string, number>;
   nestedInserts: RawNestedInsertSpec[];
+  annotations: RawBlockAnnotation[];
 }
 
 interface RawInsertUse {
   layerName: string;
   blockName: string;
+  topLevelBlockName: string;
+  insertDepth: number;
+  innerLayerNames: string[];
   transforms: Affine2D[];
 }
 
@@ -45,6 +60,15 @@ const CIRCLE_SEGMENTS = 24;
 const GRID_Y_OFFSET_METERS = 0.01;
 const MAX_NESTED_INSERT_DEPTH = 32;
 const MAX_EXPANDED_INSERT_INSTANCES = 4096;
+const MAX_EXPANDED_BLOCK_ANNOTATIONS = 2500;
+const PURE_DIMENSION_TEXT_REGEX = /^[\s+\-±⌀ØRΦ()[\]<>.,:;0-9×xX*/°′″%mMcCdDkK]+$/u;
+
+function isMeaningfulBlockAnnotationText(text: string): boolean {
+  const clean = text.trim();
+  if (!clean || clean.length > 96) return false;
+  if (PURE_DIMENSION_TEXT_REGEX.test(clean)) return false;
+  return /[\u4e00-\u9fa5A-Za-z]/u.test(clean);
+}
 
 const RAW_TEXT_ESCAPES = /\\U\+[\da-f]{4}|%%[%dpcou]/giu;
 const RAW_MTEXT_ESCAPES =
@@ -348,7 +372,14 @@ export function parseRawDxfForCadAgent(
       const baseX = readNum(blockHeaderPairs, 10, 0);
       const baseY = readNum(blockHeaderPairs, 20, 0);
       const blockPolys: RawPoint2D[][] = [];
+      const innerLayerCounts = new Map<string, number>();
       const nestedInserts: RawNestedInsertSpec[] = [];
+      const blockAnnotations: RawBlockAnnotation[] = [];
+      const recordBlockInnerLayer = (rawLayer: string) => {
+        const clean = rawLayer.trim();
+        if (!clean || clean === '0') return;
+        innerLayerCounts.set(clean, (innerLayerCounts.get(clean) ?? 0) + 1);
+      };
 
       while (cursor < pairs.length) {
         const entHead = pairs[cursor];
@@ -365,6 +396,7 @@ export function parseRawDxfForCadAgent(
             entPairs.push(pairs[cursor]);
             cursor += 1;
           }
+          const entLayer = readLayer(entPairs);
           if (entType === 'POLYLINE') {
             const flags = Math.trunc(readNum(entPairs, 70, 0));
             const closed = (flags & 1) !== 0;
@@ -395,32 +427,67 @@ export function parseRawDxfForCadAgent(
             if (pts.length >= 2) {
               if (closed) pts.push({ ...pts[0] });
               blockPolys.push(pts);
+              recordBlockInnerLayer(entLayer);
             }
           } else if (entType === 'INSERT') {
             const nestedName = entPairs.find((p) => p.code === 2)?.value.trim() || '';
             if (nestedName) {
+              recordBlockInnerLayer(entLayer);
               nestedInserts.push({
                 blockName: nestedName,
-                layerName: readLayer(entPairs),
+                layerName: entLayer,
                 transforms: buildInsertTransforms(entPairs, baseX, baseY),
+              });
+            }
+          } else if (entType === 'TEXT' || entType === 'MTEXT') {
+            const tx = readNum(entPairs, 10);
+            const ty = readNum(entPairs, 20);
+            const height = readNum(entPairs, 40, 250);
+            const rotDeg = readNum(entPairs, 50, 0);
+            const textParts = entPairs
+              .filter((p) => p.code === 1 || (entType === 'MTEXT' && p.code === 3))
+              .map((p) => p.value);
+            const cleanText = decodeRawDxfAnnotationText(textParts.join(''), entType === 'MTEXT');
+            if (
+              cleanText &&
+              isMeaningfulBlockAnnotationText(cleanText) &&
+              Number.isFinite(tx) &&
+              Number.isFinite(ty)
+            ) {
+              recordBlockInnerLayer(entLayer);
+              blockAnnotations.push({
+                text: cleanText,
+                layerName: entLayer,
+                x: tx - baseX,
+                y: ty - baseY,
+                height: height > 0 ? height : 250,
+                rotationRadians: entType === 'MTEXT' ? rotDeg : (rotDeg * Math.PI) / 180,
               });
             }
           } else {
             const poly = extractEntityPolyline(entType, entPairs, baseX, baseY);
-            if (poly) blockPolys.push(poly);
+            if (poly) {
+              blockPolys.push(poly);
+              recordBlockInnerLayer(entLayer);
+            }
           }
         } else {
           cursor += 1;
         }
       }
 
-      if (blockName && (blockPolys.length > 0 || nestedInserts.length > 0)) {
+      if (
+        blockName &&
+        (blockPolys.length > 0 || nestedInserts.length > 0 || blockAnnotations.length > 0)
+      ) {
         blocks.set(blockName, {
           name: blockName,
           baseX,
           baseY,
           polylines: blockPolys,
+          innerLayerCounts,
           nestedInserts,
+          annotations: blockAnnotations,
         });
       }
       continue;
@@ -473,7 +540,14 @@ export function parseRawDxfForCadAgent(
       if (entType === 'INSERT') {
         const blockName = entPairs.find((p) => p.code === 2)?.value.trim() || '';
         const transforms = buildInsertTransforms(entPairs);
-        insertUses.push({ layerName, blockName, transforms });
+        insertUses.push({
+          layerName,
+          blockName,
+          topLevelBlockName: blockName,
+          insertDepth: 0,
+          innerLayerNames: [],
+          transforms,
+        });
         continue;
       }
 
@@ -531,11 +605,112 @@ export function parseRawDxfForCadAgent(
     if (y > maxY) maxY = y;
   };
 
-  // 递归展开嵌套 INSERT 块定义（保留顶级与子级各级插入变换，带最大深度与路径循环防护）
+  // 预计算每个块定义穿透所有嵌套子块后的局部包围盒与非 0 子图层统计（O(块定义数) 记忆化）
+  interface BlockDeepSummary {
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+    hasBounds: boolean;
+    innerLayerCounts: Map<string, number>;
+    totalEntityCount: number;
+    childInsertCount: number;
+  }
+  const blockDeepCache = new Map<string, BlockDeepSummary>();
+  const getBlockDeepSummary = (
+    blockName: string,
+    visiting: Set<string>,
+    depth: number,
+  ): BlockDeepSummary => {
+    const cached = blockDeepCache.get(blockName);
+    if (cached) return cached;
+    const empty: BlockDeepSummary = {
+      minX: Number.POSITIVE_INFINITY,
+      minY: Number.POSITIVE_INFINITY,
+      maxX: Number.NEGATIVE_INFINITY,
+      maxY: Number.NEGATIVE_INFINITY,
+      hasBounds: false,
+      innerLayerCounts: new Map(),
+      totalEntityCount: 0,
+      childInsertCount: 0,
+    };
+    if (depth > MAX_NESTED_INSERT_DEPTH || visiting.has(blockName)) return empty;
+    const blk = blocks.get(blockName);
+    if (!blk) return empty;
+    visiting.add(blockName);
+    const acc: BlockDeepSummary = {
+      minX: Number.POSITIVE_INFINITY,
+      minY: Number.POSITIVE_INFINITY,
+      maxX: Number.NEGATIVE_INFINITY,
+      maxY: Number.NEGATIVE_INFINITY,
+      hasBounds: false,
+      innerLayerCounts: new Map(blk.innerLayerCounts),
+      totalEntityCount: blk.polylines.length,
+      childInsertCount: blk.nestedInserts.length,
+    };
+    for (const poly of blk.polylines) {
+      for (const pt of poly) {
+        if (pt.x < acc.minX) acc.minX = pt.x;
+        if (pt.y < acc.minY) acc.minY = pt.y;
+        if (pt.x > acc.maxX) acc.maxX = pt.x;
+        if (pt.y > acc.maxY) acc.maxY = pt.y;
+        acc.hasBounds = true;
+      }
+    }
+    for (const child of blk.nestedInserts) {
+      const childSum = getBlockDeepSummary(child.blockName, visiting, depth + 1);
+      acc.totalEntityCount += childSum.totalEntityCount * child.transforms.length;
+      acc.childInsertCount += childSum.childInsertCount;
+      for (const [k, cnt] of childSum.innerLayerCounts) {
+        acc.innerLayerCounts.set(k, (acc.innerLayerCounts.get(k) ?? 0) + cnt);
+      }
+      if (childSum.hasBounds) {
+        for (const t of child.transforms) {
+          for (const cx of [childSum.minX, childSum.maxX]) {
+            for (const cy of [childSum.minY, childSum.maxY]) {
+              const tx = t[0] * cx + t[2] * cy + t[4];
+              const ty = t[1] * cx + t[3] * cy + t[5];
+              if (tx < acc.minX) acc.minX = tx;
+              if (ty < acc.minY) acc.minY = ty;
+              if (tx > acc.maxX) acc.maxX = tx;
+              if (ty > acc.maxY) acc.maxY = ty;
+              acc.hasBounds = true;
+            }
+          }
+        }
+      }
+    }
+    visiting.delete(blockName);
+    blockDeepCache.set(blockName, acc);
+    return acc;
+  };
+
+  const getSortedSubLayers = (counts: Map<string, number>): string[] =>
+    [...counts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 16)
+      .map(([k]) => k);
+
+  // 递归展开嵌套 INSERT 块定义（透传块内子图层、顶层装配体名、嵌套深度及块内有意义文字标注）
   const expandedInsertUses: RawInsertUse[] = [];
+  const rawBlockEnvelopes: Array<{
+    blockName: string;
+    layerName: string;
+    centerX: number;
+    centerY: number;
+    widthRaw: number;
+    depthRaw: number;
+    rotationY: number;
+    innerLayerNames: string[];
+    childInsertCount: number;
+    entityCount: number;
+  }> = [];
+  let expandedBlockAnnCount = 0;
+
   const collectExpandedUses = (
     blockName: string,
     effectiveLayer: string,
+    topLevelBlockName: string,
     parentTransforms: readonly Affine2D[],
     visitedPath: readonly string[],
     depth: number,
@@ -543,10 +718,77 @@ export function parseRawDxfForCadAgent(
     if (depth > MAX_NESTED_INSERT_DEPTH || visitedPath.includes(blockName)) return;
     const blk = blocks.get(blockName);
     if (!blk) return;
+    const deepSum = getBlockDeepSummary(blockName, new Set(), 0);
+    const sortedInnerLayers = getSortedSubLayers(deepSum.innerLayerCounts);
+
+    // 对包含嵌套子块的顶层/一级装配体块记录完整设备级包络（屏蔽纯碎件与全图超级底图）
+    if (
+      depth <= 1 &&
+      blk.nestedInserts.length > 0 &&
+      deepSum.hasBounds &&
+      parentTransforms.length > 0 &&
+      rawBlockEnvelopes.length < 1500
+    ) {
+      const localW = deepSum.maxX - deepSum.minX;
+      const localH = deepSum.maxY - deepSum.minY;
+      const localCx = (deepSum.minX + deepSum.maxX) / 2;
+      const localCy = (deepSum.minY + deepSum.maxY) / 2;
+      for (const t of parentTransforms) {
+        if (rawBlockEnvelopes.length >= 1500) break;
+        const sa = Math.hypot(t[0], t[1]);
+        const sb = Math.hypot(t[2], t[3]);
+        const worldW = localW * sa * scale;
+        const worldH = localH * sb * scale;
+        const maxDim = Math.max(worldW, worldH);
+        const minDim = Math.min(worldW, worldH);
+        if (maxDim >= 0.35 && maxDim <= 45 && minDim >= 0.15) {
+          rawBlockEnvelopes.push({
+            blockName,
+            layerName: effectiveLayer,
+            centerX: t[0] * localCx + t[2] * localCy + t[4],
+            centerY: t[1] * localCx + t[3] * localCy + t[5],
+            widthRaw: localW * sa,
+            depthRaw: localH * sb,
+            rotationY: Math.atan2(-t[1], t[0]),
+            innerLayerNames: sortedInnerLayers,
+            childInsertCount: deepSum.childInsertCount,
+            entityCount: deepSum.totalEntityCount,
+          });
+        }
+      }
+    }
+
+    if (blk.annotations.length > 0 && expandedBlockAnnCount < MAX_EXPANDED_BLOCK_ANNOTATIONS) {
+      for (const t of parentTransforms) {
+        if (expandedBlockAnnCount >= MAX_EXPANDED_BLOCK_ANNOTATIONS) break;
+        const sx = Math.hypot(t[0], t[1]) || 1;
+        const rotAdd = Math.atan2(t[1], t[0]);
+        for (const ann of blk.annotations) {
+          if (expandedBlockAnnCount >= MAX_EXPANDED_BLOCK_ANNOTATIONS) break;
+          const wx = t[0] * ann.x + t[2] * ann.y + t[4];
+          const wy = t[1] * ann.x + t[3] * ann.y + t[5];
+          if (!Number.isFinite(wx) || !Number.isFinite(wy)) continue;
+          rawAnnotations.push({
+            text: ann.text,
+            layerName: ann.layerName !== '0' ? ann.layerName : effectiveLayer,
+            x: wx,
+            y: wy,
+            height: Math.max(1, ann.height * sx),
+            rotationRadians: ann.rotationRadians + rotAdd,
+          });
+          expandedBlockAnnCount += 1;
+        }
+      }
+    }
+
     if (blk.polylines.length > 0 && parentTransforms.length > 0) {
+      const ownInnerLayers = getSortedSubLayers(blk.innerLayerCounts);
       expandedInsertUses.push({
         layerName: effectiveLayer,
         blockName,
+        topLevelBlockName,
+        insertDepth: depth,
+        innerLayerNames: ownInnerLayers.length > 0 ? ownInnerLayers : sortedInnerLayers,
         transforms: [...parentTransforms],
       });
     }
@@ -563,12 +805,19 @@ export function parseRawDxfForCadAgent(
         if (composed.length >= MAX_EXPANDED_INSERT_INSTANCES) break;
       }
       if (composed.length > 0) {
-        collectExpandedUses(child.blockName, childLayer, composed, nextPath, depth + 1);
+        collectExpandedUses(
+          child.blockName,
+          childLayer,
+          topLevelBlockName,
+          composed,
+          nextPath,
+          depth + 1,
+        );
       }
     }
   };
   for (const use of insertUses) {
-    collectExpandedUses(use.blockName, use.layerName, use.transforms, [], 0);
+    collectExpandedUses(use.blockName, use.layerName, use.blockName, use.transforms, [], 0);
   }
 
   for (const polys of rootLayers.values()) {
@@ -676,6 +925,9 @@ export function parseRawDxfForCadAgent(
     layers.push({
       name: use.layerName,
       blockName: use.blockName,
+      ...(use.innerLayerNames.length > 0 ? { innerLayerNames: use.innerLayerNames } : {}),
+      ...(use.topLevelBlockName ? { topLevelBlockName: use.topLevelBlockName } : {}),
+      insertDepth: use.insertDepth,
       positions,
       polylinePointCounts: counts,
       instanceMatrices,
@@ -715,6 +967,19 @@ export function parseRawDxfForCadAgent(
     verticalAlignment: 'baseline',
   }));
 
+  const blockEnvelopes: CadReferenceBlockEnvelope[] = rawBlockEnvelopes.map((env) => ({
+    blockName: env.blockName,
+    layerName: env.layerName,
+    centerX: (env.centerX - centerX) * scale,
+    centerZ: (env.centerY - centerY) * scale,
+    widthMeters: Math.max(0.05, env.widthRaw * scale),
+    depthMeters: Math.max(0.05, env.depthRaw * scale),
+    rotationY: env.rotationY,
+    innerLayerNames: env.innerLayerNames,
+    childInsertCount: env.childInsertCount,
+    entityCount: env.entityCount,
+  }));
+
   return {
     sourceUnitCode: unitInfo.sourceUnitCode,
     sourceUnitName: unitInfo.sourceUnitName,
@@ -725,6 +990,7 @@ export function parseRawDxfForCadAgent(
     polylineCount: totalPolylines,
     pointCount: totalPoints,
     layers,
+    ...(blockEnvelopes.length > 0 ? { blockEnvelopes } : {}),
     budgetLimited: false,
     agvMapOrigin: {
       x: centerX * scale,

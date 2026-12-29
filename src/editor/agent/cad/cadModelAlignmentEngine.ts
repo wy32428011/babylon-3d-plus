@@ -32,6 +32,10 @@ import {
   type CadEquipmentFeatureMeters,
 } from './cadEquipmentExtractor.ts';
 import { fitModelParametersToCadFeature } from './cadParametricFittingEngine.ts';
+import {
+  findReferenceTemplateForAsset,
+  type CadReferenceSceneProfile,
+} from './cadReferenceSceneCalibrator.ts';
 
 export interface FrozenCadAlignmentItem {
   entityId: string;
@@ -72,6 +76,7 @@ export interface PreviewAlignModelsToCadOptions {
   maxSnapDistanceMeters?: number;
   targetZoneName?: string | null;
   runtimeTelemetry?: ModelRuntimeTelemetrySnapshot | null;
+  referenceProfile?: CadReferenceSceneProfile | null;
   previewId?: string;
 }
 
@@ -149,9 +154,31 @@ interface EntityBoundsProbe {
   size: Vector3Data;
 }
 
+function isStandardStartEndStackerEntity(
+  entity: Entity,
+  referenceProfile?: CadReferenceSceneProfile | null,
+): boolean {
+  const ma = entity.components.modelAsset;
+  if (!ma) return false;
+  if (
+    /EQ_双立柱单工堆垛机|EQ_双立柱堆垛机/iu.test(`${ma.sourcePath ?? ''} ${ma.sourceUrl ?? ''}`) ||
+    Boolean(ma.dataDrivenConfig?.specializedMotion?.travel)
+  ) {
+    return true;
+  }
+  const refTpl = findReferenceTemplateForAsset(referenceProfile, {
+    path: ma.sourcePath,
+    sourceUrl: ma.sourceUrl,
+    name: entity.name,
+    parameterScriptMetadata: ma.parameterScriptMetadata,
+  });
+  return refTpl?.railOriginMode === 'start_end';
+}
+
 function resolveEntityBoundsProbe(
   entity: Entity,
   runtimeTelemetry?: ModelRuntimeTelemetrySnapshot | null,
+  referenceProfile?: CadReferenceSceneProfile | null,
 ): EntityBoundsProbe {
   const wb = runtimeTelemetry?.entities?.[entity.id]?.worldBounds;
   if (
@@ -188,6 +215,40 @@ function resolveEntityBoundsProbe(
     };
   }
 
+  // 端头基准双立柱堆垛机无 Babylon 实时包围盒时，按局部 +Z 端头延伸 [0, +bodyLength] 估算世界几何中心与尺寸
+  const ma = entity.components.modelAsset;
+  if (ma && isStandardStartEndStackerEntity(entity, referenceProfile)) {
+    const bodyLenParam = ma.parameterConfig?.parameters.find((p) => p.key === 'bodyLength');
+    const unit = (bodyLenParam?.unit ?? '').trim().toLowerCase();
+    const uScale = unit === 'mm' || unit === '毫米' ? 0.001 : unit === 'cm' || unit === '厘米' ? 0.01 : 1;
+    const rawLen = ma.parameterValues?.bodyLength;
+    const defLen = bodyLenParam?.defaultValue;
+    const railLen =
+      typeof rawLen === 'number' && Number.isFinite(rawLen) && rawLen > 0
+        ? rawLen * uScale * Math.abs(scale.z || 1)
+        : typeof defLen === 'number' && Number.isFinite(defLen) && defLen > 0
+          ? defLen * uScale * Math.abs(scale.z || 1)
+          : 18;
+    const widthEst = 1.6 * Math.abs(scale.x || 1);
+    const heightEst = 10 * Math.abs(scale.y || 1);
+    const yaw = Number.isFinite(entity.components.transform.rotation.y)
+      ? entity.components.transform.rotation.y
+      : 0;
+    const fwdX = Math.sin(yaw);
+    const fwdZ = Math.cos(yaw);
+    const cx = roundMeters(pos.x + fwdX * (railLen / 2));
+    const cz = roundMeters(pos.z + fwdZ * (railLen / 2));
+    const sizeX = roundMeters(Math.abs(fwdX) * railLen + Math.abs(fwdZ) * widthEst);
+    const sizeZ = roundMeters(Math.abs(fwdZ) * railLen + Math.abs(fwdX) * widthEst);
+    return {
+      source: 'estimated_transform',
+      center: { x: cx, y: pos.y + heightEst / 2, z: cz },
+      min: { x: cx - sizeX / 2, y: pos.y, z: cz - sizeZ / 2 },
+      max: { x: cx + sizeX / 2, y: pos.y + heightEst, z: cz + sizeZ / 2 },
+      size: { x: sizeX, y: heightEst, z: sizeZ },
+    };
+  }
+
   const mesh = entity.components.meshRenderer;
   const estW = mesh ? Math.max(0.1, Math.abs(scale.x || 1)) : Math.max(0.5, Math.abs(scale.x || 1));
   const estH = mesh ? Math.max(0.05, Math.abs(scale.y || 1)) : Math.max(0.5, Math.abs(scale.y || 1));
@@ -202,11 +263,32 @@ function resolveEntityBoundsProbe(
   };
 }
 
-function resolveForwardAxisOffsetRad(entity: Entity): number {
-  const axis = entity.components.modelAsset?.dataDrivenConfig?.device.modelForwardAxis;
+function resolveForwardAxisOffsetRad(
+  entity: Entity,
+  referenceProfile?: CadReferenceSceneProfile | null,
+): number {
+  const ma = entity.components.modelAsset;
+  const axis: string | undefined = ma?.dataDrivenConfig?.device.modelForwardAxis;
+  // Babylon 左手系 R_y(ψ): local +Z -> (sin ψ, cos ψ)，对齐 (cos θ, -sin θ) 需 +π/2
   if (axis === '-x') return Math.PI;
-  if (axis === 'z') return -Math.PI / 2;
-  if (axis === '-z') return Math.PI / 2;
+  if (axis === 'z' || axis === '+z') return Math.PI / 2;
+  if (axis === '-z') return -Math.PI / 2;
+  if (axis === 'x' || axis === '+x') return 0;
+  if (
+    /EQ_双立柱单工堆垛机|EQ_双立柱堆垛机/iu.test(`${ma?.sourcePath ?? ''} ${ma?.sourceUrl ?? ''}`) ||
+    Boolean(ma?.dataDrivenConfig?.specializedMotion?.travel)
+  ) {
+    return Math.PI / 2;
+  }
+  const refTpl = findReferenceTemplateForAsset(referenceProfile, {
+    path: ma?.sourcePath,
+    sourceUrl: ma?.sourceUrl,
+    name: entity.name,
+    parameterScriptMetadata: ma?.parameterScriptMetadata,
+  });
+  if (refTpl?.inferredForwardAxis === '-x') return Math.PI;
+  if (refTpl?.inferredForwardAxis === '+z') return Math.PI / 2;
+  if (refTpl?.inferredForwardAxis === '-z') return -Math.PI / 2;
   return 0;
 }
 
@@ -379,7 +461,15 @@ export function previewAlignModelsToCad(
     1,
     Math.min(200, options.maxSnapDistanceMeters ?? 12),
   );
-  const targetGroundY = roundMeters(drawing.groundYMeters + elevationOffsetMeters);
+  const referenceProfile = options.referenceProfile ?? null;
+  const useReferenceGroundY =
+    Boolean(referenceProfile) &&
+    Math.abs(drawing.groundYMeters) < 1e-3 &&
+    Math.abs(referenceProfile!.dominantGroundYMeters) >= 0.01;
+  const targetGroundY = roundMeters(
+    (useReferenceGroundY ? referenceProfile!.dominantGroundYMeters : drawing.groundYMeters) +
+      elevationOffsetMeters,
+  );
 
   const candidates = selectAlignmentTargetEntities(scene, drawing.cadEntityId, options);
   const warnings = [...drawing.warnings];
@@ -390,6 +480,7 @@ export function previewAlignModelsToCad(
   // 自动推断对齐模式：未显式指定时，若仅选中 1 个跨度较大的模型或图纸无设备图块则走建筑外框对齐，否则走设备吸附
   const extractedEquipment = extractCadEquipmentFeatures(drawing, {
     includeConveyorSegments: true,
+    referenceProfile,
   });
   let mode: CadAlignmentMode = options.mode ?? 'snap_models_to_cad_features';
   if (!options.mode) {
@@ -506,7 +597,7 @@ export function previewAlignModelsToCad(
       : `CAD 主体边界 (${targetSpanX.toFixed(1)}×${targetSpanZ.toFixed(1)}m)`;
 
     for (const ent of candidates) {
-      const bounds = resolveEntityBoundsProbe(ent, options.runtimeTelemetry);
+      const bounds = resolveEntityBoundsProbe(ent, options.runtimeTelemetry, referenceProfile);
       const curYaw = ent.components.transform.rotation.y || 0;
       let rotDelta = degToRad(rotationOffsetDeg);
       let rotated90 = false;
@@ -656,7 +747,7 @@ export function previewAlignModelsToCad(
     }> = [];
 
     for (const ent of candidates) {
-      const bounds = resolveEntityBoundsProbe(ent, options.runtimeTelemetry);
+      const bounds = resolveEntityBoundsProbe(ent, options.runtimeTelemetry, referenceProfile);
       const entText =
         `${ent.name} ${ent.components.modelAsset?.deviceType ?? ''} ${ent.components.modelAsset?.assetCode ?? ''}`.toLowerCase();
       for (const feat of extractedEquipment.features) {
@@ -698,7 +789,7 @@ export function previewAlignModelsToCad(
 
     for (const { entity: ent, bounds, feature: feat } of pairs) {
       const curYaw = ent.components.transform.rotation.y || 0;
-      const forwardCorrection = resolveForwardAxisOffsetRad(ent);
+      const forwardCorrection = resolveForwardAxisOffsetRad(ent, referenceProfile);
       const targetYaw = autoMatchOrientation
         ? normalizeAngleRad(feat.rotationY + forwardCorrection + degToRad(rotationOffsetDeg))
         : normalizeAngleRad(curYaw + degToRad(rotationOffsetDeg));
@@ -712,6 +803,17 @@ export function previewAlignModelsToCad(
         isParametric,
       );
 
+      const refTpl = findReferenceTemplateForAsset(referenceProfile, {
+        path: ent.components.modelAsset?.sourcePath,
+        sourceUrl: ent.components.modelAsset?.sourceUrl,
+        name: ent.name,
+        parameterScriptMetadata: ent.components.modelAsset?.parameterScriptMetadata,
+      });
+      const entTargetGroundY =
+        useReferenceGroundY && refTpl
+          ? roundMeters(refTpl.typicalGroundYMeters + elevationOffsetMeters)
+          : targetGroundY;
+
       let nextParameterValues: ModelParameterValues | undefined;
       let paramChangesCount = 0;
       let paramSummary: string | null = null;
@@ -723,6 +825,7 @@ export function previewAlignModelsToCad(
             lengthMeters: feat.lengthMeters,
             depthMeters: feat.depthMeters,
             annotationDimensions: feat.extractedDimensions,
+            referenceParameterDefaults: refTpl?.parameterDefaults ?? null,
             sourceLabel: feat.displayLabel,
           },
         );
@@ -749,7 +852,7 @@ export function previewAlignModelsToCad(
         entity: ent,
         bounds,
         targetCenterXZ: feat.center,
-        targetGroundY,
+        targetGroundY: entTargetGroundY,
         alignGround,
         targetYaw,
         scaleFactorXZ: scaleFactor,
@@ -884,10 +987,15 @@ export function auditCadSceneAlignment(options: {
   scene: SceneDocument;
   drawing: CadDrawingAnalysis;
   runtimeTelemetry?: ModelRuntimeTelemetrySnapshot | null;
+  referenceProfile?: CadReferenceSceneProfile | null;
   maxMatchDistanceMeters?: number;
 }): CadSceneAlignmentAuditResult {
   const { scene, drawing } = options;
-  const extracted = extractCadEquipmentFeatures(drawing, { includeConveyorSegments: true });
+  const referenceProfile = options.referenceProfile ?? null;
+  const extracted = extractCadEquipmentFeatures(drawing, {
+    includeConveyorSegments: true,
+    referenceProfile,
+  });
   const models = scene.entityIds
     .map((id) => scene.entities[id])
     .filter((e): e is Entity => Boolean(e && !e.isFolder && e.components.modelAsset));
@@ -897,7 +1005,7 @@ export function auditCadSceneAlignment(options: {
   let matchedModels = 0;
 
   for (const ent of models) {
-    const bounds = resolveEntityBoundsProbe(ent, options.runtimeTelemetry);
+    const bounds = resolveEntityBoundsProbe(ent, options.runtimeTelemetry, referenceProfile);
     const modelMajor = Math.max(bounds.size.x, bounds.size.z);
     const searchRadius = Math.max(
       options.maxMatchDistanceMeters ?? 6.0,
@@ -923,7 +1031,7 @@ export function auditCadSceneAlignment(options: {
     matchedModels += 1;
     coveredFeatureIds.add(best.feat.featureId);
 
-    const forwardCorrection = resolveForwardAxisOffsetRad(ent);
+    const forwardCorrection = resolveForwardAxisOffsetRad(ent, referenceProfile);
     const expectedYaw = normalizeAngleRad(best.feat.rotationY + forwardCorrection);
     const yawDiff = Math.abs(shortestAngleDiffRad(ent.components.transform.rotation.y || 0, expectedYaw));
     // 对称矩形允许 180° 同轴视为一致

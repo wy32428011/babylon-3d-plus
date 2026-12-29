@@ -14,6 +14,10 @@ import type {
   CadZoneFeatureMeters,
 } from './analyzeImportedCad.ts';
 import {
+  matchReferenceTextAnchor,
+  type CadReferenceSceneProfile,
+} from './cadReferenceSceneCalibrator.ts';
+import {
   extractWarehouseDeviceCode,
   recognizeWarehouseCadLayout,
   type WarehouseFlowDirection,
@@ -70,9 +74,18 @@ export interface CadEquipmentFeatureMeters {
   groupKey: string;
   category: CadEquipmentCategory;
   categoryLabel: string;
-  sourceKind: 'block_instance' | 'polyline_footprint' | 'conveyor_segment';
+  sourceKind:
+    | 'block_instance'
+    | 'block_envelope'
+    | 'polyline_footprint'
+    | 'conveyor_segment'
+    | 'annotation_anchor';
   layerName: string;
   blockName: string | null;
+  /** 穿透匿名块内部收集到的语义子图层名。 */
+  innerLayerNames?: string[];
+  /** 由中文标注锚点、参考样板或立库规范推断出的推荐官方中文模型名。 */
+  inferredOfficialModelName?: string | null;
   displayLabel: string;
   center: CadPointXZMeters;
   groundYMeters: number;
@@ -104,15 +117,21 @@ export interface CadEquipmentGroup {
   categoryLabel: string;
   layerName: string;
   blockName: string | null;
+  innerLayerNames?: string[];
   displayName: string;
-  sourceKind: 'block_instance' | 'polyline_footprint' | 'conveyor_segment';
+  sourceKind:
+    | 'block_instance'
+    | 'block_envelope'
+    | 'polyline_footprint'
+    | 'conveyor_segment'
+    | 'annotation_anchor';
   avgLengthMeters: number;
   avgDepthMeters: number;
   sampleAssetCodes: string[];
   zoneNames: string[];
   regionName: string;
   regionSource: CadEquipmentRegionSource;
-  officialModelName?: '横梁式货架' | '双立柱堆垛机' | '链条机_链条' | null;
+  officialModelName?: string | null;
   handoffStationCount?: number;
   features: CadEquipmentFeatureMeters[];
 }
@@ -123,6 +142,10 @@ export interface CadEquipmentExtractionReport {
   groundYMeters: number;
   totalFeatures: number;
   totalGroups: number;
+  /** 已自动屏蔽的 <0.35m 机械紧固件/底板/孔洞碎零件数量。 */
+  filteredFragmentCount?: number;
+  /** 通过中文设备标注锚点补全识别的设备数量。 */
+  annotationAnchorCount?: number;
   groups: CadEquipmentGroup[];
   features: CadEquipmentFeatureMeters[];
   unresolved?: CadUnresolvedEvidenceItem[];
@@ -151,8 +174,8 @@ const EQUIPMENT_CATEGORY_RULES: readonly EquipmentCategoryRule[] = [
     category: 'stacker',
     priority: 100,
     patterns: [
-      /(?:^|[-_.\s])(?:srm|stacker|crane|asrs[-_.]?crane)(?:$|[-_.\s\d])/i,
-      /堆垛机|巷道机|立库堆垛/u,
+      /(?:^|[-_.\s])(?:srm|stacker|crane|asrs[-_.]?crane|miniload)(?:$|[-_.\s\d])/i,
+      /堆垛机|巷道机|立库堆垛|自换层/u,
     ],
   },
   {
@@ -160,7 +183,7 @@ const EQUIPMENT_CATEGORY_RULES: readonly EquipmentCategoryRule[] = [
     priority: 95,
     patterns: [
       /(?:^|[-_.\s])(?:lift|elevator|hoist|lifter|tztsj|hclift|lcp)(?:$|[-_.\s\d])/i,
-      /提升机|升降机|换层|往复提升|螺旋提升|垂直输送/u,
+      /提升机|升降机|升降台|换层|往复提升|螺旋提升|垂直输送/u,
     ],
   },
   {
@@ -168,14 +191,14 @@ const EQUIPMENT_CATEGORY_RULES: readonly EquipmentCategoryRule[] = [
     priority: 92,
     patterns: [
       /(?:^|[-_.\s])(?:rgv|shuttle|ems|carrier|trolley)(?:$|[-_.\s\d])/i,
-      /穿梭车|四向车|子母车|轨道小车|有轨车/u,
+      /穿梭车|多穿小车|四向车|子母车|轨道小车|有轨车/u,
     ],
   },
   {
     category: 'agv_station',
     priority: 88,
     patterns: [
-      /(?:^|[-_.\s])(?:agv[-_.]?(?:charg|park|stat|dock|wait)|amr)(?:$|[-_.\s\d])/i,
+      /(?:^|[-_.\s])(?:agv[-_.]?(?:charg|park|stat|dock|wait)?|amr)(?:$|[-_.\s\d])/i,
       /充电桩|充电位|agv站|接驳位|待命点|停泊位/u,
     ],
   },
@@ -184,7 +207,7 @@ const EQUIPMENT_CATEGORY_RULES: readonly EquipmentCategoryRule[] = [
     priority: 86,
     patterns: [
       /(?:^|[-_.\s])(?:robot|arm|palletizer|depalletizer|wrapper|kuka|abb|fanuc|workstation|ws)(?:$|[-_.\s\d])/i,
-      /机械臂|机器人|码垛|拆垛|缠膜|工作站|拣选台|复核台|打包台|控制柜|电控柜/u,
+      /工位一体机|一体机|触摸屏|电柜|配电柜|控制柜|电控柜|机械臂|机器人|码垛|拆垛|缠膜|工作站|作业台|工作台|拣选台|复核台|打包台|龙门加工|抛丸机|摇臂钻/u,
     ],
   },
   {
@@ -192,7 +215,7 @@ const EQUIPMENT_CATEGORY_RULES: readonly EquipmentCategoryRule[] = [
     priority: 82,
     patterns: [
       /(?:^|[-_.\s])(?:racks?|shel(?:f|ves)|storage|asrs|bins?|pallets?)(?:$|[-_.\s\d])/i,
-      /货架|立库|库位|料架|高位架|密集架|托盘架/u,
+      /货架|立库|库位|料架|高位架|密集架|托盘架|多穿|新能源货架|立柱片|frame立柱|beam横梁|水平交叉|背交叉|货物/iu,
     ],
   },
   {
@@ -200,15 +223,77 @@ const EQUIPMENT_CATEGORY_RULES: readonly EquipmentCategoryRule[] = [
     priority: 80,
     patterns: [
       /(?:^|[-_.\s])(?:conv(?:eyor)?s?|cv|roller|chain|belt|transfer|turntable|diverter)(?:$|[-_.\s\d])/i,
-      /输送|滚筒|链条|皮带|移载|顶升|转向机|线体|分拣线/u,
+      /输送|辊道|滚筒|辊筒|链条|皮带|移载|顶升|转向机|线体|分拣线/u,
     ],
   },
   {
     category: 'building_shell',
     priority: 70,
-    patterns: [/(?:^|[-_.\s])(?:building|shell|plant|workshop|factory)(?:$|[-_.\s\d])/i, /厂房|建筑外框/u],
+    patterns: [
+      /(?:^|[-_.\s])(?:building|shell|plant|workshop|factory|fence)(?:$|[-_.\s\d])/i,
+      /厂房|建筑外框|围栏|护栏|安全背网/u,
+    ],
   },
 ];
+
+/** 识别 CAD 自动生成的无语义匿名块/随机哈希块名（如 `*X120`、`A$C674362CD`、`C$<32hex>`、`BLOCK12865777`）。 */
+const ANONYMOUS_BLOCK_NAME_REGEX =
+  /^(?:\*[a-z]\d+|a\$c[a-f0-9]+(?:_\d+)*|c\$[a-f0-9]{16,}(?:_\d+)*|block\d+(?:_\d+)*|[a-z]{1,2}\d{5,}(?:_\d+)*|_[a-z0-9]+)$/i;
+
+/** 机械紧固件/底座/打孔/纯制图辅助子图层与块名过滤规则。 */
+const MECHANICAL_FRAGMENT_NAME_REGEX =
+  /^(?:底座|底板|垫片|螺栓|螺母|螺钉|销钉|键槽|轴承|法兰|封板|盖板|压板|角铁|焊缝|中位开关|大板打孔|01\.?大板打孔)/iu;
+const AUXILIARY_ONLY_SUBLAYER_REGEX =
+  /^(?:0|acad0|eb0(?:_\d+)?|尺寸线(?:层)?(?:_\d+)?|acad尺寸线|acaddim|中心线(?:层)?(?:_\d+)?|acad中心线|3中心线层|剖面线(?:层)?(?:_\d+)?|虚线(?:层)?(?:_\d+)?|隐藏\s*\(iso\)|01\.?大板打孔|注释|leader[-_.\s].*)$/iu;
+
+/** 中文设备标注锚点：通用工业设备关键词（不绑定项目业务 ID），以及需剔除的说明/房间/木箱包装噪音。 */
+const NON_EQUIPMENT_ANNOTATION_NOISE_REGEX =
+  /木箱|台\/箱|套\/箱|日产能|两班|用量|办公室|门卫|大厅|参观点|停车位|水龙头|压缩空气|不良品|铁屑|利旧|洗手池|饮水机|安全出口|物流门|图例|设计说明|备注|版本说明|周转区|成品区|存放区|发货区|焊接区|校正|上圆钢|物流通道|柱间支撑|配安全背网|现[有在]电脑|点位\d+|^\s*门\s*$|^[a-z0-9\s.,:;+\-±⌀*/×xX()[\]<>]+$/iu;
+
+const BUILTIN_EQUIPMENT_ANNOTATION_ANCHORS: ReadonlyArray<{
+  pattern: RegExp;
+  category: CadEquipmentCategory;
+  officialName: string;
+  defaultLength: number;
+  defaultDepth: number;
+}> = [
+  { pattern: /工位一体机/u, category: 'robot_workstation', officialName: '工位一体机', defaultLength: 0.9, defaultDepth: 0.7 },
+  { pattern: /斜式货架工作台/u, category: 'robot_workstation', officialName: '斜式货架工作台', defaultLength: 1.6, defaultDepth: 0.9 },
+  { pattern: /触摸屏/u, category: 'robot_workstation', officialName: '触摸屏', defaultLength: 0.7, defaultDepth: 0.5 },
+  { pattern: /电柜|配电柜|控制柜|电控柜/u, category: 'robot_workstation', officialName: '电柜', defaultLength: 0.8, defaultDepth: 0.6 },
+  { pattern: /部装作业台|作业台|工作台|复核台|拣选台|打包台/u, category: 'robot_workstation', officialName: '工作台', defaultLength: 1.8, defaultDepth: 0.9 },
+  { pattern: /多穿货架|多穿立库/u, category: 'rack', officialName: '多穿货架', defaultLength: 12, defaultDepth: 3.6 },
+  { pattern: /新能源货架/u, category: 'rack', officialName: '新能源货架', defaultLength: 15, defaultDepth: 1.3 },
+  { pattern: /备库货架|样品货架|小件库货架|高位货架|货架/u, category: 'rack', officialName: '横梁式货架', defaultLength: 4.5, defaultDepth: 1.2 },
+  { pattern: /双立柱堆垛机|堆垛机|miniload/iu, category: 'stacker', officialName: '双立柱堆垛机', defaultLength: 16, defaultDepth: 1.6 },
+  { pattern: /物料提升机|小车提升机|往复提升机|提升机|顶升升降台|升降台/u, category: 'lift', officialName: '工厂_物料提升机', defaultLength: 1.6, defaultDepth: 1.4 },
+  { pattern: /辊筒移载|移载机/u, category: 'conveyor', officialName: '辊筒移载', defaultLength: 1.95, defaultDepth: 0.8 },
+  { pattern: /辊道输送|滚筒输送|链条机|输送线/u, category: 'conveyor', officialName: '辊道输送线', defaultLength: 2.0, defaultDepth: 0.9 },
+  { pattern: /壁挂式机器人|码垛机器人|机械臂|机器人/u, category: 'robot_workstation', officialName: '机器人工作站', defaultLength: 2.0, defaultDepth: 1.8 },
+  { pattern: /龙门加工中心|抛丸机|摇臂钻|压\s*机/u, category: 'generic_equipment', officialName: '加工设备', defaultLength: 3.0, defaultDepth: 2.0 },
+];
+
+export function isAnonymousCadBlockName(blockName: string | null | undefined): boolean {
+  if (!blockName) return true;
+  const trimmed = blockName.trim();
+  if (!trimmed) return true;
+  return ANONYMOUS_BLOCK_NAME_REGEX.test(trimmed);
+}
+
+/** 将穿透后的块内子图层名转为人类可读中文语义摘要（用于替代 `C$4833...` / `*X120` 乱码名）。 */
+function summarizeMeaningfulSubLayers(innerLayerNames: readonly string[] | undefined): string | null {
+  if (!innerLayerNames?.length) return null;
+  const meaningful = innerLayerNames.filter(
+    (name) =>
+      name &&
+      !AUXILIARY_ONLY_SUBLAYER_REGEX.test(name) &&
+      !/^(?:粗实线|细实线|1轮廓实线层|acad轮廓线|acad绘图线|acad粗实线|可见\s*\(iso\)|layer\d*|_____)/iu.test(
+        name,
+      ),
+  );
+  if (meaningful.length === 0) return null;
+  return meaningful.slice(0, 2).join('/');
+}
 
 const ASSET_CODE_PATTERN =
   /\b([A-Z]{1,6}(?:[-_][A-Z0-9]{1,8}){1,3}|(?:SRM|CV|LIFT|RACK|RGV|AGV|ST|DC|EQ|ROB|WS|PLC|CH)\d{1,5}[A-Z]?)\b/i;
@@ -225,12 +310,14 @@ function normalizeAngleRad(angle: number): number {
   return roundMeters(a);
 }
 
-/** 根据块名、图层名、邻近文本标注与图层语义角色分层推断设备细分类型（块名 > 图层名 > 邻近标注 > 图层角色）。 */
+/** 根据块名、穿透块内子图层、邻近文本标注、参考样板映射与图层语义角色分层推断设备细分类型。 */
 export function inferCadEquipmentCategory(params: {
   blockName?: string | null;
+  innerLayerNames?: readonly string[];
   layerName: string;
   layerRole: CadSemanticRole;
   nearbyTexts?: readonly string[];
+  referenceProfile?: CadReferenceSceneProfile | null;
 }): CadEquipmentCategory {
   const matchFirst = (texts: readonly string[]): CadEquipmentCategory | null => {
     for (const rule of EQUIPMENT_CATEGORY_RULES) {
@@ -242,9 +329,26 @@ export function inferCadEquipmentCategory(params: {
   };
 
   const blockText = params.blockName?.trim();
-  if (blockText) {
+  if (blockText && !isAnonymousCadBlockName(blockText)) {
     const byBlock = matchFirst([blockText]);
     if (byBlock) return byBlock;
+  }
+
+  // 穿透匿名块内部子图层（如 ACADFrame立柱片 / ACADbeam横梁 / ACAD水平交叉 / 01-设备）
+  const innerLayers = (params.innerLayerNames ?? []).map((s) => s.trim()).filter(Boolean);
+  if (innerLayers.length > 0) {
+    const byInner = matchFirst(innerLayers);
+    if (byInner) return byInner;
+  }
+
+  const nearby = (params.nearbyTexts ?? [])
+    .map((t) => t.trim())
+    .filter((t) => Boolean(t) && !NON_EQUIPMENT_ANNOTATION_NOISE_REGEX.test(t));
+  if (params.referenceProfile && nearby.length > 0) {
+    for (const text of nearby) {
+      const refHit = matchReferenceTextAnchor(params.referenceProfile, text);
+      if (refHit) return refHit.category;
+    }
   }
 
   const layerText = params.layerName.trim();
@@ -253,7 +357,6 @@ export function inferCadEquipmentCategory(params: {
     if (byLayer) return byLayer;
   }
 
-  const nearby = (params.nearbyTexts ?? []).map((t) => t.trim()).filter(Boolean);
   if (nearby.length > 0) {
     const byNearby = matchFirst(nearby);
     if (byNearby) return byNearby;
@@ -660,16 +763,17 @@ function shouldInspectLayerForEquipment(layer: CadAnalyzedLayer): boolean {
   ) {
     return true;
   }
-  // 即使所在图层被归类为建筑层，只要其内含带明确设备关键词的块实例，仍允许提取
-  return layer.instances.some(
-    (inst) =>
-      inst.blockName &&
+  // 即使所在图层被归类为建筑层，只要其内含带明确设备关键词的块实例或穿透子图层，仍允许提取
+  return layer.instances.some((inst) => {
+    const texts = [inst.blockName ?? '', ...(inst.innerLayerNames ?? [])].filter(Boolean);
+    return texts.some((txt) =>
       EQUIPMENT_CATEGORY_RULES.some(
         (rule) =>
           rule.category !== 'building_shell' &&
-          rule.patterns.some((pat) => pat.test(inst.blockName!)),
+          rule.patterns.some((pat) => pat.test(txt)),
       ),
-  );
+    );
+  });
 }
 
 const REGION_BOUND_EPSILON_METERS = 0.05;
@@ -902,10 +1006,12 @@ export function extractCadEquipmentFeatures(
     regionBounds?: CadSelectionRegionBoundsMeters | null;
     includeConveyorSegments?: boolean;
     maxFeatures?: number;
+    referenceProfile?: CadReferenceSceneProfile | null;
   } = {},
 ): CadEquipmentExtractionReport {
   const warnings = [...drawing.warnings];
   const maxFeatures = Math.max(1, Math.min(2000, options.maxFeatures ?? 600));
+  const referenceProfile = options.referenceProfile ?? null;
   const layerAllowSet = options.layerFilter?.length
     ? new Set(options.layerFilter.map((l) => l.trim().toLowerCase()))
     : null;
@@ -917,6 +1023,8 @@ export function extractCadEquipmentFeatures(
 
   const features: CadEquipmentFeatureMeters[] = [];
   let filteredOutByRegionCount = 0;
+  let filteredFragmentCount = 0;
+  let annotationAnchorCount = 0;
   const usedCodeSet = new Set<string>();
   const annotationZoneSeeds = extractAnnotationZoneSeeds(drawing.annotations, drawing.zones);
 
@@ -1194,6 +1302,249 @@ export function extractCadEquipmentFeatures(
     });
   }
 
+  // 0b. 按块/设备整体包络聚类（穿透匿名块内部子图层语义，替代被炸裂的数百个机械紧固件子块）
+  const drawingSpanMax = Math.max(
+    drawing.effectiveBoundsMeters.size.x,
+    drawing.effectiveBoundsMeters.size.z,
+  );
+  const drawingSpanMin = Math.min(
+    drawing.effectiveBoundsMeters.size.x,
+    drawing.effectiveBoundsMeters.size.z,
+  );
+  const absorbedByEnvelopeTopBlocks = new Set<string>();
+  const acceptedEnvelopes: Array<{
+    centerX: number;
+    centerZ: number;
+    halfMajor: number;
+    halfMinor: number;
+    rotationY: number;
+    topBlockName: string;
+  }> = [];
+
+  for (const env of drawing.blockEnvelopes ?? []) {
+    if (features.length >= maxFeatures) break;
+    if (layerAllowSet && !layerAllowSet.has(env.layerName.trim().toLowerCase())) continue;
+    const major = roundMeters(Math.max(env.widthMeters, env.depthMeters));
+    const minor = roundMeters(Math.min(env.widthMeters, env.depthMeters));
+    if (major < 0.35 || major * minor < 0.06) {
+      filteredFragmentCount += 1;
+      continue;
+    }
+    if (drawingSpanMax >= 12 && major >= drawingSpanMax * 0.85 && minor >= drawingSpanMin * 0.8) {
+      continue;
+    }
+    if (
+      env.innerLayerNames.length > 0 &&
+      env.innerLayerNames.every((sub) => AUXILIARY_ONLY_SUBLAYER_REGEX.test(sub))
+    ) {
+      filteredFragmentCount += 1;
+      continue;
+    }
+
+    const swapped = env.depthMeters > env.widthMeters;
+    const rotY = normalizeAngleRad(swapped ? env.rotationY - Math.PI / 2 : env.rotationY);
+    const center: CadPointXZMeters = { x: env.centerX, z: env.centerZ };
+
+    // 若已被立库货架排/堆垛机/链条机识别覆盖，则不再重复生成包络
+    const overlapsWarehouse = features.some(
+      (existing) =>
+        Math.hypot(existing.center.x - center.x, existing.center.z - center.z) <=
+        Math.max(0.6, Math.min(existing.lengthMeters, major) * 0.45),
+    );
+    if (overlapsWarehouse) {
+      absorbedByEnvelopeTopBlocks.add(env.blockName);
+      continue;
+    }
+
+    if (
+      activeRegionBounds &&
+      !isEquipmentFeatureInsideRegionBounds(
+        { center, lengthMeters: major, depthMeters: minor, rotationY: rotY },
+        activeRegionBounds,
+      )
+    ) {
+      filteredOutByRegionCount += 1;
+      absorbedByEnvelopeTopBlocks.add(env.blockName);
+      continue;
+    }
+
+    const nearby = findNearbyAnnotations(
+      center,
+      major / 2,
+      minor / 2,
+      rotY,
+      env.layerName,
+      drawing.annotations,
+    );
+    const layerRole =
+      drawing.layers.find((l) => l.layerName === env.layerName)?.classification.role ??
+      'unclassified';
+    const category = inferCadEquipmentCategory({
+      blockName: env.blockName,
+      innerLayerNames: env.innerLayerNames,
+      layerName: env.layerName,
+      layerRole,
+      nearbyTexts: nearby,
+      referenceProfile,
+    });
+    const refAnchorHit = nearby
+      .map((t) => matchReferenceTextAnchor(referenceProfile, t))
+      .find(Boolean);
+    const subLayerSummary = summarizeMeaningfulSubLayers(env.innerLayerNames);
+    const rawExtractedCode = extractAssetCodeFromAnnotations(nearby);
+    const extractedDimensions = parseCadAnnotationDimensions(nearby);
+    const regionInfo = applyRegionOverride(
+      resolveFeatureRegionInfo(center, drawing, annotationZoneSeeds),
+    );
+    const friendlyBlockName =
+      refAnchorHit?.officialName ??
+      (!isAnonymousCadBlockName(env.blockName)
+        ? env.blockName
+        : subLayerSummary
+          ? `${subLayerSummary}装配体`
+          : `${CAD_EQUIPMENT_CATEGORY_LABELS[category]}块`);
+
+    absorbedByEnvelopeTopBlocks.add(env.blockName);
+    acceptedEnvelopes.push({
+      centerX: center.x,
+      centerZ: center.z,
+      halfMajor: major / 2 + 0.15,
+      halfMinor: minor / 2 + 0.15,
+      rotationY: rotY,
+      topBlockName: env.blockName,
+    });
+
+    const envGroupKey = isAnonymousCadBlockName(env.blockName)
+      ? `env::${category}::${(subLayerSummary ?? env.blockName).toLowerCase()}::${Math.round(major * 2)}x${Math.round(minor * 2)}${regionInfo.zoneName ? `::zone:${regionInfo.zoneName.trim().toLowerCase()}` : ''}`
+      : `env::${env.blockName.trim().toLowerCase()}::${env.layerName.trim().toLowerCase()}${regionInfo.zoneName ? `::zone:${regionInfo.zoneName.trim().toLowerCase()}` : ''}`;
+
+    pushFeature({
+      groupKey: envGroupKey,
+      category,
+      categoryLabel: CAD_EQUIPMENT_CATEGORY_LABELS[category],
+      sourceKind: 'block_envelope',
+      layerName: env.layerName,
+      blockName: isAnonymousCadBlockName(env.blockName) ? null : env.blockName,
+      ...(env.innerLayerNames.length > 0 ? { innerLayerNames: [...env.innerLayerNames] } : {}),
+      ...(refAnchorHit ? { inferredOfficialModelName: refAnchorHit.officialName } : {}),
+      rawExtractedCode,
+      formatDisplayLabel: (code) =>
+        code
+          ? `${friendlyBlockName} (${code})`
+          : `${friendlyBlockName} (${major.toFixed(1)}×${minor.toFixed(1)}m)`,
+      center,
+      groundYMeters: drawing.groundYMeters,
+      lengthMeters: major,
+      depthMeters: minor,
+      rotationY: rotY,
+      extractedDimensions,
+      nearbyAnnotations: nearby,
+      zoneName: regionInfo.zoneName,
+      regionName: regionInfo.regionName,
+      regionSource: regionInfo.regionSource,
+    });
+  }
+
+  // 0c. 优先提取中文设备标注锚点（结合参考样板与内置工业设备词典，确保「工位一体机」「电柜」「提升机」「工作台」等高置信中文设备优先提取，不被零散机械块挤占配额）
+  const seenAnchorPositions: Array<{ name: string; x: number; z: number }> = [];
+  for (const ann of drawing.annotations) {
+    if (features.length >= maxFeatures) break;
+    if (layerAllowSet && !layerAllowSet.has(ann.layerName.trim().toLowerCase())) continue;
+    const cleanText = ann.text.replace(/\s+/gu, ' ').trim();
+    if (!cleanText || cleanText.length < 2 || cleanText.length > 42) continue;
+    if (NON_EQUIPMENT_ANNOTATION_NOISE_REGEX.test(cleanText)) continue;
+
+    const refHit = matchReferenceTextAnchor(referenceProfile, cleanText);
+    const builtinHit = refHit
+      ? null
+      : BUILTIN_EQUIPMENT_ANNOTATION_ANCHORS.find((rule) => rule.pattern.test(cleanText));
+    if (!refHit && !builtinHit) continue;
+
+    const matchedCategory = refHit?.category ?? builtinHit!.category;
+    const matchedOfficialName = refHit?.officialName ?? builtinHit!.officialName;
+    if (categoryAllowSet && !categoryAllowSet.has(matchedCategory)) continue;
+
+    const center: CadPointXZMeters = { x: ann.x, z: ann.z };
+    const dimsFromText = parseCadAnnotationDimensions([cleanText]);
+    const lengthMeters = roundMeters(
+      Math.max(
+        0.35,
+        dimsFromText?.lengthMeters ??
+          refHit?.typicalDimensionsMeters.length ??
+          builtinHit?.defaultLength ??
+          1.2,
+      ),
+    );
+    const depthMeters = roundMeters(
+      Math.max(
+        0.25,
+        dimsFromText?.widthMeters ??
+          refHit?.typicalDimensionsMeters.depth ??
+          builtinHit?.defaultDepth ??
+          0.8,
+      ),
+    );
+    const rotY = normalizeAngleRad(ann.rotationY || 0);
+
+    if (
+      activeRegionBounds &&
+      !isEquipmentFeatureInsideRegionBounds(
+        { center, lengthMeters, depthMeters, rotationY: rotY },
+        activeRegionBounds,
+      )
+    ) {
+      filteredOutByRegionCount += 1;
+      continue;
+    }
+
+    // 去重：距离 0.8m 内同名称标注或已被立库三大件/设备包络覆盖时跳过
+    const duplicateAnchor = seenAnchorPositions.some(
+      (prev) =>
+        prev.name === matchedOfficialName && Math.hypot(prev.x - center.x, prev.z - center.z) < 0.8,
+    );
+    if (duplicateAnchor) continue;
+    const alreadyCoveredByFeature = features.some((existing) => {
+      const dist = Math.hypot(existing.center.x - center.x, existing.center.z - center.z);
+      if (existing.category === matchedCategory) {
+        return dist <= Math.max(1.4, existing.lengthMeters / 2 + 0.5);
+      }
+      return dist <= 0.65 && existing.nearbyAnnotations.includes(cleanText);
+    });
+    if (alreadyCoveredByFeature) continue;
+
+    seenAnchorPositions.push({ name: matchedOfficialName, x: center.x, z: center.z });
+    const regionInfo = applyRegionOverride(
+      resolveFeatureRegionInfo(center, drawing, annotationZoneSeeds),
+    );
+    const rawExtractedCode = extractAssetCodeFromAnnotations([cleanText]);
+    const prevFeatureCount = features.length;
+    pushFeature({
+      groupKey: `ann_anchor::${matchedOfficialName.toLowerCase()}::${matchedCategory}${regionInfo.zoneName ? `::zone:${regionInfo.zoneName.trim().toLowerCase()}` : ''}`,
+      category: matchedCategory,
+      categoryLabel: CAD_EQUIPMENT_CATEGORY_LABELS[matchedCategory],
+      sourceKind: 'annotation_anchor',
+      layerName: ann.layerName,
+      blockName: null,
+      inferredOfficialModelName: matchedOfficialName,
+      rawExtractedCode,
+      formatDisplayLabel: (code) =>
+        code ? `${matchedOfficialName} (${code})` : `${matchedOfficialName} [标注锚点]`,
+      center,
+      groundYMeters: drawing.groundYMeters,
+      lengthMeters,
+      depthMeters,
+      rotationY: rotY,
+      extractedDimensions: dimsFromText,
+      nearbyAnnotations: [cleanText],
+      zoneName: regionInfo.zoneName,
+      regionName: regionInfo.regionName,
+      regionSource: regionInfo.regionSource,
+    });
+    if (features.length > prevFeatureCount) {
+      annotationAnchorCount += 1;
+    }
+  }
+
   for (const layer of drawing.layers) {
     if (layerAllowSet && !layerAllowSet.has(layer.layerName.trim().toLowerCase())) {
       continue;
@@ -1202,7 +1553,7 @@ export function extractCadEquipmentFeatures(
       continue;
     }
 
-    // 1. 提取 DXF INSERT 块实例设备（保留原始块名、真实长宽与旋转角，跳过已被立库货架排/箭头/双轨合成消费的块）
+    // 1. 提取 DXF INSERT 块实例设备（穿透子图层语义、屏蔽 <0.35m 机械紧固件/底板碎块及已被装配体包络吸收的子件）
     for (let instIdx = 0; instIdx < layer.instances.length; instIdx += 1) {
       const inst = layer.instances[instIdx];
       if (features.length >= maxFeatures) break;
@@ -1210,8 +1561,61 @@ export function extractCadEquipmentFeatures(
       if (absorbedBlockKeys.has(bKey)) continue;
       const enrichedStacker = blockStackerEnrichment.get(bKey);
       const enrichedChain = blockConveyorEnrichment.get(bKey);
-      const major = Math.max(0.2, inst.widthMeters, inst.depthMeters);
-      const minor = Math.max(0.2, Math.min(inst.widthMeters, inst.depthMeters));
+
+      const rawMajor = Math.max(inst.widthMeters, inst.depthMeters);
+      const rawMinor = Math.min(inst.widthMeters, inst.depthMeters);
+      const hasWarehouseEnrichment = Boolean(enrichedStacker || enrichedChain);
+
+      // 已被整块装配体包络吸收的嵌套子块直接跳过，避免单台设备被拆成数十个碎零件
+      if (
+        !hasWarehouseEnrichment &&
+        (inst.insertDepth ?? 0) > 0 &&
+        inst.topLevelBlockName &&
+        absorbedByEnvelopeTopBlocks.has(inst.topLevelBlockName)
+      ) {
+        filteredFragmentCount += 1;
+        continue;
+      }
+
+      // 严格过滤 <0.35m 机械紧固件/底座/垫片/打孔碎块及纯标注/剖面辅助子块
+      if (!hasWarehouseEnrichment) {
+        const isTinyFragment = rawMajor < 0.35 || rawMajor * rawMinor < 0.06;
+        const isMechFastener =
+          Boolean(inst.blockName && MECHANICAL_FRAGMENT_NAME_REGEX.test(inst.blockName)) &&
+          rawMajor < 0.7;
+        const isAuxOnlySubLayer =
+          Boolean(inst.innerLayerNames?.length) &&
+          inst.innerLayerNames!.every((sub) => AUXILIARY_ONLY_SUBLAYER_REGEX.test(sub));
+        const isWholeDrawingShell =
+          drawingSpanMax >= 12 &&
+          rawMajor >= drawingSpanMax * 0.85 &&
+          rawMinor >= drawingSpanMin * 0.8;
+        if (isTinyFragment || isMechFastener || isAuxOnlySubLayer || isWholeDrawingShell) {
+          filteredFragmentCount += 1;
+          continue;
+        }
+        // 若被已采纳的顶层设备包络严格包含且尺寸明显更小（或属于嵌套子块），作为内部子零件吸收
+        if (
+          acceptedEnvelopes.length > 0 &&
+          ((inst.insertDepth ?? 0) > 0 || rawMajor < 2.2) &&
+          acceptedEnvelopes.some((env) => {
+            if (rawMajor >= env.halfMajor * 1.8) return false;
+            const dx = inst.centerX - env.centerX;
+            const dz = inst.centerZ - env.centerZ;
+            const c = Math.cos(env.rotationY);
+            const s = Math.sin(env.rotationY);
+            const du = Math.abs(dx * c - dz * s);
+            const dv = Math.abs(dx * s + dz * c);
+            return du <= env.halfMajor && dv <= env.halfMinor;
+          })
+        ) {
+          filteredFragmentCount += 1;
+          continue;
+        }
+      }
+
+      const major = Math.max(0.2, rawMajor);
+      const minor = Math.max(0.2, rawMinor);
       const swapped = inst.depthMeters > inst.widthMeters;
       const baseRotY = normalizeAngleRad(swapped ? inst.rotationY - Math.PI / 2 : inst.rotationY);
       const rotY =
@@ -1243,18 +1647,44 @@ export function extractCadEquipmentFeatures(
         layer.layerName,
         drawing.annotations,
       );
-      const category = inferCadEquipmentCategory({
+      const rawCategory = inferCadEquipmentCategory({
         blockName: inst.blockName,
+        innerLayerNames: inst.innerLayerNames,
         layerName: layer.layerName,
         layerRole: layer.classification.role,
         nearbyTexts: nearby,
+        referenceProfile,
       });
+      // 物理尺度防误标：非显式堆垛机块名/立库识别结果但轮廓小于 2.5m 的小方框（如托盘/木箱）不因邻近标牌误判为堆垛机
+      const category: CadEquipmentCategory =
+        rawCategory === 'stacker' &&
+        !enrichedStacker &&
+        major < 2.5 &&
+        !(inst.blockName && !isAnonymousCadBlockName(inst.blockName) && /srm|stacker|堆垛机/iu.test(inst.blockName))
+          ? 'generic_equipment'
+          : rawCategory;
+      const refAnchorHit = nearby
+        .map((t) => matchReferenceTextAnchor(referenceProfile, t))
+        .find((hit) => {
+          if (!hit) return false;
+          // 物理尺度一致性保护：防止 1m 见方的托盘/木箱块被邻近标牌误标为十几米的大型堆垛机或货架
+          if (hit.category === 'stacker' && major < 3.0) return false;
+          return true;
+        });
       const rawExtractedCode = extractAssetCodeFromAnnotations(nearby);
       const extractedDimensions = parseCadAnnotationDimensions(nearby);
       const regionInfo = applyRegionOverride(
         resolveFeatureRegionInfo(center, drawing, annotationZoneSeeds),
       );
-      const blockLabel = inst.blockName?.trim() || layer.layerName;
+      const subLayerSummary = summarizeMeaningfulSubLayers(inst.innerLayerNames);
+      const isAnonBlock = isAnonymousCadBlockName(inst.blockName);
+      const blockLabel =
+        refAnchorHit?.officialName ??
+        (!isAnonBlock
+          ? inst.blockName!.trim()
+          : subLayerSummary
+            ? `${subLayerSummary}设备`
+            : layer.layerName);
 
       const warehouseMeta: CadEquipmentWarehouseMeta | undefined = enrichedStacker
         ? {
@@ -1285,6 +1715,8 @@ export function extractCadEquipmentFeatures(
         sourceKind: 'block_instance',
         layerName: layer.layerName,
         blockName: inst.blockName?.trim() || null,
+        ...(inst.innerLayerNames?.length ? { innerLayerNames: [...inst.innerLayerNames] } : {}),
+        ...(refAnchorHit ? { inferredOfficialModelName: refAnchorHit.officialName } : {}),
         rawExtractedCode,
         formatDisplayLabel: (code) => (code ? `${blockLabel} (${code})` : blockLabel),
         center,
@@ -1348,6 +1780,7 @@ export function extractCadEquipmentFeatures(
         layerName: layer.layerName,
         layerRole: layer.classification.role,
         nearbyTexts: nearby,
+        referenceProfile,
       });
       const rawExtractedCode = extractAssetCodeFromAnnotations(nearby);
       const extractedDimensions = parseCadAnnotationDimensions(nearby);
@@ -1527,15 +1960,24 @@ export function extractCadEquipmentFeatures(
       }
     }
     const officialModelName =
-      list.find((f) => f.warehouseMeta?.officialModelName)?.warehouseMeta?.officialModelName ?? null;
+      list.find((f) => f.warehouseMeta?.officialModelName)?.warehouseMeta?.officialModelName ??
+      list.find((f) => f.inferredOfficialModelName)?.inferredOfficialModelName ??
+      null;
+    const innerLayerNames = [
+      ...new Set(list.flatMap((f) => f.innerLayerNames ?? [])),
+    ].slice(0, 6);
     const handoffStationCount = list.filter(
       (f) => f.warehouseMeta?.isStackerHandoffStation === true,
     ).length;
-    const displayName = first.blockName
-      ? `${first.blockName} [${first.categoryLabel}]`
-      : officialModelName
-        ? `${officialModelName}${handoffStationCount > 0 ? ' · 堆垛机交接站台' : ''} (${avgLen.toFixed(1)}×${avgDepth.toFixed(1)}m)`
-        : `${first.layerName} · ${first.categoryLabel} (${avgLen.toFixed(1)}×${avgDepth.toFixed(1)}m)`;
+    const subLayerTag = summarizeMeaningfulSubLayers(innerLayerNames);
+    const displayName =
+      first.blockName && !isAnonymousCadBlockName(first.blockName)
+        ? `${first.blockName} [${first.categoryLabel}]`
+        : officialModelName
+          ? `${officialModelName}${handoffStationCount > 0 ? ' · 堆垛机交接站台' : first.sourceKind === 'annotation_anchor' ? ' · 标注锚点' : ''} (${avgLen.toFixed(1)}×${avgDepth.toFixed(1)}m)`
+          : subLayerTag
+            ? `${subLayerTag} · ${first.categoryLabel} (${avgLen.toFixed(1)}×${avgDepth.toFixed(1)}m)`
+            : `${first.layerName} · ${first.categoryLabel} (${avgLen.toFixed(1)}×${avgDepth.toFixed(1)}m)`;
 
     groups.push({
       groupKey,
@@ -1543,6 +1985,7 @@ export function extractCadEquipmentFeatures(
       categoryLabel: first.categoryLabel,
       layerName: first.layerName,
       blockName: first.blockName,
+      ...(innerLayerNames.length > 0 ? { innerLayerNames } : {}),
       displayName,
       sourceKind: first.sourceKind,
       avgLengthMeters: avgLen,
@@ -1621,6 +2064,8 @@ export function extractCadEquipmentFeatures(
     groundYMeters: drawing.groundYMeters,
     totalFeatures: features.length,
     totalGroups: groups.length,
+    ...(filteredFragmentCount > 0 ? { filteredFragmentCount } : {}),
+    ...(annotationAnchorCount > 0 ? { annotationAnchorCount } : {}),
     groups,
     features,
     ...(filteredUnresolved.length > 0 ? { unresolved: filteredUnresolved } : {}),

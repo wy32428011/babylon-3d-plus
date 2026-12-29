@@ -26,6 +26,11 @@ import type { SceneModelEntranceEffect } from '../model/sceneModelEntrance';
 import type { SceneModelStatisticsSnapshot } from '../model/sceneModelStatistics';
 import { useEditorStore } from '../store/editorStore';
 import {
+  clearActiveCadReferenceSceneProfile,
+  getActiveCadReferenceSceneProfile,
+  loadAndActivateCadReferenceScene,
+} from './cadReferenceSceneState';
+import {
   getCadRegionSelectionSnapshot,
   normalizeCadSelectionRegionBounds,
 } from './cadRegionSelectionState';
@@ -41,6 +46,7 @@ import {
   buildCadPlanConfirmationPreviewItems,
   buildWarehouseCadAuditReportCard,
   CAD_AGENT_TOOL_DEFINITIONS,
+  CAD_REFERENCE_SCENE_TOOL_DEFINITIONS,
   CAD_WAREHOUSE_TOOL_DEFINITIONS,
   extractCadEquipmentFeatures,
   generateCadEnvironmentPlan,
@@ -50,6 +56,7 @@ import {
   previewCadEquipmentPlacementPlan,
   previewFitSceneModelsToCad,
   previewFixHandoffBaffles,
+  summarizeCadReferenceSceneProfile,
   type CadEquipmentGroupUserOverride,
   type GenerateCadEnvironmentPlanOptions,
   type PreviewAlignModelsToCadOptions,
@@ -395,6 +402,7 @@ const SCENE_SAFE_ACTION_KINDS = new Set<SceneOptimizationSafeActionKind>([
 export const EDITOR_AGENT_RENDERER_TOOL_DEFINITIONS: readonly EditorAgentToolDefinition[] = (() => {
   const base: EditorAgentToolDefinition[] = [
     ...CAD_AGENT_TOOL_DEFINITIONS,
+    ...CAD_REFERENCE_SCENE_TOOL_DEFINITIONS,
     ...CAD_WAREHOUSE_TOOL_DEFINITIONS,
     ...MODEL_OPTIMIZATION_TOOL_DEFINITIONS,
     ...SCENE_OPTIMIZATION_TOOL_DEFINITIONS,
@@ -587,6 +595,7 @@ export async function recalculateCadAlignmentPreviewForCard(
     drawing: analysis.primaryDrawing,
     selectedEntityIds: options.selectedEntityIds ?? selectedIds,
     runtimeTelemetry: liveTelemetry?.modelTelemetry ?? null,
+    referenceProfile: options.referenceProfile ?? getActiveCadReferenceSceneProfile(),
   });
   return card;
 }
@@ -687,6 +696,7 @@ export async function recalculateCadEquipmentPlacementForCard(
     drawing: analysis.primaryDrawing,
     availableLibraryAssets: libraryAssets,
     projectRoot,
+    referenceProfile: options.referenceProfile ?? getActiveCadReferenceSceneProfile(),
   });
   return card;
 }
@@ -726,6 +736,121 @@ export async function invokeEditorAgentRendererTool(
 
   try {
     switch (toolName) {
+      case 'load_cad_reference_scene': {
+        const useCurrentScene = args.useCurrentScene === true;
+        const inlineSceneJson =
+          typeof args.sceneJson === 'string' && args.sceneJson.trim()
+            ? args.sceneJson.trim()
+            : null;
+        const sourceLabel =
+          typeof args.sourceLabel === 'string' && args.sourceLabel.trim()
+            ? args.sourceLabel.trim()
+            : undefined;
+
+        let profile;
+        if (useCurrentScene) {
+          profile = loadAndActivateCadReferenceScene(scene, {
+            sourceLabel: sourceLabel ?? `当前场景：${scene.name || '未命名场景'}`,
+          });
+        } else if (inlineSceneJson) {
+          profile = loadAndActivateCadReferenceScene(inlineSceneJson, {
+            sourceLabel: sourceLabel ?? '导入参考样板',
+          });
+        } else {
+          const agentApi = getWindowEditorAgentApi();
+          if (!agentApi?.pickReferenceSceneFile) {
+            const msg =
+              '当前环境未提供本地参考样板文件选择器；请传入 useCurrentScene: true 使用当前场景，或传入 sceneJson 文本，或在智能体面板点击「导入参考样板 (.scene.json)」。';
+            return { invocationId, ok: false, summary: msg, errorMessage: msg };
+          }
+          const picked = await agentApi.pickReferenceSceneFile();
+          if (picked.canceled) {
+            return {
+              invocationId,
+              ok: false,
+              summary: '已取消选择参考样板场景文件。',
+              errorMessage: '用户取消选择。',
+            };
+          }
+          if (!picked.content || picked.errorMessage) {
+            const msg = picked.errorMessage ?? '读取参考样板场景文件失败。';
+            return { invocationId, ok: false, summary: msg, errorMessage: msg };
+          }
+          profile = loadAndActivateCadReferenceScene(picked.content, {
+            sourceLabel: sourceLabel ?? picked.fileName ?? '参考样板场景',
+          });
+        }
+
+        const summaryObj = summarizeCadReferenceSceneProfile(profile);
+        const nonUnitText =
+          summaryObj.nonUnitScaleModels.length > 0
+            ? `；非单位缩放模型：${summaryObj.nonUnitScaleModels
+                .map((m) => `${m.officialName}(${m.scale.join(',')})`)
+                .join('、')}`
+            : '';
+        const summary = `已关联参考样板「${summaryObj.sceneName}」：学习到 ${summaryObj.modelGroupCount} 类官方模型（共 ${summaryObj.modelEntityCount} 台实例）、主落地标高 Y=${summaryObj.dominantGroundYMeters.toFixed(3)}m、${summaryObj.textAnchorCount} 条中文设备文字锚点${nonUnitText}。后续 CAD 全图与框选区域识别/选模/摆放将自动应用此校准档案。`;
+        return {
+          invocationId,
+          ok: true,
+          summary,
+          data: {
+            summary: summaryObj,
+            models: profile.modelTemplates.slice(0, 30).map((t) => ({
+              officialName: t.officialName,
+              category: t.category,
+              instanceCount: t.instanceCount,
+              typicalGroundYMeters: t.typicalGroundYMeters,
+              typicalScale: t.typicalScale,
+              inferredForwardAxis: t.inferredForwardAxis,
+              railOriginMode: t.railOriginMode,
+              learnedAliases: t.learnedAliases.slice(0, 5),
+              parameterDefaultKeys: Object.keys(t.parameterDefaults).slice(0, 12),
+            })),
+          },
+        };
+      }
+
+      case 'inspect_cad_reference_scene': {
+        if (args.clear === true) {
+          clearActiveCadReferenceSceneProfile();
+          return {
+            invocationId,
+            ok: true,
+            summary: '已解除当前关联的 CAD 参考样板场景，后续操作恢复默认基准配置。',
+            data: { cleared: true },
+          };
+        }
+        const active = getActiveCadReferenceSceneProfile();
+        if (!active) {
+          return {
+            invocationId,
+            ok: true,
+            summary:
+              '当前尚未关联 CAD 参考样板场景。可调用 load_cad_reference_scene（或在抽屉 CAD 区导入 .scene.json / 将当前场景设为样板）启用自动校准。',
+            data: { active: null },
+          };
+        }
+        const summaryObj = summarizeCadReferenceSceneProfile(active);
+        return {
+          invocationId,
+          ok: true,
+          summary: `当前活跃参考样板「${summaryObj.sceneName}」：含 ${summaryObj.modelGroupCount} 类官方模型、主标高 Y=${summaryObj.dominantGroundYMeters.toFixed(3)}m、${summaryObj.textAnchorCount} 条文字锚点。`,
+          data: {
+            summary: summaryObj,
+            models: active.modelTemplates.slice(0, 30).map((t) => ({
+              officialName: t.officialName,
+              category: t.category,
+              instanceCount: t.instanceCount,
+              typicalGroundYMeters: t.typicalGroundYMeters,
+              typicalScale: t.typicalScale,
+              inferredForwardAxis: t.inferredForwardAxis,
+              parameterDefaults: t.parameterDefaults,
+              learnedAliases: t.learnedAliases,
+            })),
+          },
+        };
+      }
+
       case 'analyze_imported_cad': {
         const cadEntityId =
           typeof args.cadEntityId === 'string' && args.cadEntityId.trim()
@@ -909,6 +1034,7 @@ export async function invokeEditorAgentRendererTool(
           analysis.primaryDrawing.drawingName,
           analysis.primaryDrawing.groundYMeters,
         );
+        const activeReferenceProfile = getActiveCadReferenceSceneProfile();
         const extraction = extractCadEquipmentFeatures(analysis.primaryDrawing, {
           zoneNameFilter:
             typeof args.zoneNameFilter === 'string' ? args.zoneNameFilter : null,
@@ -917,6 +1043,7 @@ export async function invokeEditorAgentRendererTool(
             | CadEquipmentCategory[]
             | undefined,
           regionBounds: effectiveRegionBounds,
+          referenceProfile: activeReferenceProfile,
         });
         const pathOptions = projectRoot ? { projectRoot } : undefined;
         const groupsWithMatches = extraction.groups.map((g) => ({
@@ -928,7 +1055,12 @@ export async function invokeEditorAgentRendererTool(
           count: g.features.length,
           avgDimensionsMeters: `${g.avgLengthMeters.toFixed(2)}m × ${g.avgDepthMeters.toFixed(2)}m`,
           sampleAssetCodes: g.sampleAssetCodes,
-          recommendedModels: matchModelAssetsForCadGroup(g, libraryAssets, pathOptions).slice(0, 3),
+          recommendedModels: matchModelAssetsForCadGroup(
+            g,
+            libraryAssets,
+            pathOptions,
+            activeReferenceProfile,
+          ).slice(0, 3),
         }));
         return {
           invocationId,
@@ -970,6 +1102,7 @@ export async function invokeEditorAgentRendererTool(
           drawing: analysis.primaryDrawing,
           runtimeTelemetry: liveTelemetry?.modelTelemetry ?? null,
           projectRoot,
+          referenceProfile: getActiveCadReferenceSceneProfile(),
         });
         const card = buildWarehouseCadAuditReportCard(report);
         return {
@@ -983,9 +1116,15 @@ export async function invokeEditorAgentRendererTool(
 
       case 'preview_fix_handoff_baffles': {
         const targetEntityIds = extractStringArray(args.entityIds);
+        const baffleMode =
+          args.baffleMode === 'close_stacker_side_only' || args.baffleMode === 'close_both'
+            ? args.baffleMode
+            : undefined;
         const { card, frozenBatch } = previewFixHandoffBaffles({
           scene,
           ...(targetEntityIds?.length ? { entityIds: targetEntityIds } : {}),
+          ...(baffleMode ? { baffleMode } : {}),
+          referenceProfile: getActiveCadReferenceSceneProfile(),
         });
         const pendingConfirmation: Omit<EditorAgentIssueConfirmationRequest, 'sessionId'> | null =
           frozenBatch
@@ -1045,6 +1184,7 @@ export async function invokeEditorAgentRendererTool(
           scene,
           drawing: analysis.primaryDrawing,
           runtimeTelemetry: liveTelemetry?.modelTelemetry ?? null,
+          referenceProfile: getActiveCadReferenceSceneProfile(),
         });
         return {
           invocationId,
@@ -1101,6 +1241,7 @@ export async function invokeEditorAgentRendererTool(
             ? { targetZoneName: args.targetZoneName }
             : {}),
           runtimeTelemetry: liveTelemetry?.modelTelemetry ?? null,
+          referenceProfile: getActiveCadReferenceSceneProfile(),
         });
 
         const pendingConfirmation: Omit<EditorAgentIssueConfirmationRequest, 'sessionId'> | null =
@@ -1170,6 +1311,7 @@ export async function invokeEditorAgentRendererTool(
           drawing: analysis.primaryDrawing,
           availableLibraryAssets: libraryAssets,
           projectRoot,
+          referenceProfile: getActiveCadReferenceSceneProfile(),
           zoneNameFilter:
             typeof args.zoneNameFilter === 'string' ? args.zoneNameFilter : null,
           layerFilter: extractStringArray(args.layerFilter),
@@ -1262,6 +1404,7 @@ export async function invokeEditorAgentRendererTool(
             ? { maxMatchDistanceMeters: args.maxMatchDistanceMeters }
             : {}),
           runtimeTelemetry: liveTelemetry?.modelTelemetry ?? null,
+          referenceProfile: getActiveCadReferenceSceneProfile(),
         });
 
         const pendingConfirmation: Omit<EditorAgentIssueConfirmationRequest, 'sessionId'> | null =

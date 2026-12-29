@@ -10,6 +10,7 @@ import {
 import type { AgentSafeStorageCipher } from '../editor-agent/agentLicenseStore.ts';
 import { AgentModelConfigStore } from '../editor-agent/agentModelConfigStore.ts';
 import { AgentOrchestratorService } from '../editor-agent/agentOrchestratorService.ts';
+import { readAndValidateReferenceSceneFile } from '../editor-agent/referenceSceneFileValidator.ts';
 import {
   EDITOR_AGENT_IPC_CHANNELS,
   EDITOR_AGENT_LICENSE_MAX_BYTES,
@@ -44,6 +45,7 @@ import {
   type EditorAgentModelConfigSnapshot,
   type EditorAgentModelConfigTestRequest,
   type EditorAgentModelConfigTestResult,
+  type EditorAgentPickReferenceSceneFileResult,
   type EditorAgentRegisterRendererToolsRequest,
   type EditorAgentRendererToolInvokeRequest,
   type EditorAgentRendererToolInvokeResponse,
@@ -110,6 +112,21 @@ async function pickAgentLicenseFilePath(mainWindow: BrowserWindow | null): Promi
     title: '选择 3D 编辑器智能体离线授权文件',
     properties: ['openFile'],
     filters: [{ name: '离线授权文件 (*.lic, *.txt)', extensions: ['lic', 'txt'] }],
+  };
+  const result = mainWindow
+    ? await dialog.showOpenDialog(mainWindow, dialogOptions)
+    : await dialog.showOpenDialog(dialogOptions);
+  if (result.canceled || result.filePaths.length === 0) {
+    return null;
+  }
+  return result.filePaths[0];
+}
+
+async function pickReferenceSceneFilePath(mainWindow: BrowserWindow | null): Promise<string | null> {
+  const dialogOptions: Electron.OpenDialogOptions = {
+    title: '选择 CAD 参考样板场景文件 (.scene.json)',
+    properties: ['openFile'],
+    filters: [{ name: '场景样板文件 (*.scene.json, *.json)', extensions: ['json'] }],
   };
   const result = mainWindow
     ? await dialog.showOpenDialog(mainWindow, dialogOptions)
@@ -490,6 +507,24 @@ export function registerEditorAgentIpc(options: RegisterEditorAgentIpcOptions): 
       licenseService.assertLicensed();
       const token = typeof request?.confirmToken === 'string' ? request.confirmToken : '';
       return confirmationService.cancel(token);
+    },
+  );
+
+  // 6. CAD 参考样板场景只读文件选择通道（绝不切换当前编辑场景或写入样板原文件）
+  registerHandle(
+    EDITOR_AGENT_IPC_CHANNELS.pickReferenceSceneFile,
+    async (): Promise<EditorAgentPickReferenceSceneFileResult> => {
+      licenseService.assertFeatures(['agent.chat', 'agent.cad.build']);
+      const selectedPath = await pickReferenceSceneFilePath(getMainWindow());
+      if (!selectedPath) {
+        return {
+          canceled: true,
+          fileName: null,
+          content: null,
+          errorMessage: null,
+        };
+      }
+      return readAndValidateReferenceSceneFile(selectedPath);
     },
   );
 

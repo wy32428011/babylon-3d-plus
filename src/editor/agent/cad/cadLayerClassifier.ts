@@ -37,6 +37,14 @@ export interface CadLayerGeometryMetrics {
   avgPolylineLengthMeters: number;
   /** 实例或闭合图元的行列规整度（0 ~ 1）。 */
   gridRegularityScore: number;
+  /** 尺寸小于 0.35m 的机械紧固件/底板碎图元占比（0 ~ 1），用于防止把机械细碎图元误判为建筑立柱。 */
+  smallFragmentRatio?: number;
+  /** 图元宽度中位数（米）。 */
+  medianElementWidthMeters?: number;
+  /** 图元进深中位数（米）。 */
+  medianElementDepthMeters?: number;
+  /** 穿透匿名块内部收集到的高频非 0 子图层名列表。 */
+  dominantSubLayerNames?: readonly string[];
 }
 
 export interface CadGeometryHeuristicMatch {
@@ -81,6 +89,14 @@ export interface CadLayerRuleRegistry {
 
 const IGNORED_SYSTEM_LAYER_PATTERN = /^(?:defpoints|ashade|viewport|vport|xref[-_.]?frame)$/i;
 
+/** 常见机械/CAD 通用绘图线型层（如 0、粗实线层、细实线层、中心线层、ACAD0、EB0、打孔层），不可轻易靠启发式整层判为建筑立柱。 */
+export const GENERIC_DRAFTING_LAYER_PATTERN =
+  /^(?:0|acad0|cdraft0|eb0(?:_\d+)?|layer\s*\d+|粗实线(?:层)?(?:_\d+)?|细实线(?:层)?(?:_\d+)?|中心线(?:层)?(?:_\d+)?|虚线(?:层)?(?:_\d+)?|剖面线(?:层)?(?:_\d+)?|\d*(?:轮廓|中心|粗|细)(?:实)?线(?:层)?|leader[-_.\s].*|隐藏\s*\(iso\)|可见\s*\(iso\)|01\.?大板打孔)$/iu;
+
+/** 货架结构部件子图层名（如立柱片/横梁/水平交叉/背交叉），避免「立柱片」误命中建筑结构柱。 */
+const RACK_COMPONENT_LAYER_PATTERN =
+  /立柱片|frame立柱|beam横梁|水平交叉|背交叉|货架|库位|储位|立库|货格|托盘位|料架|高位架|密集库|多穿|货物/iu;
+
 function createEmptyGeometryMetrics(
   partial?: Partial<CadLayerGeometryMetrics>,
 ): CadLayerGeometryMetrics {
@@ -104,6 +120,10 @@ function createEmptyGeometryMetrics(
     maxPolylineLengthMeters: partial?.maxPolylineLengthMeters ?? 0,
     avgPolylineLengthMeters: partial?.avgPolylineLengthMeters ?? 0,
     gridRegularityScore: partial?.gridRegularityScore ?? 0,
+    smallFragmentRatio: partial?.smallFragmentRatio ?? 0,
+    medianElementWidthMeters: partial?.medianElementWidthMeters ?? partial?.avgElementWidthMeters ?? 0,
+    medianElementDepthMeters: partial?.medianElementDepthMeters ?? partial?.avgElementDepthMeters ?? 0,
+    dominantSubLayerNames: partial?.dominantSubLayerNames ?? [],
   };
 }
 
@@ -143,28 +163,20 @@ export const DEFAULT_CAD_SEMANTIC_RULES: readonly CadSemanticRule[] = [
     ],
   },
   {
-    id: 'builtin_column',
-    role: 'column',
-    label: '建筑结构立柱',
-    priority: 95,
+    id: 'builtin_zone_annotation',
+    role: 'zone_annotation',
+    label: '功能分区与标注',
+    priority: 97,
     namePatterns: [
-      /(?:^|[-_.$|\s])(?:s[-_.]?)?col(?:umn)?s?(?:$|[-_.$|\s\d])/i,
-      /(?:^|[-_.$|\s])pillars?(?:$|[-_.$|\s\d])/i,
-      /柱|立柱|钢柱|结构柱|厂房柱|方柱|圆柱/u,
+      /(?:^|[-_.$|\s])(?:zones?|areas?|regions?|texts?|mtexts?|notes?|ann(?:o|otations?)?|dim(?:ension)?s?|acaddim|labels?)(?:$|[-_.$|\s\d])/i,
+      /分区|区域|功能区|工位区|暂存区|收发货区|标注|文字|说明|尺寸/u,
     ],
     geometryHeuristic: (metrics) => {
-      const repeatCount = Math.max(metrics.closedPolylineCount, metrics.instanceCount);
-      if (repeatCount < 4) return null;
-      const w = metrics.avgElementWidthMeters;
-      const d = metrics.avgElementDepthMeters;
-      if (w < 0.18 || w > 1.85 || d < 0.18 || d > 1.85) return null;
-      const aspect = Math.max(w, d) / Math.max(0.01, Math.min(w, d));
-      if (aspect > 1.85) return null;
-      if (metrics.circleLikeCount >= 4 || metrics.gridRegularityScore >= 0.42) {
+      if (metrics.annotationCount > 0 && metrics.polylineCount <= metrics.annotationCount * 3) {
         return {
           matched: true,
-          confidence: 0.8,
-          reason: `检测到 ${repeatCount} 个近似等尺寸小截面闭合图元/块实例（约 ${w.toFixed(2)}m × ${d.toFixed(2)}m），符合立柱网格特征`,
+          confidence: 0.74,
+          reason: `包含 ${metrics.annotationCount} 处图纸文本标注或分区框`,
         };
       }
       return null;
@@ -174,10 +186,10 @@ export const DEFAULT_CAD_SEMANTIC_RULES: readonly CadSemanticRule[] = [
     id: 'builtin_rack_storage',
     role: 'rack_storage',
     label: '货架与库位阵列',
-    priority: 90,
+    priority: 96,
     namePatterns: [
       /(?:^|[-_.$|\s])(?:racks?|shel(?:f|ves)|storage|bins?|slots?|pallets?|asrs|wh[-_.]?rack)(?:$|[-_.$|\s\d])/i,
-      /货架|库位|储位|立库|货格|托盘位|料架|高位架|密集库/u,
+      RACK_COMPONENT_LAYER_PATTERN,
     ],
     geometryHeuristic: (metrics) => {
       const candidateCount = Math.max(metrics.instanceCount, metrics.rectangleLikeCount);
@@ -198,6 +210,37 @@ export const DEFAULT_CAD_SEMANTIC_RULES: readonly CadSemanticRule[] = [
           matched: true,
           confidence: 0.72,
           reason: `检测到 ${metrics.rectangleLikeCount} 个成排矩形轮廓（平均 ${major.toFixed(2)}m × ${minor.toFixed(2)}m），符合库位阵列特征`,
+        };
+      }
+      return null;
+    },
+  },
+  {
+    id: 'builtin_column',
+    role: 'column',
+    label: '建筑结构立柱',
+    priority: 94,
+    namePatterns: [
+      /(?:^|[-_.$|\s])(?:s[-_.]?)?col(?:umn)?s?(?:$|[-_.$|\s\d])/i,
+      /(?:^|[-_.$|\s])pillars?(?:$|[-_.$|\s\d])/i,
+      /(?:钢柱|结构柱|厂房柱|方柱|圆柱|建筑柱|柱网|(?<!立)柱(?!片)|立柱(?!片|成品|周转|埋弧|焊接|钳工|烤火))/u,
+    ],
+    geometryHeuristic: (metrics) => {
+      const repeatCount = Math.max(metrics.closedPolylineCount, metrics.instanceCount);
+      if (repeatCount < 4) return null;
+      // 机械总装图上单层出现数百上千个机械细碎零件/孔洞，绝非建筑结构柱网
+      if (repeatCount > 260) return null;
+      if ((metrics.smallFragmentRatio ?? 0) >= 0.35) return null;
+      const w = metrics.medianElementWidthMeters || metrics.avgElementWidthMeters;
+      const d = metrics.medianElementDepthMeters || metrics.avgElementDepthMeters;
+      if (w < 0.35 || w > 1.85 || d < 0.35 || d > 1.85) return null;
+      const aspect = Math.max(w, d) / Math.max(0.01, Math.min(w, d));
+      if (aspect > 1.85) return null;
+      if (metrics.circleLikeCount >= 4 || metrics.gridRegularityScore >= 0.42) {
+        return {
+          matched: true,
+          confidence: 0.8,
+          reason: `检测到 ${repeatCount} 个近似等尺寸小截面闭合图元/块实例（约 ${w.toFixed(2)}m × ${d.toFixed(2)}m），符合立柱网格特征`,
         };
       }
       return null;
@@ -306,26 +349,6 @@ export const DEFAULT_CAD_SEMANTIC_RULES: readonly CadSemanticRule[] = [
       return null;
     },
   },
-  {
-    id: 'builtin_zone_annotation',
-    role: 'zone_annotation',
-    label: '功能分区与标注',
-    priority: 70,
-    namePatterns: [
-      /(?:^|[-_.$|\s])(?:zones?|areas?|regions?|texts?|mtexts?|notes?|ann(?:o|otations?)?|dim(?:ension)?s?|labels?)(?:$|[-_.$|\s\d])/i,
-      /分区|区域|功能区|工位区|暂存区|收发货区|标注|文字|说明|尺寸/u,
-    ],
-    geometryHeuristic: (metrics) => {
-      if (metrics.annotationCount > 0 && metrics.polylineCount <= metrics.annotationCount * 3) {
-        return {
-          matched: true,
-          confidence: 0.74,
-          reason: `包含 ${metrics.annotationCount} 处图纸文本标注或分区框`,
-        };
-      }
-      return null;
-    },
-  },
 ];
 
 function extractCandidateLayerNames(rawLayerName: string): string[] {
@@ -423,6 +446,9 @@ export function createCadLayerRuleRegistry(
 
       if (partialMetrics) {
         const metrics = createEmptyGeometryMetrics(partialMetrics);
+        const isGenericDraftingLayer = candidates.some((name) =>
+          GENERIC_DRAFTING_LAYER_PATTERN.test(name),
+        );
         let bestMatch: {
           rule: CadSemanticRule;
           heuristic: CadGeometryHeuristicMatch;
@@ -431,6 +457,24 @@ export function createCadLayerRuleRegistry(
 
         for (const rule of mergedRules) {
           if (!rule.geometryHeuristic) continue;
+          // 机械/通用线型草图层（粗实线/细实线/中心线/ACAD0/EB0 等，排除纯 '0' 兼容无命名规范建筑图）存在混合图元时，不盲目整层猜为建筑立柱或货架
+          if (
+            rule.role === 'column' &&
+            isGenericDraftingLayer &&
+            normalizedLayerName !== '0' &&
+            ((metrics.openPolylineCount > metrics.closedPolylineCount && metrics.instanceCount < 4) ||
+              (metrics.smallFragmentRatio ?? 0) >= 0.15 ||
+              metrics.entityCount > 120)
+          ) {
+            continue;
+          }
+          if (
+            rule.role === 'rack_storage' &&
+            isGenericDraftingLayer &&
+            ((metrics.smallFragmentRatio ?? 0) >= 0.25 || metrics.entityCount > 500)
+          ) {
+            continue;
+          }
           const heuristic = rule.geometryHeuristic(metrics);
           if (!heuristic?.matched) continue;
           const clampedConfidence = Math.min(1, Math.max(0, heuristic.confidence));

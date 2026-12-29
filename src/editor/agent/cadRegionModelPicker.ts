@@ -12,6 +12,8 @@ import {
   inferAssetEquipmentCategory,
   matchModelAssetsForCadGroup,
 } from './cad/cadEquipmentPlacementEngine.ts';
+import type { CadReferenceSceneProfile } from './cad/cadReferenceSceneCalibrator.ts';
+import { resolveOfficialModelName } from './managedAssetPath.ts';
 import {
   formatCadSelectionRegionText,
   type CadRegionPlacementTriggerEvent,
@@ -80,11 +82,12 @@ export const CAD_REGION_PICKER_CATEGORIES: ReadonlyArray<{
 export function buildCadRegionModelCatalog(params: {
   assets: readonly AssetEntry[];
   cadGroups?: readonly CadEquipmentGroup[];
+  referenceProfile?: CadReferenceSceneProfile | null;
 }): {
   items: CadRegionModelCatalogItem[];
   scanSummary: CadRegionQuickScanSummary;
 } {
-  const { assets, cadGroups = [] } = params;
+  const { assets, cadGroups = [], referenceProfile = null } = params;
   const bestMatchByPath = new Map<string, { score: number; reason: string }>();
   const scanGroups: CadRegionQuickScanSummary['groups'] = [];
   const recommendedPathSet = new Set<string>();
@@ -92,7 +95,7 @@ export function buildCadRegionModelCatalog(params: {
 
   for (const grp of cadGroups) {
     totalFeatures += grp.features.length;
-    const matched = matchModelAssetsForCadGroup(grp, assets);
+    const matched = matchModelAssetsForCadGroup(grp, assets, undefined, referenceProfile);
     const top = matched[0] ?? null;
     scanGroups.push({
       groupKey: grp.groupKey,
@@ -119,11 +122,14 @@ export function buildCadRegionModelCatalog(params: {
     const key = asset.path.trim().toLowerCase();
     const category = inferAssetEquipmentCategory(asset);
     const matchInfo = bestMatchByPath.get(key) ?? null;
-    const displayName =
-      asset.displayName?.trim() ||
-      asset.name.replace(/\.(gltf|glb)$/i, '') ||
-      asset.path.split(/[\\/]/).pop() ||
-      '未命名模型';
+    const displayName = resolveOfficialModelName({
+      sourcePath: asset.path,
+      sourceUrl: asset.sourceUrl,
+      displayName: asset.displayName,
+      entityName: asset.name,
+      parameterScriptMetadata: asset.parameterScriptMetadata,
+      fallbackName: asset.path.split(/[\\/]/).pop() || '未命名模型',
+    });
     return {
       assetPath: asset.path,
       sourceUrl: asset.sourceUrl,

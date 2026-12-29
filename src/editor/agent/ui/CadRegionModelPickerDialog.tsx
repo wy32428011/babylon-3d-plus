@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type FormEvent,
 } from 'react';
 import type {
@@ -27,6 +28,10 @@ import {
   formatCadSelectionRegionText,
   type CadRegionPlacementTriggerEvent,
 } from '../cadRegionSelectionState';
+import {
+  getCadReferenceSceneSnapshot,
+  subscribeCadReferenceSceneState,
+} from '../cadReferenceSceneState';
 import { analyzeImportedCad, loadCadParseResultsForScene } from '../cad/analyzeImportedCad';
 import { extractCadEquipmentFeatures } from '../cad/cadEquipmentExtractor';
 import { collectAvailablePlacementModelAssets } from '../cad/cadEquipmentPlacementEngine';
@@ -104,6 +109,13 @@ export function CadRegionModelPickerDialog({
   const titleId = useId();
   const searchInputId = useId();
   const customInputId = useId();
+  const cadReferenceSceneState = useSyncExternalStore(
+    subscribeCadReferenceSceneState,
+    getCadReferenceSceneSnapshot,
+    getCadReferenceSceneSnapshot,
+  );
+  const activeReferenceProfile = cadReferenceSceneState.profile;
+  const activeReferenceProfileId = activeReferenceProfile?.profileId ?? null;
 
   // 记录已解锁轻退关闭（closedby="any"）对应的触发事件引用：
   // 挂载或切换至新触发事件时同步处于保护期（closedby="closerequest"），直到检测到打开后的首个全新左键主 pointerdown
@@ -341,6 +353,7 @@ export function CadRegionModelPickerDialog({
         const extracted = extractCadEquipmentFeatures(analysis.primaryDrawing, {
           regionBounds: event.regionBounds,
           includeConveyorSegments: true,
+          referenceProfile: activeReferenceProfile,
         });
         return extracted.groups;
       } catch {
@@ -358,6 +371,7 @@ export function CadRegionModelPickerDialog({
         const built = buildCadRegionModelCatalog({
           assets: availableAssets,
           cadGroups,
+          referenceProfile: activeReferenceProfile,
         });
         setCatalogItems(built.items);
         setScanSummary(built.scanSummary);
@@ -381,7 +395,7 @@ export function CadRegionModelPickerDialog({
     return () => {
       cancelled = true;
     };
-  }, [event, initialCatalogItems, initialScanSummary]);
+  }, [activeReferenceProfile, activeReferenceProfileId, event, initialCatalogItems, initialScanSummary]);
 
   // 防止模式切换或异步加载销毁当前聚焦控件后焦点逃逸到 document.body（避免触发底层视口键盘交互）
   useEffect(() => {
@@ -635,6 +649,17 @@ export function CadRegionModelPickerDialog({
             }
             data-cad-region-scan-banner="true"
           >
+            {activeReferenceProfile ? (
+              <div
+                data-cad-picker-reference-scene="true"
+                style={{ marginBottom: 4, color: '#93c5fd', fontSize: 11 }}
+              >
+                ✦ 已启用参考样板「{activeReferenceProfile.sceneName}」校准（
+                {activeReferenceProfile.modelTemplates.length} 类模型 · 标高 Y=
+                {activeReferenceProfile.dominantGroundYMeters.toFixed(3)}m ·{' '}
+                {activeReferenceProfile.textAnchorMappings.length} 条文字锚点）
+              </div>
+            ) : null}
             {loading ? (
               <span>正在扫描框选区域内的 CAD 设备特征与项目模型库…</span>
             ) : effectiveScanSummary && effectiveScanSummary.totalFeatures > 0 ? (

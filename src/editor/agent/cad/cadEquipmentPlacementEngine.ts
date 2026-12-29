@@ -45,6 +45,7 @@ import {
 import {
   inspectManagedAssetReference,
   isProjectManagedAssetPath,
+  resolveOfficialModelName,
   type ManagedAssetPathOptions,
 } from '../managedAssetPath.ts';
 import type { CadDrawingAnalysis } from './analyzeImportedCad.ts';
@@ -55,6 +56,11 @@ import {
   type CadEquipmentGroup,
 } from './cadEquipmentExtractor.ts';
 import { fitModelParametersToCadFeature } from './cadParametricFittingEngine.ts';
+import {
+  findReferenceTemplateForAsset,
+  type CadReferenceSceneModelTemplate,
+  type CadReferenceSceneProfile,
+} from './cadReferenceSceneCalibrator.ts';
 
 /** 完整保留 createModelEntity 所需全部孪生元数据的可冻结模型模板。 */
 export interface CadFullModelAssetTemplateSpec {
@@ -143,6 +149,8 @@ export interface PreviewCadEquipmentPlacementOptions {
   preferredPlacementMode?: CadEquipmentPlacementMode | null;
   /** 用户在框选后指定的默认绕 Y 轴朝向偏置角度（度），低于单组 groupOverrides.rotationOffsetDeg。 */
   preferredRotationOffsetDeg?: number;
+  /** 可选参考样板场景校准档案（用于选模加权、落地标高 Y、非单位缩放如 0.01、朝向习惯与参数默认值底板）。 */
+  referenceProfile?: CadReferenceSceneProfile | null;
   elevationOffsetMeters?: number;
   autoFitParameters?: boolean;
   skipExistingWithinMeters?: number;
@@ -164,16 +172,16 @@ export interface ApplyCadEquipmentPlacementExecutionResult extends CommandResult
 }
 
 const CATEGORY_KEYWORDS: Readonly<Record<CadEquipmentCategory, readonly RegExp[]>> = {
-  stacker: [/srm|stacker|crane|ddj|堆垛机|巷道机/iu],
-  conveyor: [/conv|roller|chain|belt|transfer|ssx|ssj|gtsx|ltsx|pdsx|yzj|输送|滚筒|链条|皮带|移载|顶升|线体/iu],
-  rack: [/rack|shelf|shelves|storage|asrs|hj|lkhj|gwhj|货架|立库|库位|料架/iu],
-  lift: [/lift|elevator|hoist|tztsj|hclift|tsj|sjj|hcpt|提升机|升降机|换层/iu],
-  shuttle_rgv: [/rgv|shuttle|ems|csc|sxc|zmc|穿梭车|四向车|子母车|有轨车/iu],
+  stacker: [/srm|stacker|crane|ddj|miniload|堆垛机|巷道机|自换层/iu],
+  conveyor: [/conv|roller|chain|belt|transfer|ssx|ssj|gtsx|ltsx|pdsx|yzj|输送|辊道|滚筒|辊筒|链条|皮带|移载|顶升|线体/iu],
+  rack: [/rack|shelf|shelves|storage|asrs|hj|lkhj|gwhj|货架|立库|库位|料架|多穿货架|新能源货架/iu],
+  lift: [/lift|elevator|hoist|tztsj|hclift|tsj|sjj|hcpt|提升机|升降机|升降台|换层/iu],
+  shuttle_rgv: [/rgv|shuttle|ems|csc|sxc|zmc|穿梭车|多穿小车|四向车|子母车|有轨车/iu],
   agv_station: [/agv|amr|charg|cdz|agvz|充电桩|充电站|接驳/iu],
   robot_workstation: [
-    /robot|arm|palletizer|depalletizer|wrapper|kuka|abb|fanuc|jxb|jqr|mdj|cpj|cmj|gzt|kzg|机械臂|机器人|码垛|拆垛|拆盘|缠膜|工作站|拣选|包装|控制柜|电控柜/iu,
+    /robot|arm|palletizer|depalletizer|wrapper|kuka|abb|fanuc|jxb|jqr|mdj|cpj|cmj|gzt|kzg|工位一体机|一体机|触摸屏|机械臂|机器人|码垛|拆垛|拆盘|缠膜|工作站|工作台|作业台|拣选|包装|控制柜|电控柜|配电柜|电柜/iu,
   ],
-  building_shell: [/building|plant|workshop|factory|厂房|车间/iu],
+  building_shell: [/building|plant|workshop|factory|fence|厂房|车间|围栏|护栏|框架/iu],
   generic_equipment: [],
 };
 
@@ -241,7 +249,14 @@ function createFullModelSpecFromAssetEntry(
     }
   }
   return {
-    displayName: asset.displayName?.trim() || asset.name.replace(/\.(gltf|glb)$/i, '') || '模型',
+    displayName: resolveOfficialModelName({
+      sourcePath: asset.path,
+      sourceUrl: asset.sourceUrl,
+      displayName: asset.displayName,
+      entityName: asset.name,
+      parameterScriptMetadata: asset.parameterScriptMetadata,
+      fallbackName: '模型',
+    }),
     sourcePath: asset.path,
     sourceUrl: asset.sourceUrl,
     ...(asset.assetRevision ? { assetRevision: asset.assetRevision } : {}),
@@ -303,7 +318,17 @@ function estimateAssetTypicalDimensionsMeters(asset: AssetEntry): {
   if (asset.parameterConfig?.parameters.length) {
     for (const p of asset.parameterConfig.parameters) {
       if (p.type !== 'number') continue;
-      const keyLabel = `${p.key} ${p.label}`.toLowerCase();
+      const keyLower = p.key.trim().toLowerCase();
+      const labelClean = (p.label ?? '').replace(/[（(][^）)]*[）)]/gu, '').trim().toLowerCase();
+      // 跳过站台/货箱/货格/暂存台等附属子件尺寸，防止覆盖整机总长
+      if (
+        /platform|cargo|slot|cell|buffer|leg|post|motor|density|spacing|gap|font|logo|fireproof/i.test(
+          keyLower,
+        ) ||
+        /站台|货箱|货格|单格|暂存台|支撑脚|间距|密度/u.test(labelClean)
+      ) {
+        continue;
+      }
       const unit = (p.unit ?? '').trim().toLowerCase();
       const scale =
         unit === 'mm' || unit === '毫米'
@@ -313,11 +338,20 @@ function estimateAssetTypicalDimensionsMeters(asset: AssetEntry): {
             : unit === 'dm' || unit === '分米'
               ? 0.1
               : 1;
-      if (/len|length|总长|长度|线长|span/iu.test(keyLabel)) {
+      // 中文标签优先（修复 width[长度] / depth[宽度]）
+      const isLenByLabel = /^(?:长度|主体长度|总长|线长|轨道长度|轨长|小车长度)$/u.test(labelClean);
+      const isDepthByLabel = /^(?:宽度|深度|进深|小车宽度|有效宽)$/u.test(labelClean);
+      if (
+        isLenByLabel ||
+        (!isDepthByLabel && !labelClean && /len|length|span/i.test(keyLower))
+      ) {
         defaultLen = p.defaultValue * scale;
         if (typeof p.min === 'number') minLen = p.min * scale;
         if (typeof p.max === 'number') maxLen = p.max * scale;
-      } else if (/width|depth|宽|进深/iu.test(keyLabel)) {
+      } else if (
+        isDepthByLabel ||
+        (!isLenByLabel && !labelClean && /width|depth/i.test(keyLower))
+      ) {
         defaultDepth = p.defaultValue * scale;
       }
     }
@@ -341,7 +375,7 @@ function estimateAssetTypicalDimensionsMeters(asset: AssetEntry): {
   return { minLen, maxLen, defaultLen, defaultDepth };
 }
 
-/** 从当前场景已有真实模型实体提取兜底候选资产，确保未打开工程资产面板或离线单场景时也能推荐和替换模型。 */
+/** 从当前场景已有真实模型实体提取兜底候选资产，优先从受控路径目录解析官方中文模型名，避免被实例改名（如 `1178`、`1排`）误导。 */
 export function collectSceneFallbackModelAssets(scene: SceneDocument): AssetEntry[] {
   const byPath = new Map<string, AssetEntry>();
   for (const id of scene.entityIds) {
@@ -350,14 +384,17 @@ export function collectSceneFallbackModelAssets(scene: SceneDocument): AssetEntr
     if (!ent || ent.isFolder || !ma?.sourcePath || !ma.sourceUrl) continue;
     const normKey = ma.sourcePath.trim().toLowerCase();
     if (byPath.has(normKey)) continue;
-    const cleanBaseName =
-      ent.name.replace(/[_-][A-Z0-9]{2,12}$/i, '').trim() ||
-      ma.sourcePath.split(/[\\/]/).pop()?.replace(/\.(gltf|glb)$/i, '') ||
-      '场景模型';
+    const officialName = resolveOfficialModelName({
+      sourcePath: ma.sourcePath,
+      sourceUrl: ma.sourceUrl,
+      entityName: ent.name,
+      parameterScriptMetadata: ma.parameterScriptMetadata,
+      fallbackName: '场景模型',
+    });
     byPath.set(normKey, {
       id: `scene_asset_${id}`,
-      name: cleanBaseName,
-      displayName: cleanBaseName,
+      name: officialName,
+      displayName: officialName,
       path: ma.sourcePath,
       sourceUrl: ma.sourceUrl,
       kind: 'model',
@@ -425,7 +462,16 @@ export function collectAvailablePlacementModelAssets(
 
 /** 根据模型资产的 deviceType、数据驱动类型、显示名称与路径推断所属 CAD 设备大类。 */
 export function inferAssetEquipmentCategory(asset: AssetEntry): CadEquipmentCategory {
+  const officialName = resolveOfficialModelName({
+    sourcePath: asset.path,
+    sourceUrl: asset.sourceUrl,
+    displayName: asset.displayName,
+    entityName: asset.name,
+    parameterScriptMetadata: asset.parameterScriptMetadata,
+    fallbackName: '',
+  });
   const rawText = [
+    officialName,
     asset.deviceType ?? '',
     asset.dataDrivenConfig?.device.devType ?? '',
     asset.displayName ?? '',
@@ -477,6 +523,7 @@ export function matchModelAssetsForCadGroup(
   group: CadEquipmentGroup,
   availableLibraryAssets: readonly AssetEntry[],
   pathOptions?: ManagedAssetPathOptions,
+  referenceProfile?: CadReferenceSceneProfile | null,
 ): CadEquipmentPlacementCandidateAsset[] {
   const modelAssets = availableLibraryAssets.filter(
     (a) =>
@@ -490,6 +537,7 @@ export function matchModelAssetsForCadGroup(
 
   const groupContextText = [
     group.blockName ?? '',
+    ...(group.innerLayerNames ?? []),
     group.layerName,
     group.displayName,
     group.officialModelName ?? '',
@@ -511,17 +559,36 @@ export function matchModelAssetsForCadGroup(
     revisionKey: string;
   }> = [];
   for (const asset of modelAssets) {
-    const assetName = asset.displayName?.trim() || asset.name.replace(/\.(gltf|glb)$/i, '');
+    const assetName = resolveOfficialModelName({
+      sourcePath: asset.path,
+      sourceUrl: asset.sourceUrl,
+      displayName: asset.displayName,
+      entityName: asset.name,
+      parameterScriptMetadata: asset.parameterScriptMetadata,
+      fallbackName: asset.name.replace(/\.(gltf|glb)$/i, ''),
+    });
     const assetText =
-      `${assetName} ${asset.name} ${asset.packagePath ?? ''} ${asset.deviceType ?? ''} ${asset.defaultAssetCode ?? ''} ${asset.dataDrivenConfig?.device.devType ?? ''}`.toLowerCase();
+      `${assetName} ${asset.displayName ?? ''} ${asset.name} ${asset.packagePath ?? ''} ${asset.deviceType ?? ''} ${asset.defaultAssetCode ?? ''} ${asset.dataDrivenConfig?.device.devType ?? ''}`.toLowerCase();
 
     let score = 10;
     const reasons: string[] = [];
 
-    // 0. 立库官方标准模型名精准命中（横梁式货架 / 双立柱堆垛机 / 链条机_链条）
+    // 0. 官方标准模型名精准命中（横梁式货架 / 双立柱堆垛机 / 链条机_链条 / 工位一体机 / 电柜 / 多穿货架 等）
     if (officialNeedle && assetName.toLowerCase().includes(officialNeedle)) {
       score += 40;
       reasons.push(`命中官方模型名「${group.officialModelName}」`);
+    }
+
+    // 0b. 参考样板场景常用模型优先校准加分
+    const refTpl = findReferenceTemplateForAsset(referenceProfile, asset);
+    if (refTpl) {
+      if (officialNeedle && refTpl.officialName.toLowerCase().includes(officialNeedle)) {
+        score += 24;
+        reasons.push(`参考样板常用「${refTpl.officialName}」(×${refTpl.instanceCount})`);
+      } else if (refTpl.category === group.category) {
+        score += Math.min(18, 8 + Math.round(Math.log2(refTpl.instanceCount + 1) * 3));
+        reasons.push(`参考样板同款「${refTpl.officialName}」(×${refTpl.instanceCount})`);
+      }
     }
 
     // 1. 明确设备类型 / 语义大类命中
@@ -632,13 +699,133 @@ export function matchModelAssetsForCadGroup(
   return scored.slice(0, 5).map((entry) => entry.item);
 }
 
-function resolveForwardAxisOffsetFromSpec(spec: CadFullModelAssetTemplateSpec): number {
-  const dd = spec.dataDrivenConfig as { device?: { modelForwardAxis?: string } } | undefined;
+interface ResolvedModelForwardAxisSpec {
+  localAxis: '+x' | '-x' | '+z' | '-z';
+  /** Babylon 左手系绕 +Y 轴把模型局部前进轴对齐到 CAD 主轴 (cos θ, -sin θ) 所需叠加的偏航角。 */
+  offsetRad: number;
+  originMode: 'center' | 'start_end';
+}
+
+function hasStandardStartEndStackerSpecSignature(spec: CadFullModelAssetTemplateSpec): boolean {
+  const dd = spec.dataDrivenConfig as
+    | { specializedMotion?: { travel?: unknown } }
+    | undefined;
+  if (
+    /EQ_双立柱单工堆垛机|EQ_双立柱堆垛机/iu.test(`${spec.sourcePath} ${spec.sourceUrl}`) ||
+    Boolean(dd?.specializedMotion?.travel)
+  ) {
+    return true;
+  }
+  if (Array.isArray(spec.parameterScriptMetadata)) {
+    for (const item of spec.parameterScriptMetadata) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const scriptName = String(rec.scriptFilename ?? '');
+      const modelFile = String(rec.modelFilename ?? '');
+      const values = rec.values as Record<string, { value?: unknown } | unknown> | undefined;
+      const modelKeyRaw = values?.modelKey;
+      const modelKey =
+        typeof modelKeyRaw === 'string'
+          ? modelKeyRaw
+          : modelKeyRaw && typeof modelKeyRaw === 'object'
+            ? String((modelKeyRaw as { value?: unknown }).value ?? '')
+            : '';
+      if (
+        /EQ_双立柱单工堆垛机/iu.test(modelFile) ||
+        /^newstacker$/i.test(modelKey) ||
+        /^stacker\.model\.ts$/i.test(scriptName)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function resolveForwardAxisSpecFromTemplate(
+  spec: CadFullModelAssetTemplateSpec,
+  refTpl?: CadReferenceSceneModelTemplate | null,
+): ResolvedModelForwardAxisSpec {
+  const dd = spec.dataDrivenConfig as
+    | { device?: { modelForwardAxis?: string }; specializedMotion?: { travel?: unknown } }
+    | undefined;
+  const hasStartEndSig = hasStandardStartEndStackerSpecSignature(spec);
   const axis = dd?.device?.modelForwardAxis;
-  if (axis === '-x') return Math.PI;
-  if (axis === '+z' || axis === 'z') return -Math.PI / 2;
-  if (axis === '-z') return Math.PI / 2;
-  return 0;
+  // Babylon 左手系 R_y(ψ): local +X -> (cos ψ, -sin ψ), local +Z -> (sin ψ, cos ψ)
+  // 当 CAD 长轴方向由 feat.rotationY = θ 给定为 (cos θ, -sin θ) 时：
+  // - local +Z 对齐 (cos θ, -sin θ) 需 sin(ψ)=cos(θ), cos(ψ)=-sin(θ) => ψ = θ + π/2
+  // - local -Z 对齐 (cos θ, -sin θ) 需 -sin(ψ)=cos(θ), -cos(ψ)=-sin(θ) => ψ = θ - π/2
+  if (axis === '-x') {
+    return { localAxis: '-x', offsetRad: Math.PI, originMode: 'center' };
+  }
+  if (axis === '+z' || axis === 'z') {
+    return {
+      localAxis: '+z',
+      offsetRad: Math.PI / 2,
+      originMode: hasStartEndSig ? 'start_end' : (refTpl?.railOriginMode ?? 'center'),
+    };
+  }
+  if (axis === '-z') {
+    return { localAxis: '-z', offsetRad: -Math.PI / 2, originMode: 'center' };
+  }
+  if (axis === '+x' || axis === 'x') {
+    return { localAxis: '+x', offsetRad: 0, originMode: 'center' };
+  }
+  if (hasStartEndSig) {
+    return { localAxis: '+z', offsetRad: Math.PI / 2, originMode: 'start_end' };
+  }
+  if (refTpl?.inferredForwardAxis === '-x') {
+    return { localAxis: '-x', offsetRad: Math.PI, originMode: refTpl.railOriginMode ?? 'center' };
+  }
+  if (refTpl?.inferredForwardAxis === '+z') {
+    return {
+      localAxis: '+z',
+      offsetRad: Math.PI / 2,
+      originMode: refTpl.railOriginMode ?? 'start_end',
+    };
+  }
+  if (refTpl?.inferredForwardAxis === '-z') {
+    return { localAxis: '-z', offsetRad: -Math.PI / 2, originMode: refTpl.railOriginMode ?? 'center' };
+  }
+  return { localAxis: '+x', offsetRad: 0, originMode: 'center' };
+}
+
+function computeWorldForwardVectorXZ(
+  localAxis: '+x' | '-x' | '+z' | '-z',
+  yawRad: number,
+): { x: number; z: number } {
+  const lx = localAxis === '+x' ? 1 : localAxis === '-x' ? -1 : 0;
+  const lz = localAxis === '+z' ? 1 : localAxis === '-z' ? -1 : 0;
+  const cos = Math.cos(yawRad);
+  const sin = Math.sin(yawRad);
+  return {
+    x: lx * cos + lz * sin,
+    z: -lx * sin + lz * cos,
+  };
+}
+
+function resolveEffectiveRailLengthMetersFromSpec(
+  spec: CadFullModelAssetTemplateSpec,
+  finalParams: ModelParameterValues | undefined,
+  fallbackLengthMeters: number,
+): number {
+  const bodyLenParam = spec.parameterConfig?.parameters.find((p) => p.key === 'bodyLength');
+  if (bodyLenParam) {
+    const unit = (bodyLenParam.unit ?? '').trim().toLowerCase();
+    const scale =
+      unit === 'mm' || unit === '毫米'
+        ? 0.001
+        : unit === 'cm' || unit === '厘米'
+          ? 0.01
+          : unit === 'dm' || unit === '分米'
+            ? 0.1
+            : 1;
+    const raw = finalParams?.bodyLength;
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+      return raw * scale;
+    }
+  }
+  return Math.max(0.5, fallbackLengthMeters);
 }
 
 function hasExistingNearbyModel(
@@ -819,12 +1006,16 @@ export function previewCadEquipmentPlacementPlan(
   options: PreviewCadEquipmentPlacementOptions,
 ): PreviewCadEquipmentPlacementResult {
   const { scene, drawing } = options;
+  const referenceProfile = options.referenceProfile ?? null;
   const candidatePool = mergeUniqueCandidateAssets(
     options.availableLibraryAssets ?? [],
     scene,
   );
+  const hasExplicitElevation =
+    typeof options.elevationOffsetMeters === 'number' &&
+    Number.isFinite(options.elevationOffsetMeters);
   const elevationOffsetMeters = roundMeters(
-    Number.isFinite(options.elevationOffsetMeters) ? options.elevationOffsetMeters! : 0,
+    hasExplicitElevation ? options.elevationOffsetMeters! : 0,
   );
   const defaultAutoFit = options.autoFitParameters !== false;
   const skipExistingWithinMeters = Math.max(
@@ -832,7 +1023,14 @@ export function previewCadEquipmentPlacementPlan(
     Math.min(10, options.skipExistingWithinMeters ?? 0.5),
   );
   const maxPlacements = Math.max(1, Math.min(1000, options.maxPlacements ?? 300));
-  const groundY = roundMeters(drawing.groundYMeters + elevationOffsetMeters);
+  const useReferenceGroundY =
+    Boolean(referenceProfile) &&
+    Math.abs(drawing.groundYMeters) < 1e-3 &&
+    Math.abs(referenceProfile!.dominantGroundYMeters) >= 0.01;
+  const baseGroundY = useReferenceGroundY
+    ? referenceProfile!.dominantGroundYMeters
+    : drawing.groundYMeters;
+  const groundY = roundMeters(baseGroundY + elevationOffsetMeters);
   const normalizedRegionBounds = normalizePlacementRegionBounds(
     options.regionBounds,
     drawing,
@@ -846,6 +1044,7 @@ export function previewCadEquipmentPlacementPlan(
     regionBounds: normalizedRegionBounds,
     includeConveyorSegments: true,
     maxFeatures: maxPlacements * 2,
+    referenceProfile,
   });
 
   const warnings = [...extracted.warnings];
@@ -1011,6 +1210,7 @@ export function previewCadEquipmentPlacementPlan(
   let totalSkippedExisting = 0;
   let totalParametricFitted = 0;
   let totalAutoClosedBaffles = 0;
+  let totalReferenceCalibrated = 0;
 
   let lowConfidenceAutoGroups = 0;
   let usedPreferredAssetCount = 0;
@@ -1022,7 +1222,12 @@ export function previewCadEquipmentPlacementPlan(
     : undefined;
 
   for (const group of effectiveGroups) {
-    const recommended = matchModelAssetsForCadGroup(group, candidatePool, pathOptions);
+    const recommended = matchModelAssetsForCadGroup(
+      group,
+      candidatePool,
+      pathOptions,
+      referenceProfile,
+    );
     const override = options.groupOverrides?.[group.groupKey];
 
     let selectedAsset: AssetEntry | null = null;
@@ -1111,6 +1316,10 @@ export function previewCadEquipmentPlacementPlan(
       placementMode === 'model_asset' && selectedAsset
         ? createFullModelSpecFromAssetEntry(selectedAsset)
         : null;
+    const matchedReferenceTemplate =
+      placementMode === 'model_asset' && selectedAsset
+        ? findReferenceTemplateForAsset(referenceProfile, selectedAsset)
+        : null;
 
     // 按空间 X -> Z 排序，保证自动生成的资产编号整齐有序
     const sortedFeatures: CadEquipmentFeatureMeters[] = [...group.features].sort((a, b) =>
@@ -1130,9 +1339,9 @@ export function previewCadEquipmentPlacementPlan(
         modelSpecTemplate?.defaultAssetCodePrefix ||
         CATEGORY_DEFAULT_PREFIX[group.category] ||
         'EQ';
-      const forwardOffset = modelSpecTemplate
-        ? resolveForwardAxisOffsetFromSpec(modelSpecTemplate)
-        : 0;
+      const forwardSpec = modelSpecTemplate
+        ? resolveForwardAxisSpecFromTemplate(modelSpecTemplate, matchedReferenceTemplate)
+        : { localAxis: '+x' as const, offsetRad: 0, originMode: 'center' as const };
       const userRotOffsetRad = degToRad(rotationOffsetDeg);
 
       for (const [fIdx, feat] of sortedFeatures.entries()) {
@@ -1154,7 +1363,14 @@ export function previewCadEquipmentPlacementPlan(
         }
 
         const entityId = `entity_${planId}_${createShortStableHash(`${group.groupKey}:${fIdx}`)}`;
-        const finalRotY = normalizeAngleRad(feat.rotationY + forwardOffset + userRotOffsetRad);
+        const useRefAnchorYaw =
+          placementMode === 'model_asset' &&
+          feat.sourceKind === 'annotation_anchor' &&
+          Math.abs(feat.rotationY) < 1e-4 &&
+          Boolean(matchedReferenceTemplate?.dominantYawDeg.length);
+        const finalRotY = useRefAnchorYaw
+          ? normalizeAngleRad(degToRad(matchedReferenceTemplate!.dominantYawDeg[0]) + userRotOffsetRad)
+          : normalizeAngleRad(feat.rotationY + forwardSpec.offsetRad + userRotOffsetRad);
 
         if (placementMode === 'model_asset' && modelSpecTemplate) {
           if (feat.extractedAssetCode) {
@@ -1181,7 +1397,27 @@ export function previewCadEquipmentPlacementPlan(
           );
           if (sampleCodesForGroup.length < 5) sampleCodesForGroup.push(assetCode);
 
-          let finalParams = modelSpecTemplate.parameterValues;
+          let finalParams: ModelParameterValues | undefined = modelSpecTemplate.parameterValues
+            ? { ...modelSpecTemplate.parameterValues }
+            : undefined;
+          let appliedRefCalibration = useRefAnchorYaw;
+          if (
+            matchedReferenceTemplate &&
+            Object.keys(matchedReferenceTemplate.parameterDefaults).length > 0 &&
+            modelSpecTemplate.parameterConfig?.parameters.length
+          ) {
+            const validKeys = new Set(
+              modelSpecTemplate.parameterConfig.parameters.map((p) => p.key),
+            );
+            const seeded: ModelParameterValues = { ...(finalParams ?? {}) };
+            for (const [k, v] of Object.entries(matchedReferenceTemplate.parameterDefaults)) {
+              if (validKeys.has(k)) {
+                seeded[k] = v;
+                appliedRefCalibration = true;
+              }
+            }
+            finalParams = seeded;
+          }
           if (!autoFitForGroup && feat.warehouseMeta?.isStackerHandoffStation) {
             unclosedHandoffDueToNoAutoFit += 1;
           }
@@ -1189,7 +1425,7 @@ export function previewCadEquipmentPlacementPlan(
             const wm = feat.warehouseMeta;
             const fitted = fitModelParametersToCadFeature(
               modelSpecTemplate.parameterConfig,
-              modelSpecTemplate.parameterValues,
+              finalParams,
               {
                 lengthMeters: feat.lengthMeters,
                 depthMeters: feat.depthMeters,
@@ -1202,6 +1438,7 @@ export function previewCadEquipmentPlacementPlan(
                 isStackerHandoffStation: wm?.isStackerHandoffStation,
                 handoffReason: wm?.handoffReason,
                 annotationDimensions: feat.extractedDimensions,
+                referenceParameterDefaults: matchedReferenceTemplate?.parameterDefaults ?? null,
                 sourceLabel: feat.displayLabel,
               },
             );
@@ -1232,6 +1469,40 @@ export function previewCadEquipmentPlacementPlan(
             }
           }
 
+          const placementScale = matchedReferenceTemplate?.hasNonUnitScale
+            ? vector3(
+                matchedReferenceTemplate.typicalScale.x,
+                matchedReferenceTemplate.typicalScale.y,
+                matchedReferenceTemplate.typicalScale.z,
+              )
+            : vector3(1, 1, 1);
+          const placementGroundY =
+            useReferenceGroundY && matchedReferenceTemplate
+              ? roundMeters(matchedReferenceTemplate.typicalGroundYMeters + elevationOffsetMeters)
+              : groundY;
+          if (
+            matchedReferenceTemplate?.hasNonUnitScale ||
+            (useReferenceGroundY && matchedReferenceTemplate) ||
+            appliedRefCalibration
+          ) {
+            totalReferenceCalibrated += 1;
+          }
+
+          // 端头基准堆垛机（原点在局部 z=0 起点、轨道沿局部 +Z 延伸 [0, +bodyLength]）：
+          // 必须将实体原点补偿至轨道起点端头（center - forwardDir * L / 2），避免轨道偏出半条巷道
+          let placementX = feat.center.x;
+          let placementZ = feat.center.z;
+          if (forwardSpec.originMode === 'start_end') {
+            const effectiveRailLen = resolveEffectiveRailLengthMetersFromSpec(
+              modelSpecTemplate,
+              finalParams,
+              feat.warehouseMeta?.railLengthMeters ?? feat.lengthMeters,
+            );
+            const fwd = computeWorldForwardVectorXZ(forwardSpec.localAxis, finalRotY);
+            placementX = roundMeters(feat.center.x - fwd.x * (effectiveRailLen / 2));
+            placementZ = roundMeters(feat.center.z - fwd.z * (effectiveRailLen / 2));
+          }
+
           placements.push({
             kind: 'model',
             entityId,
@@ -1240,9 +1511,9 @@ export function previewCadEquipmentPlacementPlan(
             category: group.category,
             sourceLayerName: feat.layerName,
             assetCode,
-            position: vector3(feat.center.x, groundY, feat.center.z),
+            position: vector3(placementX, placementGroundY, placementZ),
             rotation: vector3(0, finalRotY, 0),
-            scale: vector3(1, 1, 1),
+            scale: placementScale,
             modelSpec: {
               ...modelSpecTemplate,
               ...(finalParams ? { parameterValues: finalParams } : {}),
@@ -1413,6 +1684,11 @@ export function previewCadEquipmentPlacementPlan(
       `【续改重号提醒】${shiftedCodeNotices.join('；')}。若属于已人工移位或改名的已有实例，请在执行前跳过对应组或人工核对，避免重复摆放（当前已自动为其分配不冲突的新编码）。`,
     );
   }
+  if (referenceProfile && totalReferenceCalibrated > 0) {
+    warnings.push(
+      `已按参考样板「${referenceProfile.sceneName}」校准 ${totalReferenceCalibrated} 台设备的默认参数、缩放比例${useReferenceGroundY ? `与落地标高 Y≈${referenceProfile.dominantGroundYMeters.toFixed(3)}m` : ''}。`,
+    );
+  }
   if (unclosedHandoffDueToNoAutoFit > 0) {
     warnings.push(
       `【交接站台挡板警示】已关闭自动参数拟合，有 ${unclosedHandoffDueToNoAutoFit} 台堆垛机交接站台链条机未自动关闭「显示挡板A/B」(showPlateA/showPlateB)；落位后请务必手工关闭或调用 preview_fix_handoff_baffles。`,
@@ -1490,6 +1766,12 @@ export function previewCadEquipmentPlacementPlan(
     sourceUnitName: drawing.unitInfo.sourceUnitName,
     unitScaleToMeters: drawing.unitInfo.unitScaleToMeters,
     elevationOffsetMeters,
+    ...(referenceProfile
+      ? {
+          referenceSceneName: referenceProfile.sceneName,
+          referenceSceneCalibratedCount: totalReferenceCalibrated,
+        }
+      : {}),
     options: {
       autoFitParameters: defaultAutoFit,
       skipExistingWithinMeters,

@@ -12,6 +12,12 @@ import { hasEditorAgentFeature } from '../../../../electron/shared/editorAgent';
 import { useEditorStore } from '../../store/editorStore';
 import { IconAgentSpark } from '../../ui/PrismIcons';
 import {
+  clearActiveCadReferenceSceneProfile,
+  getCadReferenceSceneSnapshot,
+  loadAndActivateCadReferenceScene,
+  subscribeCadReferenceSceneState,
+} from '../cadReferenceSceneState';
+import {
   clearCadRegionSelection,
   formatCadSelectionRegionText,
   getCadRegionSelectionSnapshot,
@@ -139,6 +145,11 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
     getCadRegionSelectionSnapshot,
     getCadRegionSelectionSnapshot,
   );
+  const cadReferenceSceneState = useSyncExternalStore(
+    subscribeCadReferenceSceneState,
+    getCadReferenceSceneSnapshot,
+    getCadReferenceSceneSnapshot,
+  );
   const [wbTick, setWbTick] = useState(0);
   useEffect(() => subscribeParametricWorkbenchSession(() => setWbTick((v) => v + 1)), []);
 
@@ -150,12 +161,14 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
       void wbTick;
       void cadRegionSelection.phase;
       void cadRegionSelection.regionBounds;
+      void cadReferenceSceneState.summary;
       return buildEditorSceneContextSummary(scene, hierarchySelectionIds, {
         sceneSessionId,
         runtimeMode,
       });
     },
     [
+      cadReferenceSceneState.summary,
       cadRegionSelection.phase,
       cadRegionSelection.regionBounds,
       hierarchySelectionIds,
@@ -172,6 +185,48 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
   const [cadWallHeight, setCadWallHeight] = useState(6);
   const [cadWallThickness, setCadWallThickness] = useState(0.24);
   const [cadGenerateFloor, setCadGenerateFloor] = useState(true);
+  const refSceneFileInputRef = useRef<HTMLInputElement>(null);
+
+  const handlePickReferenceSceneFile = useCallback(async () => {
+    setCadRegionNotice(null);
+    const agentApi =
+      typeof window !== 'undefined' ? window.editorApi?.editorAgent : undefined;
+    if (agentApi?.pickReferenceSceneFile) {
+      try {
+        const res = await agentApi.pickReferenceSceneFile();
+        if (res.canceled) return;
+        if (!res.content || res.errorMessage) {
+          setCadRegionNotice(res.errorMessage ?? '读取参考样板场景失败。');
+          return;
+        }
+        const learned = loadAndActivateCadReferenceScene(res.content, {
+          sourceLabel: res.fileName ?? '参考样板场景',
+        });
+        setCadRegionNotice(
+          `已关联参考样板「${learned.sceneName}」（${learned.modelTemplates.length} 类模型，主标高 Y=${learned.dominantGroundYMeters.toFixed(3)}m）。`,
+        );
+      } catch (error) {
+        setCadRegionNotice(
+          error instanceof Error ? error.message : '加载参考样板场景失败。',
+        );
+      }
+      return;
+    }
+    refSceneFileInputRef.current?.click();
+  }, []);
+
+  const handleUseCurrentSceneAsReference = useCallback(() => {
+    try {
+      const learned = loadAndActivateCadReferenceScene(scene, {
+        sourceLabel: `当前场景：${scene.name || '未命名场景'}`,
+      });
+      setCadRegionNotice(
+        `已将当前场景「${learned.sceneName}」设为参考样板（${learned.modelTemplates.length} 类模型，主标高 Y=${learned.dominantGroundYMeters.toFixed(3)}m）。`,
+      );
+    } catch (error) {
+      setCadRegionNotice(error instanceof Error ? error.message : '设置参考样板失败。');
+    }
+  }, [scene]);
 
   const rootRef = useRef<HTMLElement>(null);
   const streamEndRef = useRef<HTMLDivElement>(null);
@@ -1009,6 +1064,140 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
               />
               <span>生成地面</span>
             </label>
+            <div
+              data-cad-reference-scene-bar="true"
+              style={{
+                gridColumn: '1 / -1',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 6,
+                paddingTop: 6,
+                borderTop: '1px solid rgb(148 179 219 / 14%)',
+              }}
+            >
+              <input
+                ref={refSceneFileInputRef}
+                accept=".json,.scene.json"
+                style={{ display: 'none' }}
+                type="file"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (!file) return;
+                  if (file.size <= 0 || file.size > 64 * 1024 * 1024) {
+                    setCadRegionNotice('参考样板场景文件为空或超过 64MB 安全上限。');
+                    return;
+                  }
+                  void file
+                    .text()
+                    .then((text) => {
+                      if (text.includes('\u0000')) {
+                        setCadRegionNotice('所选文件包含非法空字节，不是合法 UTF-8 JSON 场景文件。');
+                        return;
+                      }
+                      const learned = loadAndActivateCadReferenceScene(text, {
+                        sourceLabel: file.name,
+                      });
+                      setCadRegionNotice(
+                        `已关联参考样板「${learned.sceneName}」（${learned.modelTemplates.length} 类模型，主标高 Y=${learned.dominantGroundYMeters.toFixed(3)}m）。`,
+                      );
+                    })
+                    .catch((error: unknown) => {
+                      setCadRegionNotice(
+                        error instanceof Error ? error.message : '读取参考样板失败。',
+                      );
+                    });
+                }}
+              />
+              {cadReferenceSceneState.summary ? (
+                <>
+                  <span style={{ color: '#93c5fd', fontSize: 11 }}>
+                    ✦ 参考样板：{cadReferenceSceneState.summary.sceneName}（
+                    {cadReferenceSceneState.summary.modelGroupCount} 类模型 · Y=
+                    {cadReferenceSceneState.summary.dominantGroundYMeters.toFixed(3)}m ·{' '}
+                    {cadReferenceSceneState.summary.textAnchorCount} 锚点）
+                  </span>
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    <button
+                      className={styles.iconBtn}
+                      data-cad-reference-scene-pick-btn="true"
+                      onClick={() => void handlePickReferenceSceneFile()}
+                      type="button"
+                    >
+                      更换样板
+                    </button>
+                    <button
+                      className={styles.iconBtn}
+                      data-cad-reference-scene-clear-btn="true"
+                      onClick={() => {
+                        clearActiveCadReferenceSceneProfile();
+                        setCadRegionNotice('已清除 CAD 参考样板关联。');
+                      }}
+                      type="button"
+                    >
+                      清除
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <span style={{ color: '#94a3b8', fontSize: 11 }}>
+                    参考样板：未关联（导入 .scene.json 可自动校准模型官方名、标高、缩放与参数默认值）
+                  </span>
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    <button
+                      className={styles.iconBtn}
+                      data-cad-reference-scene-pick-btn="true"
+                      onClick={() => void handlePickReferenceSceneFile()}
+                      type="button"
+                    >
+                      导入样板 (.scene.json)
+                    </button>
+                    <button
+                      className={styles.iconBtn}
+                      data-cad-reference-scene-current-btn="true"
+                      onClick={handleUseCurrentSceneAsReference}
+                      type="button"
+                    >
+                      用当前场景作样板
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        ) : null}
+
+        {!showCadQuickOptions && cadReferenceSceneState.summary ? (
+          <div
+            data-cad-reference-scene-badge="true"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 6,
+              padding: '4px 8px',
+              borderRadius: 6,
+              background: 'rgb(15 23 42 / 72%)',
+              border: '1px solid rgb(56 189 248 / 30%)',
+              fontSize: 11,
+              color: '#bae6fd',
+            }}
+          >
+            <span>
+              ✦ 参考样板：{cadReferenceSceneState.summary.sceneName}（
+              {cadReferenceSceneState.summary.modelGroupCount} 类模型 · Y=
+              {cadReferenceSceneState.summary.dominantGroundYMeters.toFixed(3)}m）
+            </span>
+            <button
+              className={styles.iconBtn}
+              onClick={() => clearActiveCadReferenceSceneProfile()}
+              type="button"
+            >
+              清除
+            </button>
           </div>
         ) : null}
 

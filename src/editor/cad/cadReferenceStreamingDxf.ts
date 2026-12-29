@@ -12,6 +12,7 @@ import {
   CAD_REFERENCE_MAX_INSERT_DEPTH,
   convertDxfEntityToPolylines,
   readDxfEntityLayerName,
+  type CadReferenceBlockEnvelope,
   type CadReferenceGeometryLayer,
   type CadReferenceParseResult,
   type CadReferencePoint2D,
@@ -45,6 +46,10 @@ type GeometryDescriptor = {
   key: string;
   name: string;
   blockName?: string;
+  innerLayerCounts?: Map<string, number>;
+  deepInnerLayerNames?: string[];
+  topLevelBlocks?: Set<string>;
+  minInsertDepth?: number;
   bounds: Bounds2D | null;
   clusters: CadSpatialClusterAccumulator;
   batches: BatchPlan[];
@@ -54,11 +59,20 @@ type GeometryDescriptor = {
   writePoints: number;
   writePolylines: number;
 };
-type BlockDescriptor = BlockHeader & { geometry: GeometryDescriptor; inserts: DxfInsertEntityRecord[] };
+type BlockDescriptor = BlockHeader & {
+  geometry: GeometryDescriptor;
+  inserts: DxfInsertEntityRecord[];
+  innerAnnotations?: CadReferenceAnnotation[];
+};
 type ScanCallbacks = {
   block(header: BlockHeader): void;
   entity(entity: DxfEntityRecord, owner: BlockHeader | null): void;
-  rawEntity?(type: string, groups: readonly DxfGroupPair[], entity: DxfEntityRecord | null): void;
+  rawEntity?(
+    type: string,
+    groups: readonly DxfGroupPair[],
+    entity: DxfEntityRecord | null,
+    owner: BlockHeader | null,
+  ): void;
 };
 type Fingerprint = { bytes: number; hashes: number[]; headers: string[] };
 export type CadReferenceDxfStreamOptions = {
@@ -79,6 +93,55 @@ const MAX_ENTITY_POINTS = 1_000_000;
 const HASH_WINDOW_BYTES = 1024 * 1024;
 const MAX_INPUT_CHUNK_BYTES = 1024 * 1024;
 const MESH_OVERHEAD_BYTES = 4096;
+const MAX_BLOCK_INNER_LAYER_NAMES = 24;
+const MAX_BLOCK_INNER_ANNOTATIONS = 2000;
+const MAX_STREAM_BLOCK_ENVELOPES = 1500;
+const PURE_DIMENSION_TEXT_REGEX = /^[\s+\-±⌀ØRΦ()[\]<>.,:;0-9×xX*/°′″%mMcCdDkK]+$/u;
+
+type RawStreamBlockEnvelope = {
+  blockName: string;
+  layerName: string;
+  centerX: number;
+  centerY: number;
+  widthRaw: number;
+  depthRaw: number;
+  rotationY: number;
+  innerLayerNames: string[];
+  childInsertCount: number;
+  entityCount: number;
+};
+
+function recordInnerLayerName(descriptor: GeometryDescriptor, rawLayerName: string): void {
+  const layerName = rawLayerName.trim();
+  if (!layerName || layerName === '0') return;
+  if (!descriptor.innerLayerCounts) {
+    descriptor.innerLayerCounts = new Map();
+  }
+  const existing = descriptor.innerLayerCounts.get(layerName);
+  if (existing !== undefined) {
+    descriptor.innerLayerCounts.set(layerName, existing + 1);
+    return;
+  }
+  if (descriptor.innerLayerCounts.size < MAX_BLOCK_INNER_LAYER_NAMES) {
+    descriptor.innerLayerCounts.set(layerName, 1);
+  }
+}
+
+function getSortedInnerLayerNames(descriptor: GeometryDescriptor): string[] {
+  if (!descriptor.innerLayerCounts || descriptor.innerLayerCounts.size === 0) return [];
+  return [...descriptor.innerLayerCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, MAX_BLOCK_INNER_LAYER_NAMES)
+    .map(([layerName]) => layerName);
+}
+
+function isMeaningfulBlockAnnotationText(text: string): boolean {
+  const clean = text.trim();
+  if (!clean || clean.length > 96) return false;
+  if (PURE_DIMENSION_TEXT_REGEX.test(clean)) return false;
+  return /[\u4e00-\u9fa5A-Za-z]/u.test(clean);
+}
+
 const SUPPORTED_TYPES = new Set(['LINE', 'ARC', 'CIRCLE', 'ELLIPSE', 'SPLINE', 'LWPOLYLINE', 'POLYLINE',
   'HATCH', 'SOLID', 'TRACE', '3DFACE', 'LEADER', 'INSERT']);
 
@@ -103,7 +166,7 @@ export async function parseCadReferenceDxfStream(
   const fillCircles: CadReferenceFillCircle[] = [];
   const layerColors = new Map<string, string>();
   const first = await scanSource(openSource, options, 0, header, {
-    rawEntity: annotations ? (type, groups, entity) => {
+    rawEntity: annotations ? (type, groups, entity, owner) => {
       if (type === 'LAYER') {
         const layerColor = readCadLayerColor(groups);
         if (layerColor) {
@@ -112,15 +175,31 @@ export async function parseCadReferenceDxfStream(
         }
         return;
       }
-      agvExtractor?.addEntity(type, groups, entity);
-      if (type === 'HATCH') {
-        const circle = readNdc8PointFill(groups);
-        if (circle) { reserveMetadata(128); fillCircles.push(circle); }
-        return;
+      if (!owner) {
+        agvExtractor?.addEntity(type, groups, entity);
+        if (type === 'HATCH') {
+          const circle = readNdc8PointFill(groups);
+          if (circle) { reserveMetadata(128); fillCircles.push(circle); }
+          return;
+        }
       }
       if (type !== 'TEXT' && type !== 'MTEXT') return;
       const annotation = readCadReferenceAnnotation(type, groups);
       if (!annotation) return;
+      if (owner) {
+        if (!isMeaningfulBlockAnnotationText(annotation.text)) return;
+        const block = blocks.get(owner.name);
+        if (!block) return;
+        if (!block.innerAnnotations) block.innerAnnotations = [];
+        if (block.innerAnnotations.length >= 64) return;
+        reserveMetadata(256 + 2 * annotation.text.length);
+        block.innerAnnotations.push({
+          ...annotation,
+          x: annotation.x - owner.x,
+          y: annotation.y - owner.y,
+        });
+        return;
+      }
       reserveMetadata(512 + 2 * annotation.text.length);
       annotations.push(annotation);
     } : undefined,
@@ -136,6 +215,9 @@ export async function parseCadReferenceDxfStream(
       }
       const name = readDxfEntityLayerName(entity);
       const descriptor = owner ? blocks.get(owner.name)!.geometry : root.get(name) ?? createDescriptor(`root:${name}`, name);
+      if (owner) {
+        recordInnerLayerName(descriptor, name);
+      }
       if (!owner && !root.has(name)) {
         reserveMetadata(512 + name.length * 2);
         root.set(name, descriptor);
@@ -152,7 +234,8 @@ export async function parseCadReferenceDxfStream(
   const unit = options.unitScaleToMeters === undefined || options.unitScaleToMeters === detected.unitScaleToMeters
     ? detected : createLegacyCadReferenceUnitInfo(options.unitScaleToMeters);
   const agvMap = options.agvMap && agvExtractor?.finish({ ...options.agvMap, unitScaleToMeters: unit.unitScaleToMeters });
-  collectUses(blocks, rootInserts, options.signal, reserveMetadata);
+  const rawBlockEnvelopes: RawStreamBlockEnvelope[] = [];
+  collectUses(blocks, rootInserts, options.signal, reserveMetadata, unit.unitScaleToMeters, annotations, rawBlockEnvelopes);
   const descriptors = [...root.values(), ...[...blocks.values()].filter((block) => block.geometry.uses.size > 0).map((block) => block.geometry)]
     .filter((descriptor) => descriptor.batches.length > 0);
   const drawingBounds = calculateBounds(root, descriptors);
@@ -195,12 +278,25 @@ export async function parseCadReferenceDxfStream(
         CAD_REFERENCE_GRID_Y_OFFSET_METERS,
       )
     : undefined;
+  const blockEnvelopes: CadReferenceBlockEnvelope[] = rawBlockEnvelopes.map((env) => ({
+    blockName: env.blockName,
+    layerName: env.layerName,
+    centerX: (env.centerX - center.x) * scale,
+    centerZ: (env.centerY - center.y) * scale,
+    widthMeters: Math.max(0.05, env.widthRaw * scale),
+    depthMeters: Math.max(0.05, env.depthRaw * scale),
+    rotationY: env.rotationY,
+    innerLayerNames: env.innerLayerNames,
+    childInsertCount: env.childInsertCount,
+    entityCount: env.entityCount,
+  }));
   const result: CadReferenceParseResult = {
     ...unit,
     ...summary,
     bounds,
     ...(contentBounds ? { contentBounds } : {}),
     layers,
+    ...(blockEnvelopes.length > 0 ? { blockEnvelopes } : {}),
     budgetLimited: false,
     estimatedMemoryBytes,
   };
@@ -374,10 +470,91 @@ function enforceBudget(bytes: number, maxBytes: number): void {
   }
 }
 
-function collectUses(blocks: Map<string, BlockDescriptor>, inserts: DxfInsertEntityRecord[], signal: AbortSignal | undefined,
-  reserve: (bytes: number) => void): void {
-  type State = { inserts: DxfInsertEntityRecord[]; base: CadReferencePoint2D; transform: Affine2D; layer: string | null; path: string[]; depth: number };
-  const stack: State[] = [{ inserts, base: { x: 0, y: 0 }, transform: IDENTITY, layer: null, path: [], depth: 0 }];
+function collectUses(
+  blocks: Map<string, BlockDescriptor>,
+  inserts: DxfInsertEntityRecord[],
+  signal: AbortSignal | undefined,
+  reserve: (bytes: number) => void,
+  unitScaleToMeters: number,
+  expandedAnnotations?: CadReferenceAnnotation[],
+  rawBlockEnvelopes?: RawStreamBlockEnvelope[],
+): void {
+  type BlockDeepSummary = {
+    bounds: Bounds2D | null;
+    innerLayerCounts: Map<string, number>;
+    totalEntityCount: number;
+    childInsertCount: number;
+  };
+  const deepCache = new Map<string, BlockDeepSummary>();
+  const getBlockDeepSummary = (
+    blockName: string,
+    visiting: Set<string>,
+    depth: number,
+  ): BlockDeepSummary => {
+    const cached = deepCache.get(blockName);
+    if (cached) return cached;
+    if (depth > CAD_REFERENCE_MAX_INSERT_DEPTH || visiting.has(blockName)) {
+      return { bounds: null, innerLayerCounts: new Map(), totalEntityCount: 0, childInsertCount: 0 };
+    }
+    const block = blocks.get(blockName);
+    if (!block) {
+      return { bounds: null, innerLayerCounts: new Map(), totalEntityCount: 0, childInsertCount: 0 };
+    }
+    visiting.add(blockName);
+    const innerLayerCounts = new Map<string, number>(block.geometry.innerLayerCounts ?? []);
+    let bounds: Bounds2D | null = block.geometry.bounds ? { ...block.geometry.bounds } : null;
+    let totalEntityCount = block.geometry.batches.reduce((sum, b) => sum + b.entityCount, 0);
+    let childInsertCount = block.inserts.length;
+
+    for (const childIns of block.inserts) {
+      const childName = typeof childIns.block === 'string' ? childIns.block : '';
+      const childLayer = readDxfEntityLayerName(childIns);
+      if (childLayer && childLayer !== '0') {
+        innerLayerCounts.set(childLayer, (innerLayerCounts.get(childLayer) ?? 0) + 1);
+      }
+      const childSum = getBlockDeepSummary(childName, visiting, depth + 1);
+      const childTransforms = insertTransforms(childIns, block);
+      totalEntityCount += childSum.totalEntityCount * childTransforms.length;
+      childInsertCount += childSum.childInsertCount;
+      for (const [k, cnt] of childSum.innerLayerCounts) {
+        if (innerLayerCounts.has(k) || innerLayerCounts.size < MAX_BLOCK_INNER_LAYER_NAMES * 2) {
+          innerLayerCounts.set(k, (innerLayerCounts.get(k) ?? 0) + cnt);
+        }
+      }
+      if (childSum.bounds) {
+        for (const t of childTransforms) {
+          for (const x of [childSum.bounds.minX, childSum.bounds.maxX]) {
+            for (const y of [childSum.bounds.minY, childSum.bounds.maxY]) {
+              bounds = expandBounds(bounds, t[0] * x + t[2] * y + t[4], t[1] * x + t[3] * y + t[5]);
+            }
+          }
+        }
+      }
+    }
+    visiting.delete(blockName);
+    const result: BlockDeepSummary = { bounds, innerLayerCounts, totalEntityCount, childInsertCount };
+    deepCache.set(blockName, result);
+    return result;
+  };
+  const sortLayerCounts = (counts: Map<string, number>): string[] =>
+    [...counts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, MAX_BLOCK_INNER_LAYER_NAMES)
+      .map(([k]) => k);
+
+  type State = {
+    inserts: DxfInsertEntityRecord[];
+    base: CadReferencePoint2D;
+    transform: Affine2D;
+    layer: string | null;
+    topLevelBlockName: string | null;
+    path: string[];
+    depth: number;
+  };
+  const stack: State[] = [
+    { inserts, base: { x: 0, y: 0 }, transform: IDENTITY, layer: null, topLevelBlockName: null, path: [], depth: 0 },
+  ];
+  let appendedBlockAnnotations = 0;
   while (stack.length > 0) {
     throwIfAborted(signal);
     const state = stack.pop()!;
@@ -385,19 +562,104 @@ function collectUses(blocks: Map<string, BlockDescriptor>, inserts: DxfInsertEnt
       const name = typeof insert.block === 'string' ? insert.block : '';
       const block = blocks.get(name);
       if (!block || state.depth >= CAD_REFERENCE_MAX_INSERT_DEPTH || state.path.includes(name)) continue;
-      const layer = state.layer ?? readDxfEntityLayerName(insert);
+      const insertLayer = readDxfEntityLayerName(insert);
+      const layer = state.layer ?? insertLayer;
+      const topLevelBlockName = state.topLevelBlockName ?? name;
+      if (insertLayer && insertLayer !== '0') {
+        recordInnerLayerName(block.geometry, insertLayer);
+      }
+      const deepSum = getBlockDeepSummary(name, new Set(), 0);
+      const deepInnerLayers = sortLayerCounts(deepSum.innerLayerCounts);
+      if (deepInnerLayers.length > 0 && !block.geometry.deepInnerLayerNames) {
+        block.geometry.deepInnerLayerNames = deepInnerLayers;
+      }
+      if (block.geometry.minInsertDepth === undefined || state.depth < block.geometry.minInsertDepth) {
+        block.geometry.minInsertDepth = state.depth;
+      }
+      if (!block.geometry.topLevelBlocks) {
+        block.geometry.topLevelBlocks = new Set();
+      }
+      if (block.geometry.topLevelBlocks.size < 4) {
+        block.geometry.topLevelBlocks.add(topLevelBlockName);
+      }
+
       for (const local of insertTransforms(insert, state.base)) {
         const transform = multiplyAffine(state.transform, local);
+        if (
+          rawBlockEnvelopes &&
+          state.depth <= 1 &&
+          block.inserts.length > 0 &&
+          deepSum.bounds &&
+          rawBlockEnvelopes.length < MAX_STREAM_BLOCK_ENVELOPES
+        ) {
+          const localW = deepSum.bounds.maxX - deepSum.bounds.minX;
+          const localH = deepSum.bounds.maxY - deepSum.bounds.minY;
+          const localCx = (deepSum.bounds.minX + deepSum.bounds.maxX) / 2;
+          const localCy = (deepSum.bounds.minY + deepSum.bounds.maxY) / 2;
+          const sa = Math.hypot(transform[0], transform[1]);
+          const sb = Math.hypot(transform[2], transform[3]);
+          const worldW = localW * sa * unitScaleToMeters;
+          const worldH = localH * sb * unitScaleToMeters;
+          const maxDim = Math.max(worldW, worldH);
+          const minDim = Math.min(worldW, worldH);
+          if (maxDim >= 0.35 && maxDim <= 45 && minDim >= 0.15) {
+            reserve(256);
+            rawBlockEnvelopes.push({
+              blockName: name,
+              layerName: layer,
+              centerX: transform[0] * localCx + transform[2] * localCy + transform[4],
+              centerY: transform[1] * localCx + transform[3] * localCy + transform[5],
+              widthRaw: localW * sa,
+              depthRaw: localH * sb,
+              rotationY: Math.atan2(-transform[1], transform[0]),
+              innerLayerNames: deepInnerLayers,
+              childInsertCount: deepSum.childInsertCount,
+              entityCount: deepSum.totalEntityCount,
+            });
+          }
+        }
         if (block.geometry.batches.length > 0) {
           reserve(128);
           const uses = block.geometry.uses.get(layer) ?? [];
           uses.push(transform);
           block.geometry.uses.set(layer, uses);
         }
+        if (
+          expandedAnnotations &&
+          block.innerAnnotations?.length &&
+          appendedBlockAnnotations < MAX_BLOCK_INNER_ANNOTATIONS
+        ) {
+          const sx = Math.hypot(transform[0], transform[1]) || 1;
+          const rotAdd = Math.atan2(transform[1], transform[0]);
+          for (const ann of block.innerAnnotations) {
+            if (appendedBlockAnnotations >= MAX_BLOCK_INNER_ANNOTATIONS) break;
+            const wx = transform[0] * ann.x + transform[2] * ann.y + transform[4];
+            const wy = transform[1] * ann.x + transform[3] * ann.y + transform[5];
+            if (!Number.isFinite(wx) || !Number.isFinite(wy)) continue;
+            reserve(256);
+            expandedAnnotations.push({
+              ...ann,
+              layerName: ann.layerName && ann.layerName !== '0' ? ann.layerName : layer,
+              x: wx,
+              y: wy,
+              height: Math.max(0.01, ann.height * sx),
+              rotationRadians: ann.rotationRadians + rotAdd,
+            });
+            appendedBlockAnnotations += 1;
+          }
+        }
         if (block.inserts.length > 0) {
           // 引用展开也纳入同一预算，防止层层阵列在几何分配前耗尽内存。
           reserve(128 + (state.path.length + 1) * 8);
-          stack.push({ inserts: block.inserts, base: block, transform, layer, path: [...state.path, name], depth: state.depth + 1 });
+          stack.push({
+            inserts: block.inserts,
+            base: block,
+            transform,
+            layer,
+            topLevelBlockName,
+            path: [...state.path, name],
+            depth: state.depth + 1,
+          });
         }
       }
     }
@@ -464,13 +726,32 @@ function packLayers(descriptors: GeometryDescriptor[], center: CadReferencePoint
       matricesByLayer.set(name, matrices);
     }
     const groups = root.get(descriptor.name) === descriptor ? [[descriptor.name, undefined] as const] : [...matricesByLayer.entries()];
+    const ownInnerLayers = getSortedInnerLayerNames(descriptor);
+    const innerLayerNames =
+      ownInnerLayers.length > 0 ? ownInnerLayers : (descriptor.deepInnerLayerNames ?? []);
+    const singleTopLevelBlockName =
+      descriptor.topLevelBlocks && descriptor.topLevelBlocks.size === 1
+        ? [...descriptor.topLevelBlocks][0]
+        : undefined;
     descriptor.chunks.forEach((chunk, index) => {
       const batch = descriptor.batches[index];
       for (const [name, matrices] of groups) {
         const instances = matrices ? matrices.length / 16 : 1;
-        layers.push({ name, ...(descriptor.blockName ? { blockName: descriptor.blockName } : {}), positions: chunk.positions, polylinePointCounts: chunk.counts, geometryKey: `${descriptor.key}:${index}`, isChunk: true,
+        layers.push({
+          name,
+          ...(descriptor.blockName ? { blockName: descriptor.blockName } : {}),
+          ...(innerLayerNames.length > 0 ? { innerLayerNames } : {}),
+          ...(singleTopLevelBlockName ? { topLevelBlockName: singleTopLevelBlockName } : {}),
+          ...(descriptor.minInsertDepth !== undefined ? { insertDepth: descriptor.minInsertDepth } : {}),
+          positions: chunk.positions,
+          polylinePointCounts: chunk.counts,
+          geometryKey: `${descriptor.key}:${index}`,
+          isChunk: true,
           ...(matrices ? { instanceMatrices: matrices, instanceCount: instances } : {}),
-          entityCount: batch.entityCount * instances, polylineCount: batch.polylineCount * instances, pointCount: batch.pointCount * instances });
+          entityCount: batch.entityCount * instances,
+          polylineCount: batch.polylineCount * instances,
+          pointCount: batch.pointCount * instances,
+        });
       }
     });
   }
@@ -613,7 +894,10 @@ class StreamingScanner {
         return;
       }
       if (value === 'ENDBLK') { this.blockHeader = null; return; }
-      const readText = this.section === 'ENTITIES' && this.callbacks.rawEntity && (value === 'TEXT' || value === 'MTEXT');
+      const readText =
+        (this.section === 'ENTITIES' || (this.section === 'BLOCKS' && Boolean(this.blockHeader))) &&
+        this.callbacks.rawEntity &&
+        (value === 'TEXT' || value === 'MTEXT');
       const readLayer = this.section === 'TABLES' && this.callbacks.rawEntity && value === 'LAYER';
       if (readLayer || readText || ((this.section === 'ENTITIES' || (this.section === 'BLOCKS' && this.blockHeader)) && SUPPORTED_TYPES.has(value))) this.type = value;
       return;
@@ -645,7 +929,13 @@ class StreamingScanner {
   private flushEntity(): void {
     if (!this.type) return;
     const entity = SUPPORTED_TYPES.has(this.type) ? parseScannedDxfEntity(this.type, this.groups) : null;
-    if (this.section === 'ENTITIES' || this.type === 'LAYER') this.callbacks.rawEntity?.(this.type, this.groups, entity);
+    if (
+      this.section === 'ENTITIES' ||
+      this.type === 'LAYER' ||
+      (this.section === 'BLOCKS' && (this.type === 'TEXT' || this.type === 'MTEXT'))
+    ) {
+      this.callbacks.rawEntity?.(this.type, this.groups, entity, this.blockHeader);
+    }
     if (entity) this.callbacks.entity(entity, this.blockHeader);
     this.type = '';
     this.groups = [];

@@ -1,5 +1,8 @@
 import type { CadSemanticRole } from '../../../../electron/shared/editorAgent.ts';
-import type { CadReferenceParseResult } from '../../cad/cadReferenceCore.ts';
+import type {
+  CadReferenceBlockEnvelope,
+  CadReferenceParseResult,
+} from '../../cad/cadReferenceCore.ts';
 import {
   CAD_REFERENCE_FALLBACK_UNIT_SCALE_TO_METERS,
   createLegacyCadReferenceUnitInfo,
@@ -91,6 +94,12 @@ export interface CadBlockWarehouseSemanticInfo {
 export interface CadBlockInstanceElementMeters {
   index: number;
   blockName?: string;
+  /** 穿透匿名块/嵌套子块收集到的非 0 内部子图层名。 */
+  innerLayerNames?: string[];
+  /** 嵌套展开时的顶层根 INSERT 块名。 */
+  topLevelBlockName?: string;
+  /** 块插入嵌套深度（0 为顶层 INSERT）。 */
+  insertDepth?: number;
   centerX: number;
   centerZ: number;
   widthMeters: number;
@@ -211,6 +220,8 @@ export interface CadDrawingAnalysis {
   totalPolylines: number;
   totalPoints: number;
   layers: CadAnalyzedLayer[];
+  /** 可选设备级装配体整块包络（已投影至场景世界 XZ 米制坐标）。 */
+  blockEnvelopes?: CadReferenceBlockEnvelope[];
   blockArrays: CadBlockArraySummary[];
   annotations: CadAnnotationMeters[];
   wallSegments: CadWallSegmentMeters[];
@@ -848,9 +859,16 @@ export function extractSemanticFeaturesFromLayers(
     }
 
     if (role === 'column') {
+      const NON_BUILDING_COLUMN_SUBLAYER_REGEX =
+        /立柱片|frame立柱|beam横梁|水平交叉|背交叉|大板打孔|尺寸线|剖面线|中心线/iu;
       for (const inst of layer.instances) {
-        const w = Math.max(0.2, inst.widthMeters || 0.6);
-        const d = Math.max(0.2, inst.depthMeters || 0.6);
+        if (Math.max(inst.widthMeters, inst.depthMeters) < 0.35) continue;
+        if (inst.widthMeters > 6 || inst.depthMeters > 6) continue;
+        if (inst.innerLayerNames?.some((sub) => NON_BUILDING_COLUMN_SUBLAYER_REGEX.test(sub))) {
+          continue;
+        }
+        const w = Math.max(0.35, inst.widthMeters || 0.6);
+        const d = Math.max(0.35, inst.depthMeters || 0.6);
         columns.push({
           id: `col_${columns.length + 1}`,
           layerName: layer.layerName,
@@ -863,8 +881,9 @@ export function extractSemanticFeaturesFromLayers(
       }
       for (const poly of layer.polylines) {
         if (!poly.closed && poly.points.length < 3) continue;
-        const w = Math.max(0.2, poly.widthMeters || 0.6);
-        const d = Math.max(0.2, poly.depthMeters || 0.6);
+        if (Math.max(poly.widthMeters, poly.depthMeters) < 0.35) continue;
+        const w = Math.max(0.35, poly.widthMeters || 0.6);
+        const d = Math.max(0.35, poly.depthMeters || 0.6);
         if (w > 6 || d > 6) continue;
         columns.push({
           id: `col_${columns.length + 1}`,
@@ -1716,6 +1735,15 @@ function analyzeSingleCadEntity(
           bucket.instances.push({
             index: bucket.instances.length,
             ...(geoLayer.blockName ? { blockName: geoLayer.blockName } : {}),
+            ...(geoLayer.innerLayerNames?.length
+              ? { innerLayerNames: [...geoLayer.innerLayerNames] }
+              : {}),
+            ...(geoLayer.topLevelBlockName
+              ? { topLevelBlockName: geoLayer.topLevelBlockName }
+              : {}),
+            ...(typeof geoLayer.insertDepth === 'number'
+              ? { insertDepth: geoLayer.insertDepth }
+              : {}),
             centerX: worldCenter.x,
             centerZ: worldCenter.z,
             widthMeters: roundMeters(protoWidth * scaleAxisA),
@@ -1751,7 +1779,8 @@ function analyzeSingleCadEntity(
       layerBuckets.set(layerName, bucket);
     }
   } else {
-    for (const stat of cadRef.layerStats) {
+    const fallbackLayerStats = Array.isArray(cadRef.layerStats) ? cadRef.layerStats : [];
+    for (const stat of fallbackLayerStats) {
       const layerName = stat.name.trim() || '0';
       const existing = layerBuckets.get(layerName);
       if (existing) {
@@ -1768,7 +1797,7 @@ function analyzeSingleCadEntity(
         });
       }
     }
-    if (cadRef.layerStats.length > 0) {
+    if (fallbackLayerStats.length > 0) {
       warnings.push(
         `当前基于场景已持久化的 CAD 图层统计分析「${entity.name}」；如需提取逐条内墙折线与块实例阵列坐标，可在桌面运行态读取源 DXF 图元明细。`,
       );
@@ -1806,6 +1835,10 @@ function analyzeSingleCadEntity(
     let sumW = 0;
     let sumD = 0;
     let elementCount = 0;
+    let smallFragmentCount = 0;
+    const widthSamples: number[] = [];
+    const depthSamples: number[] = [];
+    const subLayerFreq = new Map<string, number>();
     const sampleCenters: CadPointXZMeters[] = [];
 
     for (const poly of bucket.polylines) {
@@ -1822,7 +1855,12 @@ function analyzeSingleCadEntity(
       sumW += poly.widthMeters;
       sumD += poly.depthMeters;
       elementCount += 1;
-      if (poly.closed) sampleCenters.push({ x: poly.centerX, z: poly.centerZ });
+      if (poly.closed) {
+        if (Math.max(poly.widthMeters, poly.depthMeters) < 0.35) smallFragmentCount += 1;
+        widthSamples.push(poly.widthMeters);
+        depthSamples.push(poly.depthMeters);
+        sampleCenters.push({ x: poly.centerX, z: poly.centerZ });
+      }
     }
 
     for (const inst of bucket.instances) {
@@ -1837,8 +1875,27 @@ function analyzeSingleCadEntity(
       sumW += inst.widthMeters;
       sumD += inst.depthMeters;
       elementCount += 1;
+      if (Math.max(inst.widthMeters, inst.depthMeters) < 0.35) smallFragmentCount += 1;
+      widthSamples.push(inst.widthMeters);
+      depthSamples.push(inst.depthMeters);
+      if (inst.innerLayerNames) {
+        for (const sub of inst.innerLayerNames) {
+          subLayerFreq.set(sub, (subLayerFreq.get(sub) ?? 0) + 1);
+        }
+      }
       sampleCenters.push({ x: inst.centerX, z: inst.centerZ });
     }
+
+    const computeMedian = (arr: number[]): number => {
+      if (arr.length === 0) return 0;
+      arr.sort((a, b) => a - b);
+      return roundMeters(arr[Math.floor(arr.length / 2)]);
+    };
+    const sampledTotal = widthSamples.length;
+    const dominantSubLayerNames = [...subLayerFreq.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 8)
+      .map(([name]) => name);
 
     const gridRegularityScore = evaluateGridRegularity(sampleCenters);
     const hasSpan = Number.isFinite(minX);
@@ -1863,6 +1920,10 @@ function analyzeSingleCadEntity(
       avgPolylineLengthMeters:
         bucket.polylines.length > 0 ? roundMeters(sumLen / bucket.polylines.length) : 0,
       gridRegularityScore,
+      smallFragmentRatio: sampledTotal > 0 ? roundMeters(smallFragmentCount / sampledTotal) : 0,
+      medianElementWidthMeters: computeMedian(widthSamples),
+      medianElementDepthMeters: computeMedian(depthSamples),
+      ...(dominantSubLayerNames.length > 0 ? { dominantSubLayerNames } : {}),
     };
 
     const classification = registry.classify(
@@ -1905,6 +1966,22 @@ function analyzeSingleCadEntity(
     hasDetailedGeometry,
   );
 
+  const sxEntityAbs = Math.abs(readFiniteScaleComponent(entityTransform.scale.x));
+  const szEntityAbs = Math.abs(readFiniteScaleComponent(entityTransform.scale.z));
+  const worldBlockEnvelopes: CadReferenceBlockEnvelope[] = (
+    parseResult?.blockEnvelopes ?? []
+  ).map((env) => {
+    const worldCenter = transformCadLocalToSceneMeters(env.centerX, 0, env.centerZ, entityTransform);
+    return {
+      ...env,
+      centerX: worldCenter.x,
+      centerZ: worldCenter.z,
+      widthMeters: roundMeters(env.widthMeters * sxEntityAbs),
+      depthMeters: roundMeters(env.depthMeters * szEntityAbs),
+      rotationY: roundMeters(env.rotationY + (entityTransform.rotation.y || 0)),
+    };
+  });
+
   return {
     cadEntityId: entity.id,
     drawingName: entity.name.trim() || 'CAD图纸',
@@ -1922,6 +1999,7 @@ function analyzeSingleCadEntity(
     totalPolylines: parseResult?.polylineCount ?? cadRef.polylineCount,
     totalPoints: totalPoints,
     layers: analyzedLayers,
+    ...(worldBlockEnvelopes.length > 0 ? { blockEnvelopes: worldBlockEnvelopes } : {}),
     blockArrays,
     annotations: allAnnotations,
     wallSegments: features.wallSegments,
