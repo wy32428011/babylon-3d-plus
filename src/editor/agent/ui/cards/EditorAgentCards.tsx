@@ -24,6 +24,7 @@ import {
   type SpatialAnomalyReportCardPayload,
   type TwinWiringPreviewCardPayload,
   type ViewportVisionReportCardPayload,
+  type WarehouseCadAuditReportCardPayload,
   type WorkbenchAuthoringPreviewCardPayload,
 } from '../../../../../electron/shared/editorAgent';
 import { useEditorStore } from '../../../store/editorStore';
@@ -50,7 +51,11 @@ import {
   getRegisteredParametricWorkbenchSessionHook,
   subscribeParametricWorkbenchSession,
 } from '../../workbenchSessionBridge';
-import { computeRemainingSeconds, formatCountdownText } from '../agentUiUtils';
+import {
+  buildEditorSceneContextSummary,
+  computeRemainingSeconds,
+  formatCountdownText,
+} from '../agentUiUtils';
 import styles from '../EditorAgentUi.module.css';
 
 const SEVERITY_LABELS: Record<OptimizationSeverity, { text: string; className: string }> = {
@@ -1871,6 +1876,8 @@ export function CadEquipmentPlacementPlanCard({
 }) {
   const licenseStatus = useAgentLicenseLiteStore((s) => s.licenseStatus);
   const sceneSessionId = useEditorStore((s) => s.sceneSessionId);
+  const streaming = useEditorAgentStore((s) => s.streaming);
+  const runQuickWorkflow = useEditorAgentStore((s) => s.runQuickWorkflow);
   const issueConfirmationForCadEquipmentPlacement = useEditorAgentStore(
     (s) => s.issueConfirmationForCadEquipmentPlacement,
   );
@@ -1880,6 +1887,11 @@ export function CadEquipmentPlacementPlanCard({
   const canExecute =
     hasEditorAgentFeature(licenseStatus, 'agent.tools.write') &&
     hasEditorAgentFeature(licenseStatus, 'agent.cad.build');
+  const canRunWarehouseAudit =
+    hasEditorAgentFeature(licenseStatus, 'agent.chat') &&
+    hasEditorAgentFeature(licenseStatus, 'agent.cad.build');
+  const canFixHandoffBaffles =
+    canRunWarehouseAudit && hasEditorAgentFeature(licenseStatus, 'agent.parametric');
 
   const searchInputId = useId();
   const [isRecalculating, setRecalculating] = useState(false);
@@ -2179,6 +2191,94 @@ export function CadEquipmentPlacementPlanCard({
         </div>
       </div>
 
+      {card.warehouseSummary &&
+      (card.warehouseSummary.rackRowCount > 0 ||
+        card.warehouseSummary.stackerCount > 0 ||
+        card.warehouseSummary.chainConveyorCount > 0 ||
+        card.warehouseSummary.handoffStationCount > 0 ||
+        card.warehouseSummary.unresolvedCount > 0) ? (
+        <div
+          className={styles.itemRow}
+          data-cad-warehouse-summary="true"
+          style={{
+            background: 'rgba(15, 23, 42, 0.55)',
+            border: '1px solid rgba(56, 189, 248, 0.25)',
+            fontSize: 11,
+            color: '#cbd5e1',
+          }}
+        >
+          <strong style={{ color: '#bae6fd' }}>立库 CAD 专项识别摘要：</strong>
+          <span>
+            横梁式货架排 {card.warehouseSummary.rackRowCount} 排
+            {card.warehouseSummary.doubleDeepRackRowCount > 0
+              ? `（含双深 ${card.warehouseSummary.doubleDeepRackRowCount} 排）`
+              : ''}
+            {' · '}双立柱堆垛机 {card.warehouseSummary.stackerCount} 台
+            {' · '}链条机 {card.warehouseSummary.chainConveyorCount} 台
+            {card.warehouseSummary.handoffStationCount > 0
+              ? `（其中堆垛机交接站台 ${card.warehouseSummary.handoffStationCount} 台，已自动预设关闭挡板A/B ${card.warehouseSummary.autoClosedBaffleCount} 台，生成后请逐台复核）`
+              : ''}
+            {card.warehouseSummary.unresolvedCount > 0
+              ? ` · 未匹配证据项 ${card.warehouseSummary.unresolvedCount} 处`
+              : ''}
+          </span>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+            <button
+              className={styles.iconBtn}
+              data-cad-warehouse-audit-btn="true"
+              disabled={!canRunWarehouseAudit || streaming}
+              onClick={() => {
+                const st = useEditorStore.getState();
+                const ctx = buildEditorSceneContextSummary(st.scene, st.hierarchySelectionIds, {
+                  sceneSessionId: st.sceneSessionId,
+                  runtimeMode: st.runtimeMode,
+                });
+                void runQuickWorkflow(
+                  'cad_warehouse_audit',
+                  '请按立库 CAD 建模规范复核当前场景、堆垛机交接站台挡板 A/B 及待运行预览实测项。',
+                  { cadEntityId: card.cadEntityId },
+                  ctx,
+                );
+              }}
+              title={
+                canRunWarehouseAudit
+                  ? '一键复核场景中堆垛机交接站台挡板 A/B、货架点击绑定、立标与生成器引用'
+                  : '需开通 agent.chat 与 agent.cad.build 功能包'
+              }
+              type="button"
+            >
+              立库 CAD 复核
+            </button>
+            <button
+              className={styles.iconBtn}
+              data-cad-fix-handoff-baffles-btn="true"
+              disabled={!canFixHandoffBaffles || streaming}
+              onClick={() => {
+                const st = useEditorStore.getState();
+                const ctx = buildEditorSceneContextSummary(st.scene, st.hierarchySelectionIds, {
+                  sceneSessionId: st.sceneSessionId,
+                  runtimeMode: st.runtimeMode,
+                });
+                void runQuickWorkflow(
+                  'cad_fix_handoff_baffles',
+                  '请扫描场景中堆垛机上下架交接站台链条机，生成批量关闭「显示挡板A/B」(showPlateA/showPlateB) 的可撤销预览方案。',
+                  {},
+                  ctx,
+                );
+              }}
+              title={
+                canFixHandoffBaffles
+                  ? '扫描已摆放的堆垛机交接站台链条机，一键预览关闭显示挡板A/B（普通输送段不变）'
+                  : '需开通 agent.chat、agent.cad.build 与 agent.parametric 功能包'
+              }
+              type="button"
+            >
+              关闭交接站台挡板 A/B
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {regions.length > 0 ? (
         <div
           className={styles.itemRow}
@@ -2423,7 +2523,22 @@ export function CadEquipmentPlacementPlanCard({
                   }}
                 >
                   <strong style={{ color: '#e0f2fe' }}>{g.displayName}</strong>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    {g.handoffStationCount && g.handoffStationCount > 0 ? (
+                      <span
+                        className={styles.badgeWarn}
+                        title="堆垛机上下架交接站台默认关闭「显示挡板A/B」，生成后请逐台复核"
+                      >
+                        {g.autoDisabledBaffles
+                          ? `交接站台(${g.handoffStationCount})·已预设关挡板A/B`
+                          : `交接站台(${g.handoffStationCount})·请查挡板A/B`}
+                      </span>
+                    ) : null}
+                    {g.selectedAssetRevision ? (
+                      <code style={{ fontSize: 10, color: '#94a3b8' }}>
+                        rev:{g.selectedAssetRevision.slice(0, 12)}
+                      </code>
+                    ) : null}
                     <code style={{ fontSize: 10.5, color: '#cbd5e1' }}>
                       {g.featureCount} 处 · {g.avgDimensionsMeters}
                     </code>
@@ -2617,6 +2732,33 @@ export function CadEquipmentPlacementPlanCard({
         </button>
       </div>
 
+      {card.unresolvedEvidence && card.unresolvedEvidence.length > 0 ? (
+        <div
+          className={styles.itemRow}
+          data-cad-unresolved-evidence="true"
+          style={{
+            background: 'rgba(120, 53, 15, 0.16)',
+            border: '1px solid rgba(251, 191, 36, 0.32)',
+            fontSize: 11,
+            color: '#fde68a',
+          }}
+        >
+          <strong>
+            未匹配 CAD 证据项（{card.unresolvedEvidence.length} 处，先保留为待复核项，未静默丢弃）：
+          </strong>
+          {card.unresolvedEvidence.slice(0, 6).map((item, idx) => (
+            <span key={`${item.kind}_${idx}`} style={{ color: '#fef3c7' }}>
+              • [{item.label}] {item.detail}
+            </span>
+          ))}
+          {card.unresolvedEvidence.length > 6 ? (
+            <span style={{ color: '#fcd34d' }}>
+              … 另有 {card.unresolvedEvidence.length - 6} 处未匹配证据项
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
       {card.warnings.length > 0 ? (
         <div className={styles.warningBox}>
           {card.warnings.map((w, idx) => (
@@ -2646,7 +2788,259 @@ export function CadEquipmentPlacementPlanCard({
   );
 }
 
-/** 统一分发渲染全部 15 种结构化智能体业务卡片。 */
+export function WarehouseCadAuditReportCard({
+  card,
+}: {
+  card: WarehouseCadAuditReportCardPayload;
+}) {
+  const licenseStatus = useAgentLicenseLiteStore((s) => s.licenseStatus);
+  const streaming = useEditorAgentStore((s) => s.streaming);
+  const runQuickWorkflow = useEditorAgentStore((s) => s.runQuickWorkflow);
+  const canFixHandoffBaffles =
+    hasEditorAgentFeature(licenseStatus, 'agent.chat') &&
+    hasEditorAgentFeature(licenseStatus, 'agent.cad.build') &&
+    hasEditorAgentFeature(licenseStatus, 'agent.parametric');
+
+  const triggerFixHandoffBaffles = () => {
+    const st = useEditorStore.getState();
+    const ctx = buildEditorSceneContextSummary(st.scene, st.hierarchySelectionIds, {
+      sceneSessionId: st.sceneSessionId,
+      runtimeMode: st.runtimeMode,
+    });
+    void runQuickWorkflow(
+      'cad_fix_handoff_baffles',
+      '请扫描场景中堆垛机上下架交接站台链条机，生成批量关闭「显示挡板A/B」(showPlateA/showPlateB) 的可撤销预览方案。',
+      card.nonCompliantHandoffEntityIds.length > 0
+        ? { entityIds: card.nonCompliantHandoffEntityIds }
+        : {},
+      ctx,
+    );
+  };
+
+  const nonCompliantStations = card.handoffStations.filter((st) => !st.compliant);
+
+  return (
+    <section className={styles.card} data-agent-card="warehouse_cad_audit_report">
+      <div className={styles.cardHeader}>
+        <div>
+          <div className={styles.cardTitle}>{card.title}</div>
+          <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
+            场景：{card.sceneName}
+            {card.cadDrawingName ? ` · 图纸：${card.cadDrawingName}` : ''}
+          </div>
+        </div>
+        <span
+          className={`${styles.cardTag} ${
+            card.metrics.blockerCount > 0
+              ? styles.cardTagDanger
+              : card.metrics.warningCount > 0
+                ? styles.cardTagWarning
+                : styles.cardTagSuccess
+          }`}
+        >
+          {card.metrics.blockerCount > 0
+            ? `存在 ${card.metrics.blockerCount} 项必查阻断`
+            : '静态复核无阻断'}
+        </span>
+      </div>
+
+      <div className={styles.cardSummary}>{card.summary}</div>
+
+      <div className={styles.metricGrid}>
+        <div className={styles.metricCell}>
+          <span className={styles.metricLabel}>阻断 / 提醒 / 通过</span>
+          <span className={styles.metricValue}>
+            {card.metrics.blockerCount} / {card.metrics.warningCount} / {card.metrics.passedCount}
+          </span>
+        </div>
+        <div className={styles.metricCell}>
+          <span className={styles.metricLabel}>交接站台未关挡板</span>
+          <span className={styles.metricValue}>
+            {card.metrics.handoffNonCompliantCount} / {card.metrics.handoffTotalCount}
+          </span>
+        </div>
+        <div className={styles.metricCell}>
+          <span className={styles.metricLabel}>未匹配 CAD 证据</span>
+          <span className={styles.metricValue}>{card.metrics.unresolvedEvidenceCount}</span>
+        </div>
+        <div className={styles.metricCell}>
+          <span className={styles.metricLabel}>待运行预览实测</span>
+          <span className={styles.metricValue}>{card.metrics.pendingManualCount} 项</span>
+        </div>
+      </div>
+
+      {nonCompliantStations.length > 0 ? (
+        <div
+          className={styles.itemRow}
+          data-warehouse-audit-handoffs="true"
+          style={{
+            background: 'rgba(127, 29, 29, 0.18)',
+            border: '1px solid rgba(248, 113, 113, 0.35)',
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: 6,
+            }}
+          >
+            <strong style={{ color: '#fecaca' }}>
+              未关闭挡板 A/B 的堆垛机交接站台（{nonCompliantStations.length} 台）
+            </strong>
+            <button
+              className={styles.secondaryBtn}
+              data-warehouse-audit-fix-baffles-btn="true"
+              disabled={!canFixHandoffBaffles || streaming}
+              onClick={triggerFixHandoffBaffles}
+              title={
+                canFixHandoffBaffles
+                  ? '一键生成关闭全部不合规交接站台「显示挡板A/B」的可撤销预览与 L2 确认单'
+                  : '需开通 agent.chat、agent.cad.build 与 agent.parametric 功能包'
+              }
+              type="button"
+            >
+              一键关闭交接站台挡板 A/B
+            </button>
+          </div>
+          {nonCompliantStations.slice(0, 8).map((st) => (
+            <div
+              key={st.entityId}
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 6,
+                flexWrap: 'wrap',
+                fontSize: 11.5,
+              }}
+            >
+              <span style={{ color: '#fee2e2' }}>
+                • <strong>{st.entityName}</strong>
+                {st.assetCode ? ` [${st.assetCode}]` : ''}：未关{' '}
+                {st.openBaffleLabels.join(' / ') || '显示挡板A/B'}（{st.reason}）
+              </span>
+              <button
+                className={styles.iconBtn}
+                onClick={() => focusEntitiesInScene([st.entityId])}
+                type="button"
+              >
+                定位
+              </button>
+            </div>
+          ))}
+          {nonCompliantStations.length > 8 ? (
+            <span style={{ color: '#fecaca', fontSize: 11 }}>
+              … 另有 {nonCompliantStations.length - 8} 台未关闭挡板的堆垛机交接站台（点击下方按钮可一次性全部预览关闭）
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      <div className={styles.itemList}>
+        {card.checks.map((chk) => (
+          <div key={chk.id} className={styles.itemRow}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+              <strong style={{ color: '#e2e8f0' }}>{chk.title}</strong>
+              <span
+                className={`${styles.cardTag} ${
+                  chk.severity === 'blocker'
+                    ? styles.cardTagDanger
+                    : chk.severity === 'warn'
+                      ? styles.cardTagWarning
+                      : styles.cardTagSuccess
+                }`}
+              >
+                {chk.severity === 'blocker'
+                  ? '必查阻断'
+                  : chk.severity === 'warn'
+                    ? '建议复核'
+                    : '复核通过'}
+              </span>
+            </div>
+            <span style={{ color: '#cbd5e1' }}>{chk.detail}</span>
+            {chk.entityIds.length > 0 ? (
+              <div>
+                <button
+                  className={styles.iconBtn}
+                  onClick={() => focusEntitiesInScene(chk.entityIds)}
+                  type="button"
+                >
+                  定位实体 ({chk.entityIds.length})
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ))}
+      </div>
+
+      {card.unresolvedEvidence.length > 0 ? (
+        <div
+          className={styles.itemRow}
+          data-warehouse-audit-unresolved="true"
+          style={{
+            background: 'rgba(120, 53, 15, 0.16)',
+            border: '1px solid rgba(251, 191, 36, 0.32)',
+            fontSize: 11,
+            color: '#fde68a',
+          }}
+        >
+          <strong>未匹配 CAD 证据项（{card.unresolvedEvidence.length} 处，未静默丢弃）：</strong>
+          {card.unresolvedEvidence.slice(0, 6).map((item, idx) => (
+            <span key={`${item.kind}_${idx}`} style={{ color: '#fef3c7' }}>
+              • [{item.label}] {item.detail}
+            </span>
+          ))}
+          {card.unresolvedEvidence.length > 6 ? (
+            <span style={{ color: '#fcd34d' }}>
+              … 另有 {card.unresolvedEvidence.length - 6} 处未匹配证据项
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {card.pendingManualVerifications.length > 0 ? (
+        <div
+          className={styles.itemRow}
+          data-warehouse-audit-manual-checks="true"
+          style={{
+            background: 'rgba(15, 23, 42, 0.55)',
+            border: '1px solid rgba(148, 163, 184, 0.25)',
+            fontSize: 11,
+            color: '#cbd5e1',
+          }}
+        >
+          <strong style={{ color: '#bae6fd' }}>
+            待人工/运行预览实测清单（静态检查不可替代）：
+          </strong>
+          {card.pendingManualVerifications.map((item, idx) => (
+            <span key={idx}>• {item}</span>
+          ))}
+        </div>
+      ) : null}
+
+      {card.nonCompliantHandoffEntityIds.length > 0 ? (
+        <div className={styles.cardActions}>
+          <span style={{ fontSize: 11, color: '#94a3b8' }}>
+            仅关闭堆垛机上下架交接站台挡板 A/B，普通输送段不受影响（支持 Ctrl+Z 撤销）
+          </span>
+          <button
+            className={styles.primaryBtn}
+            disabled={!canFixHandoffBaffles || streaming}
+            onClick={triggerFixHandoffBaffles}
+            type="button"
+          >
+            预览关闭交接站台挡板 A/B ({card.nonCompliantHandoffEntityIds.length})
+          </button>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+/** 统一分发渲染全部 16 种结构化智能体业务卡片。 */
 export function EditorAgentCardRenderer({ card }: { card: EditorAgentUiCard }) {
   switch (card.cardType) {
     case 'cad_env_plan':
@@ -2655,6 +3049,8 @@ export function EditorAgentCardRenderer({ card }: { card: EditorAgentUiCard }) {
       return <CadAlignmentPreviewCard card={card} />;
     case 'cad_equipment_placement_plan':
       return <CadEquipmentPlacementPlanCard card={card} />;
+    case 'warehouse_cad_audit_report':
+      return <WarehouseCadAuditReportCard card={card} />;
     case 'model_optimization_report':
       return <ModelOptimizationReportCard card={card} />;
     case 'scene_optimization_report':

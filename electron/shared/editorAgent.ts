@@ -725,6 +725,31 @@ export interface CadEquipmentPlacementCandidateAsset {
   matchReason: string;
 }
 
+export type CadUnresolvedEvidenceKind =
+  | 'orphan_device_code'
+  | 'unmatched_block'
+  | 'legend_or_note'
+  | 'unclassified_footprint';
+
+export interface CadUnresolvedEvidenceItem {
+  kind: CadUnresolvedEvidenceKind;
+  label: string;
+  detail: string;
+  layerName?: string;
+  count?: number;
+  positionMeters?: { x: number; z: number };
+}
+
+export interface CadWarehouseRecognitionSummary {
+  rackRowCount: number;
+  doubleDeepRackRowCount: number;
+  stackerCount: number;
+  chainConveyorCount: number;
+  handoffStationCount: number;
+  autoClosedBaffleCount: number;
+  unresolvedCount: number;
+}
+
 export interface CadEquipmentPlacementGroupSummary {
   groupKey: string;
   displayName: string;
@@ -741,10 +766,14 @@ export interface CadEquipmentPlacementGroupSummary {
   placementMode: CadEquipmentPlacementMode;
   selectedAssetPath: string | null;
   selectedAssetName: string | null;
+  selectedAssetRevision?: string | null;
+  officialModelName?: string | null;
   recommendationConfidence?: CadPlacementRecommendationConfidence;
   recommendationReason?: string | null;
   rotationOffsetDeg: number;
   autoFitParameters: boolean;
+  handoffStationCount?: number;
+  autoDisabledBaffles?: boolean;
   sampleAssetCodes: string[];
   parameterPreviewText?: string | null;
   recommendedAssets: CadEquipmentPlacementCandidateAsset[];
@@ -782,6 +811,8 @@ export interface CadEquipmentPlacementPlanCardPayload {
     totalSkippedExisting: number;
     totalParametricFitted: number;
   };
+  warehouseSummary?: CadWarehouseRecognitionSummary;
+  unresolvedEvidence?: CadUnresolvedEvidenceItem[];
   regions?: CadEquipmentPlacementRegionSummary[];
   groups: CadEquipmentPlacementGroupSummary[];
   availableModelAssets?: CadEnvPlanModelAssetOption[];
@@ -1197,10 +1228,61 @@ export interface ExecutionResultCardPayload {
   executedAt: string;
 }
 
+export interface WarehouseCadAuditHandoffItem {
+  entityId: string;
+  entityName: string;
+  assetCode: string;
+  nearStackerEntityId: string | null;
+  nearStackerName: string | null;
+  reason: string;
+  openBaffleLabels: string[];
+  compliant: boolean;
+}
+
+export interface WarehouseCadAuditCheckCardItem {
+  id: string;
+  category:
+    | 'handoff_baffle'
+    | 'rack_slot_click'
+    | 'chart_marker_ref'
+    | 'generator_target'
+    | 'scene_integrity'
+    | 'cad_calibration'
+    | 'unresolved_evidence';
+  severity: 'blocker' | 'warn' | 'pass';
+  title: string;
+  detail: string;
+  entityIds: string[];
+}
+
+export interface WarehouseCadAuditReportCardPayload {
+  cardType: 'warehouse_cad_audit_report';
+  reportId: string;
+  title: string;
+  summary: string;
+  sceneName: string;
+  cadDrawingName: string | null;
+  metrics: {
+    blockerCount: number;
+    warningCount: number;
+    passedCount: number;
+    handoffTotalCount: number;
+    handoffNonCompliantCount: number;
+    unresolvedEvidenceCount: number;
+    pendingManualCount: number;
+  };
+  handoffStations: WarehouseCadAuditHandoffItem[];
+  nonCompliantHandoffEntityIds: string[];
+  checks: WarehouseCadAuditCheckCardItem[];
+  unresolvedEvidence: CadUnresolvedEvidenceItem[];
+  pendingManualVerifications: string[];
+}
+
 export type EditorAgentUiCard =
   | CadEnvPlanCardPayload
   | CadAlignmentPreviewCardPayload
   | CadEquipmentPlacementPlanCardPayload
+  | WarehouseCadAuditReportCardPayload
   | ModelOptimizationReportCardPayload
   | SceneOptimizationReportCardPayload
   | ParametricAdjustmentPreviewCardPayload
@@ -1220,6 +1302,8 @@ export type EditorAgentCopilotWorkflowId =
   | 'cad_env_build'
   | 'cad_model_align'
   | 'cad_equipment_place'
+  | 'cad_warehouse_audit'
+  | 'cad_fix_handoff_baffles'
   | 'model_optimize'
   | 'scene_optimize'
   | 'parametric_adjust'
@@ -1737,4 +1821,119 @@ export function formatEditorAgentLicenseGuardError(
     snapshot.message.trim() ||
     '当前尚未激活有效的数字孪生 3D 编辑器智能体授权，请先在「智能体授权」中完成激活。';
   return `[${code}] ${detail}`;
+}
+
+/**
+ * 将 `audit_warehouse_cad_scene` 工具返回数据整理为清晰的结构化 Markdown 报告
+ * （严格呈现真实检查项、不合规交接站台名单、未匹配 CAD 证据项与待人工实测清单，绝不编造健康分）。
+ */
+export function formatWarehouseCadAuditReportMarkdown(
+  reportLike: unknown,
+  fallbackSummary?: string,
+): string {
+  const defaultSummary =
+    fallbackSummary?.trim() ||
+    '已完成立库 CAD 场景建模与交接站台静态复核（含堆垛机交接站台挡板 A/B 必查、货架内置货格点击规则、图表立标与生成器引用，以及需运行预览实测的待核验清单）。';
+  if (!reportLike || typeof reportLike !== 'object') {
+    return defaultSummary;
+  }
+
+  const record = reportLike as Record<string, unknown>;
+  const summary =
+    typeof record.summary === 'string' && record.summary.trim()
+      ? record.summary.trim()
+      : defaultSummary;
+  const checks = Array.isArray(record.checks) ? record.checks : [];
+  const handoffStations = Array.isArray(record.handoffStations) ? record.handoffStations : [];
+  const unresolvedEvidence = Array.isArray(record.unresolvedEvidence)
+    ? record.unresolvedEvidence
+    : [];
+  const pendingManualVerifications = Array.isArray(record.pendingManualVerifications)
+    ? record.pendingManualVerifications.filter(
+        (item): item is string => typeof item === 'string' && Boolean(item.trim()),
+      )
+    : [];
+
+  if (
+    checks.length === 0 &&
+    handoffStations.length === 0 &&
+    unresolvedEvidence.length === 0 &&
+    pendingManualVerifications.length === 0
+  ) {
+    return summary;
+  }
+
+  const lines: string[] = [summary];
+
+  // 1. 不合规堆垛机交接站台清单（高优必查）
+  const nonCompliantHandoffs = handoffStations.filter(
+    (item): item is Record<string, unknown> =>
+      Boolean(item && typeof item === 'object' && (item as Record<string, unknown>).compliant === false),
+  );
+  if (nonCompliantHandoffs.length > 0) {
+    lines.push('', `### 未关闭挡板 A/B 的堆垛机交接站台（${nonCompliantHandoffs.length} 台）`);
+    for (const st of nonCompliantHandoffs.slice(0, 12)) {
+      const entityName = typeof st.entityName === 'string' ? st.entityName : '未命名交接链条机';
+      const assetCode = typeof st.assetCode === 'string' && st.assetCode.trim() ? ` [${st.assetCode.trim()}]` : '';
+      const reason = typeof st.reason === 'string' && st.reason.trim() ? `；${st.reason.trim()}` : '';
+      let openLabels: string[] = [];
+      if (Array.isArray(st.openBaffleLabels)) {
+        openLabels = st.openBaffleLabels.filter((v): v is string => typeof v === 'string');
+      } else if (Array.isArray(st.openBaffleKeys)) {
+        openLabels = st.openBaffleKeys
+          .map((k) =>
+            k && typeof k === 'object'
+              ? String((k as Record<string, unknown>).label ?? (k as Record<string, unknown>).key ?? '')
+              : '',
+          )
+          .filter(Boolean);
+      }
+      const openText = openLabels.length > 0 ? `未关挡板：${openLabels.join('、')}` : '挡板未全关';
+      lines.push(`- **${entityName}**${assetCode}（${openText}${reason}）`);
+    }
+    if (nonCompliantHandoffs.length > 12) {
+      lines.push(`- … 另有 ${nonCompliantHandoffs.length - 12} 台未关闭挡板的交接站台`);
+    }
+    lines.push(
+      '> 可直接点击上方卡片或抽屉快捷入口的**「关闭交接站台挡板 A/B」**，生成可撤销预览并单步关闭 `showPlateA` / `showPlateB`（普通输送段不受影响）。',
+    );
+  }
+
+  // 2. 各项静态复核检查结论
+  if (checks.length > 0) {
+    lines.push('', '### 静态复核检查项');
+    for (const rawChk of checks) {
+      if (!rawChk || typeof rawChk !== 'object') continue;
+      const chk = rawChk as Record<string, unknown>;
+      const severity = chk.severity === 'blocker' ? '阻断' : chk.severity === 'warn' ? '提醒' : '通过';
+      const title = typeof chk.title === 'string' ? chk.title : '未命名检查项';
+      const detail = typeof chk.detail === 'string' ? chk.detail : '';
+      lines.push(`- **[${severity}] ${title}**：${detail}`);
+    }
+  }
+
+  // 3. 未匹配 CAD 证据项
+  if (unresolvedEvidence.length > 0) {
+    lines.push('', `### 未匹配 CAD 证据项（${unresolvedEvidence.length} 处，未静默丢弃）`);
+    for (const rawEv of unresolvedEvidence.slice(0, 8)) {
+      if (!rawEv || typeof rawEv !== 'object') continue;
+      const ev = rawEv as Record<string, unknown>;
+      const label = typeof ev.label === 'string' ? ev.label : '待复核项';
+      const detail = typeof ev.detail === 'string' ? ev.detail : '';
+      lines.push(`- **${label}**：${detail}`);
+    }
+    if (unresolvedEvidence.length > 8) {
+      lines.push(`- … 另有 ${unresolvedEvidence.length - 8} 处未匹配 CAD 证据项`);
+    }
+  }
+
+  // 4. 须在视口/运行预览实测的待核验清单
+  if (pendingManualVerifications.length > 0) {
+    lines.push('', '### 待人工/运行预览实测清单（静态检查不可替代）');
+    for (const item of pendingManualVerifications) {
+      lines.push(`- ${item}`);
+    }
+  }
+
+  return lines.join('\n');
 }

@@ -10,7 +10,7 @@ export interface CompiledBuiltinDocChunk {
   content: string;
 }
 
-export const COMPILED_BUILTIN_DOCS_COUNT = 62;
+export const COMPILED_BUILTIN_DOCS_COUNT = 63;
 
 export const COMPILED_BUILTIN_DOC_CHUNKS: readonly CompiledBuiltinDocChunk[] = [
   {
@@ -383,6 +383,64 @@ export const COMPILED_BUILTIN_DOC_CHUNKS: readonly CompiledBuiltinDocChunk[] = [
       "setall"
     ],
     "content": "### HTML 大屏/图表立标 `DataPlatformScreenOverlay.tsx` 在同一次相机回调中复用 canvas/root 尺寸、viewport 和投影矩阵；下一回调重新读取。五个临时向量、单位矩阵和视锥平面改为复用。样式写入按请求值与浏览器规范化结果去重，外部改动仍能被纠正。每块屏幕的世界矩阵、运动、视频播放判定、深度遮挡与点击处理保留。 ### 巡检路线编辑标记 `EditorAutoPatrolRuntime.ts` 保持原缩放公式和每帧检查，相同缩放不再执行 `setAll`。通过 Babylon 的 `isSynchronized()` 判定是否强制更新世界矩阵，避免同一 renderId 内再次同步父节点时读到旧矩阵。此处只涉及路线原点和巡检点的编辑辅助显示；运行预览仍沿用原跳过规则，播放控制器未修改。"
+  },
+  {
+    "chunkId": "docs-cad-warehouse-modeling-workflow-1",
+    "sourceDoc": "docs/cad-warehouse-modeling-workflow.md",
+    "category": "cad_units",
+    "title": "ZENDING CAD 立库建模与复核工作流规范",
+    "tags": [
+      "cad",
+      "warehouse",
+      "modeling",
+      "workflow",
+      "zending",
+      "立库建模与复",
+      "核工作流规范"
+    ],
+    "content": "本规范面向 ZENDING 3D EDITOR（0.4.39，支持 `Ctrl+Shift+A` 唤起智能体与智能体 CAD 模式下「📐 框选CAD区域摆模型」左键拉框及弹窗选模）中的 DXF 驱动立库三维建模、现有场景续改、堆垛机交接站台复核、设备接驳与满载扫掠检查、交互/巡检配置，以及数据中台发布资源排障（`digital-twin-publish:recoverModels`）。"
+  },
+  {
+    "chunkId": "docs-cad-warehouse-modeling-workflow-2",
+    "sourceDoc": "docs/cad-warehouse-modeling-workflow.md",
+    "category": "cad_units",
+    "title": "ZENDING CAD 立库建模与复核工作流规范 · 五步标准建模流程与交接站台红线",
+    "tags": [
+      "cad",
+      "warehouse",
+      "modeling",
+      "workflow",
+      "zending",
+      "立库建模与复",
+      "核工作流规范",
+      "五步标准建模",
+      "流程与交接站",
+      ".scene.json",
+      "insert",
+      "agvmaporigin"
+    ],
+    "content": "1. **确定基底**：续改时先核对当前编辑器项目、磁盘存档和未保存手改；存在未保存手改时先通过「保存场景」另存工作副本，再经「加载场景」打开副本继续操作。新建时通过「导入CAD」将本次 DXF 导入为米制水平居中参考图，等待加载完成后再另存原生 `.scene.json`。 2. **识别并校准**：从图层、块（含未展开嵌套 `INSERT` 块展开）、图形轮廓、设备编号（含标准字母数字码与 4 位数字站台号）、流向箭头和交接拓扑确认设备类型。用已知点核对 `$INSUNITS`（毫米为 `4`）、CAD 原点（`agvMapOrigin` 或校准中心）和世界 X/Z，并沿父级链检查水平面与非均匀缩放切变。 3. **摆放与补齐**：从当前项目模型库选择实际模型（核对官方模型名如 `横梁式货架`、`双立柱堆垛机`、`链条机_链条` 与资产修订版本 `assetRevision`，避免误选外部临时路径或旧修订）。续改时按位置和名称核对已有实例，先确认叠盘机等一体机自带滚筒或链条再查缺段，并优先通过原生参数调整承载高度和落脚。 4. **交接站台必查（硬性规则）**：按图纸与巷道拓扑确认所有堆垛机上架、下架交接站台。交接站台默认取消两侧挡边，链条机的「显示挡板A」（`showPlateA`）与「显示..."
+  },
+  {
+    "chunkId": "docs-cad-warehouse-modeling-workflow-3",
+    "sourceDoc": "docs/cad-warehouse-modeling-workflow.md",
+    "category": "cad_units",
+    "title": "ZENDING CAD 立库建模与复核工作流规范 · 图纸识别规则、位姿校准与参数拟合",
+    "tags": [
+      "cad",
+      "warehouse",
+      "modeling",
+      "workflow",
+      "zending",
+      "立库建模与复",
+      "核工作流规范",
+      "图纸识别规则",
+      "位姿校准与参",
+      "0.052m",
+      "deepslotgap",
+      "columncount"
+    ],
+    "content": "- **横梁式货架排（`横梁式货架`）**：识别叉号货格方块（矩形 + 交叉对角线）与立柱帽厚度（默认实测 `0.052m`），沿纵梁拼接连续多跨并校验跨距一致性，识别背靠背对称双货位（间距 `<= 0.65m`）设置 `doubleDeepEnabled: true` 与 `deepSlotGap`，精确拟合 `columnCount`、`cellWidth`、`cellDepth`。 - **双立柱堆垛机（`双立柱堆垛机`）**：结合巷道机罩/底架、两侧平行货架排巷道与导轨长直线段（如 0 层导轨线段）提取 `railStart`/`railEnd` 与有效轨长，映射至 `bodyLength`（严禁误改 `platformLength`/`platformwidth`/`platformHeight` 载货台尺寸）。 - **同轴链条机与流向判定（`链条机_链条`）**：识别配对平行导轨线段、7 顶点流向箭头（单向箭头锁定真实偏航角，反向对判为双向）与邻近 4 位数字编号；结合堆垛机轨道端头/巷道接驳拓扑自动标记交接站台并预设关闭 `showPlateA`/`showPlateB`。 - **未匹配证据项（`unresolved`）**：图例/说明文字、孤立设备编号、未匹配 `INSERT`..."
   },
   {
     "chunkId": "docs-cargo-shared-instance-handoff-1",

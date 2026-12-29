@@ -114,6 +114,26 @@ export function MarkdownBlocks({ content }: { content: string }) {
             );
             return;
           }
+          const quoteMatch = trimmed.match(/^>\s+(.+)$/);
+          if (quoteMatch) {
+            blocks.push(
+              <blockquote
+                key={`q-${segIdx}-${lineIdx}`}
+                style={{
+                  margin: '2px 0',
+                  padding: '5px 9px',
+                  borderLeft: '2.5px solid #38bdf8',
+                  borderRadius: '0 6px 6px 0',
+                  background: 'rgb(14 116 144 / 16%)',
+                  color: '#bae6fd',
+                  fontSize: '0.95em',
+                }}
+              >
+                {renderInlineTokens(quoteMatch[1])}
+              </blockquote>,
+            );
+            return;
+          }
           blocks.push(
             <p key={`p-${segIdx}-${lineIdx}`} style={{ margin: 0 }}>
               {renderInlineTokens(rawLine)}

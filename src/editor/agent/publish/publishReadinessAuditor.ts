@@ -23,6 +23,11 @@ import {
   isSpecializedTelemetryDeviceType,
   normalizeTelemetryDeviceType,
 } from '../../model/telemetryBinding';
+import {
+  inspectManagedAssetReference,
+  isExternalUnmanagedAssetPath,
+  type ManagedAssetPathOptions,
+} from '../managedAssetPath.ts';
 
 export const PUBLISH_READINESS_TOOL_NAMES = {
   audit: 'audit_bake_and_publish_readiness',
@@ -77,12 +82,11 @@ function stripUrlCredentialsSafe(rawUrl: string): string {
   }
 }
 
-function hasUnsafeRelativePath(rawPath: string | undefined): boolean {
-  if (!rawPath || !rawPath.trim()) return true;
-  return rawPath
-    .replace(/\\/g, '/')
-    .split('/')
-    .some((seg) => seg === '..');
+function isExternalAbsoluteResourcePath(
+  rawPath: string | undefined,
+  options?: ManagedAssetPathOptions,
+): boolean {
+  return isExternalUnmanagedAssetPath(rawPath, options);
 }
 
 /**
@@ -92,6 +96,7 @@ function hasUnsafeRelativePath(rawPath: string | undefined): boolean {
 export function auditBakeAndPublishReadiness(options: {
   scene: SceneDocument;
   syncedCharts?: readonly DataPlatformChartAssetEntry[];
+  projectRoot?: string | null;
 }): {
   card: PublishReadinessReportCardPayload;
   dynamicMisclassifiedAsStaticIds: string[];
@@ -99,7 +104,10 @@ export function auditBakeAndPublishReadiness(options: {
   emptyOrDuplicateAssetCodeIds: string[];
   credentialLeakTargets: string[];
 } {
-  const { scene, syncedCharts = [] } = options;
+  const { scene, syncedCharts = [], projectRoot = null } = options;
+  const pathOptions: ManagedAssetPathOptions | undefined = projectRoot
+    ? { projectRoot }
+    : undefined;
   const lighting = normalizeSceneLightingConfig(scene.sceneSettings?.lighting);
   const checks: PublishReadinessCheckItem[] = [];
 
@@ -107,7 +115,10 @@ export function auditBakeAndPublishReadiness(options: {
   const staticStructureMisclassifiedAsDynamicIds: string[] = [];
   const emptyAssetCodeIds: string[] = [];
   const codeOwners = new Map<string, string[]>();
-  const brokenResourceEntityIds: string[] = [];
+  const brokenResourceEntityIdSet = new Set<string>();
+  const recoverModelsRiskEntityIdSet = new Set<string>();
+  const recoverModelsRiskPackages = new Map<string, string[]>();
+  const recoverModelsExtraDetails: string[] = [];
   const invalidPlatformRefIds: string[] = [];
   const credentialLeakTargets: string[] = [];
 
@@ -140,11 +151,39 @@ export function auditBakeAndPublishReadiness(options: {
         codeOwners.set(code, [...(codeOwners.get(code) ?? []), id]);
       }
 
-      if (
-        !ent.components.modelAsset.sourceUrl.trim() ||
-        hasUnsafeRelativePath(ent.components.modelAsset.sourcePath)
-      ) {
-        brokenResourceEntityIds.push(id);
+      const mainRef = inspectManagedAssetReference(
+        ent.components.modelAsset.sourcePath,
+        ent.components.modelAsset.sourceUrl,
+        pathOptions,
+      );
+      if (mainRef.status === 'broken_or_unsafe') {
+        brokenResourceEntityIdSet.add(id);
+      } else if (mainRef.status === 'external_unmanaged') {
+        recoverModelsRiskEntityIdSet.add(id);
+        const pkgKey =
+          mainRef.externalTarget || ent.components.modelAsset.sourcePath.trim() || ent.components.modelAsset.sourceUrl.trim();
+        recoverModelsRiskPackages.set(pkgKey, [
+          ...(recoverModelsRiskPackages.get(pkgKey) ?? []),
+          ent.name,
+        ]);
+      }
+
+      if (ent.components.modelAsset.scriptAssets?.length) {
+        for (const script of ent.components.modelAsset.scriptAssets) {
+          const scriptRef = inspectManagedAssetReference(
+            script.path,
+            script.sourceUrl,
+            pathOptions,
+          );
+          if (scriptRef.status === 'broken_or_unsafe') {
+            brokenResourceEntityIdSet.add(id);
+          } else if (scriptRef.status === 'external_unmanaged') {
+            recoverModelsRiskEntityIdSet.add(id);
+            recoverModelsExtraDetails.push(
+              `实体「${ent.name}」的脚本 ${script.name || script.path} 指向项目外绝对路径`,
+            );
+          }
+        }
       }
 
       if (ent.components.modelAsset.inspection) {
@@ -172,6 +211,19 @@ export function auditBakeAndPublishReadiness(options: {
       }
     }
     if (ent.components.clickEventBinding) {
+      for (const slot of ent.components.clickEventBinding.deviceSlots) {
+        const dt = slot.deviceType;
+        if (!dt) continue;
+        const slotRef = inspectManagedAssetReference(dt.sourcePath, dt.sourceUrl, pathOptions);
+        if (slotRef.status === 'broken_or_unsafe') {
+          brokenResourceEntityIdSet.add(id);
+        } else if (slotRef.status === 'external_unmanaged') {
+          recoverModelsRiskEntityIdSet.add(id);
+          recoverModelsExtraDetails.push(
+            `点击绑定「${ent.name}」槽位「${dt.displayName}」引用项目外路径 ${slotRef.externalTarget ?? dt.sourcePath}`,
+          );
+        }
+      }
       for (const evt of ent.components.clickEventBinding.events) {
         if (evt.chart?.screenId && !POSITIVE_LONG_ID_REGEX.test(evt.chart.screenId)) {
           invalidPlatformRefIds.push(id);
@@ -182,6 +234,35 @@ export function auditBakeAndPublishReadiness(options: {
         ) {
           invalidPlatformRefIds.push(id);
         }
+      }
+    }
+
+    if (ent.components.modelGenerator) {
+      const checkGenTarget = (
+        label: string,
+        target: NonNullable<typeof ent.components.modelGenerator>['defaultTarget'],
+      ) => {
+        if (!target || target.kind !== 'model') return;
+        const targetRef = inspectManagedAssetReference(
+          target.modelAsset.sourcePath,
+          target.modelAsset.sourceUrl,
+          pathOptions,
+        );
+        if (targetRef.status === 'broken_or_unsafe') {
+          brokenResourceEntityIdSet.add(id);
+        } else if (
+          targetRef.status === 'external_unmanaged' ||
+          isExternalAbsoluteResourcePath(target.modelAsset.sourcePath, pathOptions)
+        ) {
+          recoverModelsRiskEntityIdSet.add(id);
+          recoverModelsExtraDetails.push(
+            `模型生成器「${ent.name}」的${label}引用项目外路径 ${targetRef.externalTarget ?? target.modelAsset.sourcePath}`,
+          );
+        }
+      };
+      checkGenTarget('默认模型', ent.components.modelGenerator.defaultTarget);
+      for (const rule of ent.components.modelGenerator.rules) {
+        checkGenTarget(`规则(${rule.attributeName}=${rule.attributeValue})`, rule.target);
       }
     }
 
@@ -291,22 +372,41 @@ export function auditBakeAndPublishReadiness(options: {
     });
   }
 
+  const brokenResourceEntityIds = [...brokenResourceEntityIdSet];
+  const recoverModelsRiskEntityIds = [...recoverModelsRiskEntityIdSet];
+
   if (brokenResourceEntityIds.length > 0) {
     checks.push({
       id: 'chk_resource_links',
       domain: 'resource_link',
       status: 'blocker',
-      title: '检测到本地模型资源断链或越界相对路径',
-      detail: `共 ${brokenResourceEntityIds.length} 个实体的 sourceUrl 为空或包含非法 ".." 路径段，打包导出将失败。`,
+      title: '检测到本地模型资源断链、畸形资产 URL 或越界路径',
+      detail: `共 ${brokenResourceEntityIds.length} 个实体的主模型/脚本/绑定资源 sourceUrl/sourcePath 为空、格式非法或包含 ".." / 控制字符越界路径，打包导出与 digital-twin-publish:recoverModels 将失败。`,
       entityIds: brokenResourceEntityIds,
     });
-  } else {
+  }
+  if (recoverModelsRiskEntityIds.length > 0) {
+    const pkgSummary = [...recoverModelsRiskPackages.entries()]
+      .slice(0, 3)
+      .map(([pkg, owners]) => `${pkg}（共享实体 ${owners.length} 个：${owners.slice(0, 3).join('、')}）`)
+      .join('；');
+    const extraSummary = recoverModelsExtraDetails.slice(0, 2).join('；');
+    checks.push({
+      id: 'chk_recover_models_risk',
+      domain: 'resource_link',
+      status: 'warn',
+      title: '检测到项目外本地模型路径（可能触发 digital-twin-publish:recoverModels 报错）',
+      detail: `${[pkgSummary, extraSummary].filter(Boolean).join('；')}。建议按 5 步复核：先另存工作副本，将完整定制模型包（主 GLB/meta.json/脚本）整理到独立无重名目录后通过「模型库 → 导入模型文件夹」纳入 Assets/Models，再同步重连所有共享实体及点击绑定/生成器的 sourcePath、sourceUrl、assetRevision 与 scriptAssets 后重开验收。`,
+      entityIds: recoverModelsRiskEntityIds,
+    });
+  }
+  if (brokenResourceEntityIds.length === 0 && recoverModelsRiskEntityIds.length === 0) {
     checks.push({
       id: 'chk_resource_links_ok',
       domain: 'resource_link',
       status: 'pass',
       title: '场景模型与环境资源路径完整',
-      detail: '全部实体资源引用均符合受控本地资产协议。',
+      detail: '全部实体、脚本、点击绑定与生成器资源引用均符合项目受控本地资产协议。',
     });
   }
 

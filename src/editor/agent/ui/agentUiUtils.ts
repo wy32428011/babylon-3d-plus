@@ -178,8 +178,30 @@ export interface QuickCopilotActionMeta {
   subtitle: string;
   prompt: string;
   requiredFeature: EditorAgentFeatureCode;
+  /** 当工作流需联合校验多项功能码时填写（顺序含全部所需权限，与工具注册表及编排器保持严格一致）。 */
+  requiredFeatures?: readonly EditorAgentFeatureCode[];
   accent: 'asset' | 'sim' | 'light' | 'view';
   primary?: boolean;
+}
+
+/** 返回快捷工作流所需的全部功能码列表（单功能与多功能统一口径）。 */
+export function getQuickCopilotActionRequiredFeatures(
+  action: Pick<QuickCopilotActionMeta, 'requiredFeature' | 'requiredFeatures'>,
+): readonly EditorAgentFeatureCode[] {
+  if (action.requiredFeatures && action.requiredFeatures.length > 0) {
+    return action.requiredFeatures;
+  }
+  return [action.requiredFeature];
+}
+
+/** 校验当前智能体授权是否已开通快捷工作流所需的全部功能码。 */
+export function hasQuickCopilotActionFeatures(
+  snapshot: EditorAgentLicenseStatusSnapshot | null | undefined,
+  action: Pick<QuickCopilotActionMeta, 'requiredFeature' | 'requiredFeatures'>,
+): boolean {
+  return getQuickCopilotActionRequiredFeatures(action).every((feature) =>
+    hasEditorAgentFeature(snapshot, feature),
+  );
 }
 
 export const QUICK_COPILOT_ACTIONS: ReadonlyArray<QuickCopilotActionMeta> = [
@@ -189,6 +211,7 @@ export const QUICK_COPILOT_ACTIONS: ReadonlyArray<QuickCopilotActionMeta> = [
     subtitle: '解析 DXF 图层、门洞、AGV 路网与光墙，生成米制三维车间方案',
     prompt: '请分析当前场景已导入的 CAD 参考图，按米制单位生成三维车间环境搭建方案供我确认。',
     requiredFeature: 'agent.cad.build',
+    requiredFeatures: ['agent.chat', 'agent.cad.build'],
     accent: 'asset',
     primary: true,
   },
@@ -198,6 +221,7 @@ export const QUICK_COPILOT_ACTIONS: ReadonlyArray<QuickCopilotActionMeta> = [
     subtitle: '利用真实 3D 包围盒消除原点偏移，将厂房或设备模型精准对齐贴地到 CAD',
     prompt: '请将当前选中的模型（或场景已有设备）按真实世界包围盒精准对齐贴地到 CAD 图纸，并优先拟合参数化设备尺寸。',
     requiredFeature: 'agent.cad.build',
+    requiredFeatures: ['agent.chat', 'agent.cad.build'],
     accent: 'view',
     primary: true,
   },
@@ -207,8 +231,28 @@ export const QUICK_COPILOT_ACTIONS: ReadonlyArray<QuickCopilotActionMeta> = [
     subtitle: '识别 DXF 设备图块、编号与尺寸标注，自动匹配模型库真模并调准参数',
     prompt: '请深度识别 CAD 图纸中的设备图块、轮廓和编号标注，从项目模型库匹配真实设备模型并生成带参数自适应的摆放方案。',
     requiredFeature: 'agent.cad.build',
+    requiredFeatures: ['agent.chat', 'agent.cad.build'],
     accent: 'asset',
     primary: true,
+  },
+  {
+    workflowId: 'cad_warehouse_audit',
+    title: '立库 CAD 复核',
+    subtitle: '必查堆垛机交接站台挡板 A/B、货架货格点击、立标/生成器与待运行实测清单',
+    prompt: '请按立库 CAD 建模规范复核当前场景、堆垛机交接站台挡板 A/B 及待运行预览实测项。',
+    requiredFeature: 'agent.cad.build',
+    requiredFeatures: ['agent.chat', 'agent.cad.build'],
+    accent: 'light',
+    primary: true,
+  },
+  {
+    workflowId: 'cad_fix_handoff_baffles',
+    title: '关闭交接站台挡板 A/B',
+    subtitle: '扫描堆垛机上下架交接站台链条机，一键生成关闭 showPlateA/B 的可撤销预览',
+    prompt: '请扫描场景中堆垛机上下架交接站台链条机，生成批量关闭「显示挡板A/B」(showPlateA/showPlateB) 的可撤销预览方案。',
+    requiredFeature: 'agent.cad.build',
+    requiredFeatures: ['agent.chat', 'agent.cad.build', 'agent.parametric'],
+    accent: 'sim',
   },
   {
     workflowId: 'smart_layout_array',

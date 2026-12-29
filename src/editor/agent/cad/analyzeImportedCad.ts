@@ -53,6 +53,41 @@ export interface CadPolylineElementMeters {
   centerZ: number;
 }
 
+export interface CadBlockWarehouseSemanticInfo {
+  /** 该块实例是否为立柱帽微小矩形（0.035m ~ 0.16m）。 */
+  isPostCap?: boolean;
+  postCapSizeMeters?: number;
+  /** 该块实例内包含叉号货格方块（矩形 + 交叉对角线），已映射至场景世界 XZ 坐标。 */
+  crossedBay?: {
+    center: CadPointXZMeters;
+    uX: number;
+    uZ: number;
+    vX: number;
+    vZ: number;
+    spanU: number;
+    spanV: number;
+    corners: [CadPointXZMeters, CadPointXZMeters, CadPointXZMeters, CadPointXZMeters];
+  };
+  /** 该块实例为 7/3 顶点流向箭头，已映射世界方向向量。 */
+  flowArrow?: {
+    center: CadPointXZMeters;
+    dirX: number;
+    dirZ: number;
+    sizeMeters: number;
+  };
+  /** 该块实例内包含配对平行双轨链条机，已映射世界中心、长宽、主轴方向与可选内部流向箭头。 */
+  pairedRails?: {
+    center: CadPointXZMeters;
+    lengthMeters: number;
+    widthMeters: number;
+    axisX: number;
+    axisZ: number;
+    flowDirection?: 'unidirectional' | 'bidirectional' | 'unknown';
+    flowDirX?: number;
+    flowDirZ?: number;
+  };
+}
+
 export interface CadBlockInstanceElementMeters {
   index: number;
   blockName?: string;
@@ -63,6 +98,8 @@ export interface CadBlockInstanceElementMeters {
   rotationY: number;
   prototypeClosed: boolean;
   prototypeCircleLike: boolean;
+  /** 可选立库专项块原型语义（在块原型局部空间 O(原型) 预检并映射至世界坐标）。 */
+  warehouseSemantic?: CadBlockWarehouseSemanticInfo;
 }
 
 export interface CadAnnotationMeters {
@@ -141,6 +178,21 @@ export interface CadBlockArraySummary {
   gridRegularityScore: number;
 }
 
+export interface CadWorldCalibrationInfo {
+  /** 是否满足水平面约束（pitch/roll 倾斜角 <= 0.5°）。 */
+  isHorizontal: boolean;
+  /** 是否存在非均匀缩放或负缩放镜像/切变风险。 */
+  hasShearOrMirror: boolean;
+  /** 是否已沿非文件夹父级祖先链合成有效世界变换。 */
+  ancestorChainCount: number;
+  /** 合成后的有效世界变换（位置、旋转、缩放）。 */
+  effectiveTransform: TransformComponent;
+  /** 可用 CAD 居中原点在原始图纸米制坐标中的位置（来自 agvMapOrigin 或传入 cadCenterOverride）。 */
+  cadOriginMeters: { x: number; y: number } | null;
+  /** 合成校验告警明细（如倾斜、非均匀切变、文件夹携带意外 Transform 等）。 */
+  diagnostics: string[];
+}
+
 export interface CadDrawingAnalysis {
   cadEntityId: string;
   drawingName: string;
@@ -150,6 +202,8 @@ export interface CadDrawingAnalysis {
   groundYMeters: number;
   unitInfo: CadReferenceUnitInfo;
   unitSummary: string;
+  /** CAD 世界坐标位姿校准、祖先链变换与水平面/切变检查信息。 */
+  calibration?: CadWorldCalibrationInfo;
   fullBoundsMeters: CadBoundsMeters;
   effectiveBoundsMeters: CadBoundsMeters;
   hasOutliers: boolean;
@@ -182,6 +236,8 @@ export interface AnalyzeImportedCadOptions extends CadLayerClassifierOptions {
   parseResultsByEntityId?: Readonly<Record<string, CadReferenceParseResult | undefined>>;
   parseResultsBySourceUrl?: Readonly<Record<string, CadReferenceParseResult | undefined>>;
   rawDxfByEntityId?: Readonly<Record<string, string | undefined>>;
+  /** 当原生文件缺 agvMapOrigin 时，允许按已校准的原始 CAD 制图坐标传入中心点覆盖值。 */
+  cadCenterOverride?: { x: number; y: number } | null;
 }
 
 export interface LoadCadParseResultsOptions {
@@ -200,6 +256,193 @@ const ZONE_KEYWORD_PATTERN =
 
 function roundMeters(value: number): number {
   return Number.isFinite(value) ? Math.round(value * 10000) / 10000 : 0;
+}
+
+/**
+ * Babylon 左手系绕 +Y 偏航角解算公式：`R_y(x, z) = (x cosψ + z sinψ, -x sinψ + z cosψ)`。
+ * 已知模型局部纵轴角（弧度）与 CAD 世界平面方向向量 `(dirX, dirZ)`，返回实体应写入的绕 Y 偏航角 `ψ`（弧度）。
+ */
+export function computeBabylonYawFromCadDirection(
+  cadWorldDirX: number,
+  cadWorldDirZ: number,
+  modelLocalAxisAngleRad = 0,
+): number {
+  if (!Number.isFinite(cadWorldDirX) || !Number.isFinite(cadWorldDirZ)) return 0;
+  const len = Math.hypot(cadWorldDirX, cadWorldDirZ);
+  if (len < 1e-8) return 0;
+  const cadWorldAngleRad = Math.atan2(cadWorldDirZ, cadWorldDirX);
+  let yaw = modelLocalAxisAngleRad - cadWorldAngleRad;
+  while (yaw > Math.PI) yaw -= Math.PI * 2;
+  while (yaw <= -Math.PI) yaw += Math.PI * 2;
+  return roundMeters(yaw);
+}
+
+/**
+ * 将原始 CAD 制图坐标 `(rawX, rawY)` 按 `unitScaleToMeters`、水平居中参考点 `centerRaw` 与世界变换投影至场景世界米制坐标。
+ */
+export function projectRawCadPointToWorldMeters(params: {
+  rawX: number;
+  rawY: number;
+  centerRawX: number;
+  centerRawY: number;
+  unitScaleToMeters: number;
+  worldTransform: TransformComponent;
+}): Vector3Data {
+  const localX = (params.rawX - params.centerRawX) * params.unitScaleToMeters;
+  const localZ = (params.rawY - params.centerRawY) * params.unitScaleToMeters;
+  return transformCadLocalToSceneMeters(localX, 0, localZ, params.worldTransform);
+}
+
+function isNonIdentityTransform(t: TransformComponent): boolean {
+  return (
+    Math.abs(t.position.x) > 1e-4 ||
+    Math.abs(t.position.y) > 1e-4 ||
+    Math.abs(t.position.z) > 1e-4 ||
+    Math.abs(t.rotation.x) > 1e-4 ||
+    Math.abs(t.rotation.y) > 1e-4 ||
+    Math.abs(t.rotation.z) > 1e-4 ||
+    Math.abs(t.scale.x - 1) > 1e-4 ||
+    Math.abs(t.scale.y - 1) > 1e-4 ||
+    Math.abs(t.scale.z - 1) > 1e-4
+  );
+}
+
+function readFiniteScaleComponent(value: number | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 1;
+}
+
+function composePlanarTransform(
+  child: TransformComponent,
+  parent: TransformComponent,
+): TransformComponent {
+  const worldPos = transformCadLocalToSceneMeters(
+    child.position.x,
+    child.position.y,
+    child.position.z,
+    parent,
+  );
+  const csx = readFiniteScaleComponent(child.scale.x);
+  const csy = readFiniteScaleComponent(child.scale.y);
+  const csz = readFiniteScaleComponent(child.scale.z);
+  const psx = readFiniteScaleComponent(parent.scale.x);
+  const psy = readFiniteScaleComponent(parent.scale.y);
+  const psz = readFiniteScaleComponent(parent.scale.z);
+  return {
+    position: worldPos,
+    rotation: {
+      x: roundMeters((child.rotation.x || 0) + (parent.rotation.x || 0)),
+      y: roundMeters((child.rotation.y || 0) + (parent.rotation.y || 0)),
+      z: roundMeters((child.rotation.z || 0) + (parent.rotation.z || 0)),
+    },
+    scale: {
+      x: roundMeters(csx * psx),
+      y: roundMeters(csy * psy),
+      z: roundMeters(csz * psz),
+    },
+  };
+}
+
+/**
+ * 解析 CAD 实体的祖先链世界变换并检查水平面（pitch/roll）与非均匀缩放/镜像切变风险。
+ * 遵循 ZENDING 运行时规则：非文件夹父实体按层级顺序合成世界变换；文件夹节点仅承载层级不参与运行时 Transform，但若含非单位 Transform 则产出明确诊断警告。
+ */
+export function resolveCadWorldCalibration(
+  entity: Entity,
+  entities: Readonly<Record<string, Entity>> | undefined,
+  cadRef: CadReferenceComponent,
+  parseResult: CadReferenceParseResult | null,
+  unitScaleToMeters: number,
+  cadCenterOverride?: { x: number; y: number } | null,
+): CadWorldCalibrationInfo {
+  const diagnostics: string[] = [];
+  let effective: TransformComponent = {
+    position: { ...entity.components.transform.position },
+    rotation: { ...entity.components.transform.rotation },
+    scale: { ...entity.components.transform.scale },
+  };
+  let ancestorChainCount = 0;
+  let ancestorNonUniformWithRotation = false;
+
+  if (entities) {
+    const visited = new Set<string>([entity.id]);
+    let parentId = entity.parentId;
+    while (parentId && !visited.has(parentId)) {
+      visited.add(parentId);
+      const ancestor = entities[parentId];
+      if (!ancestor) break;
+      if (ancestor.isFolder) {
+        if (isNonIdentityTransform(ancestor.components.transform)) {
+          diagnostics.push(
+            `CAD 参考图的祖先文件夹「${ancestor.name}」包含非单位 Transform，ZENDING 运行时文件夹不传递变换；建议保持文件夹复位以免外部脚本与编辑器坐标不一致。`,
+          );
+        }
+      } else {
+        const psx = readFiniteScaleComponent(ancestor.components.transform.scale.x);
+        const psz = readFiniteScaleComponent(ancestor.components.transform.scale.z);
+        const parentNonUniform =
+          Math.abs(Math.abs(psx) - Math.abs(psz)) /
+            Math.max(1e-6, Math.max(Math.abs(psx), Math.abs(psz))) >
+          0.01;
+        if (parentNonUniform && Math.abs(effective.rotation.y || 0) > 1e-3) {
+          ancestorNonUniformWithRotation = true;
+        }
+        effective = composePlanarTransform(effective, ancestor.components.transform);
+        ancestorChainCount += 1;
+      }
+      parentId = ancestor.parentId;
+    }
+  }
+
+  const tiltThresholdRad = (0.5 * Math.PI) / 180;
+  const isHorizontal =
+    Math.abs(effective.rotation.x || 0) <= tiltThresholdRad &&
+    Math.abs(effective.rotation.z || 0) <= tiltThresholdRad;
+  if (!isHorizontal) {
+    diagnostics.push(
+      `CAD 参考图存在非水平倾斜（rotation.x=${((effective.rotation.x * 180) / Math.PI).toFixed(1)}°, rotation.z=${((effective.rotation.z * 180) / Math.PI).toFixed(1)}°），平面落位与锚点标高可能失准，建议归零水平放置。`,
+    );
+  }
+
+  const sx = readFiniteScaleComponent(effective.scale.x);
+  const sz = readFiniteScaleComponent(effective.scale.z);
+  const zeroDegenerate = Math.abs(sx) < 1e-6 || Math.abs(sz) < 1e-6;
+  const mirrored = sx < 0 || sz < 0;
+  const scaleRatioDiff = zeroDegenerate
+    ? 1
+    : Math.abs(Math.abs(sx) - Math.abs(sz)) /
+      Math.max(1e-6, Math.max(Math.abs(sx), Math.abs(sz)));
+  const hasShearOrMirror =
+    zeroDegenerate || mirrored || scaleRatioDiff > 0.01 || ancestorNonUniformWithRotation;
+  if (zeroDegenerate) {
+    diagnostics.push(
+      `CAD 参考图存在零缩放退化（scale.x=${sx}, scale.z=${sz}），平面几何将坍缩且无法可靠落位，请先恢复正常比例。`,
+    );
+  } else if (mirrored) {
+    diagnostics.push(
+      `CAD 参考图存在负缩放镜像（scale.x=${sx}, scale.z=${sz}），将翻转平面左右手朝向与交接方向，请先校正缩放符号。`,
+    );
+  } else if (scaleRatioDiff > 0.01 || ancestorNonUniformWithRotation) {
+    diagnostics.push(
+      `CAD 参考图水平 X/Z 缩放非等比（scale.x=${sx}, scale.z=${sz}），会引入几何切变并导致旋转后长度/角度失真。`,
+    );
+  }
+
+  const rawOrigin =
+    cadCenterOverride && Number.isFinite(cadCenterOverride.x) && Number.isFinite(cadCenterOverride.y)
+      ? {
+          x: roundMeters(cadCenterOverride.x * unitScaleToMeters),
+          y: roundMeters(cadCenterOverride.y * unitScaleToMeters),
+        }
+      : parseResult?.agvMapOrigin ?? cadRef.agvMapOrigin ?? null;
+
+  return {
+    isHorizontal,
+    hasShearOrMirror,
+    ancestorChainCount,
+    effectiveTransform: effective,
+    cadOriginMeters: rawOrigin ? { x: roundMeters(rawOrigin.x), y: roundMeters(rawOrigin.y) } : null,
+    diagnostics,
+  };
 }
 
 /** 将 CAD 实体局部米制点按实体自身 Transform（缩放、水平旋转、位移）变换到场景世界米制坐标。 */
@@ -812,16 +1055,486 @@ export function extractSemanticFeaturesFromLayers(
   };
 }
 
+interface LocalProtoWarehouseAnalysis {
+  isPostCap?: boolean;
+  postCapSizeMeters?: number;
+  crossedBay?: {
+    center: CadPointXZMeters;
+    uX: number;
+    uZ: number;
+    vX: number;
+    vZ: number;
+    spanU: number;
+    spanV: number;
+  };
+  flowArrow?: {
+    center: CadPointXZMeters;
+    dirX: number;
+    dirZ: number;
+    sizeMeters: number;
+  };
+  pairedRails?: {
+    center: CadPointXZMeters;
+    axisX: number;
+    axisZ: number;
+    perpX: number;
+    perpZ: number;
+    lengthMeters: number;
+    widthMeters: number;
+    flowDirection?: 'unidirectional' | 'bidirectional' | 'unknown';
+    flowDirX?: number;
+    flowDirZ?: number;
+  };
+}
+
+function detectProtoArrowLocal(poly: CadPolylineElementMeters): {
+  center: CadPointXZMeters;
+  dirX: number;
+  dirZ: number;
+  sizeMeters: number;
+} | null {
+  if (!poly.closed) return null;
+  const maxDim = Math.max(poly.widthMeters, poly.depthMeters);
+  const minDim = Math.min(poly.widthMeters, poly.depthMeters);
+  if (maxDim < 0.08 || maxDim > 2.0 || minDim < 0.04 || minDim > 1.6) return null;
+  const verts: CadPointXZMeters[] = [];
+  for (const pt of poly.points) {
+    if (
+      verts.length === 0 ||
+      Math.hypot(pt.x - verts[verts.length - 1].x, pt.z - verts[verts.length - 1].z) > 1e-4
+    ) {
+      verts.push(pt);
+    }
+  }
+  if (
+    verts.length > 2 &&
+    Math.hypot(verts[0].x - verts[verts.length - 1].x, verts[0].z - verts[verts.length - 1].z) <=
+      0.05
+  ) {
+    verts.pop();
+  }
+  if (verts.length !== 7 && verts.length !== 3) return null;
+
+  let cx = 0;
+  let cz = 0;
+  for (const v of verts) {
+    cx += v.x;
+    cz += v.z;
+  }
+  cx /= verts.length;
+  cz /= verts.length;
+
+  let bestTipIdx = -1;
+  let bestScore = -1;
+  for (let i = 0; i < verts.length; i += 1) {
+    const prev = verts[(i - 1 + verts.length) % verts.length];
+    const cur = verts[i];
+    const next = verts[(i + 1) % verts.length];
+    const e1x = prev.x - cur.x;
+    const e1z = prev.z - cur.z;
+    const e2x = next.x - cur.x;
+    const e2z = next.z - cur.z;
+    const l1 = Math.hypot(e1x, e1z);
+    const l2 = Math.hypot(e2x, e2z);
+    if (l1 < 1e-4 || l2 < 1e-4) continue;
+    const symmetry = 1 - Math.abs(l1 - l2) / Math.max(l1, l2);
+    if (symmetry < 0.72) continue;
+    const cosAngle = (e1x * e2x + e1z * e2z) / (l1 * l2);
+    if (cosAngle < -0.5 || cosAngle > 0.99) continue;
+    const outX = cur.x - cx;
+    const outZ = cur.z - cz;
+    const outLen = Math.hypot(outX, outZ);
+    if (outLen < maxDim * 0.22) continue;
+    const bx = -(e1x / l1 + e2x / l2);
+    const bz = -(e1z / l1 + e2z / l2);
+    const bLen = Math.hypot(bx, bz);
+    if (bLen < 1e-4) continue;
+    const alignDot = (outX * bx + outZ * bz) / (outLen * bLen);
+    if (alignDot < 0.75) continue;
+    const score = outLen * (1 + symmetry) * (1 + cosAngle) * alignDot;
+    if (score > bestScore) {
+      bestScore = score;
+      bestTipIdx = i;
+    }
+  }
+  if (bestTipIdx < 0) return null;
+  const tip = verts[bestTipIdx];
+  const prev = verts[(bestTipIdx - 1 + verts.length) % verts.length];
+  const next = verts[(bestTipIdx + 1) % verts.length];
+  const dx = tip.x - (prev.x + next.x) / 2;
+  const dz = tip.z - (prev.z + next.z) / 2;
+  const len = Math.hypot(dx, dz);
+  if (len < 1e-4) return null;
+  return { center: { x: cx, z: cz }, dirX: dx / len, dirZ: dz / len, sizeMeters: maxDim };
+}
+
+function analyzeBlockPrototypeWarehouseLocal(
+  protoPolylines: readonly CadPolylineElementMeters[],
+): LocalProtoWarehouseAnalysis | null {
+  if (protoPolylines.length === 0 || protoPolylines.length > 24) return null;
+
+  if (
+    protoPolylines.length === 1 &&
+    protoPolylines[0].closed &&
+    protoPolylines[0].isRectangleLike &&
+    protoPolylines[0].widthMeters >= 0.035 &&
+    protoPolylines[0].widthMeters <= 0.16 &&
+    protoPolylines[0].depthMeters >= 0.035 &&
+    protoPolylines[0].depthMeters <= 0.16
+  ) {
+    return {
+      isPostCap: true,
+      postCapSizeMeters: (protoPolylines[0].widthMeters + protoPolylines[0].depthMeters) / 2,
+    };
+  }
+
+  const openSegs: Array<{
+    a: CadPointXZMeters;
+    b: CadPointXZMeters;
+    midX: number;
+    midZ: number;
+    dx: number;
+    dz: number;
+    len: number;
+  }> = [];
+  const arrows: Array<{ center: CadPointXZMeters; dirX: number; dirZ: number; sizeMeters: number }> = [];
+  for (const poly of protoPolylines) {
+    if (poly.closed) {
+      const arr = detectProtoArrowLocal(poly);
+      if (arr) arrows.push(arr);
+    } else {
+      for (let i = 0; i < poly.points.length - 1; i += 1) {
+        const a = poly.points[i];
+        const b = poly.points[i + 1];
+        const dx = b.x - a.x;
+        const dz = b.z - a.z;
+        const len = Math.hypot(dx, dz);
+        if (len >= 0.2) {
+          openSegs.push({
+            a,
+            b,
+            midX: (a.x + b.x) / 2,
+            midZ: (a.z + b.z) / 2,
+            dx,
+            dz,
+            len,
+          });
+        }
+      }
+    }
+  }
+
+  if (arrows.length === 1 && protoPolylines.length <= 2 && openSegs.length <= 1) {
+    return { flowArrow: arrows[0] };
+  }
+
+  // 检测块内叉号货格方块（矩形 + 两条交叉对角线）
+  for (const poly of protoPolylines) {
+    if (!poly.closed || !poly.isRectangleLike || poly.points.length < 4) continue;
+    let bestEdge = 0;
+    let edx = 1;
+    let edz = 0;
+    for (let i = 0; i < poly.points.length - 1; i += 1) {
+      const dx = poly.points[i + 1].x - poly.points[i].x;
+      const dz = poly.points[i + 1].z - poly.points[i].z;
+      const l = Math.hypot(dx, dz);
+      if (l > bestEdge) {
+        bestEdge = l;
+        edx = dx;
+        edz = dz;
+      }
+    }
+    if (bestEdge < 0.05) continue;
+    let uX = edx / bestEdge;
+    let uZ = edz / bestEdge;
+    let vX = -uZ;
+    let vZ = uX;
+    let minU = Number.POSITIVE_INFINITY;
+    let maxU = Number.NEGATIVE_INFINITY;
+    let minV = Number.POSITIVE_INFINITY;
+    let maxV = Number.NEGATIVE_INFINITY;
+    for (const pt of poly.points) {
+      const u = pt.x * uX + pt.z * uZ;
+      const v = pt.x * vX + pt.z * vZ;
+      if (u < minU) minU = u;
+      if (u > maxU) maxU = u;
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+    }
+    let spanU = maxU - minU;
+    let spanV = maxV - minV;
+    if (spanV > spanU) {
+      const tx = uX;
+      const tz = uZ;
+      uX = vX;
+      uZ = vZ;
+      vX = -tx;
+      vZ = -tz;
+      const ts = spanU;
+      spanU = spanV;
+      spanV = ts;
+    }
+    if (spanU < 0.55 || spanU > 3.6 || spanV < 0.55 || spanV > 3.2) continue;
+    const midU = (minU + maxU) / 2;
+    const midV = (minV + maxV) / 2;
+    const cx = midU * uX + midV * vX;
+    const cz = midU * uZ + midV * vZ;
+    const hu = spanU / 2;
+    const hv = spanV / 2;
+    const corner = (su: number, sv: number): CadPointXZMeters => ({
+      x: cx + su * hu * uX + sv * hv * vX,
+      z: cz + su * hu * uZ + sv * hv * vZ,
+    });
+    const c0 = corner(-1, -1);
+    const c1 = corner(1, -1);
+    const c2 = corner(1, 1);
+    const c3 = corner(-1, 1);
+    const diagLen = Math.hypot(c2.x - c0.x, c2.z - c0.z);
+    const tol = Math.max(0.14, diagLen * 0.14);
+    const hasDiag = (p1: CadPointXZMeters, p2: CadPointXZMeters) =>
+      openSegs.some((seg) => {
+        if (Math.abs(seg.len - diagLen) > tol * 2.2) return false;
+        return (
+          (Math.hypot(seg.a.x - p1.x, seg.a.z - p1.z) <= tol &&
+            Math.hypot(seg.b.x - p2.x, seg.b.z - p2.z) <= tol) ||
+          (Math.hypot(seg.a.x - p2.x, seg.a.z - p2.z) <= tol &&
+            Math.hypot(seg.b.x - p1.x, seg.b.z - p1.z) <= tol)
+        );
+      });
+    if (hasDiag(c0, c2) && hasDiag(c1, c3)) {
+      return {
+        crossedBay: {
+          center: { x: cx, z: cz },
+          uX,
+          uZ,
+          vX,
+          vZ,
+          spanU,
+          spanV,
+        },
+      };
+    }
+  }
+
+  // 检测块内配对平行双轨链条机（可选附带内部流向箭头）
+  for (let i = 0; i < openSegs.length; i += 1) {
+    const sA = openSegs[i];
+    if (sA.len < 0.8 || sA.len > 6.2) continue;
+    const uX = sA.dx / sA.len;
+    const uZ = sA.dz / sA.len;
+    const vX = -uZ;
+    const vZ = uX;
+    for (let j = i + 1; j < openSegs.length; j += 1) {
+      const sB = openSegs[j];
+      if (Math.abs(sA.len - sB.len) > 0.25) continue;
+      const dot = Math.abs((sA.dx * sB.dx + sA.dz * sB.dz) / (sA.len * sB.len));
+      if (dot < 0.994) continue;
+      const dmx = sB.midX - sA.midX;
+      const dmz = sB.midZ - sA.midZ;
+      const lonOff = Math.abs(dmx * uX + dmz * uZ);
+      const gauge = Math.abs(dmx * vX + dmz * vZ);
+      if (lonOff > 0.35 || gauge < 0.55 || gauge > 1.85) continue;
+      const center: CadPointXZMeters = {
+        x: (sA.midX + sB.midX) / 2,
+        z: (sA.midZ + sB.midZ) / 2,
+      };
+      const alignedArrows = arrows.filter(
+        (ar) => Math.abs(ar.dirX * uX + ar.dirZ * uZ) >= 0.9,
+      );
+      let flowDirection: 'unidirectional' | 'bidirectional' | 'unknown' = 'unknown';
+      let flowDirX: number | undefined;
+      let flowDirZ: number | undefined;
+      if (alignedArrows.length === 1) {
+        flowDirection = 'unidirectional';
+        flowDirX = alignedArrows[0].dirX;
+        flowDirZ = alignedArrows[0].dirZ;
+      } else if (alignedArrows.length >= 2) {
+        const base = alignedArrows[0];
+        const hasOpp = alignedArrows.some(
+          (ar) => ar.dirX * base.dirX + ar.dirZ * base.dirZ <= -0.7,
+        );
+        if (hasOpp) {
+          flowDirection = 'bidirectional';
+        } else {
+          flowDirection = 'unidirectional';
+          flowDirX = base.dirX;
+          flowDirZ = base.dirZ;
+        }
+      }
+      return {
+        pairedRails: {
+          center,
+          axisX: uX,
+          axisZ: uZ,
+          perpX: vX,
+          perpZ: vZ,
+          lengthMeters: (sA.len + sB.len) / 2,
+          widthMeters: gauge,
+          flowDirection,
+          ...(flowDirX !== undefined ? { flowDirX, flowDirZ } : {}),
+        },
+      };
+    }
+  }
+
+  return null;
+}
+
+function projectProtoWarehouseToWorld(
+  proto: LocalProtoWarehouseAnalysis,
+  m0: number,
+  m2: number,
+  m8: number,
+  m10: number,
+  m12: number,
+  m14: number,
+  entityTransform: TransformComponent,
+): CadBlockWarehouseSemanticInfo | undefined {
+  const esx = readFiniteScaleComponent(entityTransform.scale.x);
+  const esz = readFiniteScaleComponent(entityTransform.scale.z);
+  const eyaw = Number.isFinite(entityTransform.rotation.y) ? entityTransform.rotation.y : 0;
+  const ecos = Math.cos(eyaw);
+  const esin = Math.sin(eyaw);
+
+  const mapPoint = (lx: number, lz: number): CadPointXZMeters => {
+    const cx = lx * m0 + lz * m8 + m12;
+    const cz = lx * m2 + lz * m10 + m14;
+    const world = transformCadLocalToSceneMeters(cx, 0, cz, entityTransform);
+    return { x: world.x, z: world.z };
+  };
+
+  const mapVector = (vx: number, vz: number): { x: number; z: number; len: number } => {
+    const cx = (vx * m0 + vz * m8) * esx;
+    const cz = (vx * m2 + vz * m10) * esz;
+    const rx = cx * ecos + cz * esin;
+    const rz = -cx * esin + cz * ecos;
+    return { x: rx, z: rz, len: Math.hypot(rx, rz) };
+  };
+
+  if (proto.isPostCap) {
+    const s = Math.hypot(m0, m2) * Math.abs(esx);
+    return {
+      isPostCap: true,
+      postCapSizeMeters: roundMeters((proto.postCapSizeMeters ?? 0.052) * s),
+    };
+  }
+
+  if (proto.flowArrow) {
+    const mappedDir = mapVector(proto.flowArrow.dirX, proto.flowArrow.dirZ);
+    if (mappedDir.len < 1e-6) return undefined;
+    const worldCenter = mapPoint(proto.flowArrow.center.x, proto.flowArrow.center.z);
+    return {
+      flowArrow: {
+        center: worldCenter,
+        dirX: mappedDir.x / mappedDir.len,
+        dirZ: mappedDir.z / mappedDir.len,
+        sizeMeters: roundMeters(proto.flowArrow.sizeMeters * mappedDir.len),
+      },
+    };
+  }
+
+  if (proto.crossedBay) {
+    const b = proto.crossedBay;
+    const worldCenter = mapPoint(b.center.x, b.center.z);
+    const wu = mapVector(b.uX * b.spanU, b.uZ * b.spanU);
+    const wv = mapVector(b.vX * b.spanV, b.vZ * b.spanV);
+    if (wu.len < 0.3 || wv.len < 0.3) return undefined;
+    let uX = wu.x / wu.len;
+    let uZ = wu.z / wu.len;
+    let vX = -uZ;
+    let vZ = uX;
+    let spanU = wu.len;
+    let spanV = wv.len;
+    if (spanV > spanU) {
+      const tx = uX;
+      const tz = uZ;
+      uX = vX;
+      uZ = vZ;
+      vX = -tx;
+      vZ = -tz;
+      const ts = spanU;
+      spanU = spanV;
+      spanV = ts;
+    }
+    if (uX < -1e-6 || (Math.abs(uX) <= 1e-6 && uZ < 0)) {
+      uX = -uX;
+      uZ = -uZ;
+      vX = -vX;
+      vZ = -vZ;
+    }
+    const hu = spanU / 2;
+    const hv = spanV / 2;
+    const corner = (su: number, sv: number): CadPointXZMeters => ({
+      x: roundMeters(worldCenter.x + su * hu * uX + sv * hv * vX),
+      z: roundMeters(worldCenter.z + su * hu * uZ + sv * hv * vZ),
+    });
+    return {
+      crossedBay: {
+        center: worldCenter,
+        uX,
+        uZ,
+        vX,
+        vZ,
+        spanU: roundMeters(spanU),
+        spanV: roundMeters(spanV),
+        corners: [corner(-1, -1), corner(1, -1), corner(1, 1), corner(-1, 1)],
+      },
+    };
+  }
+
+  if (proto.pairedRails) {
+    const pr = proto.pairedRails;
+    const worldCenter = mapPoint(pr.center.x, pr.center.z);
+    const wAxis = mapVector(pr.axisX * pr.lengthMeters, pr.axisZ * pr.lengthMeters);
+    const wPerp = mapVector(pr.perpX * pr.widthMeters, pr.perpZ * pr.widthMeters);
+    if (wAxis.len < 0.5 || wPerp.len < 0.35) return undefined;
+    let flowDirX: number | undefined;
+    let flowDirZ: number | undefined;
+    if (pr.flowDirX !== undefined && pr.flowDirZ !== undefined) {
+      const wf = mapVector(pr.flowDirX, pr.flowDirZ);
+      if (wf.len > 1e-6) {
+        flowDirX = wf.x / wf.len;
+        flowDirZ = wf.z / wf.len;
+      }
+    }
+    return {
+      pairedRails: {
+        center: worldCenter,
+        lengthMeters: roundMeters(wAxis.len),
+        widthMeters: roundMeters(wPerp.len),
+        axisX: wAxis.x / wAxis.len,
+        axisZ: wAxis.z / wAxis.len,
+        flowDirection: pr.flowDirection,
+        ...(flowDirX !== undefined ? { flowDirX, flowDirZ } : {}),
+      },
+    };
+  }
+
+  return undefined;
+}
+
 function analyzeSingleCadEntity(
   entity: Entity,
   cadRef: CadReferenceComponent,
   parseResult: CadReferenceParseResult | null,
   options: AnalyzeImportedCadOptions,
+  sceneEntities?: Readonly<Record<string, Entity>>,
 ): CadDrawingAnalysis {
   const warnings: string[] = [];
   const unitInfo = resolveSafeUnitInfo(cadRef, parseResult, warnings);
   const unitSummary = formatCadReferenceUnitSummary(unitInfo);
-  const entityTransform = entity.components.transform;
+  const calibration = resolveCadWorldCalibration(
+    entity,
+    sceneEntities,
+    cadRef,
+    parseResult,
+    unitInfo.unitScaleToMeters,
+    options.cadCenterOverride,
+  );
+  for (const diag of calibration.diagnostics) {
+    warnings.push(diag);
+  }
+  const entityTransform = calibration.effectiveTransform;
   const groundYMeters = roundMeters(
     Number.isFinite(entityTransform.position.y) ? entityTransform.position.y : 0,
   );
@@ -956,14 +1669,15 @@ function analyzeSingleCadEntity(
         const prototypeClosed = protoPolylines.some((poly) => poly.closed);
         const prototypeCircleLike =
           protoPolylines.length > 0 && protoPolylines.every((poly) => poly.isCircleLike);
+        const protoWarehouseLocal = analyzeBlockPrototypeWarehouseLocal(protoPolylines);
 
         const matrices = geoLayer.instanceMatrices;
         const instCount = Math.min(
           geoLayer.instanceCount ?? 0,
           Math.floor(matrices.length / 16),
         );
-        const sxEntity = Math.abs(entityTransform.scale.x || 1);
-        const szEntity = Math.abs(entityTransform.scale.z || 1);
+        const sxEntity = Math.abs(readFiniteScaleComponent(entityTransform.scale.x));
+        const szEntity = Math.abs(readFiniteScaleComponent(entityTransform.scale.z));
 
         for (let i = 0; i < instCount; i += 1) {
           const offset = i * 16;
@@ -986,6 +1700,18 @@ function analyzeSingleCadEntity(
           const scaleAxisB = Math.hypot(m8, m10) * szEntity;
           // 行主序 [1, 0, 0] -> [m0, 0, m2]，对齐 Babylon RotationY(θ): cos(θ)=m0/s, -sin(θ)=m2/s
           const localRotY = Math.atan2(-m2, m0);
+          const warehouseSemantic = protoWarehouseLocal
+            ? projectProtoWarehouseToWorld(
+                protoWarehouseLocal,
+                m0,
+                m2,
+                m8,
+                m10,
+                m12,
+                m14,
+                entityTransform,
+              )
+            : undefined;
 
           bucket.instances.push({
             index: bucket.instances.length,
@@ -997,6 +1723,7 @@ function analyzeSingleCadEntity(
             rotationY: roundMeters(localRotY + (entityTransform.rotation.y || 0)),
             prototypeClosed,
             prototypeCircleLike,
+            ...(warehouseSemantic ? { warehouseSemantic } : {}),
           });
         }
       } else {
@@ -1187,6 +1914,7 @@ function analyzeSingleCadEntity(
     groundYMeters,
     unitInfo,
     unitSummary,
+    calibration,
     fullBoundsMeters,
     effectiveBoundsMeters: features.floorBounds,
     hasOutliers,
@@ -1259,7 +1987,7 @@ export function analyzeImportedCad(
       options.parseResultsBySourceUrl?.[cadRef.sourceUrl] ??
       parsedFromRaw ??
       (cadEntities.length === 1 ? options.parseResult ?? null : null);
-    return analyzeSingleCadEntity(entity, cadRef, parseResult, options);
+    return analyzeSingleCadEntity(entity, cadRef, parseResult, options, scene.entities);
   });
 
   const selectedMatch = scene.selectedEntityId

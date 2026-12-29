@@ -1,12 +1,15 @@
 import type { EditorAgentToolDefinition } from '../../../../electron/shared/editorAgent.ts';
 
+export * from '../managedAssetPath.ts';
 export * from './cadLayerClassifier.ts';
 export * from './rawDxfExtractor.ts';
 export * from './analyzeImportedCad.ts';
+export * from './cadWarehouseRecognizer.ts';
 export * from './cadEquipmentExtractor.ts';
 export * from './cadParametricFittingEngine.ts';
 export * from './cadModelAlignmentEngine.ts';
 export * from './cadEquipmentPlacementEngine.ts';
+export * from './cadWarehouseAudit.ts';
 export * from './generateCadEnvironmentPlan.ts';
 export * from './applyCadEnvironmentPlan.ts';
 

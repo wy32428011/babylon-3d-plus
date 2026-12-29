@@ -25,6 +25,7 @@ import type { Entity } from '../../model/Entity';
 import {
   collectFolderRuntimeEntityIds,
   createEntityHierarchyStateMap,
+  isEntityEffectivelyLocked,
 } from '../../model/entityHierarchy';
 import type { Vector3Data } from '../../model/math';
 import { cloneModelGeneratorComponent } from '../../model/modelGenerator';
@@ -2064,7 +2065,7 @@ function applySceneMutationsPure(
 
   for (const mutation of sceneMutations) {
     const entity = entities[mutation.entityId];
-    if (!entity) continue;
+    if (!entity || isEntityEffectivelyLocked(entities, entity)) continue;
 
     if (mutation.kind === 'scene_model_entity') {
       const modelAsset = entity.components.modelAsset;

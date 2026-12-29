@@ -19,21 +19,114 @@ interface RawPoint2D {
   y: number;
 }
 
+type Affine2D = readonly [number, number, number, number, number, number];
+
+interface RawNestedInsertSpec {
+  blockName: string;
+  layerName: string;
+  transforms: Affine2D[];
+}
+
 interface RawBlockDef {
   name: string;
   baseX: number;
   baseY: number;
   polylines: RawPoint2D[][];
+  nestedInserts: RawNestedInsertSpec[];
 }
 
 interface RawInsertUse {
   layerName: string;
   blockName: string;
-  transforms: Array<readonly [number, number, number, number, number, number]>;
+  transforms: Affine2D[];
 }
 
 const CIRCLE_SEGMENTS = 24;
 const GRID_Y_OFFSET_METERS = 0.01;
+const MAX_NESTED_INSERT_DEPTH = 32;
+const MAX_EXPANDED_INSERT_INSTANCES = 4096;
+
+const RAW_TEXT_ESCAPES = /\\U\+[\da-f]{4}|%%[%dpcou]/giu;
+const RAW_MTEXT_ESCAPES =
+  /\\(?:U\+[\dA-Fa-f]{4}|[\\{}~PNKkLlOo]|[ACcFfHQSTWp][^;\\]*;)|[{}]|%%[%dDpPcCoOuU]/gu;
+const RAW_PERCENT_ESCAPES: Record<string, string> = {
+  '%%%': '%',
+  '%%c': '⌀',
+  '%%d': '°',
+  '%%o': '',
+  '%%p': '±',
+  '%%u': '',
+};
+
+function decodeRawTextEscape(token: string): string {
+  if (token[0] === '\\') return String.fromCharCode(Number.parseInt(token.slice(3), 16));
+  return RAW_PERCENT_ESCAPES[token.toLowerCase()] ?? token;
+}
+
+function decodeRawDxfAnnotationText(rawText: string, isMText: boolean): string {
+  if (!isMText) {
+    return rawText.replace(RAW_TEXT_ESCAPES, decodeRawTextEscape).trim();
+  }
+  return rawText
+    .replace(RAW_MTEXT_ESCAPES, (token) => {
+      if (token[0] === '%' || token.startsWith('\\U+')) return decodeRawTextEscape(token);
+      switch (token) {
+        case '\\P':
+        case '\\N':
+          return '\n';
+        case '\\~':
+          return ' ';
+        case '\\\\':
+        case '\\{':
+        case '\\}':
+          return token[1];
+        default:
+          return token.startsWith('\\S') ? token.slice(2, -1).replace(/[#^]/gu, '/') : '';
+      }
+    })
+    .trim();
+}
+
+function composeAffine2D(parent: Affine2D, child: Affine2D): Affine2D {
+  return [
+    parent[0] * child[0] + parent[2] * child[1],
+    parent[1] * child[0] + parent[3] * child[1],
+    parent[0] * child[2] + parent[2] * child[3],
+    parent[1] * child[2] + parent[3] * child[3],
+    parent[0] * child[4] + parent[2] * child[5] + parent[4],
+    parent[1] * child[4] + parent[3] * child[5] + parent[5],
+  ];
+}
+
+function buildInsertTransforms(
+  entPairs: readonly DxfPair[],
+  baseX = 0,
+  baseY = 0,
+): Affine2D[] {
+  const ix = readNum(entPairs, 10, 0) - baseX;
+  const iy = readNum(entPairs, 20, 0) - baseY;
+  const sx = readNum(entPairs, 41, 1);
+  const sy = readNum(entPairs, 42, 1);
+  const rotDeg = readNum(entPairs, 50, 0);
+  const colCount = Math.max(1, Math.min(2048, Math.trunc(readNum(entPairs, 70, 1))));
+  const rowCount = Math.max(1, Math.min(2048, Math.trunc(readNum(entPairs, 71, 1))));
+  const colSpacing = readNum(entPairs, 44, 0);
+  const rowSpacing = readNum(entPairs, 45, 0);
+
+  const rad = (rotDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const transforms: Affine2D[] = [];
+  for (let r = 0; r < rowCount; r += 1) {
+    for (let c = 0; c < colCount; c += 1) {
+      if (transforms.length >= MAX_EXPANDED_INSERT_INSTANCES) return transforms;
+      const dx = cos * colSpacing * c - sin * rowSpacing * r;
+      const dy = sin * colSpacing * c + cos * rowSpacing * r;
+      transforms.push([cos * sx, sin * sx, -sin * sy, cos * sy, ix + dx, iy + dy]);
+    }
+  }
+  return transforms;
+}
 
 function tokenizeDxfPairs(content: string): DxfPair[] {
   const lines = content.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
@@ -141,6 +234,47 @@ function extractEntityPolyline(
     return pts;
   }
 
+  if (entityType === 'SOLID' || entityType === 'TRACE' || entityType === '3DFACE') {
+    const p0x = readNum(pairs, 10);
+    const p0y = readNum(pairs, 20);
+    const p1x = readNum(pairs, 11);
+    const p1y = readNum(pairs, 21);
+    const p2x = readNum(pairs, 12);
+    const p2y = readNum(pairs, 22);
+    const p3x = readNum(pairs, 13);
+    const p3y = readNum(pairs, 23);
+    if (
+      !Number.isFinite(p0x) ||
+      !Number.isFinite(p0y) ||
+      !Number.isFinite(p1x) ||
+      !Number.isFinite(p1y) ||
+      !Number.isFinite(p2x) ||
+      !Number.isFinite(p2y)
+    ) {
+      return null;
+    }
+    const pts: RawPoint2D[] = [
+      { x: p0x - baseX, y: p0y - baseY },
+      { x: p1x - baseX, y: p1y - baseY },
+    ];
+    const hasDistinctP3 =
+      Number.isFinite(p3x) &&
+      Number.isFinite(p3y) &&
+      Math.hypot(p3x - p2x, p3y - p2y) > 1e-6;
+    if (hasDistinctP3) {
+      // DXF SOLID/TRACE 顶点采用领结顺序 (p0, p1, p2, p3)，外轮廓应按 p0 -> p1 -> p3 -> p2 -> p0 闭合
+      if (entityType === 'SOLID' || entityType === 'TRACE') {
+        pts.push({ x: p3x - baseX, y: p3y - baseY }, { x: p2x - baseX, y: p2y - baseY });
+      } else {
+        pts.push({ x: p2x - baseX, y: p2y - baseY }, { x: p3x - baseX, y: p3y - baseY });
+      }
+    } else {
+      pts.push({ x: p2x - baseX, y: p2y - baseY });
+    }
+    pts.push({ ...pts[0] });
+    return pts;
+  }
+
   return null;
 }
 
@@ -214,6 +348,7 @@ export function parseRawDxfForCadAgent(
       const baseX = readNum(blockHeaderPairs, 10, 0);
       const baseY = readNum(blockHeaderPairs, 20, 0);
       const blockPolys: RawPoint2D[][] = [];
+      const nestedInserts: RawNestedInsertSpec[] = [];
 
       while (cursor < pairs.length) {
         const entHead = pairs[cursor];
@@ -230,15 +365,63 @@ export function parseRawDxfForCadAgent(
             entPairs.push(pairs[cursor]);
             cursor += 1;
           }
-          const poly = extractEntityPolyline(entType, entPairs, baseX, baseY);
-          if (poly) blockPolys.push(poly);
+          if (entType === 'POLYLINE') {
+            const flags = Math.trunc(readNum(entPairs, 70, 0));
+            const closed = (flags & 1) !== 0;
+            const pts: RawPoint2D[] = [];
+            while (cursor < pairs.length) {
+              const sub = pairs[cursor];
+              if (sub.code === 0 && sub.value.trim().toUpperCase() === 'SEQEND') {
+                cursor += 1;
+                while (cursor < pairs.length && pairs[cursor].code !== 0) cursor += 1;
+                break;
+              }
+              if (sub.code === 0 && sub.value.trim().toUpperCase() === 'VERTEX') {
+                cursor += 1;
+                const vPairs: DxfPair[] = [];
+                while (cursor < pairs.length && pairs[cursor].code !== 0) {
+                  vPairs.push(pairs[cursor]);
+                  cursor += 1;
+                }
+                const vx = readNum(vPairs, 10);
+                const vy = readNum(vPairs, 20);
+                if (Number.isFinite(vx) && Number.isFinite(vy)) {
+                  pts.push({ x: vx - baseX, y: vy - baseY });
+                }
+              } else {
+                break;
+              }
+            }
+            if (pts.length >= 2) {
+              if (closed) pts.push({ ...pts[0] });
+              blockPolys.push(pts);
+            }
+          } else if (entType === 'INSERT') {
+            const nestedName = entPairs.find((p) => p.code === 2)?.value.trim() || '';
+            if (nestedName) {
+              nestedInserts.push({
+                blockName: nestedName,
+                layerName: readLayer(entPairs),
+                transforms: buildInsertTransforms(entPairs, baseX, baseY),
+              });
+            }
+          } else {
+            const poly = extractEntityPolyline(entType, entPairs, baseX, baseY);
+            if (poly) blockPolys.push(poly);
+          }
         } else {
           cursor += 1;
         }
       }
 
-      if (blockName && blockPolys.length > 0) {
-        blocks.set(blockName, { name: blockName, baseX, baseY, polylines: blockPolys });
+      if (blockName && (blockPolys.length > 0 || nestedInserts.length > 0)) {
+        blocks.set(blockName, {
+          name: blockName,
+          baseX,
+          baseY,
+          polylines: blockPolys,
+          nestedInserts,
+        });
       }
       continue;
     }
@@ -289,27 +472,7 @@ export function parseRawDxfForCadAgent(
 
       if (entType === 'INSERT') {
         const blockName = entPairs.find((p) => p.code === 2)?.value.trim() || '';
-        const ix = readNum(entPairs, 10, 0);
-        const iy = readNum(entPairs, 20, 0);
-        const sx = readNum(entPairs, 41, 1);
-        const sy = readNum(entPairs, 42, 1);
-        const rotDeg = readNum(entPairs, 50, 0);
-        const colCount = Math.max(1, Math.min(2048, Math.trunc(readNum(entPairs, 70, 1))));
-        const rowCount = Math.max(1, Math.min(2048, Math.trunc(readNum(entPairs, 71, 1))));
-        const colSpacing = readNum(entPairs, 44, 0);
-        const rowSpacing = readNum(entPairs, 45, 0);
-
-        const rad = (rotDeg * Math.PI) / 180;
-        const cos = Math.cos(rad);
-        const sin = Math.sin(rad);
-        const transforms: Array<readonly [number, number, number, number, number, number]> = [];
-        for (let r = 0; r < rowCount; r += 1) {
-          for (let c = 0; c < colCount; c += 1) {
-            const dx = cos * colSpacing * c - sin * rowSpacing * r;
-            const dy = sin * colSpacing * c + cos * rowSpacing * r;
-            transforms.push([cos * sx, sin * sx, -sin * sy, cos * sy, ix + dx, iy + dy]);
-          }
-        }
+        const transforms = buildInsertTransforms(entPairs);
         insertUses.push({ layerName, blockName, transforms });
         continue;
       }
@@ -322,11 +485,7 @@ export function parseRawDxfForCadAgent(
         const textParts = entPairs
           .filter((p) => p.code === 1 || (entType === 'MTEXT' && p.code === 3))
           .map((p) => p.value);
-        const cleanText = textParts
-          .join('')
-          .replace(/\\P/g, '\n')
-          .replace(/\{|\}/g, '')
-          .trim();
+        const cleanText = decodeRawDxfAnnotationText(textParts.join(''), entType === 'MTEXT');
         if (cleanText && Number.isFinite(tx) && Number.isFinite(ty)) {
           rawAnnotations.push({
             text: cleanText,
@@ -372,12 +531,52 @@ export function parseRawDxfForCadAgent(
     if (y > maxY) maxY = y;
   };
 
+  // 递归展开嵌套 INSERT 块定义（保留顶级与子级各级插入变换，带最大深度与路径循环防护）
+  const expandedInsertUses: RawInsertUse[] = [];
+  const collectExpandedUses = (
+    blockName: string,
+    effectiveLayer: string,
+    parentTransforms: readonly Affine2D[],
+    visitedPath: readonly string[],
+    depth: number,
+  ) => {
+    if (depth > MAX_NESTED_INSERT_DEPTH || visitedPath.includes(blockName)) return;
+    const blk = blocks.get(blockName);
+    if (!blk) return;
+    if (blk.polylines.length > 0 && parentTransforms.length > 0) {
+      expandedInsertUses.push({
+        layerName: effectiveLayer,
+        blockName,
+        transforms: [...parentTransforms],
+      });
+    }
+    if (blk.nestedInserts.length === 0) return;
+    const nextPath = [...visitedPath, blockName];
+    for (const child of blk.nestedInserts) {
+      const childLayer = child.layerName === '0' ? effectiveLayer : child.layerName;
+      const composed: Affine2D[] = [];
+      for (const pt of parentTransforms) {
+        for (const ct of child.transforms) {
+          if (composed.length >= MAX_EXPANDED_INSERT_INSTANCES) break;
+          composed.push(composeAffine2D(pt, ct));
+        }
+        if (composed.length >= MAX_EXPANDED_INSERT_INSTANCES) break;
+      }
+      if (composed.length > 0) {
+        collectExpandedUses(child.blockName, childLayer, composed, nextPath, depth + 1);
+      }
+    }
+  };
+  for (const use of insertUses) {
+    collectExpandedUses(use.blockName, use.layerName, use.transforms, [], 0);
+  }
+
   for (const polys of rootLayers.values()) {
     for (const poly of polys) {
       for (const pt of poly) includePt(pt.x, pt.y);
     }
   }
-  for (const use of insertUses) {
+  for (const use of expandedInsertUses) {
     const blk = blocks.get(use.blockName);
     if (!blk) continue;
     for (const t of use.transforms) {
@@ -433,9 +632,9 @@ export function parseRawDxfForCadAgent(
     });
   }
 
-  for (const use of insertUses) {
+  for (const use of expandedInsertUses) {
     const blk = blocks.get(use.blockName);
-    if (!blk) continue;
+    if (!blk || blk.polylines.length === 0) continue;
     const protoPts = blk.polylines.reduce((sum, p) => sum + p.length, 0);
     const positions = new Float32Array(protoPts * 3);
     const counts = new Uint32Array(blk.polylines.length);
@@ -527,6 +726,10 @@ export function parseRawDxfForCadAgent(
     pointCount: totalPoints,
     layers,
     budgetLimited: false,
+    agvMapOrigin: {
+      x: centerX * scale,
+      y: centerY * scale,
+    },
     ...(annotations.length > 0 ? { annotations } : {}),
   };
 }

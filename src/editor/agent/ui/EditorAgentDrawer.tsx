@@ -8,10 +8,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import {
-  hasEditorAgentFeature,
-  type EditorAgentCopilotWorkflowId,
-} from '../../../../electron/shared/editorAgent';
+import { hasEditorAgentFeature } from '../../../../electron/shared/editorAgent';
 import { useEditorStore } from '../../store/editorStore';
 import { IconAgentSpark } from '../../ui/PrismIcons';
 import {
@@ -46,7 +43,10 @@ import {
 import {
   buildEditorSceneContextSummary,
   formatAgentRemainingDays,
+  getQuickCopilotActionRequiredFeatures,
+  hasQuickCopilotActionFeatures,
   QUICK_COPILOT_ACTIONS,
+  type QuickCopilotActionMeta,
 } from './agentUiUtils';
 import { EditorAgentCardRenderer } from './cards/EditorAgentCards';
 import styles from './EditorAgentUi.module.css';
@@ -549,11 +549,12 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
   );
 
   const handleTriggerQuickAction = useCallback(
-    (workflowId: EditorAgentCopilotWorkflowId, prompt: string, requiredFeature: Parameters<typeof hasEditorAgentFeature>[1]) => {
-      if (!hasEditorAgentFeature(licenseStatus, requiredFeature)) {
+    (action: QuickCopilotActionMeta) => {
+      if (!hasQuickCopilotActionFeatures(licenseStatus, action)) {
         setLicenseDialogOpen(true);
         return;
       }
+      const { workflowId, prompt } = action;
       const params: Record<string, unknown> = {};
       if (workflowId === 'cad_env_build') {
         params.wallHeightMeters = cadWallHeight;
@@ -1013,24 +1014,22 @@ export function EditorAgentDrawer({ dockedInPortal = false }: EditorAgentDrawerP
 
         <div className={styles.copilotGrid}>
           {visibleWorkflows.map((action) => {
-            const unlocked = hasEditorAgentFeature(licenseStatus, action.requiredFeature);
+            const requiredFeatures = getQuickCopilotActionRequiredFeatures(action);
+            const missingFeatures = requiredFeatures.filter(
+              (feature) => !hasEditorAgentFeature(licenseStatus, feature),
+            );
+            const unlocked = missingFeatures.length === 0;
             return (
               <button
                 key={action.workflowId}
                 className={styles.copilotChip}
                 data-workflow-id={action.workflowId}
                 disabled={streaming}
-                onClick={() =>
-                  handleTriggerQuickAction(
-                    action.workflowId,
-                    action.prompt,
-                    action.requiredFeature,
-                  )
-                }
+                onClick={() => handleTriggerQuickAction(action)}
                 title={
                   unlocked
                     ? action.subtitle
-                    : `当前智能体授权未开通 ${action.requiredFeature}，点击查看授权`
+                    : `当前智能体授权未开通 ${missingFeatures.join(' / ')}，点击查看授权`
                 }
                 type="button"
               >

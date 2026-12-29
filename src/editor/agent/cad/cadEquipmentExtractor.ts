@@ -2,6 +2,8 @@ import type {
   CadEquipmentCategory,
   CadSelectionRegionBoundsMeters,
   CadSemanticRole,
+  CadUnresolvedEvidenceItem,
+  CadWarehouseRecognitionSummary,
 } from '../../../../electron/shared/editorAgent.ts';
 import type {
   CadAnalyzedLayer,
@@ -11,8 +13,30 @@ import type {
   CadPolylineElementMeters,
   CadZoneFeatureMeters,
 } from './analyzeImportedCad.ts';
+import {
+  extractWarehouseDeviceCode,
+  recognizeWarehouseCadLayout,
+  type WarehouseFlowDirection,
+} from './cadWarehouseRecognizer.ts';
 
 export type { CadEquipmentCategory };
+
+export interface CadEquipmentWarehouseMeta {
+  officialModelName: '横梁式货架' | '双立柱堆垛机' | '链条机_链条';
+  columnCount?: number;
+  cellWidthMeters?: number;
+  cellDepthMeters?: number;
+  doubleDeepEnabled?: boolean;
+  deepSlotGapMeters?: number;
+  railLengthMeters?: number;
+  railStart?: CadPointXZMeters;
+  railEnd?: CadPointXZMeters;
+  flowDirection?: WarehouseFlowDirection;
+  isStackerHandoffStation?: boolean;
+  requiresBaffleDisable?: boolean;
+  handoffStackerId?: string | null;
+  handoffReason?: string | null;
+}
 
 export const CAD_EQUIPMENT_CATEGORY_LABELS: Readonly<Record<CadEquipmentCategory, string>> = {
   stacker: '堆垛机 (SRM)',
@@ -70,6 +94,8 @@ export interface CadEquipmentFeatureMeters {
   regionName: string;
   /** 空间区域名称来源。 */
   regionSource: CadEquipmentRegionSource;
+  /** 可选立库专项识别元数据（货架排跨数/净宽/双深、堆垛机导轨行程、链条机流向与交接站台挡板标志）。 */
+  warehouseMeta?: CadEquipmentWarehouseMeta;
 }
 
 export interface CadEquipmentGroup {
@@ -86,6 +112,8 @@ export interface CadEquipmentGroup {
   zoneNames: string[];
   regionName: string;
   regionSource: CadEquipmentRegionSource;
+  officialModelName?: '横梁式货架' | '双立柱堆垛机' | '链条机_链条' | null;
+  handoffStationCount?: number;
   features: CadEquipmentFeatureMeters[];
 }
 
@@ -97,6 +125,8 @@ export interface CadEquipmentExtractionReport {
   totalGroups: number;
   groups: CadEquipmentGroup[];
   features: CadEquipmentFeatureMeters[];
+  unresolved?: CadUnresolvedEvidenceItem[];
+  warehouseSummary?: CadWarehouseRecognitionSummary;
   warnings: string[];
 }
 
@@ -352,7 +382,7 @@ export function parseCadAnnotationDimensions(
   };
 }
 
-/** 从邻近文字标注中提取最可能的设备编号（过滤纯尺寸表达式如 `L=12000`）。 */
+/** 从邻近文字标注中提取最可能的设备编号（兼容标准字母数字编号与立库 4 位数字站台编号，过滤纯尺寸表达式如 `L=12000`）。 */
 export function extractAssetCodeFromAnnotations(texts: readonly string[]): string | null {
   for (const raw of texts) {
     const cleaned = raw.trim();
@@ -366,7 +396,7 @@ export function extractAssetCodeFromAnnotations(texts: readonly string[]): strin
       }
     }
   }
-  return null;
+  return extractWarehouseDeviceCode(texts);
 }
 
 /** 对闭合多段线按最长边主轴计算真实 OBB 长、宽与航向角（避免旋转矩形只算轴对齐外接框导致失真）。 */
@@ -890,6 +920,57 @@ export function extractCadEquipmentFeatures(
   const usedCodeSet = new Set<string>();
   const annotationZoneSeeds = extractAnnotationZoneSeeds(drawing.annotations, drawing.zones);
 
+  // 运行立库 CAD 专项识别器（叉号货格排/双深、堆垛机巷道导轨、配对导轨链条机+7顶点流向箭头+交接站台、未匹配证据项）
+  const warehouseReport = recognizeWarehouseCadLayout(drawing);
+  const absorbedPolylineKeys = new Set<string>();
+  const absorbedBlockKeys = new Set<string>();
+  for (const r of warehouseReport.rackRows) {
+    for (const k of r.consumedPolylineKeys) absorbedPolylineKeys.add(k);
+    for (const bk of r.consumedBlockKeys) absorbedBlockKeys.add(bk);
+  }
+  for (const s of warehouseReport.stackers) {
+    if (s.recognitionSource !== 'block_with_rail') {
+      for (const k of s.consumedPolylineKeys) absorbedPolylineKeys.add(k);
+    }
+  }
+  for (const c of warehouseReport.chainConveyors) {
+    if (c.recognitionSource === 'paired_rails_and_arrow') {
+      for (const k of c.consumedPolylineKeys) absorbedPolylineKeys.add(k);
+      for (const bk of c.consumedBlockKeys) absorbedBlockKeys.add(bk);
+    }
+  }
+  // 将被识别为 7 顶点流向箭头与立柱帽的微小多边形排除出普通封闭轮廓，防止把箭头误作设备
+  for (const k of warehouseReport.consumedPolylineKeys) {
+    if (
+      !warehouseReport.chainConveyors.some(
+        (c) => c.recognitionSource === 'conveyor_footprint_or_block' && c.consumedPolylineKeys.includes(k),
+      )
+    ) {
+      absorbedPolylineKeys.add(k);
+    }
+  }
+
+  const blockStackerEnrichment = new Map<string, (typeof warehouseReport.stackers)[number]>();
+  for (const s of warehouseReport.stackers) {
+    if (s.recognitionSource === 'block_with_rail') {
+      for (const bk of s.consumedBlockKeys) blockStackerEnrichment.set(bk, s);
+    }
+  }
+  const blockConveyorEnrichment = new Map<string, (typeof warehouseReport.chainConveyors)[number]>();
+  const polyConveyorEnrichment = new Map<string, (typeof warehouseReport.chainConveyors)[number]>();
+  for (const c of warehouseReport.chainConveyors) {
+    if (c.recognitionSource === 'conveyor_footprint_or_block') {
+      for (const bk of c.consumedBlockKeys) blockConveyorEnrichment.set(bk, c);
+      for (const pk of c.consumedPolylineKeys) polyConveyorEnrichment.set(pk, c);
+    }
+  }
+  // 将流向箭头块、立柱帽块等纯辅助块也纳入 absorbedBlockKeys，避免被当成独立设备重复摆放
+  for (const bk of warehouseReport.consumedBlockKeys) {
+    if (!blockStackerEnrichment.has(bk) && !blockConveyorEnrichment.has(bk)) {
+      absorbedBlockKeys.add(bk);
+    }
+  }
+
   const claimAssetCode = (rawCode: string | null): string | null => {
     if (!rawCode) return null;
     if (!usedCodeSet.has(rawCode)) {
@@ -943,6 +1024,176 @@ export function extractCadEquipmentFeatures(
     });
   };
 
+  // 0. 注入立库专项合成设备特征（横梁式货架排、无块巷道导轨堆垛机、配对平行双轨链条机）
+  for (const rackRow of warehouseReport.rackRows) {
+    if (features.length >= maxFeatures) break;
+    if (layerAllowSet && !layerAllowSet.has(rackRow.layerName.trim().toLowerCase())) continue;
+    if (
+      activeRegionBounds &&
+      !isEquipmentFeatureInsideRegionBounds(
+        {
+          center: rackRow.center,
+          lengthMeters: rackRow.totalLengthMeters,
+          depthMeters: rackRow.totalDepthMeters,
+          rotationY: rackRow.rotationY,
+        },
+        activeRegionBounds,
+      )
+    ) {
+      filteredOutByRegionCount += 1;
+      continue;
+    }
+    const regionInfo = applyRegionOverride(
+      resolveFeatureRegionInfo(rackRow.center, drawing, annotationZoneSeeds),
+    );
+    const extractedDimensions = parseCadAnnotationDimensions(rackRow.nearbyAnnotations);
+    const zonePart = regionInfo.zoneName
+      ? `::zone:${regionInfo.zoneName.trim().toLowerCase()}`
+      : `::${regionInfo.regionName.trim().toLowerCase()}`;
+    const deepSuffix = rackRow.doubleDeepEnabled ? 'double' : 'single';
+    pushFeature({
+      groupKey: `wh_rack::${rackRow.layerName.trim().toLowerCase()}::${deepSuffix}${zonePart}`,
+      category: 'rack',
+      categoryLabel: CAD_EQUIPMENT_CATEGORY_LABELS.rack,
+      sourceKind: 'polyline_footprint',
+      layerName: rackRow.layerName,
+      blockName: null,
+      rawExtractedCode: rackRow.extractedAssetCode,
+      formatDisplayLabel: (code) =>
+        `${code ? `横梁式货架 (${code})` : '横梁式货架'} · ${rackRow.columnCount}跨${rackRow.doubleDeepEnabled ? '双深' : '单排'}`,
+      center: rackRow.center,
+      groundYMeters: rackRow.groundYMeters,
+      lengthMeters: rackRow.totalLengthMeters,
+      depthMeters: rackRow.totalDepthMeters,
+      rotationY: rackRow.rotationY,
+      extractedDimensions: {
+        ...(extractedDimensions ?? {}),
+        columns: extractedDimensions?.columns ?? rackRow.columnCount,
+      },
+      nearbyAnnotations: rackRow.nearbyAnnotations,
+      zoneName: regionInfo.zoneName,
+      regionName: regionInfo.regionName,
+      regionSource: regionInfo.regionSource,
+      warehouseMeta: {
+        officialModelName: '横梁式货架',
+        columnCount: rackRow.columnCount,
+        cellWidthMeters: rackRow.cellWidthMeters,
+        cellDepthMeters: rackRow.cellDepthMeters,
+        doubleDeepEnabled: rackRow.doubleDeepEnabled,
+        deepSlotGapMeters: rackRow.deepSlotGapMeters,
+      },
+    });
+  }
+
+  for (const stacker of warehouseReport.stackers) {
+    if (stacker.recognitionSource === 'block_with_rail') continue;
+    if (features.length >= maxFeatures) break;
+    if (layerAllowSet && !layerAllowSet.has(stacker.layerName.trim().toLowerCase())) continue;
+    if (
+      activeRegionBounds &&
+      !isEquipmentFeatureInsideRegionBounds(
+        {
+          center: stacker.center,
+          lengthMeters: stacker.railLengthMeters,
+          depthMeters: stacker.widthMeters,
+          rotationY: stacker.rotationY,
+        },
+        activeRegionBounds,
+      )
+    ) {
+      filteredOutByRegionCount += 1;
+      continue;
+    }
+    const regionInfo = applyRegionOverride(
+      resolveFeatureRegionInfo(stacker.center, drawing, annotationZoneSeeds),
+    );
+    const extractedDimensions = parseCadAnnotationDimensions(stacker.nearbyAnnotations);
+    pushFeature({
+      groupKey: `wh_stacker::${stacker.layerName.trim().toLowerCase()}::${regionInfo.regionName.trim().toLowerCase()}`,
+      category: 'stacker',
+      categoryLabel: CAD_EQUIPMENT_CATEGORY_LABELS.stacker,
+      sourceKind: 'polyline_footprint',
+      layerName: stacker.layerName,
+      blockName: null,
+      rawExtractedCode: stacker.extractedAssetCode,
+      formatDisplayLabel: (code) =>
+        `${code ? `双立柱堆垛机 (${code})` : '双立柱堆垛机'} · 轨长 ${stacker.railLengthMeters.toFixed(1)}m`,
+      center: stacker.center,
+      groundYMeters: stacker.groundYMeters,
+      lengthMeters: stacker.railLengthMeters,
+      depthMeters: stacker.widthMeters,
+      rotationY: stacker.rotationY,
+      extractedDimensions,
+      nearbyAnnotations: stacker.nearbyAnnotations,
+      zoneName: regionInfo.zoneName,
+      regionName: regionInfo.regionName,
+      regionSource: regionInfo.regionSource,
+      warehouseMeta: {
+        officialModelName: '双立柱堆垛机',
+        railLengthMeters: stacker.railLengthMeters,
+        railStart: stacker.railStart,
+        railEnd: stacker.railEnd,
+      },
+    });
+  }
+
+  for (const chain of warehouseReport.chainConveyors) {
+    if (chain.recognitionSource !== 'paired_rails_and_arrow') continue;
+    if (features.length >= maxFeatures) break;
+    if (layerAllowSet && !layerAllowSet.has(chain.layerName.trim().toLowerCase())) continue;
+    if (
+      activeRegionBounds &&
+      !isEquipmentFeatureInsideRegionBounds(
+        {
+          center: chain.center,
+          lengthMeters: chain.lengthMeters,
+          depthMeters: chain.widthMeters,
+          rotationY: chain.rotationY,
+        },
+        activeRegionBounds,
+      )
+    ) {
+      filteredOutByRegionCount += 1;
+      continue;
+    }
+    const regionInfo = applyRegionOverride(
+      resolveFeatureRegionInfo(chain.center, drawing, annotationZoneSeeds),
+    );
+    const extractedDimensions = parseCadAnnotationDimensions(chain.nearbyAnnotations);
+    const roleTag = chain.isStackerHandoffStation ? 'handoff' : 'normal';
+    pushFeature({
+      groupKey: `wh_chain::${chain.layerName.trim().toLowerCase()}::${roleTag}::${regionInfo.regionName.trim().toLowerCase()}`,
+      category: 'conveyor',
+      categoryLabel: CAD_EQUIPMENT_CATEGORY_LABELS.conveyor,
+      sourceKind: 'polyline_footprint',
+      layerName: chain.layerName,
+      blockName: null,
+      rawExtractedCode: chain.extractedAssetCode,
+      formatDisplayLabel: (code) => {
+        const base = code ? `链条机 (${code})` : '链条机';
+        return chain.isStackerHandoffStation ? `${base} [交接站台·关挡板A/B]` : base;
+      },
+      center: chain.center,
+      groundYMeters: chain.groundYMeters,
+      lengthMeters: chain.lengthMeters,
+      depthMeters: chain.widthMeters,
+      rotationY: chain.rotationY,
+      extractedDimensions,
+      nearbyAnnotations: chain.nearbyAnnotations,
+      zoneName: regionInfo.zoneName,
+      regionName: regionInfo.regionName,
+      regionSource: regionInfo.regionSource,
+      warehouseMeta: {
+        officialModelName: '链条机_链条',
+        flowDirection: chain.flowDirection,
+        isStackerHandoffStation: chain.isStackerHandoffStation,
+        requiresBaffleDisable: chain.requiresBaffleDisable,
+        handoffStackerId: chain.handoffStackerId,
+        handoffReason: chain.handoffReason,
+      },
+    });
+  }
+
   for (const layer of drawing.layers) {
     if (layerAllowSet && !layerAllowSet.has(layer.layerName.trim().toLowerCase())) {
       continue;
@@ -951,13 +1202,22 @@ export function extractCadEquipmentFeatures(
       continue;
     }
 
-    // 1. 提取 DXF INSERT 块实例设备（保留原始块名、真实长宽与旋转角）
-    for (const inst of layer.instances) {
+    // 1. 提取 DXF INSERT 块实例设备（保留原始块名、真实长宽与旋转角，跳过已被立库货架排/箭头/双轨合成消费的块）
+    for (let instIdx = 0; instIdx < layer.instances.length; instIdx += 1) {
+      const inst = layer.instances[instIdx];
       if (features.length >= maxFeatures) break;
+      const bKey = `blk::${layer.layerName}::${instIdx}`;
+      if (absorbedBlockKeys.has(bKey)) continue;
+      const enrichedStacker = blockStackerEnrichment.get(bKey);
+      const enrichedChain = blockConveyorEnrichment.get(bKey);
       const major = Math.max(0.2, inst.widthMeters, inst.depthMeters);
       const minor = Math.max(0.2, Math.min(inst.widthMeters, inst.depthMeters));
       const swapped = inst.depthMeters > inst.widthMeters;
-      const rotY = normalizeAngleRad(swapped ? inst.rotationY - Math.PI / 2 : inst.rotationY);
+      const baseRotY = normalizeAngleRad(swapped ? inst.rotationY - Math.PI / 2 : inst.rotationY);
+      const rotY =
+        enrichedChain && enrichedChain.flowDirection === 'unidirectional'
+          ? enrichedChain.rotationY
+          : baseRotY;
       const center: CadPointXZMeters = { x: inst.centerX, z: inst.centerZ };
       // 空间框选过滤前置到标注检索与编号认领之前，既加速又彻底防止框外设备抢占编号
       if (
@@ -996,6 +1256,24 @@ export function extractCadEquipmentFeatures(
       );
       const blockLabel = inst.blockName?.trim() || layer.layerName;
 
+      const warehouseMeta: CadEquipmentWarehouseMeta | undefined = enrichedStacker
+        ? {
+            officialModelName: '双立柱堆垛机',
+            railLengthMeters: enrichedStacker.railLengthMeters,
+            railStart: enrichedStacker.railStart,
+            railEnd: enrichedStacker.railEnd,
+          }
+        : enrichedChain
+          ? {
+              officialModelName: '链条机_链条',
+              flowDirection: enrichedChain.flowDirection,
+              isStackerHandoffStation: enrichedChain.isStackerHandoffStation,
+              requiresBaffleDisable: enrichedChain.requiresBaffleDisable,
+              handoffStackerId: enrichedChain.handoffStackerId,
+              handoffReason: enrichedChain.handoffReason,
+            }
+          : undefined;
+
       pushFeature({
         groupKey: buildBlockGroupKey(
           layer.layerName,
@@ -1019,13 +1297,17 @@ export function extractCadEquipmentFeatures(
         zoneName: regionInfo.zoneName,
         regionName: regionInfo.regionName,
         regionSource: regionInfo.regionSource,
+        ...(warehouseMeta ? { warehouseMeta } : {}),
       });
     }
 
-    // 2. 提取非块闭合设备轮廓（矩形/设备框），按 OBB 解算真实朝向与尺寸
-    for (const poly of layer.polylines) {
+    // 2. 提取非块闭合设备轮廓（矩形/设备框），跳过已被立库货架排/箭头消费的碎片，并叠加交接站台拓扑富化
+    for (let pIdx = 0; pIdx < layer.polylines.length; pIdx += 1) {
+      const poly = layer.polylines[pIdx];
       if (features.length >= maxFeatures) break;
       if (!poly.closed) continue;
+      const pKey = `poly::${layer.layerName}::${pIdx}`;
+      if (absorbedPolylineKeys.has(pKey)) continue;
       const obb = computePolylineObbMeters(poly);
       // 过滤极小图元（如螺丝/符号点）与覆盖全图的巨大外框
       if (obb.lengthMeters < 0.35 || obb.depthMeters < 0.25) continue;
@@ -1047,11 +1329,17 @@ export function extractCadEquipmentFeatures(
         continue;
       }
 
+      const enrichedChain = polyConveyorEnrichment.get(pKey);
+      const effectiveRotY =
+        enrichedChain && enrichedChain.flowDirection === 'unidirectional'
+          ? enrichedChain.rotationY
+          : obb.rotationY;
+
       const nearby = findNearbyAnnotations(
         obb.center,
         obb.lengthMeters / 2,
         obb.depthMeters / 2,
-        obb.rotationY,
+        effectiveRotY,
         layer.layerName,
         drawing.annotations,
       );
@@ -1088,12 +1376,24 @@ export function extractCadEquipmentFeatures(
         groundYMeters: drawing.groundYMeters,
         lengthMeters: obb.lengthMeters,
         depthMeters: obb.depthMeters,
-        rotationY: obb.rotationY,
+        rotationY: effectiveRotY,
         extractedDimensions,
         nearbyAnnotations: nearby,
         zoneName: regionInfo.zoneName,
         regionName: regionInfo.regionName,
         regionSource: regionInfo.regionSource,
+        ...(enrichedChain
+          ? {
+              warehouseMeta: {
+                officialModelName: '链条机_链条',
+                flowDirection: enrichedChain.flowDirection,
+                isStackerHandoffStation: enrichedChain.isStackerHandoffStation,
+                requiresBaffleDisable: enrichedChain.requiresBaffleDisable,
+                handoffStackerId: enrichedChain.handoffStackerId,
+                handoffReason: enrichedChain.handoffReason,
+              },
+            }
+          : {}),
       });
     }
 
@@ -1102,8 +1402,11 @@ export function extractCadEquipmentFeatures(
       options.includeConveyorSegments !== false &&
       layer.classification.role === 'conveyor_path'
     ) {
-      for (const poly of layer.polylines) {
+      for (let pIdx = 0; pIdx < layer.polylines.length; pIdx += 1) {
+        const poly = layer.polylines[pIdx];
         if (poly.closed || features.length >= maxFeatures) continue;
+        const pKey = `poly::${layer.layerName}::${pIdx}`;
+        if (absorbedPolylineKeys.has(pKey)) continue;
         for (let i = 0; i < poly.points.length - 1; i += 1) {
           if (features.length >= maxFeatures) break;
           let a = poly.points[i];
@@ -1223,9 +1526,16 @@ export function extractCadEquipmentFeatures(
         dominantRegionSource = meta.source;
       }
     }
+    const officialModelName =
+      list.find((f) => f.warehouseMeta?.officialModelName)?.warehouseMeta?.officialModelName ?? null;
+    const handoffStationCount = list.filter(
+      (f) => f.warehouseMeta?.isStackerHandoffStation === true,
+    ).length;
     const displayName = first.blockName
       ? `${first.blockName} [${first.categoryLabel}]`
-      : `${first.layerName} · ${first.categoryLabel} (${avgLen.toFixed(1)}×${avgDepth.toFixed(1)}m)`;
+      : officialModelName
+        ? `${officialModelName}${handoffStationCount > 0 ? ' · 堆垛机交接站台' : ''} (${avgLen.toFixed(1)}×${avgDepth.toFixed(1)}m)`
+        : `${first.layerName} · ${first.categoryLabel} (${avgLen.toFixed(1)}×${avgDepth.toFixed(1)}m)`;
 
     groups.push({
       groupKey,
@@ -1241,12 +1551,55 @@ export function extractCadEquipmentFeatures(
       zoneNames,
       regionName: dominantRegionName,
       regionSource: dominantRegionSource,
+      ...(officialModelName ? { officialModelName } : {}),
+      ...(handoffStationCount > 0 ? { handoffStationCount } : {}),
       features: list,
     });
   }
 
   // 按实例数倒序排，最核心设备排在前面
   groups.sort((a, b) => b.features.length - a.features.length);
+
+  // 按框选区域过滤未匹配证据项并补充立库告警
+  const filteredUnresolved = activeRegionBounds
+    ? warehouseReport.unresolved.filter((item) => {
+        if (!item.positionMeters) return false;
+        return (
+          item.positionMeters.x >= activeRegionBounds.minX - REGION_BOUND_EPSILON_METERS &&
+          item.positionMeters.x <= activeRegionBounds.maxX + REGION_BOUND_EPSILON_METERS &&
+          item.positionMeters.z >= activeRegionBounds.minZ - REGION_BOUND_EPSILON_METERS &&
+          item.positionMeters.z <= activeRegionBounds.maxZ + REGION_BOUND_EPSILON_METERS
+        );
+      })
+    : warehouseReport.unresolved;
+
+  for (const w of warehouseReport.warnings) {
+    if (!warnings.includes(w)) warnings.push(w);
+  }
+
+  const effectiveWarehouseSummary: CadWarehouseRecognitionSummary | undefined =
+    warehouseReport.rackRows.length > 0 ||
+    warehouseReport.stackers.length > 0 ||
+    warehouseReport.chainConveyors.length > 0 ||
+    filteredUnresolved.length > 0
+      ? {
+          rackRowCount: features.filter((f) => f.warehouseMeta?.officialModelName === '横梁式货架')
+            .length,
+          doubleDeepRackRowCount: features.filter(
+            (f) => f.warehouseMeta?.doubleDeepEnabled === true,
+          ).length,
+          stackerCount: features.filter((f) => f.warehouseMeta?.officialModelName === '双立柱堆垛机')
+            .length,
+          chainConveyorCount: features.filter(
+            (f) => f.warehouseMeta?.officialModelName === '链条机_链条',
+          ).length,
+          handoffStationCount: features.filter(
+            (f) => f.warehouseMeta?.isStackerHandoffStation === true,
+          ).length,
+          autoClosedBaffleCount: 0,
+          unresolvedCount: filteredUnresolved.length,
+        }
+      : undefined;
 
   if (features.length === 0) {
     if (activeRegionBounds) {
@@ -1270,6 +1623,8 @@ export function extractCadEquipmentFeatures(
     totalGroups: groups.length,
     groups,
     features,
+    ...(filteredUnresolved.length > 0 ? { unresolved: filteredUnresolved } : {}),
+    ...(effectiveWarehouseSummary ? { warehouseSummary: effectiveWarehouseSummary } : {}),
     warnings,
   };
 }

@@ -564,6 +564,9 @@
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 6px;
+  max-height: min(176px, 24vh);
+  overflow-y: auto;
+  padding-right: 2px;
 }
 
 .copilotChip {
