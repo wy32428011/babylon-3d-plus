@@ -7,6 +7,10 @@ import {
   parseDataPlatformScreenCommand,
   type DataPlatformScreenCommand,
 } from './dataPlatformScreenBridge';
+import {
+  resolveRuntimePublishedUrl,
+  resolveUrlOriginSafe,
+} from '../../../electron/shared/dataPlatformPublishedUrl.ts';
 
 const IFRAME_FALLBACK_TIMEOUT_MS = 8000;
 
@@ -58,6 +62,7 @@ export function createViewportScreenClipPath(
 export type DataPlatformViewportScreenOverlayProps = {
   screen: DataPlatformViewportScreenComponent | null;
   interactive?: boolean;
+  publishedRuntime?: boolean;
   selectedEntityIds?: readonly string[];
   onCommand?: (command: DataPlatformScreenCommand) => void;
 };
@@ -69,6 +74,7 @@ export type DataPlatformViewportScreenOverlayProps = {
 export function DataPlatformViewportScreenOverlay({
   screen,
   interactive = true,
+  publishedRuntime = false,
   selectedEntityIds = [],
   onCommand,
 }: DataPlatformViewportScreenOverlayProps) {
@@ -76,23 +82,24 @@ export function DataPlatformViewportScreenOverlay({
   const iframeTimeoutRef = useRef<number | undefined>(undefined);
   const clipPathId = useId().replace(/:/g, '');
   const selectedEntityIdsSignature = JSON.stringify(selectedEntityIds);
+  const effectiveScreenUrl = useMemo(() => {
+    if (!screen?.screenUrl) return undefined;
+    const resolved = resolveRuntimePublishedUrl(screen.screenUrl, { publishedRuntime });
+    return resolved || undefined;
+  }, [publishedRuntime, screen?.screenUrl]);
   const screenKey = screen
-    ? `${screen.projectId}:${screen.screenId}:${screen.screenUrl ?? ''}:${screen.thumbnailUrl ?? ''}:${screen.renderMode}`
+    ? `${screen.projectId}:${screen.screenId}:${effectiveScreenUrl ?? ''}:${screen.thumbnailUrl ?? ''}:${screen.renderMode}`
     : 'empty';
   const screenOrigin = useMemo(() => {
-    if (!screen?.screenUrl) return null;
-    try {
-      return new URL(screen.screenUrl, window.location.href).origin;
-    } catch {
-      return null;
-    }
-  }, [screen?.screenUrl]);
+    if (!effectiveScreenUrl) return null;
+    return resolveUrlOriginSafe(effectiveScreenUrl) || null;
+  }, [effectiveScreenUrl]);
   const screenRenderMode = screen?.renderMode;
   const [iframeReady, setIframeReady] = useState(false);
   const [iframeFailed, setIframeFailed] = useState(false);
   const [nativeEmbedReady, setNativeEmbedReady] = useState(false);
-  const iframeSrc = screen?.screenUrl
-    ? createDataPlatformScreenEmbedUrl(screen.screenUrl, screen.sceneWindow)
+  const iframeSrc = effectiveScreenUrl && screen
+    ? createDataPlatformScreenEmbedUrl(effectiveScreenUrl, screen.sceneWindow)
     : undefined;
 
   useEffect(() => {
@@ -133,7 +140,7 @@ export function DataPlatformViewportScreenOverlay({
 
   if (!screen) return null;
 
-  const showIframe = screen.renderMode === 'iframe' && Boolean(screen.screenUrl) && !iframeFailed;
+  const showIframe = screen.renderMode === 'iframe' && Boolean(effectiveScreenUrl) && !iframeFailed;
   const showFallback = !showIframe || !iframeReady;
   const useNativeEmbed = showIframe && iframeReady && nativeEmbedReady;
   const maskStyle = createViewportScreenMask(screen.sceneWindow);

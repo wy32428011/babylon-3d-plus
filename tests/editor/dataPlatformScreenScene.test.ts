@@ -113,3 +113,28 @@ test('dataPlatformScreen 拒绝危险地址和完全不可渲染的资源', () =
     name: '空资源',
   }), /大屏必须提供 screenUrl 或 thumbnailUrl/);
 });
+
+test('dataPlatformScreen 接受发布态同源中台相对路径，并拒绝非受控相对路径', () => {
+  const entity = createDataPlatformScreenEntity({
+    projectId: 'project-1',
+    screenId: '202',
+    name: '同源发布大屏',
+    screenUrl: '/#/bigscreen-designer/published/202?mode=live',
+    thumbnailUrl: '/api/v1/files/300/content',
+  });
+  assert.equal(entity.components.dataPlatformScreen?.screenUrl, '/#/bigscreen-designer/published/202?mode=live');
+  assert.equal(entity.components.dataPlatformScreen?.thumbnailUrl, '/api/v1/files/300/content');
+
+  const scene = createEmptySceneDocument('同源大屏场景');
+  scene.entityIds.push(entity.id);
+  scene.entities[entity.id] = entity;
+  const restored = deserializeScene(serializeScene(scene));
+  assert.deepEqual(restored.entities[entity.id]?.components.dataPlatformScreen, entity.components.dataPlatformScreen);
+
+  assert.throws(() => createDataPlatformScreenEntity({
+    projectId: 'project-1',
+    screenId: '203',
+    name: '非受控相对路径',
+    screenUrl: '/relative/path',
+  }), /大屏必须提供 screenUrl 或 thumbnailUrl/);
+});

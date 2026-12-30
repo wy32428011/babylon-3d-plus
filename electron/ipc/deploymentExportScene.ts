@@ -46,9 +46,9 @@ import {
   type DeploymentCopyFile,
 } from './deploymentExportFileSystem.js';
 import { stripCadReferencesFromSceneFile } from './sceneCadReferenceSanitizer.js';
-import { removeOptionalEditorOnlyUrls } from './deploymentSceneSanitizer.js';
+import { removeOptionalEditorOnlyUrls, sanitizeDeploymentSceneUrls } from './deploymentSceneSanitizer.js';
 import { isPlainRecord as isPlainObject } from './ipcSharedUtils.ts';
-import { getCurrentDataPlatformBinding, resolveDataPlatformBindingSharedResourcesRoot } from './dataPlatformBindingStore.js';
+import { getCurrentDataPlatformBinding, inferDataPlatformWebBaseUrl, resolveDataPlatformBindingSharedResourcesRoot } from './dataPlatformBindingStore.js';
 import type { DataPlatformSkyboxIndexEntry } from './dataPlatformSkyboxIndex.js';
 import {
   createDataPlatformSkyboxCacheError,
@@ -425,6 +425,23 @@ export async function prepareDeploymentExport(
   scene.mqttConfig = createDisabledSceneMqttConfig();
   const runtimeMqttConfig = createRuntimeMqttConfig(originalMqttConfig, warnings);
   removeOptionalEditorOnlyUrls(scene);
+  const currentBinding = getCurrentDataPlatformBinding();
+  const knownPlatformOrigins: string[] = [];
+  if (currentBinding?.metadata.baseUrl) {
+    knownPlatformOrigins.push(currentBinding.metadata.baseUrl);
+    knownPlatformOrigins.push(
+      currentBinding.metadata.webBaseUrl ?? inferDataPlatformWebBaseUrl(currentBinding.metadata.baseUrl),
+    );
+  }
+  const sanitizedUrls = sanitizeDeploymentSceneUrls(scene, {
+    knownPlatformOrigins,
+    referenceMap: lightingReferenceMap,
+  });
+  if (sanitizedUrls.convertedPreviewScreenCount > 0) {
+    warnings.push(
+      `已自动将 ${sanitizedUrls.convertedPreviewScreenCount} 个编辑预览态大屏地址转换为发布态同源地址，请确认对应大屏已在数据中台发布。`,
+    );
+  }
   if (isPlainObject(scene.entities)) for (const entity of Object.values(scene.entities)) {
     if (isPlainObject(entity) && isPlainObject(entity.composition)) delete entity.composition.packagePath;
     if (isPlainObject(entity) && isPlainObject(entity.components) && isPlainObject(entity.components.modelAsset)

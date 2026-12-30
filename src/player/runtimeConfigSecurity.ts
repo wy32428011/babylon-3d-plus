@@ -1,3 +1,5 @@
+import { applyDataPlatformMountPrefix } from '../../electron/shared/dataPlatformPublishedUrl.ts';
+
 const SENSITIVE_RUNTIME_CONFIG_KEYS = new Set([
   'token', 'accesstoken', 'password', 'username', 'secret', 'apikey', 'authorization', 'cookie',
   'clientsecret', 'credential', 'credentials',
@@ -184,7 +186,7 @@ export function resolveRuntimeBrowserUrl(
     return normalizedPath;
   }
 
-  const resolved = new URL(normalizedPath, base);
+  const resolved = new URL(applyDataPlatformMountPrefix(normalizedPath, effectiveBase), base);
   if (resolved.origin !== base.origin) {
     throw new Error('相对运行地址不允许跨出当前页面同源。');
   }

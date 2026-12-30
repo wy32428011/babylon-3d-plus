@@ -1,3 +1,5 @@
+import { resolveRuntimePublishedUrl } from '../../../electron/shared/dataPlatformPublishedUrl.ts';
+
 export const DEVICE_BOARD_BRIDGE_CHANNEL = 'zending.device-board.bridge' as const;
 export const DEVICE_BOARD_BRIDGE_VERSION = 1 as const;
 export const DEVICE_BOARD_POOL_HARD_LIMIT = 5;
@@ -38,18 +40,21 @@ function sanitizeParam(value: string | undefined): string {
 
 /**
  * 构造带设备编号参数的大屏嵌入 URL：
- * - 支持中台 Umi Hash 路由（#/bigscreen-designer/published/202?zending3dBoard=1&...）；
+ * - 支持中台 Umi Hash 路由（#/bigscreen-designer/published/202?zending3dBoard=1&...）与同源相对路径；
+ * - 发布态（publishedRuntime=true）自动将旧包残留的内网地址与 `/preview/` 归一为当前同源发布地址；
  * - 拒绝非 HTTP(S) 或带内嵌账号密码的地址。
  */
 export function createDeviceBoardScreenUrl(
   rawScreenUrl: string,
   params: DeviceBoardBridgeDeviceParams,
+  options?: { publishedRuntime?: boolean; pageBaseUrl?: string },
 ): string | null {
   try {
-    const url = new URL(
-      rawScreenUrl.trim(),
-      typeof window === 'undefined' ? 'http://localhost/' : window.location.href,
-    );
+    const pageBaseUrl = options?.pageBaseUrl ?? (typeof window === 'undefined' ? 'http://localhost/' : window.location.href);
+    const normalizedScreenUrl = options?.publishedRuntime
+      ? resolveRuntimePublishedUrl(rawScreenUrl, { publishedRuntime: true, pageBaseUrl })
+      : rawScreenUrl.trim();
+    const url = new URL(normalizedScreenUrl, pageBaseUrl);
     if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password) {
       return null;
     }

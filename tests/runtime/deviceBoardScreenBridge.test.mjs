@@ -42,6 +42,17 @@ test('deviceBoardScreenBridge URL 传参、消息校验与 iframe 对象池复�
 
     assert.equal(createDeviceBoardScreenUrl('https://user:pass@cdp.example.com/a', { assetCode: '1' }), null);
     assert.equal(createDeviceBoardScreenUrl('javascript:alert(1)', { assetCode: '1' }), null);
+
+    // 发布态运行期自动兼容旧包残留的内网预览地址、相对路径与反代子路径
+    const legacyPublished = createDeviceBoardScreenUrl(
+      'http://192.168.1.10:8000/#/bigscreen-designer/preview/202',
+      { assetCode: '0018', deviceType: 'agv' },
+      { publishedRuntime: true, pageBaseUrl: 'https://outer.example.com/subpath/digital-twin/projects/123/' },
+    );
+    assert.ok(legacyPublished);
+    assert.ok(legacyPublished.startsWith('https://outer.example.com/subpath/#/bigscreen-designer/published/202?'));
+    assert.ok(legacyPublished.includes('assetCode=0018'));
+    assert.ok(legacyPublished.includes('zending3dBoard=1'));
   });
 
   await t.test('桥接换参消息与就绪消息严格校验', () => {

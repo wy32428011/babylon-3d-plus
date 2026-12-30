@@ -27,6 +27,8 @@ test('视频立标配置、历史与运行内容路由', async t => {
     assert.deepEqual(normalizeChartMarker(video), video);
     assert.equal(normalizeChartMarker({ videoUrl: '  https://media.example.test/a.mp4  ' }).videoUrl, 'https://media.example.test/a.mp4');
     assert.equal(normalizeChartMarker({ videoUrl: 'https:media.example.test/a.mp4' }).videoUrl, 'https://media.example.test/a.mp4');
+    assert.equal(normalizeChartMarker({ videoUrl: '/api/v1/videos/42/content' }).videoUrl, '/api/v1/videos/42/content');
+    assert.equal(normalizeChartMarker({ videoUrl: '/api/v1/files/99/content' }).videoUrl, '/api/v1/files/99/content');
     for (const videoUrl of ['javascript:alert(1)', 'file:///C:/a.mp4', 'blob:https://a/id', 'rtsp://camera/live',
       'https://user:password@example.test/a.mp4', '/a.mp4', 'https://example.test/' + 'x'.repeat(4096)]) {
       assert.throws(() => normalizeChartMarker({ videoUrl }), /视频/);

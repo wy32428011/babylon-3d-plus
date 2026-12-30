@@ -3,6 +3,7 @@ import type { Entity } from './Entity';
 import type { ChartMarkerClickAction, ChartMarkerClickEvent, ChartMarkerComponent, ChartMarkerThemeScreen, TransformComponent } from './components';
 import type { Vector3Data } from './math';
 import { createId } from '../../shared/ids';
+import { isControlledDataPlatformRelativeUrl } from '../../../electron/shared/dataPlatformPublishedUrl.ts';
 
 export const CHART_MARKER_MAX_IMAGE_LENGTH = 3 * 1024 * 1024;
 
@@ -122,6 +123,12 @@ export function normalizeChartMarkerThemeScreen(value: unknown): ChartMarkerThem
       throw new Error('图表立标主题大屏地址无效: ' + key);
     }
     const normalized = field.trim();
+    if (normalized.startsWith('/')) {
+      if (!isControlledDataPlatformRelativeUrl(normalized)) {
+        throw new Error('图表立标主题大屏地址无效: ' + key);
+      }
+      return normalized;
+    }
     let url: URL;
     try { url = new URL(normalized); } catch { throw new Error('图表立标主题大屏地址无效: ' + key); }
     if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('图表立标主题大屏仅支持 HTTP(S) 地址');
@@ -136,10 +143,19 @@ export function normalizeChartMarkerThemeScreen(value: unknown): ChartMarkerThem
 
 export const CHART_MARKER_SCENE_URL_MAX_LENGTH = 4096;
 
-/** 发布地址不得包含账号密码或浏览器可能忽略的控制字符。 */
+/** 发布地址不得包含账号密码或浏览器可能忽略的控制字符；支持 HTTP(S) 与同源中台相对地址。 */
 export function parseChartMarkerSceneUrl(value: string): string | null {
   if (value.length > CHART_MARKER_SCENE_URL_MAX_LENGTH || /[\u0000-\u001f\u007f]/.test(value)) return null;
   const normalized = value.trim();
+  if (normalized.startsWith('/')) {
+    return isControlledDataPlatformRelativeUrl(normalized, {
+      allowScreenRoutes: true,
+      allowApiPaths: false,
+      allowDigitalTwinPaths: true,
+    })
+      ? normalized
+      : null;
+  }
   if (!/^https?:\/\//i.test(normalized) || normalized.includes(String.fromCharCode(92))) return null;
   try {
     const url = new URL(normalized);
@@ -190,11 +206,21 @@ const ENUM_VALUES = {
   driveMode: ['none', 'data'], clickAction: ['none', 'focus', 'refresh'],
 } as const;
 
-/** 允许未配置状态和带查询参数的直链，拒绝本机路径、临时地址及内嵌账号密码。 */
+/** 允许未配置状态、带查询参数的直链及同源中台受控视频/文件相对地址，拒绝本机路径、临时地址及内嵌账号密码。 */
 export function normalizeChartMarkerVideoUrl(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) return '';
   if (trimmed.length > 4096) throw new Error('视频地址不能超过 4096 个字符');
+  if (trimmed.startsWith('/')) {
+    if (!isControlledDataPlatformRelativeUrl(trimmed, {
+      allowScreenRoutes: false,
+      allowApiPaths: true,
+      allowDigitalTwinPaths: true,
+    })) {
+      throw new Error('视频地址须为不含账号密码的 HTTP(S) 视频直链');
+    }
+    return trimmed;
+  }
   try {
     const url = new URL(trimmed);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.href.length > 4096) throw new Error();

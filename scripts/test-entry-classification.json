@@ -7276,7 +7276,7 @@
     },
     {
       "file": "tests/editor/chartMarkerSurfaceBridge.test.ts",
-      "sha256": "b00969488ab23dc27820d50c8d12f018382cf3ce826bceee20c567852e2350bf",
+      "sha256": "4c958bb248529376ac514f36484dace067240ed387f7994d8eee4be247721cd4",
       "disposition": "node-contract",
       "domain": "effects",
       "command": "node --experimental-transform-types --test --test-concurrency=1 tests/editor/chartMarkerSurfaceBridge.test.ts",
@@ -7395,7 +7395,7 @@
     },
     {
       "file": "tests/editor/chartMarkerVideo.test.mjs",
-      "sha256": "8330c0614abc32cd6adea46bc171af2b396c758e4637988b6d989ee1d31dbb0a",
+      "sha256": "ea83e8f61059181a5a7ee969b1f8021cccd72e0055164ee68bc6edaca42d769c",
       "disposition": "node-contract",
       "domain": "effects",
       "command": "node --experimental-transform-types --test --test-concurrency=1 tests/editor/chartMarkerVideo.test.mjs",
@@ -7846,7 +7846,7 @@
     },
     {
       "file": "tests/editor/dataPlatformScreenOverlay.test.ts",
-      "sha256": "75dd7ecd8ced5b5499c6f18230fbe284b3a054e4aa5c1dcb347236b8211bd0f7",
+      "sha256": "c95026fea0bd90f9019ced59ecc8e2d1506b212959b0f32349dca2dc97ef6673",
       "disposition": "node-contract",
       "domain": "effects",
       "command": "node --experimental-transform-types --test --test-concurrency=1 tests/editor/dataPlatformScreenOverlay.test.ts",
@@ -7881,7 +7881,7 @@
     },
     {
       "file": "tests/editor/dataPlatformScreenScene.test.ts",
-      "sha256": "45d48fce9689d137333a0ee895c7e666d2251e52c433f8e91374477895624160",
+      "sha256": "84d50b42a32efb4c704ad1c2ffb7a453e37663fac88b6f1b2bf224ab29a34ebd",
       "disposition": "node-contract",
       "domain": "effects",
       "command": "node --experimental-transform-types --test --test-concurrency=1 tests/editor/dataPlatformScreenScene.test.ts",

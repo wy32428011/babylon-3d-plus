@@ -30,7 +30,25 @@ import {
   type HistoryReplayRuntimeHost,
 } from '../../src/player/history/HistoryReplayController.ts';
 import type { HistoryReadApi } from '../../src/player/history/historyReadContract.ts';
-import { TwinHistoryReadApi } from '../../src/player/history/historyReadClient.ts';
+import {
+  TwinHistoryReadApi,
+  buildHistoryReadEndpointUrl,
+} from '../../src/player/history/historyReadClient.ts';
+
+test('历史中台客户端在根路径与外网子路径反代下均正确拼接只读查询端点', () => {
+  assert.equal(
+    buildHistoryReadEndpointUrl(null, '/coverage', 'https://outer.example.com/digital-twin/projects/123/'),
+    '/api/v1/twin-history/coverage',
+  );
+  assert.equal(
+    buildHistoryReadEndpointUrl(null, '/coverage', 'https://outer.example.com/subpath/digital-twin/projects/123/'),
+    '/subpath/api/v1/twin-history/coverage',
+  );
+  assert.equal(
+    buildHistoryReadEndpointUrl('https://outer.example.com/subpath', '/keyframe'),
+    'https://outer.example.com/subpath/api/v1/twin-history/keyframe',
+  );
+});
 
 test('历史中台客户端保留未加引号的长 ID，并以字符串发送项目 ID', async () => {
   const originalFetch = globalThis.fetch;

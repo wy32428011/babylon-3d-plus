@@ -104,7 +104,7 @@ test('项目大屏同步将 hash-only 展示地址解析到页面地址，API �
   }
 });
 
-test('大屏缺少展示地址时按页面地址和 screenId 生成预览页', async () => {
+test('大屏缺少展示地址时：未发布大屏编辑态回退预览页，已发布大屏优先指向发布页', async () => {
   const projectRoot = await mkdtemp(path.join(tmpdir(), 'zending-chart-default-screen-url-'));
   try {
     const result = await executeDataPlatformChartSync({
@@ -112,7 +112,23 @@ test('大屏缺少展示地址时按页面地址和 screenId 生成预览页', a
       webBaseUrl: 'http://192.168.50.34:8001',
       projectId: PROJECT_ID,
       projectRoot,
-      requestPage: async () => page([screen({ screenUrl: null, thumbnailUrl: null })]),
+      requestPage: async () => page([
+        screen({ screenUrl: null, thumbnailUrl: null }),
+        screen({
+          screenId: '2054201280000000201',
+          screenName: '已发布总览',
+          screenUrl: null,
+          thumbnailUrl: null,
+          publishStatus: 'PUBLISHED',
+        }),
+        screen({
+          screenId: '2054201280000000202',
+          screenName: '带发布链接大屏',
+          screenUrl: null,
+          publishedUrl: '/#/bigscreen-designer/published/2054201280000000202?mode=live',
+          thumbnailUrl: null,
+        }),
+      ]),
     });
 
     assert.equal(
@@ -120,6 +136,14 @@ test('大屏缺少展示地址时按页面地址和 screenId 生成预览页', a
       'http://192.168.50.34:8001/#/bigscreen-designer/preview/2054201280000000200',
     );
     assert.equal(result.charts[0]?.thumbnailUrl, undefined);
+    assert.equal(
+      result.charts[1]?.screenUrl,
+      'http://192.168.50.34:8001/#/bigscreen-designer/published/2054201280000000201',
+    );
+    assert.equal(
+      result.charts[2]?.screenUrl,
+      'http://192.168.50.34:8001/#/bigscreen-designer/published/2054201280000000202?mode=live',
+    );
   } finally {
     await rm(projectRoot, { recursive: true, force: true });
   }

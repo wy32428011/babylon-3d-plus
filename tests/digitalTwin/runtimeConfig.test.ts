@@ -155,6 +155,28 @@ test('特效服务根地址按 runtimeConfigEndpoint 推导子路径与跨源根
     ),
     null,
   );
+  assert.equal(
+    runtimeConfigModule.resolveEffectDataServiceBaseUrl(
+      basePlayerConfig('/api/v1/digital-twin/runtime-config/detail'),
+      null,
+      'https://outer.example.com/subpath/digital-twin/projects/1001/',
+    ),
+    'https://outer.example.com/subpath',
+  );
+  assert.equal(
+    resolveBrowserFetchUrl(
+      '/api/v1/dataflow/open/inventory/parent?storageKey=all',
+      'https://outer.example.com/subpath/digital-twin/projects/1001/',
+    ),
+    'https://outer.example.com/subpath/api/v1/dataflow/open/inventory/parent?storageKey=all',
+  );
+  assert.equal(
+    resolveBrowserMqttUrl(
+      '/mqtt?client=viewer',
+      'https://outer.example.com/subpath/digital-twin/projects/1001/',
+    ),
+    'wss://outer.example.com/subpath/mqtt?client=viewer',
+  );
 });
 
 test('项目扩展配置 configJson.effects.apiBaseUrl 可显式覆盖特效服务根地址并拒绝凭据和查询参数', () => {

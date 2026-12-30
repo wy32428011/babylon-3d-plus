@@ -9,6 +9,7 @@ import { sanitizeModelGeneratorTarget } from './modelGenerator';
 import { isPoiEffectKind, sanitizePoiEffectComponent } from './poiEffect';
 import { matchesModelTypeReference, modelTypePathKey } from '../../../electron/shared/modelTypeIdentity';
 import { getClickEventModelResourceKey } from '../../../electron/shared/clickEventModelIdentity';
+import { isControlledDataPlatformRelativeUrl } from '../../../electron/shared/dataPlatformPublishedUrl.ts';
 
 export type AlarmTarget = { id: string; model: ModelGeneratorTarget | null; entityId: string };
 export type AlarmManagerComponent = {
@@ -74,6 +75,12 @@ function model(value: unknown): ModelGeneratorTarget | null {
 export function normalizeAlarmContentUrl(value: unknown): string {
   const raw = text(value, 2048).trim();
   if (!raw) return '';
+  if (raw.startsWith('/')) {
+    if (!isControlledDataPlatformRelativeUrl(raw)) {
+      throw new Error('内容地址仅支持不带凭据的 HTTP(S) 地址或同源中台受控路径');
+    }
+    return raw;
+  }
   const url = new URL(raw);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('内容地址仅支持不带凭据的 HTTP(S) 地址');
   return raw;

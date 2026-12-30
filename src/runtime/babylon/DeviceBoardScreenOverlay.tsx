@@ -11,6 +11,10 @@ import {
   createDeviceBoardSetParamsMessage,
   isDeviceBoardReadyMessage,
 } from './deviceBoardScreenBridge';
+import {
+  resolveRuntimePublishedUrl,
+  resolveUrlOriginSafe,
+} from '../../../electron/shared/dataPlatformPublishedUrl.ts';
 
 type PooledDomSlot = {
   slotId: string;
@@ -44,6 +48,7 @@ export type DeviceBoardScreenOverlayProps = {
   canvas: HTMLCanvasElement | null;
   active: boolean;
   interactive?: boolean;
+  publishedRuntime?: boolean;
 };
 
 const POSITION_JITTER_THRESHOLD_PX = 0.25;
@@ -63,12 +68,15 @@ export function DeviceBoardScreenOverlay({
   canvas,
   active,
   interactive = true,
+  publishedRuntime = false,
 }: DeviceBoardScreenOverlayProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const activeRef = useRef(active);
   const interactiveRef = useRef(interactive);
+  const publishedRuntimeRef = useRef(publishedRuntime);
   activeRef.current = active;
   interactiveRef.current = interactive;
+  publishedRuntimeRef.current = publishedRuntime;
   const [popup, setPopup] = useState<PopupState | null>(null);
 
   useEffect(() => {
@@ -95,6 +103,12 @@ export function DeviceBoardScreenOverlay({
     const scratchOffsetProjected = new Vector3();
     const scratchRight = new Vector3();
 
+    const resolveBaseScreenUrl = (rawUrl: string): string => (
+      publishedRuntimeRef.current
+        ? resolveRuntimePublishedUrl(rawUrl, { publishedRuntime: true })
+        : rawUrl
+    );
+
     const openPopupForBoard = (
       board: Pick<PickedDeviceFloatingBoard, 'assetCode' | 'deviceNo' | 'deviceType' | 'screen' | 'interactionMode'>,
     ) => {
@@ -103,7 +117,7 @@ export function DeviceBoardScreenOverlay({
         assetCode: board.assetCode,
         deviceNo: board.deviceNo,
         deviceType: board.deviceType,
-      });
+      }, { publishedRuntime: publishedRuntimeRef.current });
       if (!url) return;
       setPopup({
         title: `${board.screen.name} · ${board.assetCode || board.deviceNo}`,
@@ -136,9 +150,9 @@ export function DeviceBoardScreenOverlay({
         deviceNo: item.deviceNo,
         deviceType: item.deviceType,
         targetId: item.targetId,
-      });
+      }, { publishedRuntime: publishedRuntimeRef.current });
       if (!initialUrl) return null;
-      const screenOrigin = new URL(initialUrl).origin;
+      const screenOrigin = resolveUrlOriginSafe(initialUrl);
       const host = document.createElement('div');
       host.dataset.deviceBoardPoolSlot = slotId;
       host.style.cssText = [
@@ -170,7 +184,7 @@ export function DeviceBoardScreenOverlay({
 
       const domSlot: PooledDomSlot = {
         slotId,
-        baseScreenUrl: item.screen.screenUrl,
+        baseScreenUrl: resolveBaseScreenUrl(item.screen.screenUrl),
         screenOrigin,
         host,
         iframe,
@@ -276,7 +290,7 @@ export function DeviceBoardScreenOverlay({
       const items = runtime.getDeviceFloatingBoardScreenItems();
       const itemByKey = new Map(items.map((item) => [item.key, item]));
       const reconciled = allocator.reconcile(
-        items.map((item) => ({ key: item.key, baseScreenUrl: item.screen.screenUrl })),
+        items.map((item) => ({ key: item.key, baseScreenUrl: resolveBaseScreenUrl(item.screen.screenUrl) })),
       );
 
       for (const evicted of reconciled.evicted) {

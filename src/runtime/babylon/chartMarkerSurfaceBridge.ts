@@ -15,8 +15,9 @@ export function getChartMarkerSurfaceSize(width: number, height: number): { widt
   return { width: Math.max(1, Math.floor(w * factor)), height: Math.max(1, Math.floor(h * factor)) };
 }
 
-export function createChartMarkerSurfaceUrl(screenUrl: string): string {
-  const url = new URL(screenUrl);
+export function createChartMarkerSurfaceUrl(screenUrl: string, baseUrl?: string): string {
+  const effectiveBase = baseUrl ?? (typeof window === 'undefined' ? 'http://localhost/' : window.location.href);
+  const url = new URL(screenUrl, effectiveBase);
   url.searchParams.set('zending3dSurface', '1');
   return url.href;
 }

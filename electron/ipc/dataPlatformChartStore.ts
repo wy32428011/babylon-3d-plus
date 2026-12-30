@@ -278,7 +278,15 @@ function createScreenEntry(
   const screenId = normalizePositiveIdentifier(screen.screenId, `第 ${screenIndex + 1} 项 screenId（大屏 ID）`);
   const screenName = normalizeRequiredText(screen.screenName, `第 ${screenIndex + 1} 项大屏名称`, 256);
   const screenCode = normalizeOptionalText(screen.screenCode, 256);
-  const screenUrl = normalizeScreenUrlOrDefault(screen.screenUrl, screenId, baseUrl, webBaseUrl);
+  const preferredScreenUrl = resolveRawScreenUrlFromRecord(screen);
+  const preferPublishedRoute = isPublishedScreenRecord(screen);
+  const screenUrl = normalizeScreenUrlOrDefault(
+    preferredScreenUrl,
+    screenId,
+    baseUrl,
+    webBaseUrl,
+    preferPublishedRoute,
+  );
   const thumbnailUrl = normalizeOptionalHttpUrl(screen.thumbnailUrl, baseUrl);
   return {
     id: `${SCREEN_ID_PREFIX}${projectId}:${screenId}`,
@@ -291,6 +299,29 @@ function createScreenEntry(
     name: screenName,
     chartType: 'SCREEN',
   };
+}
+
+/** 优先读取已发布大屏地址字段，避免已发布大屏被误回退到需登录的预览地址。 */
+function resolveRawScreenUrlFromRecord(screen: Record<string, unknown>): unknown {
+  if (typeof screen.screenUrl === 'string' && screen.screenUrl.trim()) return screen.screenUrl;
+  if (typeof screen.publishedUrl === 'string' && screen.publishedUrl.trim()) return screen.publishedUrl;
+  if (typeof screen.publishedScreenUrl === 'string' && screen.publishedScreenUrl.trim()) return screen.publishedScreenUrl;
+  return screen.screenUrl;
+}
+
+/** 识别中台大屏元数据中的已发布状态标记；无发布标记时编辑态继续兼容预览兜底。 */
+function isPublishedScreenRecord(screen: Record<string, unknown>): boolean {
+  if (screen.published === true || screen.isPublished === true) return true;
+  const status = typeof screen.publishStatus === 'string'
+    ? screen.publishStatus.trim().toUpperCase()
+    : typeof screen.status === 'string'
+      ? screen.status.trim().toUpperCase()
+      : '';
+  if (status === 'PUBLISHED' || status === 'ONLINE') return true;
+  const publishedVersion = screen.publishedVersionId ?? screen.currentPublishedVersionId ?? screen.latestPublishedVersionId;
+  if (typeof publishedVersion === 'string' && POSITIVE_IDENTIFIER_PATTERN.test(publishedVersion.trim())) return true;
+  if (typeof publishedVersion === 'number' && Number.isSafeInteger(publishedVersion) && publishedVersion > 0) return true;
+  return false;
 }
 
 function normalizeChartEntry(
@@ -564,12 +595,13 @@ function normalizeScreenUrl(
   return rebaseLegacyHashScreenUrl(resolved, apiBaseUrl, webBaseUrl) ?? resolved;
 }
 
-/** 中台未回显页面地址时，按已校验的大屏 ID生成预览页；显式非法地址仍保持无预览。 */
+/** 中台未回显页面地址时，已发布大屏优先指向发布页，未发布大屏编辑态回退预览页；显式非法地址保持无预览。 */
 function normalizeScreenUrlOrDefault(
   value: unknown,
   screenId: string,
   apiBaseUrl?: string,
   webBaseUrl?: string,
+  preferPublished = false,
 ): string | undefined {
   const normalized = normalizeScreenUrl(value, apiBaseUrl, webBaseUrl);
   if (normalized !== undefined) return normalized;
@@ -577,9 +609,10 @@ function normalizeScreenUrlOrDefault(
 
   const pageBaseUrl = webBaseUrl ?? apiBaseUrl;
   if (!pageBaseUrl) return undefined;
+  const routeSegment = preferPublished ? 'published' : 'preview';
   try {
     const generated = new URL(
-      `${pageBaseUrl.replace(/\/+$/, '')}/#/bigscreen-designer/preview/${screenId}`,
+      `${pageBaseUrl.replace(/\/+$/, '')}/#/bigscreen-designer/${routeSegment}/${screenId}`,
     );
     return (generated.protocol === 'http:' || generated.protocol === 'https:')
       && !generated.username

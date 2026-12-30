@@ -1,6 +1,7 @@
 import type { ChartMarkerComponent } from '../../editor/model/components';
 import type { ChartMarkerTextureFrame } from './chartMarkerContent';
 import { CHART_MARKER_SURFACE_CHANNEL, getChartMarkerSurfaceSize, parseChartMarkerSurfaceResponse } from './chartMarkerSurfaceBridge';
+import { resolveUrlOriginSafe } from '../../../electron/shared/dataPlatformPublishedUrl.ts';
 
 /** 网页只保留一个运行实例；拉取帧有界串行，过期的异步解码不会覆盖新内容。 */
 export function createChartMarkerRingMedia(iframe: HTMLIFrameElement | null, video?: HTMLVideoElement) {
@@ -103,7 +104,7 @@ export function createChartMarkerRingMedia(iframe: HTMLIFrameElement | null, vid
       if (disposed) return frame;
       resize(style);
       frame.repeats = style.ringRepeat;
-      screenOrigin = url ? new URL(url).origin : '';
+      screenOrigin = url ? resolveUrlOriginSafe(url) : '';
       const now = performance.now();
       if (video) {
         if (!active) { drawStatus('视频已配置，运行后自动播放'); return frame; }

@@ -7,6 +7,7 @@ import {
 import { fetchRuntimeAsset } from '../runtime/assets/runtimeAssetFetch';
 import { readUtf8ResponseText } from '../shared/text/strictUtf8';
 import { parseDataPlatformJson } from '../../electron/shared/dataPlatformJson.ts';
+import { resolveDigitalTwinRuntimeConfigEndpointUrl } from '../../electron/shared/dataPlatformPublishedUrl.ts';
 import { resolveInspectionModelVersionUrl } from './inspectionModelVersionAsset';
 import {
   parseDeploymentAssetManifest,
@@ -37,7 +38,11 @@ export async function initializeInspectionRuntime(signal: AbortSignal): Promise<
   let allowedParentOrigins: string[] = [];
   let projectRuntimeConfig: DigitalTwinProjectRuntimeConfig | null = null;
   if (baseConfig.digitalTwin) {
-    const response = await fetch(new URL(baseConfig.digitalTwin.runtimeConfigEndpoint, document.baseURI), {
+    const endpoint = resolveDigitalTwinRuntimeConfigEndpointUrl(
+      baseConfig.digitalTwin.runtimeConfigEndpoint,
+      document.baseURI,
+    );
+    const response = await fetch(endpoint, {
       method: 'POST',
       cache: 'no-store',
       headers: {

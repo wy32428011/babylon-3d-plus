@@ -29,6 +29,7 @@ import {
   isLargeScenePerformanceProfileId,
   type LargeScenePerformanceProfileId,
 } from '../runtime/babylon/largeScenePerformanceProfile';
+import { resolveDigitalTwinRuntimeConfigEndpointUrl } from '../../electron/shared/dataPlatformPublishedUrl.ts';
 
 /** Web Viewer 启动配置。 */
 export type PlayerRuntimeConfig = {
@@ -213,7 +214,7 @@ export function resolveEffectDataServiceBaseUrl(
 
   let resolved: URL;
   try {
-    resolved = new URL(endpoint, baseUri);
+    resolved = resolveDigitalTwinRuntimeConfigEndpointUrl(endpoint, baseUri);
   } catch {
     return null;
   }

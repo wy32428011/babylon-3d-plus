@@ -11,11 +11,19 @@ test('环形帧尺寸保留比例且有界', () => {
   }
 });
 
-test('嵌入曲面模式保留原有路由、查询与hash', () => {
+test('嵌入曲面模式保留原有路由、查询与hash，并支持站内相对路径', () => {
   const url = new URL(createChartMarkerSurfaceUrl('https://example.test/?project=1#/screen/2?mode=live'));
   assert.equal(url.searchParams.get('zending3dSurface'), '1');
   assert.equal(url.searchParams.get('project'), '1');
   assert.equal(url.hash, '#/screen/2?mode=live');
+
+  const relativeUrl = new URL(createChartMarkerSurfaceUrl(
+    '/#/bigscreen-designer/published/202?mode=live',
+    'https://outer.example.com/digital-twin/projects/123/',
+  ));
+  assert.equal(relativeUrl.origin, 'https://outer.example.com');
+  assert.equal(relativeUrl.searchParams.get('zending3dSurface'), '1');
+  assert.equal(relativeUrl.hash, '#/bigscreen-designer/published/202?mode=live');
 });
 
 test('仅接受当前请求的受限位图帧，拒绝任意URL、未知字段和超大内容', () => {

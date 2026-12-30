@@ -1,4 +1,5 @@
 import { parseDataPlatformJson } from '../../../electron/shared/dataPlatformJson.ts';
+import { applyDataPlatformMountPrefix } from '../../../electron/shared/dataPlatformPublishedUrl.ts';
 import type {
   HistoryCoverageRequest,
   HistoryCoverageResponse,
@@ -23,9 +24,13 @@ export class HistoryReadServiceError extends Error {
   }
 }
 
-function buildEndpointUrl(apiBaseUrl: string | null | undefined, actionPath: string): string {
+export function buildHistoryReadEndpointUrl(
+  apiBaseUrl: string | null | undefined,
+  actionPath: string,
+  pageBaseUrl?: string,
+): string {
   const base = (apiBaseUrl ?? '').trim().replace(/\/+$/u, '');
-  if (!base) return `${DEFAULT_PREFIX}${actionPath}`;
+  if (!base) return `${applyDataPlatformMountPrefix(DEFAULT_PREFIX, pageBaseUrl)}${actionPath}`;
   if (base.endsWith('/api/v1/twin-history')) return `${base}${actionPath}`;
   if (base.endsWith('/api/v1')) return `${base}/twin-history${actionPath}`;
   if (base.endsWith('/api')) return `${base}/v1/twin-history${actionPath}`;
@@ -41,7 +46,7 @@ export class TwinHistoryReadApi implements HistoryReadApi {
   }
 
   async #post<T>(path: string, body: object, signal: AbortSignal): Promise<T> {
-    const url = buildEndpointUrl(this.#apiBaseUrl, path);
+    const url = buildHistoryReadEndpointUrl(this.#apiBaseUrl, path);
     const response = await fetch(url, {
       method: 'POST',
       credentials: 'same-origin',

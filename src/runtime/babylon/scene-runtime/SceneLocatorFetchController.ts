@@ -9,6 +9,10 @@ import { sanitizeFetchSyncIntervalSeconds, type FetchConfig } from '../../../edi
 import { LocatorFetchRuntime, type FetchContainerRecord, type FetchSharedMaterialPool } from '../LocatorFetchRuntime';
 import { readUtf8ResponseText } from '../../../shared/text/strictUtf8';
 import {
+  applyDataPlatformMountPrefix,
+  sanitizeDataPlatformUrlForPublish,
+} from '../../../../electron/shared/dataPlatformPublishedUrl.ts';
+import {
   createModelGeneratorTargetSignature,
   createRuntimeModelAssetFromTarget,
   sanitizeModelAssetTemplate,
@@ -59,15 +63,22 @@ export function createFetchInventoryRequest(
   rows: string[],
   signal: AbortSignal,
   pageBaseUrl?: string,
+  options?: { publishedRuntime?: boolean },
 ): { url: string; init: RequestInit } {
   const headers: Record<string, string> = {};
   if (fetchConfig.apiKey) headers['X-API-Key'] = fetchConfig.apiKey;
-  const rawUrl = fetchConfig.url.trim();
+  const normalizedInput = fetchConfig.url.trim();
+  const rawUrl = options?.publishedRuntime && normalizedInput
+    ? sanitizeDataPlatformUrlForPublish(normalizedInput, { skipScreenRouteRewrite: true })
+    : normalizedInput;
   const isRootRelative = rawUrl.startsWith('/');
   if (rawUrl.startsWith('//') || (isRootRelative && rawUrl.includes('\\'))) {
     throw new Error('Fetch 地址不允许使用协议相对或包含反斜杠的相对 URL。');
   }
   const baseUrl = resolveFetchRequestBaseUrl(pageBaseUrl);
+  const effectiveRelativeUrl = isRootRelative && baseUrl
+    ? applyDataPlatformMountPrefix(rawUrl, baseUrl)
+    : rawUrl;
 
   if (fetchConfig.method === 'GET') {
     if (isRootRelative && !baseUrl) {
@@ -82,7 +93,7 @@ export function createFetchInventoryRequest(
         init: { method: 'GET', headers, signal },
       };
     }
-    const url = new URL(rawUrl, baseUrl);
+    const url = new URL(isRootRelative ? effectiveRelativeUrl : rawUrl, baseUrl);
     if (isRootRelative && baseUrl && url.origin !== new URL(baseUrl).origin) {
       throw new Error('Fetch 相对地址不允许跨出当前页面同源。');
     }
@@ -94,7 +105,7 @@ export function createFetchInventoryRequest(
   headers['Content-Type'] = 'application/json; charset=utf-8';
   let postUrl = rawUrl;
   if (isRootRelative && baseUrl) {
-    const resolved = new URL(rawUrl, baseUrl);
+    const resolved = new URL(effectiveRelativeUrl, baseUrl);
     if (resolved.origin !== new URL(baseUrl).origin) {
       throw new Error('Fetch 相对地址不允许跨出当前页面同源。');
     }

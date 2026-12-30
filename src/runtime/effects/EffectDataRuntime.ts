@@ -2,6 +2,7 @@ import type { EffectDataBinding, EffectDeviceIdentity } from '../../editor/model
 import { deviceTelemetryStore, parseDeviceTelemetryMessage, type DeviceTelemetryStore } from '../mqtt/deviceTelemetry';
 import { effectDataEndpoint, validateEffectDataRequest, type EffectDataRequest } from '../../../electron/shared/effectDataContract';
 import { parseDataPlatformJson } from '../../../electron/shared/dataPlatformJson.ts';
+import { extractDataPlatformMountPrefix } from '../../../electron/shared/dataPlatformPublishedUrl.ts';
 
 export type EffectDataResult = {
   status: 'static' | 'waiting' | 'online' | 'stale' | 'missing' | 'invalid' | 'error';
@@ -72,7 +73,10 @@ async function browserTransport(request: EffectDataRequest, signal: AbortSignal)
     finally { signal.removeEventListener('abort', cancel); }
   }
   const { path, body } = effectDataEndpoint(request);
-  const base = transportContext.apiBaseUrl || (typeof location !== 'undefined' ? location.origin : '');
+  const fallbackBase = typeof location !== 'undefined'
+    ? `${location.origin}${extractDataPlatformMountPrefix(location.href)}`
+    : '';
+  const base = transportContext.apiBaseUrl || fallbackBase;
   if (!base) throw new Error('尚未配置特效数据服务地址。');
   const url = new URL(path, `${safeBaseUrl(base).toString().replace(/\/+$/, '')}/`);
   const response = await fetch(url, { method: 'POST', redirect: 'error', credentials: 'same-origin', cache: 'no-store',

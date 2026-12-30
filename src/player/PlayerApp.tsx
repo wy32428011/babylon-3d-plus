@@ -164,6 +164,7 @@ import {
 } from './playerPerformanceDiagnostics';
 import type { VramBudgetSnapshot } from '../runtime/assets/vramBudgetLedger';
 import { resolvePublishedFetchConfig, startPublishedFetchDrive } from './publishedFetchDrive';
+import { resolveRuntimePublishedUrl } from '../../electron/shared/dataPlatformPublishedUrl.ts';
 import { normalizeHistoryReplaySettings } from '../runtime/history/historyReplayContract';
 import {
   applyDigitalTwinRuntimeConfig,
@@ -971,6 +972,15 @@ export function PlayerApp() {
             projectRuntimeConfig,
             document.baseURI,
           );
+        } else if (sceneDocument.fetchConfig.url) {
+          sceneDocument.fetchConfig = {
+            ...sceneDocument.fetchConfig,
+            url: resolveRuntimePublishedUrl(sceneDocument.fetchConfig.url, {
+              publishedRuntime: true,
+              pageBaseUrl: document.baseURI,
+              skipScreenRouteRewrite: true,
+            }),
+          };
         }
         if (projectRuntimeConfig) {
           (globalThis as typeof globalThis & { __ZENDING_DIGITAL_TWIN_CONFIG__?: Record<string, unknown> })
@@ -1345,19 +1355,23 @@ export function PlayerApp() {
             },
             allowSceneSwitch,
             navigateScene: (url, target) => {
+              const resolvedUrl = resolveRuntimePublishedUrl(url, {
+                publishedRuntime: true,
+                pageBaseUrl: document.baseURI,
+              });
               if (target === 'new-window') {
-                const opened = openChartMarkerSceneInNewWindow(url);
-                if (!opened) setChartMarkerFallbackUrl(url);
+                const opened = openChartMarkerSceneInNewWindow(resolvedUrl);
+                if (!opened) setChartMarkerFallbackUrl(resolvedUrl);
                 return opened;
               }
               if (window.parent === window) {
-                try { window.location.assign(url); return true; } catch { setChartMarkerFallbackUrl(url); return false; }
+                try { window.location.assign(resolvedUrl); return true; } catch { setChartMarkerFallbackUrl(resolvedUrl); return false; }
               }
-              const accepted = interactionController?.navigateScene(url, (message) => {
-                setChartMarkerFallbackUrl(url);
+              const accepted = interactionController?.navigateScene(resolvedUrl, (message) => {
+                setChartMarkerFallbackUrl(resolvedUrl);
                 setChartMarkerError(message);
               }) ?? false;
-              if (!accepted) setChartMarkerFallbackUrl(url);
+              if (!accepted) setChartMarkerFallbackUrl(resolvedUrl);
               return accepted;
             },
             reportError: setChartMarkerError,
@@ -1819,6 +1833,7 @@ export function PlayerApp() {
         <Suspense fallback={null}>
           <DataPlatformScreenOverlay
             canvas={canvasRef.current}
+            publishedRuntime
             runtime={runtimeRef.current}
             onCommand={handleDataPlatformScreenCommand}
             selectedEntityIds={viewerSelectedEntityIds}
@@ -1832,6 +1847,7 @@ export function PlayerApp() {
             active
             canvas={canvasRef.current}
             interactive
+            publishedRuntime
             runtime={runtimeRef.current}
             scene={viewportRef.current.scene}
           />
@@ -1841,6 +1857,7 @@ export function PlayerApp() {
         <Suspense fallback={null}>
           <DataPlatformViewportScreenOverlay
             interactive
+            publishedRuntime
             onCommand={handleViewportDataPlatformScreenCommand}
             screen={viewportScreen}
             selectedEntityIds={viewerSelectedEntityIds}

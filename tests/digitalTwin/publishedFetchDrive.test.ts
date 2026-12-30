@@ -132,3 +132,41 @@ test('发布 Viewer 将中台或包内的同源相对 Fetch 地址按当前页�
     );
   }
 });
+
+test('发布 Viewer 兼容旧发布包残留的内网中台 Fetch 地址以及外网子路径反代前缀', () => {
+  const legacyIntranetFetch = resolvePublishedFetchConfig(
+    {
+      ...PUBLISHED_FETCH_CONFIG,
+      url: 'http://192.168.1.20:8000/api/v1/dataflow/open/inventory/parent?storageKey=all',
+    },
+    null,
+    'https://outer.example.com/digital-twin/projects/123/',
+  );
+  assert.equal(
+    legacyIntranetFetch.url,
+    'https://outer.example.com/api/v1/dataflow/open/inventory/parent?storageKey=all',
+  );
+
+  const subpathLegacyFetch = resolvePublishedFetchConfig(
+    {
+      ...PUBLISHED_FETCH_CONFIG,
+      url: 'http://192.168.1.20:8000/api/v1/dataflow/open/inventory/parent?storageKey=all',
+    },
+    null,
+    'https://outer.example.com/subpath/digital-twin/projects/123/',
+  );
+  assert.equal(
+    subpathLegacyFetch.url,
+    'https://outer.example.com/subpath/api/v1/dataflow/open/inventory/parent?storageKey=all',
+  );
+
+  const subpathRelativeRuntimeFetch = resolvePublishedFetchConfig(
+    PUBLISHED_FETCH_CONFIG,
+    createRuntimeConfig('/api/v1/dataflow/open/inventory/parent?storageKey=all'),
+    'https://outer.example.com/subpath/digital-twin/releases/123/5/',
+  );
+  assert.equal(
+    subpathRelativeRuntimeFetch.url,
+    'https://outer.example.com/subpath/api/v1/dataflow/open/inventory/parent?storageKey=all',
+  );
+});

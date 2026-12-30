@@ -1,6 +1,7 @@
 import type { FetchConfig } from '../editor/model/SceneDocument';
 import type { DigitalTwinProjectRuntimeConfig } from './runtimeConfig';
 import { resolveBrowserFetchUrl } from './runtimeConfigSecurity.ts';
+import { sanitizeDataPlatformUrlForPublish } from '../../electron/shared/dataPlatformPublishedUrl.ts';
 
 type FetchDriveRuntime = {
   handleFetchDriveEvent(fetchConfig: FetchConfig): Promise<void>;
@@ -18,7 +19,10 @@ export function resolvePublishedFetchConfig(
   pageBaseUrl?: string,
 ): FetchConfig {
   const rawUrl = runtimeConfig?.apiBaseUrl ?? publishedFetchConfig.url;
-  const url = rawUrl ? resolveBrowserFetchUrl(rawUrl, pageBaseUrl) : '';
+  const sanitizedUrl = rawUrl
+    ? sanitizeDataPlatformUrlForPublish(rawUrl, { skipScreenRouteRewrite: true })
+    : '';
+  const url = sanitizedUrl ? resolveBrowserFetchUrl(sanitizedUrl, pageBaseUrl) : '';
   return {
     url,
     apiKey: '',

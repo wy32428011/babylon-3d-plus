@@ -18,6 +18,10 @@ import {
   parseDataPlatformScreenCommand,
   type DataPlatformScreenCommand,
 } from './dataPlatformScreenBridge';
+import {
+  resolveRuntimePublishedUrl,
+  resolveUrlOriginSafe,
+} from '../../../electron/shared/dataPlatformPublishedUrl.ts';
 
 const OVERLAY_BASE_SIZE_PX = 1000;
 const IFRAME_FALLBACK_TIMEOUT_MS = 8000;
@@ -230,10 +234,31 @@ type OverlayEntry = {
   dispose: () => void;
 };
 
-function createOverlayEntry(root: HTMLElement, item: DataPlatformScreenOverlayItem): OverlayEntry {
+/** 统一解析大屏/立标运行期地址；发布态自动兼容旧发布包残留的内网地址与 `/preview/` 路由。 */
+export function resolveDataPlatformOverlayItemUrl(
+  item: Pick<DataPlatformScreenOverlayItem, 'screenUrl' | 'markerStyle' | 'alarmMediaType'>,
+  publishedRuntime: boolean,
+  pageBaseUrl?: string,
+): string | undefined {
+  if (!item.screenUrl) return undefined;
+  const videoMode = item.markerStyle?.contentType === 'video' || item.alarmMediaType === 'video';
+  const resolved = resolveRuntimePublishedUrl(item.screenUrl, {
+    publishedRuntime,
+    pageBaseUrl,
+    skipScreenRouteRewrite: videoMode,
+  });
+  return resolved || undefined;
+}
+
+function createOverlayEntry(
+  root: HTMLElement,
+  item: DataPlatformScreenOverlayItem,
+  publishedRuntime: boolean,
+): OverlayEntry {
   const ringMode = item.markerStyle?.panelShape === 'ring';
   const builtinMode = item.markerStyle?.contentType === 'builtin';
   const videoMode = item.markerStyle?.contentType === 'video' || item.alarmMediaType === 'video';
+  const effectiveScreenUrl = resolveDataPlatformOverlayItemUrl(item, publishedRuntime);
   const factor = builtinMode || videoMode ? 1 : 6;
   const inset = item.chartMarker ? (videoMode ? 3 : 16) : 0;
   const width = item.markerStyle ? item.markerStyle.width * factor : item.chartMarker ? 1920 : OVERLAY_BASE_SIZE_PX;
@@ -291,7 +316,7 @@ function createOverlayEntry(root: HTMLElement, item: DataPlatformScreenOverlayIt
   if (videoMode) {
     status.style.display = fallback.style.display = 'none';
     videoContent = createChartMarkerVideo(content, {
-      url: item.screenUrl ?? '',
+      url: effectiveScreenUrl ?? '',
       textureSource: ringMode,
       loop: item.markerStyle?.contentType === 'video' ? item.markerStyle.videoLoop : true,
       controls: item.markerStyle?.contentType === 'video' ? item.markerStyle.videoControls : true,
@@ -299,11 +324,11 @@ function createOverlayEntry(root: HTMLElement, item: DataPlatformScreenOverlayIt
       stretchX: item.markerStyle?.contentType === 'video' ? item.markerStyle.videoStretchX : 100,
       stretchY: item.markerStyle?.contentType === 'video' ? item.markerStyle.videoStretchY : 100,
     });
-  } else if (item.screenUrl && canEmbed) {
+  } else if (effectiveScreenUrl && canEmbed) {
     iframe = document.createElement('iframe');
     iframe.title = item.name || item.entityId;
     if (item.alarmMediaType === 'third-party') iframe.setAttribute('sandbox', 'allow-scripts allow-forms');
-    iframe.src = ringMode ? createChartMarkerSurfaceUrl(item.screenUrl) : item.screenUrl;
+    iframe.src = ringMode ? createChartMarkerSurfaceUrl(effectiveScreenUrl) : effectiveScreenUrl;
     iframe.loading = 'eager';
     iframe.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;border:0;background:transparent;pointer-events:none;visibility:hidden';
     iframe.addEventListener('load', onLoad);
@@ -331,8 +356,8 @@ function createOverlayEntry(root: HTMLElement, item: DataPlatformScreenOverlayIt
     videoContent,
     inset,
     item,
-    screenOrigin: item.screenUrl ? new URL(item.screenUrl).origin : '',
-    screenUrl: item.screenUrl,
+    screenOrigin: effectiveScreenUrl ? resolveUrlOriginSafe(effectiveScreenUrl) : '',
+    screenUrl: effectiveScreenUrl,
     thumbnailUrl: item.thumbnailUrl,
     lastSelectionSignature: null,
     width,
@@ -370,6 +395,7 @@ export type DataPlatformScreenOverlayProps = {
   canvas: HTMLCanvasElement | null;
   interactive?: boolean;
   playbackActive?: boolean;
+  publishedRuntime?: boolean;
   selectedEntityIds?: readonly string[];
   onCommand?: (item: DataPlatformScreenOverlayItem, command: DataPlatformScreenCommand) => void;
 };
@@ -381,6 +407,7 @@ export function DataPlatformScreenOverlay({
   canvas,
   interactive = true,
   playbackActive = true,
+  publishedRuntime = false,
   selectedEntityIds = [],
   onCommand,
 }: DataPlatformScreenOverlayProps) {
@@ -390,8 +417,10 @@ export function DataPlatformScreenOverlay({
   const onCommandRef = useRef(onCommand);
   const interactiveRef = useRef(interactive);
   const playbackActiveRef = useRef(playbackActive);
+  const publishedRuntimeRef = useRef(publishedRuntime);
   playbackActiveRef.current = playbackActive;
   interactiveRef.current = interactive;
+  publishedRuntimeRef.current = publishedRuntime;
   selectedEntityIdsRef.current = selectedEntityIds;
   onCommandRef.current = onCommand;
 
@@ -470,9 +499,10 @@ export function DataPlatformScreenOverlay({
       const projectedMarkers: { id: string; corners: ProjectedScreenPoint[] }[] = [];
       const contentPolygons = new Map<string, ScreenPolygon>();
       for (const item of items) {
+        const effectiveScreenUrl = resolveDataPlatformOverlayItemUrl(item, publishedRuntimeRef.current);
         let entry = entries.get(item.entityId);
         if (entry && (
-          entry.screenUrl !== item.screenUrl
+          entry.screenUrl !== effectiveScreenUrl
           || entry.item.alarmMediaType !== item.alarmMediaType
           || entry.item.chartMarker !== item.chartMarker
           || entry.item.markerStyle?.contentType !== item.markerStyle?.contentType
@@ -486,7 +516,11 @@ export function DataPlatformScreenOverlay({
           entry = undefined;
         }
         if (!entry) {
-          entry = createOverlayEntry(item.chartMarker && item.markerStyle?.panelShape !== 'ring' && depthSurface ? depthSurface.root : root, item);
+          entry = createOverlayEntry(
+            item.chartMarker && item.markerStyle?.panelShape !== 'ring' && depthSurface ? depthSurface.root : root,
+            item,
+            publishedRuntimeRef.current,
+          );
           entries.set(item.entityId, entry);
         } else {
           entry.item = item;
@@ -502,7 +536,7 @@ export function DataPlatformScreenOverlay({
           writeStyle(entry.host.style, 'boxShadow', style.contentType === 'builtin' ? 'none' : (`inset 0 0 0 ${entry.videoContent ? 2 : 12}px ` + style.appearanceColor));
           entry.builtin?.update(style, item.markerText ?? style.text);
           if (entry.videoContent && style.contentType === 'video') entry.videoContent.update({
-            url: item.screenUrl ?? '', loop: style.videoLoop, controls: style.videoControls, fit: style.videoFit,
+            url: effectiveScreenUrl ?? '', loop: style.videoLoop, controls: style.videoControls, fit: style.videoFit,
             stretchX: style.videoStretchX, stretchY: style.videoStretchY,
           });
         }
@@ -521,7 +555,7 @@ export function DataPlatformScreenOverlay({
           const active = inView || !!entry.ringDialog?.isOpen;
           entry.videoContent?.setPlayback(playbackActiveRef.current, active);
           const frame = entry.builtin?.textureFrame()
-            ?? entry.ringMedia?.update(item.markerStyle, item.screenUrl ?? '', entry.iframe ? active : playbackActiveRef.current && active);
+            ?? entry.ringMedia?.update(item.markerStyle, effectiveScreenUrl ?? '', entry.iframe ? active : playbackActiveRef.current && active);
           if (frame) {
             visibleMarkerMeshes.push(item.mesh);
             transparentContents.set(item.mesh, frame);

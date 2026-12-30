@@ -4,6 +4,8 @@ import type { BabylonViewport } from '../runtime/babylon/createEngine';
 import type { HistoryTimeRange } from '../runtime/history/historyReplayContract';
 import { readUtf8ResponseText } from '../shared/text/strictUtf8';
 import { parseDataPlatformJson } from '../../electron/shared/dataPlatformJson.ts';
+import { resolveDigitalTwinRuntimeConfigEndpointUrl } from '../../electron/shared/dataPlatformPublishedUrl.ts';
+export { resolveDigitalTwinRuntimeConfigEndpointUrl };
 import {
   applyDigitalTwinRuntimeConfig as applyDigitalTwinRuntimeConfigCore,
   parseDigitalTwinProjectRuntimeConfig,
@@ -74,7 +76,10 @@ export async function fetchDigitalTwinRuntimeConfig(
   signal: AbortSignal,
 ): Promise<DigitalTwinProjectRuntimeConfig | null> {
   if (!config.digitalTwin) return null;
-  const endpoint = new URL(config.digitalTwin.runtimeConfigEndpoint, document.baseURI);
+  const endpoint = resolveDigitalTwinRuntimeConfigEndpointUrl(
+    config.digitalTwin.runtimeConfigEndpoint,
+    document.baseURI,
+  );
   const response = await fetch(endpoint, {
     method: 'POST',
     cache: 'no-store',
