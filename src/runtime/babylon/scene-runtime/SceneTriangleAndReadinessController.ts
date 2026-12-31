@@ -48,6 +48,7 @@ type Dependencies = {
   readonly effects: Pick<ScenePoiAndEffectsController, 'getModelEntranceSnapshot'>;
   readonly transforms: Pick<SceneTransformPreviewController, 'refreshGroupTransformPreviewTargets'>;
   readonly telemetry: Pick<SceneTelemetryController, 'motionStaticBatchRuntime'>;
+  readonly getGisMetrics?: () => import('../gis/SceneGisRuntime').SceneGisRuntimeMetrics | null;
 };
 
 
@@ -353,6 +354,7 @@ export class SceneTriangleAndReadinessController {
       modelArrayFrameProxyEntityCount,
       modelArrayProxyEntityCount,
       modelArrayDetailedEntityCount,
+      ...(this.dependencies.getGisMetrics ? { gis: this.dependencies.getGisMetrics() } : {}),
     };
   }
 

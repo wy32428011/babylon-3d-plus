@@ -7,6 +7,26 @@ import { type SceneRuntime } from '../../../runtime/babylon/SceneRuntime';
 import { type AutoPatrolPlaybackController, type AutoPatrolPlaybackRoute } from '../../../runtime/babylon/AutoPatrolPlaybackController';
 import { type SceneDocument } from '../../model/SceneDocument';
 import { ViewportOrientationCompass } from '../../ui/ViewportOrientationCompass';
+import { CadRegionSelectionHud } from './CadRegionSelectionHud';
+
+const GisPickMeasureHud = lazy(async () => {
+  const mod = await import('./GisPickMeasureHud');
+  return { default: mod.GisPickMeasureHud };
+});
+const GisGeofenceAlarmPill = lazy(async () => {
+  const mod = await import('../../../shared/ui/GisGeofenceAlarmPill');
+  return { default: mod.GisGeofenceAlarmPill };
+});
+const GisVectorFeatureCard = lazy(async () => {
+  const mod = await import('../../../shared/ui/GisVectorFeatureCard');
+  return { default: mod.GisVectorFeatureCard };
+});
+import {
+  dispatchGisPanelRuntimeAction,
+  getPickedGisVectorFeatureSnapshot,
+  publishPickedGisVectorFeature,
+  subscribePickedGisVectorFeature,
+} from '../gisViewportToolState';
 import { AutoPatrolControls } from '../../../shared/ui/AutoPatrolControls';
 import { DataPlatformScreenOverlay } from '../../../runtime/babylon/DataPlatformScreenOverlay';
 import { DataPlatformViewportScreenOverlay } from '../../../runtime/babylon/DataPlatformViewportScreenOverlay';
@@ -17,7 +37,7 @@ const DeviceBoardScreenOverlay = lazy(async () => {
 });
 import { ManualRoamControls } from '../../../shared/ui/ManualRoamControls';
 import { type ManualRoamRuntime, type ManualRoamSnapshot } from '../../../runtime/roam/ManualRoamRuntime';
-import { Suspense, lazy, type ComponentProps, type RefObject } from 'react';
+import { Suspense, lazy, useSyncExternalStore, type ComponentProps, type RefObject } from 'react';
 import { type useEditorStore } from '../../store/editorStore';
 type EditorState = ReturnType<typeof useEditorStore.getState>;
 type Props = {
@@ -66,6 +86,12 @@ type Props = {
 export function SceneViewportOverlays({
   performanceHud, isPerformanceRun, sceneResourcesReady, entranceRequired, entranceReadySession, sceneSessionId, entrancePreparationError, entrancePreparation, opening, isRuntimePreview, overlayViewport, overlayRuntime, canvasRef, handleDataPlatformScreenCommand, hierarchySelectionIds, selectedEntityId, handleViewportDataPlatformScreenCommand, sceneDocument, viewportCamera, viewportError, manualRoamSnapshot, pauseHistoryReplay, autoPatrolPlaybackRef, requestCameraReset, toggleCameraStandardView, cameraOrientation, hasManualRoamSpawn, handleManualRoamConfig, manualRoamRef, handleManualRoamEnabled, handleManualRoamLocomotionMode, handleManualRoamTouchAction, handleManualRoamViewMode, autoPatrolRoutes, autoPatrolHistory, autoPatrolPlaybackSnapshot, requestAutoPatrolPlayback, handleHistoryAction, environmentAdjustmentActive,
 }: Props) {
+  const pickedGisVectorFeature = useSyncExternalStore(
+    subscribePickedGisVectorFeature,
+    getPickedGisVectorFeatureSnapshot,
+    getPickedGisVectorFeatureSnapshot,
+  );
+  const gisEnabled = sceneDocument.sceneSettings.gis?.enabled === true;
   return <>
         {sceneResourcesReady && entranceRequired && entranceReadySession !== sceneSessionId ? <SceneLoadingMask
           label={entrancePreparationError ? '场景首帧验证失败' : entrancePreparation?.status === 'preparing' ? '正在准备入场材质' : '正在验证场景首帧'}
@@ -162,6 +188,29 @@ export function SceneViewportOverlays({
           <span aria-live="polite" className="scene-environment-adjustment-badge" role="status">
             正在调整环境（Esc 结束）
           </span>
+        ) : null}
+        <CadRegionSelectionHud isRuntimePreview={isRuntimePreview} />
+        {gisEnabled ? (
+          <Suspense fallback={null}>
+            <GisPickMeasureHud />
+          </Suspense>
+        ) : null}
+        {gisEnabled && isRuntimePreview ? (
+          <Suspense fallback={null}>
+            <GisGeofenceAlarmPill
+              onFocusDevice={(deviceKey) => {
+                dispatchGisPanelRuntimeAction({ kind: 'focus-geofence-device', deviceKey });
+              }}
+            />
+          </Suspense>
+        ) : null}
+        {gisEnabled && pickedGisVectorFeature ? (
+          <Suspense fallback={null}>
+            <GisVectorFeatureCard
+              feature={pickedGisVectorFeature}
+              onClose={() => publishPickedGisVectorFeature(null)}
+            />
+          </Suspense>
         ) : null}
         {viewportError ? (
           <div className="scene-error" role="alert">

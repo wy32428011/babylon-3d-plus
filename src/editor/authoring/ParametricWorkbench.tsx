@@ -1,4 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  getAgentLicenseToolbarMeta,
+  resolveAgentEntryVisibility,
+  subscribeEditorAgentLicenseStatus,
+  useAgentLicenseLiteStore,
+} from '../agent/store/agentLicenseLiteStore';
+import {
+  notifyParametricWorkbenchSessionChanged,
+  registerParametricWorkbenchSessionHook,
+} from '../agent/workbenchSessionBridge';
+import { LazyEditorDialog } from '../ui/LazyEditorDialog';
 import { AuthoringViewport, type ViewportTool } from './viewport';
 import { AppearancePanel, ParametersPanel, RulesPanel, RULE_NAMES } from './WorkbenchPanels';
 import { addImageAsset, loadCatalogModel, openArchiveCandidate, persistSession, readImportFile, readSavedSession, saveProjectFile } from './io';
@@ -17,7 +28,19 @@ const TOOLS: { id: ViewportTool; label: string; icon: string }[] = [
 ];
 function Icon({ path }: { path: string }) { return <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={path} /></svg>; }
 
+const loadEditorAgentLicenseDialog = () =>
+  import('../agent/ui/EditorAgentLicenseDialog').then(module => ({ default: module.EditorAgentLicenseDialog }));
+const LazyEditorAgentHost = lazy(() =>
+  import('../agent/ui/EditorAgentHost').then(module => ({ default: module.EditorAgentHost })),
+);
+
 export default function ParametricWorkbench({ onBackToHome, onDirtyChange }: Props) {
+  const agentLicenseStatus = useAgentLicenseLiteStore(s => s.licenseStatus);
+  const agentLicenseDialogOpen = useAgentLicenseLiteStore(s => s.licenseDialogOpen);
+  const agentDrawerOpen = useAgentLicenseLiteStore(s => s.drawerOpen);
+  const setAgentLicenseDialogOpen = useAgentLicenseLiteStore(s => s.setLicenseDialogOpen);
+  const agentLicenseMeta = getAgentLicenseToolbarMeta(agentLicenseStatus);
+  const agentVisibility = resolveAgentEntryVisibility(agentLicenseStatus, agentDrawerOpen);
   const [session, setSession] = useState<AuthoringSession>(() => ({ project: createEmptyProject(), assets: new Map() }));
   const sessionRef = useRef(session);
   const [dirty, setDirty] = useState(false);
@@ -113,13 +136,29 @@ export default function ParametricWorkbench({ onBackToHome, onDirtyChange }: Pro
     history.current.past.push(current.project); if (history.current.past.length > 60) history.current.past.shift(); history.current.future = [];
     const next = { ...current, project: draft }; sessionRef.current = next; setSession(next); setDirty(true);
     updateHistory(value => value + 1);
+    notifyParametricWorkbenchSessionChanged();
   }, []);
   const undo = useCallback((forward = false) => {
     const state = history.current, from = forward ? state.future : state.past, to = forward ? state.past : state.future;
     const nextProject = from.pop(); if (!nextProject) return;
     to.push(sessionRef.current.project);
     const next = { ...sessionRef.current, project: nextProject }; sessionRef.current = next; setSession(next); setDirty(true); updateHistory(value => value + 1);
+    notifyParametricWorkbenchSessionChanged();
   }, []);
+  useEffect(() => subscribeEditorAgentLicenseStatus(), []);
+  useEffect(
+    () =>
+      registerParametricWorkbenchSessionHook({
+        getProject: () => sessionRef.current.project,
+        getSelectedNodeIds: () => selectedRef.current,
+        applyProjectMutation: mutate => edit(mutate),
+        canUndo: () => history.current.past.length > 0,
+        canRedo: () => history.current.future.length > 0,
+        undo: () => undo(false),
+        redo: () => undo(true),
+      }),
+    [edit, undo],
+  );
   const run = async (label: string, action: () => Promise<void>) => {
     setOperation(label); setNotice('');
     try { await action(); } catch (error) { setNotice(error instanceof Error ? error.message : String(error)); }
@@ -147,6 +186,7 @@ export default function ParametricWorkbench({ onBackToHome, onDirtyChange }: Pro
   function replaceSession(next: AuthoringSession, isSaved = false) {
     sessionRef.current = next; setSession(next); setDirty(!isSaved);
     history.current = { past: [], future: [] }; updateHistory(value => value + 1);
+    notifyParametricWorkbenchSessionChanged();
     setSelected([]); setSelectedFaces({}); setActiveLayer(null); setIsolated(false); setOriginal(false); setCode(null); setTool('select');
     setCatalogOpen(false); setArchive(null); setMobilePanel('model');
   }
@@ -265,7 +305,7 @@ export default function ParametricWorkbench({ onBackToHome, onDirtyChange }: Pro
     <header className="pa-header">
       <div className="pa-brand"><button className="pa-back" aria-label="返回首页" type="button" onClick={() => { if (!dirty || window.confirm('工程有未保存修改，是否返回首页？')) onBackToHome(); }}><Icon path="M14 5l-7 7 7 7" /></button><span className="pa-brand-mark"><Icon path="M12 2l9 5v10l-9 5-9-5V7z M3 7l9 5 9-5 M12 12v10" /></span><div><strong>参数化工作台</strong><span>模型与表面编排</span></div></div>
       <div className="pa-document-title"><input aria-label="工程名称" value={project.name} onChange={e => edit(draft => { draft.name = e.target.value; })} /><span className={dirty ? 'pa-dirty' : 'pa-saved'}>{dirty ? '未保存' : '已保存'}</span></div>
-      <div className="pa-header-actions"><button type="button" disabled={Boolean(operation)} onClick={() => modelInput.current?.click()}>打开文件</button>{catalog.length ? <button type="button" disabled={Boolean(operation)} onClick={() => setCatalogOpen(true)}>模型库</button> : null}<button type="button" disabled={!canWork} onClick={() => void save()}>保存工程</button><button type="button" className="pa-primary" disabled={!canWork || Boolean(errors.length) || busy} onClick={() => void run('正在生成模型包', async () => { await exportModelPackage(sessionRef.current); setNotice('模型包已生成，包含脚本、元数据及贴图资源。'); })}>导出模型包</button></div>
+      <div className="pa-header-actions"><button type="button" title={agentLicenseMeta.title} onClick={() => setAgentLicenseDialogOpen(true)}>{agentLicenseMeta.label}</button><button type="button" disabled={Boolean(operation)} onClick={() => modelInput.current?.click()}>打开文件</button>{catalog.length ? <button type="button" disabled={Boolean(operation)} onClick={() => setCatalogOpen(true)}>模型库</button> : null}<button type="button" disabled={!canWork} onClick={() => void save()}>保存工程</button><button type="button" className="pa-primary" disabled={!canWork || Boolean(errors.length) || busy} onClick={() => void run('正在生成模型包', async () => { await exportModelPackage(sessionRef.current); setNotice('模型包已生成，包含脚本、元数据及贴图资源。'); })}>导出模型包</button></div>
     </header>
     <div className="pa-commandbar"><div className="pa-history-controls"><button aria-label="撤销" title="撤销 Ctrl+Z" type="button" disabled={!history.current.past.length || Boolean(operation)} onClick={() => undo()}><Icon path="M8 5L3 10l5 5 M3 10h10a7 7 0 017 7" /></button><button aria-label="重做" title="重做 Ctrl+Shift+Z" type="button" disabled={!history.current.future.length || Boolean(operation)} onClick={() => undo(true)}><Icon path="M16 5l5 5-5 5 M21 10h-10a7 7 0 00-7 7" /></button></div><span className="pa-command-separator" /><span className="pa-source-label">{project.source ? `${project.source.fileName} · ${project.legacy.enabled ? '保留模板逻辑' : '可视化配方'}` : 'GLB / 模型 ZIP / 编排工程'}</span><div className="pa-command-right"><label className="pa-checkbox"><input type="checkbox" disabled={!canWork} checked={original} onChange={e => { setOriginal(e.target.checked); viewport.current?.setOriginal(e.target.checked); }} />原始对照</label><button type="button" disabled={!canWork} onClick={() => void run('正在生成脚本', async () => setCode(await generateModelScript(sessionRef.current.project, sessionRef.current.assets)))}>查看脚本</button></div></div>
     <div className="pa-mobile-tabs">{(['parts', 'model', 'inspector'] as const).map(panel => <button type="button" key={panel} className={mobilePanel === panel ? 'is-active' : ''} onClick={() => setMobilePanel(panel)}>{panel === 'parts' ? '部件与区域' : panel === 'model' ? '三维视图' : '参数与外观'}</button>)}</div>
@@ -342,5 +382,20 @@ export default function ParametricWorkbench({ onBackToHome, onDirtyChange }: Pro
     <footer className="pa-statusbar"><span className={`pa-status-dot ${errors.length ? 'is-error' : busy || operation ? 'is-busy' : ''}`} /><span role="status">{busyText}</span><span className="pa-status-message">{notice}</span><span>{project.nodes.filter(n => n.isMesh).length} 部件</span><span>{project.rules.length} 规则</span><span>{project.layers.length} 外观层</span></footer>
     {catalogOpen || archive ? <div className="pa-modal-backdrop"><section className="pa-modal" role="dialog" aria-modal="true" aria-label="选择模型"><header><div><h2>{archive ? '选择导入包中的模型' : '现有模型库'}</h2><p>读取原始资源，不覆盖模型包。</p></div><button type="button" aria-label="关闭模型选择" onClick={() => { setCatalogOpen(false); setArchive(null); }}>×</button></header><input className="pa-catalog-search" aria-label="搜索模型库" placeholder="搜索模型名称" value={catalogSearch} onChange={e => setCatalogSearch(e.target.value)} /><div className="pa-model-grid">{archive ? archive.candidates.filter(item => item.name.toLowerCase().includes(catalogSearch.toLowerCase())).map(item => <button type="button" key={item.id} disabled={Boolean(operation)} onClick={() => void run(`正在导入${item.name}`, async () => replaceSession(await openArchiveCandidate(archive, item.id)))}><Icon path="M12 2l9 5v10l-9 5-9-5V7z M3 7l9 5 9-5 M12 12v10" /><strong>{item.name}</strong><small>{item.scriptPaths.length ? '附原始脚本' : '静态模型'}</small></button>) : catalog.filter(item => item.name.toLowerCase().includes(catalogSearch.toLowerCase())).map(item => <button type="button" key={item.id} disabled={Boolean(operation)} onClick={() => chooseCatalog(item)}>{item.thumbnailUrl ? <img src={item.thumbnailUrl} alt="" loading="lazy" /> : <Icon path="M12 2l9 5v10l-9 5-9-5V7z M3 7l9 5 9-5 M12 12v10" />}<strong>{item.name}</strong><small>{item.scripts.length ? '参数化模型' : '静态模型'}</small></button>)}</div>{operation ? <p className="pa-help">{operation}</p> : null}</section></div> : null}
     {code !== null ? <div className="pa-modal-backdrop"><section className="pa-modal pa-code-modal" role="dialog" aria-modal="true" aria-label="生成的参数化脚本"><header><div><h2>参数化脚本</h2><p>由当前配方生成；预览与导出共用规则实现。</p></div><button type="button" aria-label="关闭脚本预览" onClick={() => setCode(null)}>×</button></header><textarea readOnly aria-label="生成的 TypeScript 脚本" spellCheck={false} value={code} /></section></div> : null}
+    <LazyEditorDialog
+      load={loadEditorAgentLicenseDialog}
+      title="数字孪生智能体商业授权"
+      dialogProps={{
+        open: agentLicenseDialogOpen,
+        onClose: () => setAgentLicenseDialogOpen(false),
+      }}
+      open={agentLicenseDialogOpen}
+      onClose={() => setAgentLicenseDialogOpen(false)}
+    />
+    {agentVisibility.licensed ? (
+      <Suspense fallback={null}>
+        <LazyEditorAgentHost />
+      </Suspense>
+    ) : null}
   </main>;
 }

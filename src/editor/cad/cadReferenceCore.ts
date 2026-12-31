@@ -52,8 +52,29 @@ export type CadReferencePoint2D = {
   y: number;
 };
 
+export type CadReferenceBlockEnvelope = {
+  blockName: string;
+  layerName: string;
+  centerX: number;
+  centerZ: number;
+  widthMeters: number;
+  depthMeters: number;
+  rotationY: number;
+  innerLayerNames: string[];
+  childInsertCount: number;
+  entityCount: number;
+};
+
 export type CadReferenceGeometryLayer = {
   name: string;
+  /** 可选 DXF 块定义原名（仅块实例图层存在），供智能体识别具体设备型号与图块语义。 */
+  blockName?: string;
+  /** 可选穿透块定义及嵌套子块收集到的内部非 0 语义子图层名（按频次降序），供智能体识别匿名块设备语义。 */
+  innerLayerNames?: string[];
+  /** 可选嵌套展开时所属的顶层根 INSERT 块名。 */
+  topLevelBlockName?: string;
+  /** 可选块插入嵌套深度（0 为顶层 INSERT，>0 为嵌套子块）。 */
+  insertDepth?: number;
   positions: Float32Array;
   polylinePointCounts: Uint32Array;
   instanceMatrices?: Float32Array;
@@ -78,6 +99,8 @@ export type CadReferenceParseResult = {
   polylineCount: number;
   pointCount: number;
   layers: CadReferenceGeometryLayer[];
+  /** 可选设备级装配体整块包络摘要（用于避免嵌套机械碎零件把单台设备拆散）。 */
+  blockEnvelopes?: CadReferenceBlockEnvelope[];
   budgetLimited: boolean;
   annotations?: CadReferenceAnnotation[];
   fillCircles?: CadReferenceFillCircle[];

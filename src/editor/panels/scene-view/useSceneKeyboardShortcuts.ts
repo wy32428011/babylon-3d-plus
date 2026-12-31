@@ -2,6 +2,11 @@ import { useEffect } from 'react';
 import { type AutoPatrolPlaybackController } from '../../../runtime/babylon/AutoPatrolPlaybackController';
 import { useEditorStore } from '../../store/editorStore';
 import { isScenePreparationActive } from '../../loading/scenePreparationProgress';
+import {
+  getGisViewportToolSnapshot,
+  stopGisViewportTool,
+  undoLastGisViewportPickedPoint,
+} from '../gisViewportToolState';
 import type { RefObject } from 'react';
 type EditorState = ReturnType<typeof useEditorStore.getState>;
 type Options = {
@@ -26,6 +31,7 @@ export function useSceneKeyboardShortcuts({
       }
       const target = event.target;
       if (target instanceof Element && target.closest('dialog.manual-roam-avatar-preview[open]')) return;
+      if (document.querySelector('dialog[open]')) return;
       const inputFocused = target instanceof HTMLInputElement
         || target instanceof HTMLTextAreaElement
         || target instanceof HTMLSelectElement
@@ -54,14 +60,40 @@ export function useSceneKeyboardShortcuts({
     return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [pauseHistoryReplay, requestAutoPatrolCapture, autoPatrolPlaybackRef]);
 
-  /** Esc 随时结束环境临时调整，不影响当前普通实体选择。 */
+  /** Esc 随时结束环境临时调整或 GIS 经纬度拾取/测距/测面；Backspace/Delete 在测距/测面模式下撤回上一点。 */
   useEffect(() => {
-    if (!environmentAdjustmentActive) return;
-
     const handleKeyDown = (event: KeyboardEvent): void => {
       if (isScenePreparationActive()) return;
+      if (document.querySelector('dialog[open]')) return;
+      const target = event.target;
+      const inputFocused = target instanceof HTMLInputElement
+        || target instanceof HTMLTextAreaElement
+        || target instanceof HTMLSelectElement
+        || (target instanceof HTMLElement && target.isContentEditable);
+
+      const gisTool = getGisViewportToolSnapshot();
+      if (
+        (event.key === 'Backspace' || event.key === 'Delete')
+        && !inputFocused
+        && !event.ctrlKey
+        && !event.metaKey
+        && !event.altKey
+        && (gisTool.mode === 'measure' || gisTool.mode === 'area')
+        && gisTool.points.length > 0
+      ) {
+        event.preventDefault();
+        undoLastGisViewportPickedPoint();
+        return;
+      }
+
       if (event.key !== 'Escape') return;
-      setEnvironmentAdjustmentActive(false);
+      if (gisTool.mode !== 'off') {
+        stopGisViewportTool();
+        return;
+      }
+      if (environmentAdjustmentActive) {
+        setEnvironmentAdjustmentActive(false);
+      }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);

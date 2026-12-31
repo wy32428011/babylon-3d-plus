@@ -787,3 +787,169 @@ export type {
   WriteEntityClipboardRequest,
   WriteEntityClipboardResult,
 } from './shared/entityClipboardTransfer.js';
+export type {
+  EditorLicenseActivateFromFileRequest,
+  EditorLicenseActivateRequest,
+  EditorLicenseActivateResult,
+  EditorLicenseBindingMode,
+  EditorLicenseDeactivateResult,
+  EditorLicenseEdition,
+  EditorLicenseErrorCode,
+  EditorLicenseFormatCheckResult,
+  EditorLicensePickFileResult,
+  EditorLicenseSource,
+  EditorLicenseStatus,
+  EditorLicenseStatusSnapshot,
+} from './shared/editorLicense.js';
+export type {
+  ActionConfirmationCardPayload,
+  CadAlignmentAnchor,
+  CadAlignmentMode,
+  CadAlignmentPreviewCardPayload,
+  CadAlignmentPreviewItem,
+  CadEnvPlanCardPayload,
+  CadEnvPlanPreviewItem,
+  CadEquipmentCategory,
+  CadEquipmentPlacementCandidateAsset,
+  CadEquipmentPlacementGroupSummary,
+  CadEquipmentPlacementMode,
+  CadEquipmentPlacementPlanCardPayload,
+  CadSemanticRole,
+  EditorAgentApi,
+  EditorAgentAppendExecutionResultRequest,
+  EditorAgentCancelChatStreamRequest,
+  EditorAgentCancelConfirmationRequest,
+  EditorAgentCancelConfirmationResult,
+  EditorAgentChatMessage,
+  EditorAgentConfirmationPreviewItem,
+  EditorAgentConfirmationRecord,
+  EditorAgentConfirmationStatus,
+  EditorAgentConsumeConfirmationRequest,
+  EditorAgentConsumeConfirmationResult,
+  EditorAgentCopilotWorkflowId,
+  EditorAgentCreateSessionRequest,
+  EditorAgentDeleteSessionRequest,
+  EditorAgentFeatureCode,
+  EditorAgentGetSessionRequest,
+  EditorAgentIssueConfirmationRequest,
+  EditorAgentIssueConfirmationResult,
+  EditorAgentKnowledgeCategory,
+  EditorAgentKnowledgeHit,
+  EditorAgentKnowledgeSearchRequest,
+  EditorAgentKnowledgeSearchResult,
+  EditorAgentLicenseActivateFromFileRequest,
+  EditorAgentLicenseActivateRequest,
+  EditorAgentLicenseActivateResult,
+  EditorAgentLicenseBindingMode,
+  EditorAgentLicenseDeactivateResult,
+  EditorAgentLicenseEdition,
+  EditorAgentLicenseErrorCode,
+  EditorAgentLicenseFormatCheckResult,
+  EditorAgentLicensePickFileResult,
+  EditorAgentLicenseSource,
+  EditorAgentLicenseStatus,
+  EditorAgentLicenseStatusSnapshot,
+  EditorAgentModelAuthType,
+  EditorAgentModelConfigSaveRequest,
+  EditorAgentModelConfigSaveResult,
+  EditorAgentModelConfigSnapshot,
+  EditorAgentModelConfigTestRequest,
+  EditorAgentModelConfigTestResult,
+  EditorAgentModelProfileSaveAction,
+  EditorAgentModelProfileSnapshot,
+  EditorAgentModelProviderType,
+  EditorAgentPublicKeySource,
+  EditorAgentRegisterRendererToolsRequest,
+  EditorAgentRendererToolInvokeRequest,
+  EditorAgentRendererToolInvokeResponse,
+  EditorAgentRunCopilotWorkflowRequest,
+  EditorAgentSceneContextSummary,
+  EditorAgentSendChatStreamRequest,
+  EditorAgentSendChatStreamResult,
+  EditorAgentSessionDetail,
+  EditorAgentSessionSummary,
+  EditorAgentStreamEvent,
+  EditorAgentToolCallTrace,
+  EditorAgentToolDefinition,
+  EditorAgentToolRiskTier,
+  EditorAgentUiCard,
+  EditorAgentUiCardType,
+  ExecutionResultCardPayload,
+  ModelOptimizationReportCardPayload,
+  OptimizationFindingItem,
+  OptimizationSafeActionDescriptor,
+  OptimizationSeverity,
+  ParametricAdjustmentPreviewCardPayload,
+  ParametricChangePreviewItem,
+  ParametricValueType,
+  PublishReadinessCheckItem,
+  PublishReadinessReportCardPayload,
+  SceneOptimizationReportCardPayload,
+  SpatialAnomalyItem,
+  SpatialAnomalyReportCardPayload,
+  TwinWiringPreviewCardPayload,
+  ViewportVisionReportCardPayload,
+  WorkbenchAuthoringPreviewCardPayload,
+  CinematicsPatrolPreviewCardPayload,
+  LayoutArrayPreviewCardPayload,
+} from './shared/editorAgent.js';
+
+export type PickGisOfflineTileDirectoryResult = {
+  canceled: boolean;
+  localRootUrl: string | null;
+  displayName: string | null;
+  minZoom: number;
+  maxZoom: number;
+  tileExtension: 'png' | 'jpg' | 'webp';
+  sampledTileCount: number;
+};
+
+export type PickGisTilesetFileResult = {
+  canceled: boolean;
+  sourceUrl: string | null;
+  displayName: string | null;
+  assetVersion: string | null;
+  boundingVolumeKind: 'region' | 'box' | 'sphere' | 'unknown';
+  hasTransform: boolean;
+};
+
+export type ImportGeoJsonFileResult = {
+  canceled: boolean;
+  sourceUrl: string | null;
+  fileName: string | null;
+  fileSizeBytes: number;
+  featureCount: number;
+};
+
+export type ListPlatformGisLayersRequest = {
+  projectId?: string;
+  layerType?: string;
+};
+
+export type ListPlatformGisLayersResult = {
+  baseUrl: string;
+  projectId: string | null;
+  layers: import('./shared/gisPlatformLayerContract.js').GisPublicLayerOptionDTO[];
+  projectGeo?: import('./shared/gisPlatformLayerContract.js').GisPlatformProjectGeoDTO | null;
+};
+
+export type StatGisLocalGeoJsonFilesRequest = {
+  urls: string[];
+};
+
+export type GisLocalGeoJsonFileStat = {
+  exists: boolean;
+  sizeBytes?: number;
+};
+
+export type StatGisLocalGeoJsonFilesResult = {
+  stats: Record<string, GisLocalGeoJsonFileStat>;
+};
+
+export type ReadGisGeoJsonTextsRequest = {
+  urls: string[];
+};
+
+export type ReadGisGeoJsonTextsResult = {
+  texts: Record<string, string>;
+};

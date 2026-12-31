@@ -698,21 +698,50 @@ export class ScenePickingAndSelectionController {
     };
   }
 
-  /** 将画布客户端坐标投射到世界 y=0 地面平面，用于拖拽释放时按鼠标位置放置模型。 */
-  getGroundPointAtCanvasPoint(clientX: number, clientY: number, canvas: HTMLCanvasElement): Vector3Data | null {
-    const point = this.getCanvasPickPoint(clientX, clientY, canvas);
+  /** 将画布客户端坐标投射到指定世界高度的水平平面（默认 y=0），支持拖拽贴边钳制。 */
+  getHorizontalPlanePointAtCanvasPoint(
+    clientX: number,
+    clientY: number,
+    canvas: HTMLCanvasElement,
+    planeY = 0,
+    options?: { clampToCanvas?: boolean },
+  ): Vector3Data | null {
+    const safePlaneY = Number.isFinite(planeY) ? planeY : 0;
+    let point = this.getCanvasPickPoint(clientX, clientY, canvas);
+    if (!point && options?.clampToCanvas) {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        point = {
+          x: Math.min(rect.width, Math.max(0, clientX - rect.left)),
+          y: Math.min(rect.height, Math.max(0, clientY - rect.top)),
+        };
+      }
+    }
     const camera = this.context.scene.activeCamera;
     if (!point || !camera) return null;
 
     const ray = this.context.scene.createPickingRay(point.x, point.y, Matrix.Identity(), camera);
-    const groundPlane = Plane.FromPositionAndNormal(Vector3.Zero(), Vector3.Up());
-    const distance = ray.intersectsPlane(groundPlane);
-    if (distance === null || !Number.isFinite(distance) || distance < 0) return null;
+    const horizontalPlane = Plane.FromPositionAndNormal(new Vector3(0, safePlaneY, 0), Vector3.Up());
+    const distance = ray.intersectsPlane(horizontalPlane);
+    if (distance === null || !Number.isFinite(distance) || distance < 0 || distance > 200000) return null;
 
     const hitPoint = ray.origin.add(ray.direction.scale(distance));
-    if (!Number.isFinite(hitPoint.x) || !Number.isFinite(hitPoint.y) || !Number.isFinite(hitPoint.z)) return null;
+    if (
+      !Number.isFinite(hitPoint.x)
+      || !Number.isFinite(hitPoint.y)
+      || !Number.isFinite(hitPoint.z)
+      || Math.abs(hitPoint.x) > 100000
+      || Math.abs(hitPoint.z) > 100000
+    ) {
+      return null;
+    }
 
-    return { x: hitPoint.x, y: 0, z: hitPoint.z };
+    return { x: hitPoint.x, y: safePlaneY, z: hitPoint.z };
+  }
+
+  /** 将画布客户端坐标投射到世界 y=0 地面平面，用于拖拽释放时按鼠标位置放置模型。 */
+  getGroundPointAtCanvasPoint(clientX: number, clientY: number, canvas: HTMLCanvasElement): Vector3Data | null {
+    return this.getHorizontalPlanePointAtCanvasPoint(clientX, clientY, canvas, 0);
   }
 
   /** 设置发布 Viewer 的本地持久选区，不影响编辑器权威选区和外部定位高亮。 */

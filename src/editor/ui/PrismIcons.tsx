@@ -265,6 +265,50 @@ export function IconAppUpdate() {
   );
 }
 
+export function IconLicenseShield({ warning = false }: { warning?: boolean }) {
+  const shieldColor = warning ? '#FBBF24' : '#38BDF8';
+  const keyColor = warning ? '#FDE68A' : '#34D399';
+  return (
+    <svg aria-hidden="true" className="prism-icon prism-motion-pop" fill="none" viewBox="0 0 24 24">
+      <path
+        d="M12 3.2 19 6.2v5.3c0 4.6-3 8.1-7 9.5-4-1.4-7-4.9-7-9.5V6.2l7-3Z"
+        fill={shieldColor}
+        fillOpacity="0.22"
+        stroke={shieldColor}
+        strokeLinejoin="round"
+        strokeWidth="1.8"
+      />
+      <circle cx="12" cy="10.4" fill={keyColor} r="1.9" />
+      <path d="M12 12.2v3.3" stroke={keyColor} strokeLinecap="round" strokeWidth="1.9" />
+    </svg>
+  );
+}
+
+export function IconAgentSpark({
+  active = false,
+  warning = false,
+}: {
+  active?: boolean;
+  warning?: boolean;
+}) {
+  const primary = warning ? '#FBBF24' : active ? '#38BDF8' : '#A78BFA';
+  const accent = warning ? '#FDE68A' : active ? '#34D399' : '#7DD3FC';
+  return (
+    <svg aria-hidden="true" className="prism-icon prism-motion-pop" fill="none" viewBox="0 0 24 24">
+      <path
+        d="m12 2.8 2.4 6.1 6.1 2.4-6.1 2.4-2.4 6.1-2.4-6.1-6.1-2.4 6.1-2.4L12 2.8Z"
+        fill={primary}
+        fillOpacity={active ? '0.36' : '0.2'}
+        stroke={primary}
+        strokeLinejoin="round"
+        strokeWidth="1.8"
+      />
+      <circle cx="18.4" cy="5.6" fill={accent} r="1.5" />
+      <circle cx="5.8" cy="18.2" fill={accent} r="1.2" />
+    </svg>
+  );
+}
+
 /* ============================================================================
  * 2. 模型树 HierarchyPanel 彩色对象基因图标 & 显隐/锁定/工具微图标
  * ============================================================================ */

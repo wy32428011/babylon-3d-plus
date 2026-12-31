@@ -20,6 +20,7 @@ import { AgvTaskRouteHighlight } from '../../agv/AgvTaskRouteHighlight';
 import { findModelNodesByName, getNodesWorldBounds, worldDeltaToParentLocalDelta } from '../../runtimeNodeGeometry';
 import { isPlainRecord, readStringArrayPath, sanitizeBabylonName } from '../../runtimeValueUtils';
 import { normalizeCargoTask, type GeneratedCargoRuntimeEntry, type SpecializedTelemetryDriverContext } from './types';
+import { isGeoTelemetryCoordinateMode } from '../../../../editor/model/telemetryBinding';
 import { readTelemetrySnapshotTime, resolveTelemetrySegmentDuration } from './kinematicDriverShared';
 
 export type AgvModelForwardAxis = NonNullable<TelemetryBindingComponent['modelForwardAxis']>;
@@ -222,6 +223,12 @@ export class AgvTelemetryDriver {
     deltaSeconds: number,
   ): void {
     if (snapshot.faulted || readIntegerField(snapshot.fields, 'mode') === 0) return;
+
+    // 室外 GPS/北斗模式由 GisGeoTelemetryRuntime 统一投影坐标与航向，避免本地 x/y 逻辑覆盖世界位姿。
+    if (isGeoTelemetryCoordinateMode(model.telemetryBinding?.coordinateMode)) {
+      this.updateCargo(model, snapshot, deltaSeconds);
+      return;
+    }
 
     const x = readNumberField(snapshot.fields, 'x');
     const y = readNumberField(snapshot.fields, 'y');

@@ -8,6 +8,10 @@ import {
   normalizeSceneSlotInteractionSettings,
   type SceneSlotInteractionSettings,
 } from './sceneSlotInteraction';
+import {
+  normalizeSceneGisConfig,
+  type SceneGisConfig,
+} from '../../../electron/shared/sceneGisContract.ts';
 import { normalizeSceneOpeningConfig, type SceneOpeningConfig } from './sceneOpeningAnimation';
 import { DEFAULT_SPOT_ANGLE, DEFAULT_SPOT_EXPONENT, DEFAULT_AREA_LIGHT_SIZE } from './lightSettings';
 import { createId } from '../../shared/ids';
@@ -278,6 +282,8 @@ export type SceneSettings = {
   modelEntrance?: SceneModelEntranceSettings;
   /** 场景级虚拟货格高亮与聚焦配置；旧场景缺省不写入，运行时回退新版默认体验。 */
   slotInteraction?: SceneSlotInteractionSettings;
+  /** 场景级 GIS 地理锚点、底图、倾斜摄影与矢量图层配置；旧场景缺省不写入。 */
+  gis?: SceneGisConfig;
   sensitivity: SceneSensitivitySettings;
   environment: SceneEnvironmentSettings | null;
   skybox: SceneSkyboxSettings | null;
@@ -862,6 +868,7 @@ export function sanitizeSceneSettings(settings: SceneSettings): SceneSettings {
     ? settings.camera.savedProjection
     : SCENE_CAMERA_PROJECTION_DEFAULT;
   const slotInteraction = normalizeSceneSlotInteractionSettings(settings.slotInteraction);
+  const gis = normalizeSceneGisConfig(settings.gis);
 
   const sanitized: SceneSettings = {
     ...migrated,
@@ -889,6 +896,8 @@ export function sanitizeSceneSettings(settings: SceneSettings): SceneSettings {
   };
   if (slotInteraction !== undefined) sanitized.slotInteraction = slotInteraction;
   else delete sanitized.slotInteraction;
+  if (gis !== undefined) sanitized.gis = gis;
+  else delete sanitized.gis;
   return sanitized;
 }
 

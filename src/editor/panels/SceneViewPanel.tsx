@@ -1,4 +1,10 @@
 import { prepareSkyboxEnvironment } from '../assets/skyboxPreparationService.ts';
+import { registerSceneViewportDiagnosticBridge } from '../agent/ViewportDiagnosticBridge';
+import {
+  isCadRegionSelectionInteractive,
+  resolveTargetCadEntityForSelection,
+} from '../agent/cadRegionSelectionState';
+import { useCadRegionSelection } from './scene-view/useCadRegionSelection';
 import { skyboxRuntimeStatus } from '../loading/skyboxRuntimeStatus';
 import { createScenePerformanceReportHandlers } from './scene-view/scenePerformanceReports';
 import { getSceneProjectOpenContext, getSceneProjectOpenRecorder, finishProjectOpenTrace } from '../loading/projectOpenTrace';
@@ -9,6 +15,18 @@ import { useSceneLightingPreview } from './scene-view/useSceneLightingPreview';
 import { useSceneAssetDropHandler } from './scene-view/useSceneAssetDropHandler';
 import { useSceneSelectionHandlers } from './scene-view/useSceneSelectionHandlers';
 import { SceneViewportOverlays } from './scene-view/SceneViewportOverlays';
+import {
+  getGisPlatformBaseUrlSnapshot,
+  getGisViewportToolSnapshot,
+  publishGisPlatformBaseUrl,
+  publishGisRuntimeMetrics,
+  publishPickedGisVectorFeature,
+  registerGisGeoJsonFencesProvider,
+  stopGisViewportTool,
+  subscribeGisPanelRuntimeActions,
+  subscribeGisPlatformBaseUrl,
+  subscribeGisViewportTool,
+} from './gisViewportToolState';
 import { ScenePerformanceHud } from './scene-view/ScenePerformanceHud';
 import { createScenePerformanceHudStore } from './scene-view/scenePerformanceHudStore';
 import { useEffectPathDrawingPreview } from './scene-view/useEffectPathDrawingPreview';
@@ -389,6 +407,19 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
     gizmoRef,
     clickSnapshotRef,
     effectDrawingPointerRef,
+  });
+
+  useCadRegionSelection({
+    sceneSessionId,
+    runtimeMode,
+    entities: sceneDocument.entities,
+    runtimeReady,
+    runtimeReadyGeneration,
+    canvasRef,
+    viewportRef,
+    runtimeRef,
+    gizmoRef,
+    clickSnapshotRef,
   });
   const transformTool = useEditorStore((state) => state.transformTool);
   const transformSpace = useEditorStore((state) => state.transformSpace);
@@ -1077,6 +1108,8 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
       initialSceneSessionId = initialState.sceneSessionId;
       const savedCamera = initialState.scene.sceneSettings.camera;
       const preservedView = preservedViewportViewRef.current;
+      viewport.setViewDistance(savedCamera.viewDistance);
+      viewport.setGisCameraConfig?.(initialState.scene.sceneSettings.gis);
       viewport.applyCameraView(preservedView?.sceneSessionId === initialSceneSessionId
         ? { ...savedCamera, ...preservedView.view }
         : savedCamera, { animate: false });
@@ -1534,6 +1567,10 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
       }
       if (event.theme) pushLog('告警主题“' + event.theme.name + '”已触发，发布后在数据中台大屏中展示。');
     };
+    runtime.setGisPlatformBaseUrl(getGisPlatformBaseUrlSnapshot());
+    runtime.onGisBoundsChanged = (extentMeters) => {
+      viewportRef.current?.setGisDynamicExtentMeters?.(extentMeters);
+    };
     runtimeRef.current = runtime;
     gizmoRef.current = gizmo;
     autoPatrolPlaybackRef.current = autoPatrolPlayback;
@@ -1567,6 +1604,284 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
     }
 
     runtime.registerHostSceneObservers();
+    let cadPlacementHighlightRuntime:
+      | import('../../runtime/babylon/overlays/CadPlacementRegionHighlightRuntime').CadPlacementRegionHighlightRuntime
+      | null = null;
+    let activeCadHighlightKey: string | null = null;
+    let cadHighlightRequestSeq = 0;
+
+    const unregisterAgentViewportBridge = registerSceneViewportDiagnosticBridge({
+      collectRuntimeTelemetry: () => {
+        const curViewport = viewportRef.current;
+        const curRuntime = runtimeRef.current;
+        if (!curViewport || !curRuntime) return null;
+        const perfSnap = performanceHudStore.getSnapshot().performanceSnapshot;
+        const storeState = useEditorStore.getState();
+        const curScene = storeState.scene;
+        const workloadByEntity = new Map(
+          (perfSnap?.gpuWorkloadsBySource ?? []).map((w) => [w.sourceEntityId, w]),
+        );
+
+        const sharedTextures = curViewport.scene.textures
+          .slice(0, 64)
+          .map((tex) => {
+            const sz = tex.getSize();
+            const url = (tex as { url?: string }).url ?? tex.name ?? '';
+            return {
+              name: tex.name,
+              url,
+              width: sz.width || 0,
+              height: sz.height || 0,
+              isKtx2: /\.ktx2(\?|$)/i.test(url),
+            };
+          })
+          .filter((t) => t.width > 0 && t.height > 0);
+
+        const entityTelemetry: Record<
+          string,
+          import('../agent/diagnostics/modelOptimizationAdvisor').ModelEntityRuntimeTelemetry
+        > = {};
+
+        for (const entityId of curScene.entityIds) {
+          const ent = curScene.entities[entityId];
+          if (!ent || ent.isFolder) continue;
+          const wb = curRuntime.getEntitiesWorldBounds([entityId]);
+          const wl = workloadByEntity.get(entityId);
+          if (!wb && !wl) continue;
+          entityTelemetry[entityId] = {
+            ...(wl
+              ? {
+                  vertexCount: wl.estimatedVertexInvocations,
+                  triangleCount: wl.estimatedTriangleInvocations,
+                  subMeshCount: wl.meshCount,
+                }
+              : {}),
+            ...(wb && wb.geometryReady
+              ? {
+                  worldBounds: {
+                    min: {
+                      x: wb.center.x - wb.sizeMeters.x / 2,
+                      y: wb.center.y - wb.sizeMeters.y / 2,
+                      z: wb.center.z - wb.sizeMeters.z / 2,
+                    },
+                    max: {
+                      x: wb.center.x + wb.sizeMeters.x / 2,
+                      y: wb.center.y + wb.sizeMeters.y / 2,
+                      z: wb.center.z + wb.sizeMeters.z / 2,
+                    },
+                    size: { ...wb.sizeMeters },
+                    center: { ...wb.center },
+                  },
+                }
+              : {}),
+            ...(ent.components.modelAsset && sharedTextures.length > 0
+              ? { textures: sharedTextures.slice(0, 8) }
+              : {}),
+          };
+        }
+
+        const totalTriFallback =
+          storeState.sceneModelStatistics?.phase === 'ready'
+            ? storeState.sceneModelStatistics.modelTriangleCount +
+              storeState.sceneModelStatistics.environmentTriangleCount
+            : null;
+
+        return {
+          sceneTelemetry: {
+            fps: perfSnap?.fps ?? null,
+            drawCalls: perfSnap?.drawCalls ?? null,
+            gpuFrameTimeMs: perfSnap?.gpuFrameTimeMs ?? null,
+            activeMeshes: perfSnap?.activeMeshes ?? curViewport.scene.getActiveMeshes().length,
+            totalMeshes: perfSnap?.totalMeshes ?? curViewport.scene.meshes.length,
+            totalVertices: perfSnap?.totalVertices ?? null,
+            totalTriangles:
+              perfSnap?.estimatedActiveTriangleInvocations ?? totalTriFallback,
+            ...(perfSnap?.gis ? { gis: perfSnap.gis } : {}),
+          },
+          modelTelemetry: {
+            entities: entityTelemetry,
+          },
+        };
+      },
+      captureViewportScreenshot: async (opts) => {
+        const curViewport = viewportRef.current;
+        if (!curViewport) return null;
+        const maxEdge = Math.min(1024, Math.max(256, opts?.maxEdgePx ?? 1024));
+        const cw = Math.max(1, curViewport.canvas.width || curViewport.canvas.clientWidth || 800);
+        const ch = Math.max(1, curViewport.canvas.height || curViewport.canvas.clientHeight || 450);
+        const ratio = Math.min(1, maxEdge / Math.max(cw, ch));
+        const width = Math.max(64, Math.round(cw * ratio));
+        const height = Math.max(64, Math.round(ch * ratio));
+        try {
+          const { CreateScreenshotUsingRenderTargetAsync } = await import(
+            '@babylonjs/core/Misc/screenshotTools.js'
+          );
+          const dataUrl = await CreateScreenshotUsingRenderTargetAsync(
+            curViewport.engine,
+            curViewport.camera,
+            { width, height },
+            'image/webp',
+            opts?.quality ?? 0.82,
+          );
+          return {
+            dataUrl,
+            width,
+            height,
+            capturedAt: new Date().toISOString(),
+          };
+        } catch {
+          try {
+            const fallbackUrl = curViewport.canvas.toDataURL('image/webp', opts?.quality ?? 0.82);
+            return {
+              dataUrl: fallbackUrl,
+              width,
+              height,
+              capturedAt: new Date().toISOString(),
+            };
+          } catch {
+            return null;
+          }
+        }
+      },
+      startPatrolPreview: (routeEntityId) => {
+        const store = useEditorStore.getState();
+        const candidateId =
+          (routeEntityId && store.scene.entities[routeEntityId]?.components.autoPatrol
+            ? routeEntityId
+            : store.scene.entityIds.find((id) =>
+                Boolean(store.scene.entities[id]?.components.autoPatrol),
+              )) ?? null;
+        if (!candidateId) return false;
+        const ent = store.scene.entities[candidateId];
+        const firstWp = ent?.components.autoPatrol?.waypoints[0];
+        store.selectEntity(candidateId);
+        if (store.runtimeMode === 'preview') {
+          const started = autoPatrolPlaybackRef.current?.start(candidateId);
+          return Boolean(started?.ok);
+        }
+        if (firstWp && viewportRef.current && ent) {
+          viewportRef.current.applyCameraPose(
+            getAutoPatrolWaypointWorldPose(firstWp, ent.components.transform),
+            { animate: true },
+          );
+          return true;
+        }
+        return false;
+      },
+      highlightCadPlacementRegion: (payload, opts) => {
+        const curViewport = viewportRef.current;
+        if (!curViewport || curViewport.scene.isDisposed) return false;
+        activeCadHighlightKey = payload.highlightKey;
+        const reqSeq = ++cadHighlightRequestSeq;
+
+        void import('../../runtime/babylon/overlays/CadPlacementRegionHighlightRuntime')
+          .then(({ CadPlacementRegionHighlightRuntime }) => {
+            if (reqSeq !== cadHighlightRequestSeq || !viewportRef.current || viewportRef.current.scene.isDisposed) {
+              return;
+            }
+            if (!cadPlacementHighlightRuntime) {
+              cadPlacementHighlightRuntime = new CadPlacementRegionHighlightRuntime(
+                viewportRef.current.scene,
+              );
+            }
+            cadPlacementHighlightRuntime.show(payload);
+          })
+          .catch((err) => {
+            console.warn('加载 CAD 区域高亮覆盖层失败：', err);
+          });
+
+        if (opts?.focusCamera !== false) {
+          manualRoamRef.current?.setEnabled(false);
+          const span = Math.max(payload.bounds.widthMeters, payload.bounds.depthMeters, 2.5);
+          const radiusMeters = Math.max(2.2, span * 0.68);
+          const curScene = sceneDocumentRef.current;
+          const baseViewDist = curScene?.sceneSettings.camera.viewDistance ?? 2000;
+          curViewport.setViewDistance(
+            Math.min(20000, Math.max(baseViewDist, Math.ceil(radiusMeters * 5))),
+          );
+          curViewport.focusOnBounds(
+            {
+              center: {
+                x: payload.bounds.centerX,
+                y: Number.isFinite(payload.groundYMeters) ? payload.groundYMeters : 0,
+                z: payload.bounds.centerZ,
+              },
+              radiusMeters,
+            },
+            {
+              animate: true,
+              maxRadiusMeters: Number.POSITIVE_INFINITY,
+              useModelFocusAngle: false,
+              ensureBoundsVisible: true,
+            },
+          );
+        }
+        return true;
+      },
+      clearCadPlacementHighlight: () => {
+        cadHighlightRequestSeq += 1;
+        activeCadHighlightKey = null;
+        cadPlacementHighlightRuntime?.clear();
+      },
+      getActiveCadPlacementHighlightKey: () => activeCadHighlightKey,
+      focusCadDrawingTopView: (cadEntityId) => {
+        const curViewport = viewportRef.current;
+        const curScene = sceneDocumentRef.current;
+        if (!curViewport || curViewport.scene.isDisposed || !curScene) return false;
+        const target = resolveTargetCadEntityForSelection(curScene, cadEntityId);
+        if (!target) return false;
+        manualRoamRef.current?.setEnabled(false);
+        const span = Math.max(target.worldBounds.widthMeters, target.worldBounds.depthMeters, 4);
+        const radiusMeters = Math.max(6, span * 1.15);
+        const baseViewDist = curScene.sceneSettings.camera.viewDistance ?? 2000;
+        curViewport.setViewDistance(
+          Math.min(20000, Math.max(baseViewDist, Math.ceil(radiusMeters * 4))),
+        );
+        curViewport.applyCameraPose(
+          {
+            alpha: -Math.PI / 2,
+            beta: 0.08,
+            radius: radiusMeters,
+            target: {
+              x: target.worldBounds.centerX,
+              y: target.groundYMeters,
+              z: target.worldBounds.centerZ,
+            },
+          },
+          { animate: true },
+        );
+        return true;
+      },
+      focusCadRegionBounds: (bounds) => {
+        const curViewport = viewportRef.current;
+        if (!curViewport || curViewport.scene.isDisposed) return false;
+        manualRoamRef.current?.setEnabled(false);
+        const span = Math.max(bounds.widthMeters, bounds.depthMeters, 2.5);
+        const radiusMeters = Math.max(2.5, span * 0.72);
+        const curScene = sceneDocumentRef.current;
+        const baseViewDist = curScene?.sceneSettings.camera.viewDistance ?? 2000;
+        curViewport.setViewDistance(
+          Math.min(20000, Math.max(baseViewDist, Math.ceil(radiusMeters * 5))),
+        );
+        curViewport.focusOnBounds(
+          {
+            center: {
+              x: bounds.centerX,
+              y: Number.isFinite(bounds.groundYMeters) ? bounds.groundYMeters : 0,
+              z: bounds.centerZ,
+            },
+            radiusMeters,
+          },
+          {
+            animate: true,
+            maxRadiusMeters: Number.POSITIVE_INFINITY,
+            useModelFocusAngle: false,
+            ensureBoundsVisible: true,
+          },
+        );
+        return true;
+      },
+    });
     const initializedPerformanceMonitor = performanceMonitor;
     const canvas = canvasRef.current;
     // Project 内容会改变中列 auto 行高；元素自身尺寸变化不会触发 window.resize。
@@ -1596,6 +1911,11 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
         preservedViewportViewRef.current = null;
         console.warn('释放 Scene View 时相机视图不可保存。', error);
       }
+      cadHighlightRequestSeq += 1;
+      activeCadHighlightKey = null;
+      cadPlacementHighlightRuntime?.dispose();
+      cadPlacementHighlightRuntime = null;
+      unregisterAgentViewportBridge();
       skyboxStatus.dispose();
       syncViewportRenderSize = null;
       unsubscribeDevicePixelRatio();
@@ -2549,12 +2869,23 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
 
   useEffect(() => {
     const viewport = viewportRef.current;
+    if (!viewport) return;
+    viewport.setViewDistance(sceneDocument.sceneSettings.camera.viewDistance);
+    viewport.setGisCameraConfig?.(sceneDocument.sceneSettings.gis);
+  }, [
+    runtimeReadyGeneration,
+    sceneSessionId,
+    sceneDocument.sceneSettings.camera.viewDistance,
+    sceneDocument.sceneSettings.gis,
+  ]);
+
+  useEffect(() => {
+    const viewport = viewportRef.current;
     const runtime = runtimeRef.current;
     // 场景设置单独同步，实体/选区变化不扩大此effect的触发边界。
     const currentDocument = sceneDocumentRef.current;
     if (!viewport || !runtime || !currentDocument) return;
 
-    viewport.setViewDistance(currentDocument.sceneSettings.camera.viewDistance);
     viewport.setSensitivity(currentDocument.sceneSettings.sensitivity);
     if (sceneRuntimeStartupDeferred) return;
     runtime.syncDefaultCargoGenerator(currentDocument.sceneSettings.defaultCargoGeneratorId);
@@ -2691,6 +3022,147 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
 
   const overlayViewport = viewportRef.current;
   const overlayRuntime = runtimeRef.current;
+  const gisEnabled = sceneDocument.sceneSettings.gis?.enabled === true;
+  const gisViewportToolSnapshot = useSyncExternalStore(
+    subscribeGisViewportTool,
+    getGisViewportToolSnapshot,
+    getGisViewportToolSnapshot,
+  );
+  const gisMeasureCursorActive = gisEnabled && gisViewportToolSnapshot.mode !== 'off';
+
+  // 桌面端初始化同步数据中台地址给 GIS 运行时（仅用于桌面预览拼接站内相对路径，不写入场景文件）。
+  useEffect(() => {
+    let cancelled = false;
+    const syncBaseUrl = (): void => {
+      runtimeRef.current?.setGisPlatformBaseUrl(getGisPlatformBaseUrlSnapshot());
+    };
+    syncBaseUrl();
+    const unsubscribe = subscribeGisPlatformBaseUrl(syncBaseUrl);
+    if (window.editorApi?.getDataPlatformConfig) {
+      void window.editorApi.getDataPlatformConfig()
+        .then((cfg) => {
+          if (!cancelled && cfg?.baseUrl?.trim()) {
+            publishGisPlatformBaseUrl(cfg.baseUrl.trim());
+          }
+        })
+        .catch(() => undefined);
+    }
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [runtimeReadyGeneration]);
+
+  // 注册 GeoJSON 电子围栏实时读取器与 GIS 面板指令通道（一键聚焦、重试/刷新、越界设备定位）。
+  useEffect(() => {
+    const unregisterFences = registerGisGeoJsonFencesProvider(
+      () => runtimeRef.current?.getGeoJsonGeofencePolygons() ?? [],
+    );
+    const focusGisBounds = (bounds: { center: { x: number; y: number; z: number }; radiusMeters: number }): void => {
+      const viewport = viewportRef.current;
+      if (!viewport) return;
+      pauseHistoryReplay();
+      autoPatrolPlaybackRef.current?.stop();
+      manualRoamRef.current?.setEnabled(false);
+      viewport.focusOnBounds(bounds, {
+        animate: true,
+        durationMs: CLICK_EVENT_FOCUS_DURATION_MS,
+        ensureBoundsVisible: true,
+        maxRadiusMeters: Infinity,
+        useModelFocusAngle: false,
+      });
+    };
+    const unsubscribeActions = subscribeGisPanelRuntimeActions((action) => {
+      const runtime = runtimeRef.current;
+      if (!runtime) return;
+      switch (action.kind) {
+        case 'focus-anchor':
+          focusGisBounds({ center: { x: 0, y: 0, z: 0 }, radiusMeters: 80 });
+          break;
+        case 'focus-tileset': {
+          const bounds = runtime.getGisLayerWorldBounds('tileset', action.layerId);
+          if (bounds) focusGisBounds(bounds);
+          else pushLog('该 3D Tiles 图层尚未加载包围球，暂时无法一键聚焦。');
+          break;
+        }
+        case 'focus-vector': {
+          const bounds = runtime.getGisLayerWorldBounds('vector', action.layerId);
+          if (bounds) focusGisBounds(bounds);
+          else pushLog('该 GeoJSON 图层暂无有效可见要素，暂时无法一键聚焦。');
+          break;
+        }
+        case 'retry-basemap':
+          runtime.retryGisBasemapFailedTiles();
+          break;
+        case 'refresh-basemap':
+          runtime.refreshGisBasemap();
+          break;
+        case 'retry-tileset':
+          runtime.retryGisTilesetLayer(action.layerId);
+          break;
+        case 'retry-vector':
+          runtime.retryGisVectorLayer(action.layerId);
+          break;
+        case 'focus-geofence-device': {
+          const bounds = runtime.getGeofenceDeviceFocusBounds(action.deviceKey);
+          if (bounds) focusGisBounds(bounds);
+          else pushLog('越界设备尚未生成可见包围盒，暂时无法聚焦。');
+          break;
+        }
+      }
+    });
+    return () => {
+      unregisterFences();
+      unsubscribeActions();
+    };
+  }, [pauseHistoryReplay, pushLog, runtimeReadyGeneration]);
+
+  // 3D 视口测距 / 测面覆盖层（按需动态 import()，不启用时零加载、零残留）。
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!gisMeasureCursorActive || !viewport || viewport.scene.isDisposed) return undefined;
+    let disposed = false;
+    let overlay: import('../../runtime/babylon/gis/GisViewportMeasureOverlay').GisViewportMeasureOverlay | null = null;
+    const syncOverlay = (): void => {
+      overlay?.sync(getGisViewportToolSnapshot());
+    };
+    const unsubscribe = subscribeGisViewportTool(syncOverlay);
+    void import('../../runtime/babylon/gis/GisViewportMeasureOverlay')
+      .then(({ GisViewportMeasureOverlay }) => {
+        if (disposed || viewport.scene.isDisposed) return;
+        overlay = new GisViewportMeasureOverlay(viewport.scene);
+        syncOverlay();
+      })
+      .catch((error) => {
+        if (!disposed) pushLog(`加载 3D 视口测量覆盖层失败：${getErrorMessage(error)}`);
+      });
+    return () => {
+      disposed = true;
+      unsubscribe();
+      overlay?.dispose();
+      overlay = null;
+    };
+  }, [gisMeasureCursorActive, pushLog, runtimeReadyGeneration]);
+
+  useEffect(() => {
+    if (!gisEnabled) {
+      publishGisRuntimeMetrics(null);
+      publishPickedGisVectorFeature(null);
+      stopGisViewportTool();
+      viewportRef.current?.setGisDynamicExtentMeters?.(0);
+      return;
+    }
+    const pushSnapshot = (): void => {
+      const runtime = runtimeRef.current;
+      publishGisRuntimeMetrics(runtime?.getGisRuntimeMetrics() ?? null);
+      viewportRef.current?.setGisDynamicExtentMeters?.(runtime?.getGisDynamicWorldExtentMeters() ?? 0);
+    };
+    pushSnapshot();
+    const timer = window.setInterval(pushSnapshot, 1000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [gisEnabled, runtimeReadyGeneration]);
 
   return (
     <section className={isRuntimePreview ? 'scene-panel scene-panel-preview' : 'scene-panel'}>
@@ -2700,6 +3172,7 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
           key={`${viewportSessionKey}:${canvasRevision}`}
           ref={attachCanvas}
           className="scene-canvas"
+          style={gisMeasureCursorActive ? { cursor: 'crosshair' } : undefined}
           onDragOver={handleCanvasDragOver}
           onDoubleClick={event => {
             if (isRuntimePreview) return;
@@ -2711,7 +3184,7 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
           onPointerDownCapture={handleEffectPathPointerDownCapture}
           onPointerMoveCapture={handleEffectPathPointerMoveCapture}
           onPointerUpCapture={handleEffectPathPointerUpCapture}
-          onDoubleClickCapture={event => { if (getEffectPathDrawing()) { event.preventDefault(); event.stopPropagation(); event.nativeEvent.stopImmediatePropagation(); } }}
+          onDoubleClickCapture={event => { if (getEffectPathDrawing() || isCadRegionSelectionInteractive()) { event.preventDefault(); event.stopPropagation(); event.nativeEvent.stopImmediatePropagation(); } }}
           onPointerDown={handleCanvasPointerDown}
           onPointerMove={handleCanvasPointerMove}
           onPointerUp={handleCanvasPointerUp}

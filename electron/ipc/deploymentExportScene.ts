@@ -15,6 +15,11 @@ import { serializePrecompiledModelScript } from '../shared/modelScriptCompilatio
 import { precompileModelScriptFile } from './modelScriptCompiler.js';
 import { CURRENT_SCENE_FILE_VERSION, isSupportedSceneFileVersion } from '../shared/sceneFileVersion.js';
 import { normalizeEffectDeploymentReferences } from '../shared/effectDeploymentReferences.js';
+import {
+  collectSceneGisReferences,
+  GIS_GEOJSON_MAX_BYTES,
+  isSafeGisUrl,
+} from '../shared/sceneGisContract.js';
 import { createHash } from 'node:crypto';
 import { getClickEventModelEffectiveResourceKey, getClickEventModelResourceKey, getLocalModelPathSha256, getPortableLocalModelPathSha256, isCompositionMemberAsset, matchesClickEventModelIdentity, resolveCompositionOriginModelIdentity } from '../shared/clickEventModelIdentity.js';
 import { loadCompositionRevisionPackage, resolveLegacyCompositionMemberOriginModels } from './compositionPackage.js';
@@ -85,6 +90,7 @@ import {
   rewriteCadReferences,
   rewriteClickEventBindingReferences,
   rewriteEnvironmentReferences,
+  rewriteGisVectorReferences,
   SCRIPT_DECLARATION_EXTENSION,
   SCRIPT_EXTENSION,
   type BundleCategory,
@@ -354,6 +360,13 @@ export async function prepareDeploymentExport(
     resolvedCadReferences.push(await resolveCadReference(reference, bundles, signal));
   }
 
+  const resolvedGisVectorReferences = await resolveGisExportReferences(
+    scene,
+    bundles,
+    warnings,
+    signal,
+  );
+
   const lightingAssets = await resolveSceneLightingBakeAssets(scene, { projectRoot: projectContext?.projectRoot,
     isAuthorizedFile: isAuthorizedAssetFile, signal });
   for (const asset of lightingAssets) {
@@ -415,6 +428,7 @@ export async function prepareDeploymentExport(
   rewriteEnvironmentReferences(resolvedEnvironments, sourceUrlMap);
   rewriteSkyboxReferences(resolvedSkyboxes, sourceUrlMap);
   rewriteCadReferences(resolvedCadReferences, sourceUrlMap);
+  rewriteGisVectorReferences(resolvedGisVectorReferences, sourceUrlMap);
   for (const reference of resolvedPolicyReferences) {
     const mapped = requireMappedUrl(sourceUrlMap, reference.sourcePath, '光照规则资源');
     lightingReferenceMap.set(reference.model[reference.field] as string, mapped);
@@ -758,6 +772,126 @@ async function resolveCadReference(
   const bundle = getOrCreateBundle(bundles, 'cad', path.dirname(sourcePath), false);
   addExplicitFileToBundle(bundle, sourcePath);
   return { ...reference, sourcePath, bundle };
+}
+
+/**
+ * 解析并处理场景 GIS 配置中的资产引用：
+ * - 本地 GeoJSON（<= 16 MiB）打包进 `project/assets/gis/` 并重写为受控虚拟路径；
+ * - 在线/相对路径 XYZ 底图与 3D Tiles 原样保留，不塞入大体积瓦片；
+ * - 本地离线瓦片目录与本地 tileset.json 优先使用已填 `publishedUrlTemplate` / `publishedUrl`，
+ *   未填写时发出明确告警并剥离本机路径以防止泄露。
+ */
+async function resolveGisExportReferences(
+  scene: PlainObject,
+  bundles: Map<string, ResourceBundle>,
+  warnings: string[],
+  signal: AbortSignal,
+): Promise<Array<{ layer: PlainObject; sourcePath: string }>> {
+  const gisRefs = collectSceneGisReferences(scene);
+  if (!gisRefs) return [];
+  const isEnabled = gisRefs.gis.enabled === true;
+
+  // 1. 瓦片底图发布态 URL 处理
+  if (gisRefs.basemap) {
+    const basemap = gisRefs.basemap;
+    const providerKind = basemap.providerKind;
+    const publishedTemplate = typeof basemap.publishedUrlTemplate === 'string'
+      ? basemap.publishedUrlTemplate.trim()
+      : '';
+
+    if (providerKind === 'offline-local-xyz') {
+      if (publishedTemplate && isSafeGisUrl(publishedTemplate, { allowEditorAsset: false })) {
+        basemap.providerKind = publishedTemplate.startsWith('/') || publishedTemplate.startsWith('./')
+          ? 'platform-relative-xyz'
+          : 'online-xyz';
+        basemap.urlTemplate = publishedTemplate;
+        delete basemap.localRootUrl;
+        delete basemap.publishedUrlTemplate;
+      } else {
+        if (isEnabled && basemap.visible !== false) {
+          warnings.push(
+            'GIS 瓦片底图当前绑定桌面端本机离线目录且未配置发布态托管 URL，导出包已清除本机目录引用并隐藏底图；请在 GIS 面板补充「发布态 URL 模板」后重新导出。',
+          );
+        }
+        delete basemap.localRootUrl;
+        delete basemap.publishedUrlTemplate;
+        basemap.providerKind = 'online-xyz';
+        basemap.urlTemplate = '';
+        basemap.visible = false;
+      }
+    } else {
+      delete basemap.localRootUrl;
+      delete basemap.publishedUrlTemplate;
+      if (typeof basemap.urlTemplate === 'string' && !isSafeGisUrl(basemap.urlTemplate, { allowEditorAsset: false, allowEmpty: true })) {
+        warnings.push('GIS 瓦片底图 URL 模板包含不支持的协议或本机路径，已在导出包中清空。');
+        basemap.urlTemplate = '';
+        basemap.visible = false;
+      }
+    }
+  }
+
+  // 2. 3D Tiles 倾斜摄影图层发布态 URL 处理
+  for (const layer of gisRefs.tilesetLayers) {
+    const layerName = typeof layer.name === 'string' && layer.name.trim() ? layer.name.trim() : '倾斜摄影图层';
+    const publishedUrl = typeof layer.publishedUrl === 'string' ? layer.publishedUrl.trim() : '';
+    if (layer.sourceKind === 'local-file') {
+      if (publishedUrl && isSafeGisUrl(publishedUrl, { allowEditorAsset: false })) {
+        layer.sourceKind = 'url';
+        layer.url = publishedUrl;
+        delete layer.publishedUrl;
+      } else {
+        if (isEnabled && layer.visible !== false) {
+          warnings.push(
+            `GIS 倾斜摄影图层「${layerName}」当前引用桌面端本地 tileset.json 且未配置发布态 URL，大体积倾斜摄影不打包进 DIST，导出包已清空本机路径并隐藏该图层。`,
+          );
+        }
+        layer.sourceKind = 'url';
+        layer.url = '';
+        layer.visible = false;
+        delete layer.publishedUrl;
+      }
+    } else {
+      delete layer.publishedUrl;
+      if (typeof layer.url === 'string' && !isSafeGisUrl(layer.url, { allowEditorAsset: false, allowEmpty: true })) {
+        warnings.push(`GIS 倾斜摄影图层「${layerName}」URL 不适合 Web 发布，已在导出包中清空。`);
+        layer.url = '';
+        layer.visible = false;
+      }
+    }
+  }
+
+  // 3. GeoJSON 矢量图层：本地文件随包复制并重写为虚拟部署路径
+  const resolvedVectors: Array<{ layer: PlainObject; sourcePath: string }> = [];
+  for (const layer of gisRefs.vectorLayers) {
+    throwIfDeploymentExportAborted(signal);
+    const layerName = typeof layer.name === 'string' && layer.name.trim() ? layer.name.trim() : '矢量图层';
+    if (layer.sourceKind === 'local-file') {
+      const rawUrl = typeof layer.sourceUrl === 'string' ? layer.sourceUrl.trim() : '';
+      if (!rawUrl) continue;
+      const sourcePath = resolveLocalAssetPath(undefined, rawUrl, `GIS 矢量图层「${layerName}」`);
+      assertAuthorizedDeploymentSourceFile(sourcePath, `GIS 矢量图层「${layerName}」`);
+      const stat = await lstatIfExists(sourcePath);
+      if (!stat || !stat.isFile() || stat.isSymbolicLink()) {
+        throw new Error(`GIS 矢量图层「${layerName}」引用的本地 GeoJSON 文件不存在或不可读。`);
+      }
+      if (stat.size > GIS_GEOJSON_MAX_BYTES) {
+        throw new Error(
+          `GIS 矢量图层「${layerName}」体积超过 ${Math.round(GIS_GEOJSON_MAX_BYTES / (1024 * 1024))} MiB 导出上限，请精简或改用 URL 托管。`,
+        );
+      }
+      const bundle = getOrCreateBundle(bundles, 'gis', path.dirname(sourcePath), false);
+      addExplicitFileToBundle(bundle, sourcePath);
+      resolvedVectors.push({ layer, sourcePath });
+    } else if (layer.sourceKind === 'url') {
+      if (typeof layer.sourceUrl === 'string' && !isSafeGisUrl(layer.sourceUrl, { allowEditorAsset: false, allowEmpty: true })) {
+        warnings.push(`GIS 矢量图层「${layerName}」URL 不适合 Web 发布，已在导出包中清空。`);
+        layer.sourceUrl = '';
+        layer.visible = false;
+      }
+    }
+  }
+
+  return resolvedVectors;
 }
 
 /** 为 glTF/GLB 模型登记主文件；同一 glTF 在单次导出中最多解析一次依赖。 */

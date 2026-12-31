@@ -1,8 +1,8 @@
 {
-  "sourceRevision": "4f87f2ba9d1608328945cfadd04f4f01d7a28b9b",
-  "node": "v22.22.0",
+  "sourceRevision": "f1c99aa9b6561fbfe41ef32750a2fbc2dac52c0c",
+  "node": "v22.23.5",
   "initialJsBytes": {
-    "editor": 6229377,
-    "viewer": 5216617
+    "editor": 7008529,
+    "viewer": 5494784
   }
 }

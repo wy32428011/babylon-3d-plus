@@ -1,4 +1,4 @@
-import { resolvePackageOpeningSettings } from '../editor/model/sceneOpeningAnimation';
+import { resolveRunnableOpeningSettings } from '../editor/model/sceneOpeningAnimation';
 import type { OpeningSnapshot } from '../runtime/opening/GeographicOpeningRuntime';
 import { createSceneOpeningPlayback } from '../shared/opening/createSceneOpeningPlayback';
 import { SceneModelEntrancePlayback } from '../shared/opening/SceneModelEntrancePlayback';
@@ -48,7 +48,6 @@ import { applySavedSceneCameraView } from '../runtime/babylon/sceneCameraView';
 import { DIGITAL_TWIN_CAMERA_CONTROL_STANDARD } from '../runtime/babylon/cameraControlStandard';
 import { SceneRuntime, type SceneRuntimeModelLoadProgress } from '../runtime/babylon/SceneRuntime';
 import { modelInitializationScheduler } from '../runtime/babylon/modelInitializationScheduler';
-import { ScenePerformanceMonitor } from '../runtime/babylon/ScenePerformanceMonitor';
 
 const RuntimeFollowControls = lazy(async () => {
   const mod = await import('../shared/ui/RuntimeFollowControls');
@@ -78,6 +77,16 @@ const ManualRoamControls = lazy(async () => {
   const mod = await import('../shared/ui/ManualRoamControls');
   return { default: mod.ManualRoamControls };
 });
+const GisGeofenceAlarmPill = lazy(async () => {
+  const mod = await import('../shared/ui/GisGeofenceAlarmPill');
+  return { default: mod.GisGeofenceAlarmPill };
+});
+const GisVectorFeatureCard = lazy(async () => {
+  const mod = await import('../shared/ui/GisVectorFeatureCard');
+  return { default: mod.GisVectorFeatureCard };
+});
+import type { GisVectorPickedFeature } from '../runtime/babylon/gis/GisVectorLayerRuntime';
+import type { GisGeoFocusBeaconController } from '../runtime/babylon/gis/GisGeoFocusBeacon';
 import type { DataPlatformScreenOverlayItem } from '../runtime/babylon/SceneRuntime';
 import { findDigitalTwinAsset, buildDigitalTwinAssetIndex, type DigitalTwinAssetIndex } from '../shared/digitalTwinAssetCodes';
 import { buildDigitalTwinSlotIndex, type DigitalTwinSlotCoordinate } from '../shared/digitalTwinSlotCodes';
@@ -156,11 +165,9 @@ import { PlayerInitialLoadMonitor } from './playerInitialLoadMonitor';
 import { DeferredAutoPatrolStartGate } from './deferredAutoPatrolStartGate';
 import { PlayerInitialLoadGate } from './playerInitialLoadState';
 import { restorePlayerGlobalOverview } from './playerGlobalOverview';
-import {
-  isPlayerPerformanceEnabled,
-  startPlayerPerformanceSession,
-  type PlayerPerformanceSession,
-  type PlayerPerformanceSample,
+import type {
+  PlayerPerformanceSession,
+  PlayerPerformanceSample,
 } from './playerPerformanceDiagnostics';
 import type { VramBudgetSnapshot } from '../runtime/assets/vramBudgetLedger';
 import { resolvePublishedFetchConfig, startPublishedFetchDrive } from './publishedFetchDrive';
@@ -183,6 +190,10 @@ import { PlayerHistoryReplayHost, type PlayerTwinHistoryConfig } from './PlayerH
 import './player.css';
 
 const selectMqttLastError = (): string | null => mqttRuntimeStatusStore.getSnapshot().lastError;
+
+function isPlayerPerformanceQueryEnabled(search: string): boolean {
+  return new URLSearchParams(search).get('performance') === '1';
+}
 
 /** 内联初始漫游快照，避免在无漫游 POI 的场景首屏同步拉入完整 ManualRoamRuntime 模块树。 */
 function createInitialPlayerManualRoamSnapshot(): ManualRoamSnapshot {
@@ -247,7 +258,7 @@ export const PlayerOpeningOverlayHost = memo(function PlayerOpeningOverlayHost({
   snapshotStore,
   onSkip,
 }: {
-  settings: ReturnType<typeof resolvePackageOpeningSettings>;
+  settings: ReturnType<typeof resolveRunnableOpeningSettings>;
   snapshotStore: ExternalValueStore<OpeningSnapshot | null>;
   onSkip: () => void;
 }) {
@@ -275,7 +286,7 @@ export const PlayerPerformanceDiagnosticsOverlay = memo(function PlayerPerforman
   runtimeRef: RefObject<SceneRuntime | null>;
   performanceSessionRef: MutableRefObject<PlayerPerformanceSession | null>;
 }) {
-  const [performanceEnabled, setPerformanceEnabled] = useState(() => isPlayerPerformanceEnabled(window.location.search));
+  const [performanceEnabled, setPerformanceEnabled] = useState(() => isPlayerPerformanceQueryEnabled(window.location.search));
   const [performanceSnapshot, setPerformanceSnapshot] = useState<PlayerPerformanceSample | null>(null);
   const [vramSnapshot, setVramSnapshot] = useState<VramBudgetSnapshot | null>(null);
   const [performanceMessage, setPerformanceMessage] = useState('');
@@ -285,30 +296,47 @@ export const PlayerPerformanceDiagnosticsOverlay = memo(function PlayerPerforman
     const viewport = viewportRef.current;
     const runtime = runtimeRef.current;
     if (!performanceEnabled || phase !== 'ready' || !viewport || !runtime) return undefined;
+    let cancelled = false;
     let session: PlayerPerformanceSession | null = null;
-    try {
-      runtime.setTelemetryPerformanceTimingEnabled(true);
-      session = runtime.withControlledSceneObservers(() => startPlayerPerformanceSession(true, () => new ScenePerformanceMonitor(viewport.engine, viewport.scene, {
-        withControlledSceneObservers: initialize => runtime.withControlledSceneObservers(initialize),
-        getRuntimeMetrics: () => runtime.getPerformanceMetrics(),
-        getEditThinInstancePlanMetrics: () => ({
-          planCount: 0, lastDurationMs: 0, maxDurationMs: 0,
-          entityCount: 0, groupCount: 0, thinInstanceEntityCount: 0,
-        }),
-        collectDetailedGpuWorkloads: false,
-        captureFrameTimings: true,
-        captureGpuFrameTime: true,
-      }), (sample) => {
-        setPerformanceSnapshot(sample);
-        setVramSnapshot(runtime.syncVramBudgetFromScene());
-      }, Date.now, () => runtime.getTelemetryPerformanceMetrics()));
-      performanceSessionRef.current = session;
-    } catch (error) {
-      runtime.setTelemetryPerformanceTimingEnabled(false);
-      console.warn('Viewer 性能诊断初始化失败。', error);
-      setPerformanceMessage('性能采样未能启动，请查看浏览器控制台。');
-    }
+    void Promise.all([
+      import('./playerPerformanceDiagnostics'),
+      import('../runtime/babylon/ScenePerformanceMonitor'),
+    ])
+      .then(([{ startPlayerPerformanceSession }, { ScenePerformanceMonitor }]) => {
+        if (cancelled || viewportRef.current !== viewport || runtimeRef.current !== runtime) {
+          return;
+        }
+        try {
+          runtime.setTelemetryPerformanceTimingEnabled(true);
+          session = runtime.withControlledSceneObservers(() => startPlayerPerformanceSession(true, () => new ScenePerformanceMonitor(viewport.engine, viewport.scene, {
+            withControlledSceneObservers: initialize => runtime.withControlledSceneObservers(initialize),
+            getRuntimeMetrics: () => runtime.getPerformanceMetrics(),
+            getEditThinInstancePlanMetrics: () => ({
+              planCount: 0, lastDurationMs: 0, maxDurationMs: 0,
+              entityCount: 0, groupCount: 0, thinInstanceEntityCount: 0,
+            }),
+            collectDetailedGpuWorkloads: false,
+            captureFrameTimings: true,
+            captureGpuFrameTime: true,
+          }), (sample) => {
+            if (cancelled) return;
+            setPerformanceSnapshot(sample);
+            setVramSnapshot(runtime.syncVramBudgetFromScene());
+          }, Date.now, () => runtime.getTelemetryPerformanceMetrics()));
+          performanceSessionRef.current = session;
+        } catch (error) {
+          runtime.setTelemetryPerformanceTimingEnabled(false);
+          console.warn('Viewer 性能诊断初始化失败。', error);
+          setPerformanceMessage('性能采样未能启动，请查看浏览器控制台。');
+        }
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        console.warn('Viewer 性能诊断模块加载失败。', error);
+        setPerformanceMessage('性能采样未能启动，请查看浏览器控制台。');
+      });
     return () => {
+      cancelled = true;
       session?.dispose();
       runtime.setTelemetryPerformanceTimingEnabled(false);
       if (performanceSessionRef.current === session) performanceSessionRef.current = null;
@@ -359,6 +387,17 @@ export const PlayerPerformanceDiagnosticsOverlay = memo(function PlayerPerforman
               （{vramSnapshot.pressureLevel} · 软上限 {(vramSnapshot.softLimitBytes / (1024 * 1024)).toFixed(0)} MiB）
             </p>
           ) : null}
+          {performanceSnapshot.gis?.enabled ? (
+            <p>
+              GIS 底图 Z{performanceSnapshot.gis.basemapActiveZoom}
+              {performanceSnapshot.gis.basemapVisible ? '' : '（隐藏）'}
+              {' · '}{performanceSnapshot.gis.basemapVisibleTiles}/{performanceSnapshot.gis.basemapDesiredTiles} 瓦片
+              {' · '}{performanceSnapshot.gis.basemapCachedMiB.toFixed(1)} MiB
+              {' | '}3D Tiles {performanceSnapshot.gis.tilesetVisibleTiles}/{performanceSnapshot.gis.tilesetLoadedTiles}
+              {' · '}{performanceSnapshot.gis.tilesetCachedMiB.toFixed(1)} MiB
+              {' | '}GeoJSON {performanceSnapshot.gis.vectorTotalFeatures} 要素
+            </p>
+          ) : null}
           {performanceSnapshot.telemetry ? (
             <p>遥测帧 {performanceSnapshot.telemetry.lastFrameTimeMs?.toFixed(2) ?? '--'} ms · 本次峰值 {performanceSnapshot.telemetry.maxFrameTimeMs?.toFixed(2) ?? '--'} ms</p>
           ) : null}
@@ -398,6 +437,8 @@ export function PlayerApp() {
   } | null>(null);
   const [phase, setPhase] = useState<PlayerPhase>('loading');
   const [viewerSelectedEntityIds, setViewerSelectedEntityIds] = useState<string[]>([]);
+  const [sceneGisEnabled, setSceneGisEnabled] = useState(false);
+  const [pickedGisVectorFeature, setPickedGisVectorFeature] = useState<GisVectorPickedFeature | null>(null);
   const [viewportScreen, setViewportScreen] = useState<DataPlatformViewportScreenComponent | null>(null);
   const [autoPatrolRoutes, setAutoPatrolRoutes] = useState<AutoPatrolPlaybackRoute[]>([]);
   const [autoPatrolSnapshot, setAutoPatrolSnapshot] = useState<AutoPatrolPlaybackSnapshot>(IDLE_AUTO_PATROL_SNAPSHOT);
@@ -435,7 +476,7 @@ export function PlayerApp() {
     openingSnapshotStoreRef.current = createExternalValueStore<OpeningSnapshot | null>(null);
   }
   const openingSnapshotStore = openingSnapshotStoreRef.current;
-  const [openingSettings, setOpeningSettings] = useState(() => resolvePackageOpeningSettings(undefined));
+  const [openingSettings, setOpeningSettings] = useState(() => resolveRunnableOpeningSettings(undefined));
   const openingPlaybackRef = useRef<OpeningPlaybackCoordinator | null>(null);
   const replayOpeningRef = useRef<() => void>(() => {});
   const cancelOpeningForCommandRef = useRef<() => void>(() => {});
@@ -571,7 +612,11 @@ export function PlayerApp() {
     let manualRoam: ManualRoamRuntimeInstance | null = null;
     let interactionController: DigitalTwinInteractionController | null = null;
     let openingBridge: GeographicOpeningBridge | null = null;
-    let sceneOpeningSettings = resolvePackageOpeningSettings(undefined);
+    let sceneOpeningSettings = resolveRunnableOpeningSettings(undefined);
+    let sceneGisConfigForOpening: SceneDocument['sceneSettings']['gis'] = undefined;
+    let sceneCameraSettingsForOpening: SceneDocument['sceneSettings']['camera'] | null = null;
+    let geoFocusBeacon: GisGeoFocusBeaconController | null = null;
+    let geoFocusBeaconSeq = 0;
     let sceneModelEntranceSettings = normalizeSceneModelEntranceSettings(undefined);
     let modelEntrancePlayback: SceneModelEntrancePlayback | null = null;
     let preserveEnvironmentVertexDataReason: string | null = null;
@@ -648,8 +693,10 @@ export function PlayerApp() {
       openingSnapshotStore.set(null);
       openingBridge?.setPhase('waiting');
       const isCurrentPlayback = () => !disposed && generation === openingPlaybackGeneration;
+      let gisFlyInHandoffSwoopTriggered = false;
       const playback = createSceneOpeningPlayback({
         container: canvas.parentElement!, settings: sceneOpeningSettings,
+        gisConfig: sceneGisConfigForOpening,
         getEnvironmentSnapshot: () => {
           if (!runtime) throw new Error('场景运行时尚未就绪，无法读取环境模型。');
           return runtime.getOpeningEnvironmentSnapshot();
@@ -667,6 +714,25 @@ export function PlayerApp() {
         onProgress: snapshot => {
           if (!isCurrentPlayback()) return;
           openingSnapshotStore.set(snapshot);
+          // 地理飞行开场进入 handoff 阶段时，带动 3D 视口相机从略高视角轻度俯冲缓动落回目标视角
+          if (
+            sceneOpeningSettings.template === 'gis-fly-in'
+            && snapshot.phase === 'handoff'
+            && !gisFlyInHandoffSwoopTriggered
+            && viewport
+          ) {
+            gisFlyInHandoffSwoopTriggered = true;
+            const targetPose = sceneCameraSettingsForOpening?.savedPose ?? viewport.getCameraPose();
+            const upperLimit = viewport.camera.upperRadiusLimit ?? 20_000;
+            const swoopStartPose = {
+              alpha: targetPose.alpha,
+              beta: Math.max(0.18, targetPose.beta * 0.78),
+              radius: Math.min(upperLimit, Math.max(targetPose.radius * 1.22, targetPose.radius + 8)),
+              target: { ...targetPose.target },
+            };
+            viewport.applyCameraPose(swoopStartPose, { animate: false });
+            viewport.applyCameraPose(targetPose, { animate: true, durationMs: 850 });
+          }
           // 完成帧紧接着进入 onTerminal，不能把 handoff 再误报成一次 playing。
           if (snapshot.phase !== 'complete') openingBridge?.setPhase(snapshot.phase === 'handoff' ? 'handoff' : 'playing');
         },
@@ -857,6 +923,11 @@ export function PlayerApp() {
       viewportRef.current = null;
       performanceSessionRef.current?.dispose();
       performanceSessionRef.current = null;
+      geoFocusBeaconSeq += 1;
+      geoFocusBeacon?.dispose();
+      geoFocusBeacon = null;
+      setPickedGisVectorFeature(null);
+      setSceneGisEnabled(false);
       runtime?.setTelemetryPerformanceTimingEnabled(false);
       runtime?.dispose();
       viewport?.dispose();
@@ -955,7 +1026,11 @@ export function PlayerApp() {
         } else {
           setTwinHistoryConfig(null);
         }
-        sceneOpeningSettings = resolvePackageOpeningSettings(sceneDocument.sceneSettings.openingAnimation);
+        sceneOpeningSettings = resolveRunnableOpeningSettings(sceneDocument.sceneSettings.openingAnimation);
+        sceneGisConfigForOpening = sceneDocument.sceneSettings.gis;
+        sceneCameraSettingsForOpening = sceneDocument.sceneSettings.camera;
+        setSceneGisEnabled(sceneDocument.sceneSettings.gis?.enabled === true);
+        setPickedGisVectorFeature(null);
         sceneModelEntranceSettings = normalizeSceneModelEntranceSettings(sceneDocument.sceneSettings.modelEntrance);
         setOpeningSettings(sceneOpeningSettings);
         setOpeningActive(sceneOpeningSettings.enabled && !openingSuppressed);
@@ -1020,6 +1095,7 @@ export function PlayerApp() {
         publishedCache?.attach(viewport.scene);
         applySceneBackground(viewport, parsedConfig.page.backgroundColor);
         viewport.setViewDistance(sceneDocument.sceneSettings.camera.viewDistance);
+        viewport.setGisCameraConfig?.(sceneDocument.sceneSettings.gis);
         viewport.setSensitivity(sceneDocument.sceneSettings.sensitivity);
         applySavedSceneCameraView(viewport, sceneDocument.sceneSettings.camera, {
           animate: false,
@@ -1063,6 +1139,28 @@ export function PlayerApp() {
           getPublishedAssetLoadDiagnostics,
         );
         runtimeRef.current = runtime;
+        runtime.onGisBoundsChanged = (extentMeters) => {
+          viewport?.setGisDynamicExtentMeters?.(extentMeters);
+        };
+        runtime.onGisVectorFeaturePicked = (feature) => {
+          if (!disposed) setPickedGisVectorFeature(feature);
+        };
+        runtime.onGeofenceEvent = (event, result) => {
+          interactionController?.emitGeofenceTransition({
+            kind: event.kind,
+            deviceKey: event.deviceKey,
+            assetCode: event.assetCode,
+            fenceId: event.fenceId,
+            fenceName: event.fenceName,
+            fenceSource: event.fenceSource,
+            timestampMs: event.timestampMs,
+            position: { x: event.position.x, z: event.position.z },
+            breached: result.breached,
+            insideFenceIds: result.insideFenceIds,
+            insideFenceNames: result.insideFenceNames,
+            ...(event.initialBreach ? { initialBreach: true } : {}),
+          });
+        };
         runtime.disableEditorLightMarkers();
         runtime.disableEditorAutoPatrolMarkers();
         runtime.disableEditorManualRoamSpawnMarkers();
@@ -1398,6 +1496,7 @@ export function PlayerApp() {
             const generatedUnit = generatedHit && (!modelHit || !modelHit.precise || generatedHit.distance < modelHit.distance)
               ? generatedHit.hit
               : null;
+            if (!entityId && !pickedCell && !generatedUnit && runtime.tryPickGisVectorFeatureAtCanvasPoint?.(clientX, clientY, canvas)) return;
             handleModelClick(entityId, pickedCell, {
               generatedUnit,
               focus: !manualRoam?.getSnapshot().enabled,
@@ -1460,6 +1559,32 @@ export function PlayerApp() {
           pausePatrol: () => { autoPatrolPlayback!.pause(false); },
           notifyCameraChangedWhilePaused: () => autoPatrolPlayback!.notifyCameraChangedWhilePaused(),
           clearSelection: clearViewerSelection,
+          getGisAnchor: () => (sceneDocument.sceneSettings.gis?.enabled ? sceneDocument.sceneSettings.gis.anchor : null),
+          showGeoFocusBeacon: (beaconOptions) => {
+            if (disposed || !viewport || viewport.scene.isDisposed) return;
+            const currentSeq = ++geoFocusBeaconSeq;
+            if (geoFocusBeacon) {
+              geoFocusBeacon.show(beaconOptions);
+              return;
+            }
+            const targetScene = viewport.scene;
+            void import('../runtime/babylon/gis/GisGeoFocusBeacon')
+              .then(({ GisGeoFocusBeaconController: BeaconCtor }) => {
+                if (disposed || targetScene.isDisposed || currentSeq !== geoFocusBeaconSeq) return;
+                if (!geoFocusBeacon) geoFocusBeacon = new BeaconCtor(targetScene);
+                geoFocusBeacon.show(beaconOptions);
+              })
+              .catch(() => undefined);
+          },
+          cancelOccupyingCameraModes: () => {
+            cancelOpeningForCommand();
+            autoPatrolStartGate.cancelPending();
+            pauseHistoryReplay();
+            autoPatrolPlayback?.stop();
+            manualRoamRuntime?.setEnabled(false);
+            updateOpenedDigitalTwinFloatingControl(null);
+          },
+          onDiagnosticLog: (message) => console.info(`[Viewer GIS] ${message}`),
           getRegionViews: () => sceneDocument.sceneSettings.regionViews.map(({ id, name }) => ({ id, name })),
           applyRegionView: (viewId, options) => {
             const view = sceneDocument.sceneSettings.regionViews.find(item => item.id === viewId);
@@ -1724,6 +1849,26 @@ export function PlayerApp() {
     pauseHistoryReplay();
   }, [pauseHistoryReplay]);
 
+  const handleFocusGeofenceDevice = useCallback((deviceKey: string): void => {
+    const runtime = runtimeRef.current;
+    const viewport = viewportRef.current;
+    if (!runtime || !viewport) return;
+    const bounds = runtime.getGeofenceDeviceFocusBounds(deviceKey);
+    if (!bounds) return;
+    cancelOpeningForCommandRef.current();
+    autoPatrolStartGateRef.current?.cancelPending();
+    pauseHistoryReplay();
+    autoPatrolPlaybackRef.current?.stop();
+    manualRoamRef.current?.setEnabled(false);
+    viewport.focusOnBounds(bounds, {
+      animate: true,
+      durationMs: CLICK_EVENT_FOCUS_DURATION_MS,
+      ensureBoundsVisible: true,
+      maxRadiusMeters: Infinity,
+      useModelFocusAngle: false,
+    });
+  }, [pauseHistoryReplay]);
+
   const backgroundColor = config?.page.backgroundColor ?? '#141414';
   const manualRoamControlsVisible = shouldShowPlayerFloatingControl(
     isDigitalTwin,
@@ -1861,6 +2006,19 @@ export function PlayerApp() {
             onCommand={handleViewportDataPlatformScreenCommand}
             screen={viewportScreen}
             selectedEntityIds={viewerSelectedEntityIds}
+          />
+        </Suspense>
+      ) : null}
+      {phase === 'ready' && initialLoadCompleted && sceneGisEnabled ? (
+        <Suspense fallback={null}>
+          <GisGeofenceAlarmPill onFocusDevice={handleFocusGeofenceDevice} />
+        </Suspense>
+      ) : null}
+      {phase === 'ready' && initialLoadCompleted && sceneGisEnabled && pickedGisVectorFeature ? (
+        <Suspense fallback={null}>
+          <GisVectorFeatureCard
+            feature={pickedGisVectorFeature}
+            onClose={() => setPickedGisVectorFeature(null)}
           />
         </Suspense>
       ) : null}

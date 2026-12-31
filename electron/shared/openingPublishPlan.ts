@@ -48,6 +48,16 @@ export async function createOpeningPublishPlan<T, S>(input: S, options: {
     else if (reason) settings.openingAnimation = { ...portableRecovery(raw) as RecordValue, enabled: false, unavailableReason: reason };
     if (reason) plan.warnings.push(`三维场景继续发布；本次开场未包含：${reason}`);
   };
+  if (raw.template === 'gis-fly-in') {
+    // 动态地理飞行下钻开场为无外部开场包依赖的纯配置内建模块，SOURCE 与启用态 DIST 均直接安全透传。
+    if (options.mode === 'dist' && raw.enabled !== true) {
+      omit();
+      return plan;
+    }
+    delete raw.unavailableReason;
+    settings.openingAnimation = portableRecovery(raw);
+    return plan;
+  }
   if (raw.template !== 'package') {
     if (options.mode === 'dist') omit(raw.enabled === true ? '旧内置开场尚未迁移为已导入的开场包。' : undefined);
     else settings.openingAnimation = portableRecovery(raw);

@@ -6,6 +6,11 @@ import type { AbstractMesh, AbstractEngine, Material, Scene, Observer } from '@b
 import { EngineInstrumentation } from '@babylonjs/core/Instrumentation/engineInstrumentation';
 import { SceneInstrumentation } from '@babylonjs/core/Instrumentation/sceneInstrumentation';
 import type { SceneRuntimePerformanceMetrics } from './SceneRuntime';
+import type { SceneGisRuntimeMetrics } from './gis/SceneGisRuntime';
+import {
+  summarizeLatestScenePerformanceGis,
+  type ScenePerformanceGisSummary,
+} from './gis/gisPerformanceSummary.ts';
 import { getGpuCapabilityProfile, type GpuCapabilityProfile } from './gpuCapabilityProfile';
 import { GpuFrameTimeSampler, FRAME_WORK_TIMING_SEMANTICS, type FrameWorkTiming } from './GpuFrameTimeSampler.ts';
 import { FrameTimingWindow, type FrameTimingReport, type FrameTimingWallClockReport } from './FrameTimingWindow';
@@ -139,6 +144,8 @@ export type ScenePerformanceSnapshot = FrameWorkTiming & {
   longTaskCount: number;
   longTaskDurationMs: number;
   runtime: SceneRuntimePerformanceMetrics;
+  /** 仅当场景启用 GIS 融合时填充实时 GIS 指标，未启用时省略以保持旧快照兼容。 */
+  gis?: SceneGisRuntimeMetrics | null;
   editThinInstancePlan: EditModeThinInstancePlanPerformanceMetrics;
 };
 
@@ -158,6 +165,7 @@ export type ScenePerformanceSummary = {
   maximumEstimatedFrustumVisibleTriangleInvocations: number;
   longTaskCount: number;
   longTaskDurationMs: number;
+  gis?: ScenePerformanceGisSummary;
 };
 
 type ScenePerformanceMonitorOptions = {
@@ -247,6 +255,8 @@ export function summarizeScenePerformance(
     .filter(isAvailableMetric);
   const drawCalls = snapshots.map((snapshot) => snapshot.drawCalls).filter(isAvailableMetric);
 
+  const gisSummary = summarizeLatestScenePerformanceGis(snapshots);
+
   return {
     sampleCount: snapshots.length,
     averageFps: snapshots.reduce((total, snapshot) => total + snapshot.fps, 0) / snapshots.length,
@@ -273,6 +283,7 @@ export function summarizeScenePerformance(
     ),
     longTaskCount: snapshots.reduce((total, snapshot) => total + snapshot.longTaskCount, 0),
     longTaskDurationMs: snapshots.reduce((total, snapshot) => total + snapshot.longTaskDurationMs, 0),
+    ...(gisSummary ? { gis: gisSummary } : {}),
   };
 }
 
@@ -610,6 +621,8 @@ export class ScenePerformanceMonitor {
     const drawCalls = readCounterValue(this.sceneInstrumentation.drawCallsCounter);
     const details = this.options.collectDetailedGpuWorkloads;
     const activeGpuWorkload = collectActiveGpuWorkload(this.scene, typeof details === 'function' ? details() : details !== false);
+    const runtimeMetrics = this.options.getRuntimeMetrics();
+    const activeGisMetrics = runtimeMetrics?.gis?.enabled ? runtimeMetrics.gis : null;
     const snapshot: ScenePerformanceSnapshot = {
       sampledAt: new Date().toISOString(),
       fps: normalizeMetric(this.engine.getFps()),
@@ -636,7 +649,8 @@ export class ScenePerformanceMonitor {
       focus: this.options.getSceneFocusMetrics?.() ?? null,
       longTaskCount: this.pendingLongTaskCount,
       longTaskDurationMs: this.pendingLongTaskDurationMs,
-      runtime: this.options.getRuntimeMetrics(),
+      runtime: runtimeMetrics,
+      ...(activeGisMetrics ? { gis: activeGisMetrics } : {}),
       editThinInstancePlan: this.options.getEditThinInstancePlanMetrics(),
     };
 

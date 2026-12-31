@@ -100,6 +100,26 @@ export type RobotJointArmCalibration = {
 
 export type RobotJointCalibration = Partial<Record<'L' | 'R' | 'waist', RobotJointArmCalibration>>;
 
+/** 遥测定位坐标系：默认本地米制；室外 GPS/北斗支持 WGS-84 与 GCJ-02 实时投影到场景锚点。 */
+export type TelemetryCoordinateMode = 'local-meters' | 'geo-wgs84' | 'geo-gcj02';
+
+/** 室外 GPS/北斗遥测点位键名映射；缺省自动尝试常见字段别名。 */
+export type TelemetryGeoFieldMapping = {
+  longitude?: string;
+  latitude?: string;
+  altitude?: string;
+  heading?: string;
+  speed?: string;
+};
+
+export const DEFAULT_TELEMETRY_GEO_FIELD_ALIASES = Object.freeze({
+  longitude: ['lng', 'lon', 'longitude'] as const,
+  latitude: ['lat', 'latitude'] as const,
+  altitude: ['alt', 'altitude', 'elevation'] as const,
+  heading: ['heading', 'course', 'yaw', 'r', 'bearing'] as const,
+  speed: ['speed', 'velocity'] as const,
+});
+
 export type TelemetryBindingComponent = {
   enabled: boolean;
   sourceId: string;
@@ -157,6 +177,14 @@ export type TelemetryBindingComponent = {
   liftGroundDwellSeconds?: number;
   /** 涂装线提升机地面支撑位相对提升机底部的高度偏移（米），缺省 0。 */
   liftGroundHeightOffsetMeters?: number;
+  /** 遥测定位坐标系；缺省为 local-meters（旧场景不写入、零行为变化）。 */
+  coordinateMode?: TelemetryCoordinateMode;
+  /** 室外 GPS/北斗字段名自定义映射；缺省自动匹配常见别名。 */
+  geoFields?: TelemetryGeoFieldMapping;
+  /** 室外 GPS/北斗设备是否绘制运行时轨迹尾迹；缺省关闭。 */
+  geoTrackEnabled?: boolean;
+  /** 室外 GPS/北斗设备是否启用电子围栏进入/越界检测告警；缺省关闭。 */
+  geoGeofenceAlarmEnabled?: boolean;
 };
 
 type PlainObject = Record<string, unknown>;
@@ -238,6 +266,64 @@ function normalizeTrajectoryDirection(value: unknown): string | undefined {
   return typeof value === 'string' && (TELEMETRY_TRAJECTORY_DIRECTIONS as readonly string[]).includes(value)
     ? value
     : undefined;
+}
+
+const TELEMETRY_COORDINATE_MODES: readonly TelemetryCoordinateMode[] = ['local-meters', 'geo-wgs84', 'geo-gcj02'];
+
+/** 判断坐标模式是否为室外地理坐标模式（供运行态轻量化分流判断，避免静态引入 GIS 投影内核）。 */
+export function isGeoTelemetryCoordinateMode(
+  mode: TelemetryCoordinateMode | undefined,
+): mode is 'geo-wgs84' | 'geo-gcj02' {
+  return mode === 'geo-wgs84' || mode === 'geo-gcj02';
+}
+
+/** 归一化遥测定位坐标系；缺省或 local-meters 返回 undefined 以保持旧场景 JSON 零漂移。 */
+export function normalizeTelemetryCoordinateMode(value: unknown): TelemetryCoordinateMode | undefined {
+  if (typeof value !== 'string') return undefined;
+  if (!(TELEMETRY_COORDINATE_MODES as readonly string[]).includes(value)) return undefined;
+  return value === 'local-meters' ? undefined : (value as TelemetryCoordinateMode);
+}
+
+/** 归一化 GPS 字段名映射；所有字段均为空时返回 undefined。 */
+export function normalizeTelemetryGeoFields(value: unknown): TelemetryGeoFieldMapping | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const longitude = normalizeOptionalString(value.longitude, 64);
+  const latitude = normalizeOptionalString(value.latitude, 64);
+  const altitude = normalizeOptionalString(value.altitude, 64);
+  const heading = normalizeOptionalString(value.heading, 64);
+  const speed = normalizeOptionalString(value.speed, 64);
+  if (!longitude && !latitude && !altitude && !heading && !speed) return undefined;
+  return {
+    ...(longitude ? { longitude } : {}),
+    ...(latitude ? { latitude } : {}),
+    ...(altitude ? { altitude } : {}),
+    ...(heading ? { heading } : {}),
+    ...(speed ? { speed } : {}),
+  };
+}
+
+/** 合并用户自定义 GPS 字段与默认常见别名，保持自定义键最高优先级且无重复。 */
+export function resolveTelemetryGeoFieldKeys(
+  geoFields: TelemetryGeoFieldMapping | undefined,
+): {
+  longitude: readonly string[];
+  latitude: readonly string[];
+  altitude: readonly string[];
+  heading: readonly string[];
+  speed: readonly string[];
+} {
+  const build = (custom: string | undefined, defaults: readonly string[]): readonly string[] => {
+    const trimmed = custom?.trim();
+    if (!trimmed) return defaults;
+    return [trimmed, ...defaults.filter((key) => key !== trimmed)];
+  };
+  return {
+    longitude: build(geoFields?.longitude, DEFAULT_TELEMETRY_GEO_FIELD_ALIASES.longitude),
+    latitude: build(geoFields?.latitude, DEFAULT_TELEMETRY_GEO_FIELD_ALIASES.latitude),
+    altitude: build(geoFields?.altitude, DEFAULT_TELEMETRY_GEO_FIELD_ALIASES.altitude),
+    heading: build(geoFields?.heading, DEFAULT_TELEMETRY_GEO_FIELD_ALIASES.heading),
+    speed: build(geoFields?.speed, DEFAULT_TELEMETRY_GEO_FIELD_ALIASES.speed),
+  };
 }
 
 /** 清理 RGV 列绑定表：列号必须为正整数，实体 ID 必须为非空字符串；兼容旧版单实体值（string 归一为单元素数组）；同列多台按数组序保留，非法条目丢弃。 */
@@ -414,6 +500,8 @@ export function normalizeTelemetryBindingComponent(value: unknown): TelemetryBin
   const paintingLineLiftMode = value.paintingLineLiftMode === 'auto' || value.paintingLineLiftMode === 'level' || value.paintingLineLiftMode === 'ground'
     ? value.paintingLineLiftMode
     : undefined;
+  const coordinateMode = normalizeTelemetryCoordinateMode(value.coordinateMode);
+  const geoFields = normalizeTelemetryGeoFields(value.geoFields);
   return {
     enabled: typeof value.enabled === 'boolean' ? value.enabled : true,
     sourceId: normalizeString(value.sourceId, 'default'),
@@ -456,5 +544,9 @@ export function normalizeTelemetryBindingComponent(value: unknown): TelemetryBin
     ...(typeof value.liftGroundHeightOffsetMeters === 'number' && Number.isFinite(value.liftGroundHeightOffsetMeters)
       ? { liftGroundHeightOffsetMeters: normalizeFiniteNumber(value.liftGroundHeightOffsetMeters, 0, -50, 50) }
       : {}),
+    ...(coordinateMode ? { coordinateMode } : {}),
+    ...(geoFields ? { geoFields } : {}),
+    ...(value.geoTrackEnabled === true ? { geoTrackEnabled: true } : {}),
+    ...(value.geoGeofenceAlarmEnabled === true ? { geoGeofenceAlarmEnabled: true } : {}),
   };
 }

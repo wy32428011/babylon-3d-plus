@@ -1,6 +1,11 @@
 import type { Scene, Vector3 } from '@babylonjs/core';
 import type { ExternalModelScriptTelemetrySnapshot } from '../../ExternalModelScriptRuntime';
-import { isAgvTelemetryDeviceType, isPaintingLineLiftModelSource, PAINTING_LINE_LIFT_DEVICE_TYPE } from '../../../../editor/model/telemetryBinding';
+import {
+  isAgvTelemetryDeviceType,
+  isGeoTelemetryCoordinateMode,
+  isPaintingLineLiftModelSource,
+  PAINTING_LINE_LIFT_DEVICE_TYPE,
+} from '../../../../editor/model/telemetryBinding';
 import type { ModelRuntimeEntry } from '../../SceneRuntime';
 import {
   deviceTelemetryStore,
@@ -42,7 +47,15 @@ import {
   type StackerForkSide,
 } from './types';
 
-/** 专用设备驱动注册项：新增设备类型时追加一行注册即可接入帧调度。 */
+/** 切换为室外 GPS/北斗模式时应跳过本地位移驱动的专用设备（AGV 保留调用以维持货箱同步，其内部已隔离本地位移）。 */
+const GEO_ISOLATED_LOCAL_POSE_DEVICE_TYPES: ReadonlySet<SpecializedTelemetryDeviceType> = new Set([
+  'stacker',
+  'rgv',
+  'rgv_nl',
+  'shuttle',
+  'lift',
+  'hclift',
+]);
 type SpecializedDriverRegistration = {
   readonly deviceType: SpecializedTelemetryDeviceType;
   readonly isCapable: (model: ModelRuntimeEntry) => boolean;
@@ -278,9 +291,13 @@ export class SpecializedTelemetryRuntime implements SpecializedTelemetryDriverCo
         }
         if (contextStarted !== null) this.performanceStages.contextMs += performance.now() - contextStarted;
         if (snapshot) {
-          const driverStarted = this.performanceTimingEnabled ? performance.now() : null;
-          driver.apply(candidate.model, snapshot, deltaSeconds);
-          if (driverStarted !== null) this.performanceStages.driverMs += performance.now() - driverStarted;
+          const skipLocalPoseForGeo = GEO_ISOLATED_LOCAL_POSE_DEVICE_TYPES.has(driver.deviceType)
+            && isGeoTelemetryCoordinateMode(candidate.model.telemetryBinding?.coordinateMode);
+          if (!skipLocalPoseForGeo) {
+            const driverStarted = this.performanceTimingEnabled ? performance.now() : null;
+            driver.apply(candidate.model, snapshot, deltaSeconds);
+            if (driverStarted !== null) this.performanceStages.driverMs += performance.now() - driverStarted;
+          }
         }
         if (preparedArrayHost) {
           const arrayStarted = this.performanceTimingEnabled ? performance.now() : null;

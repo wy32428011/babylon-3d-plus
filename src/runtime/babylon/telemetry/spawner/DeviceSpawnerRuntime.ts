@@ -5,7 +5,11 @@ import {
   type DeviceTelemetrySnapshot,
 } from '../../../mqtt/deviceTelemetry';
 import type { DeviceSpawnerTemplateRule } from '../../../../editor/model/components';
-import { isAgvTelemetryDeviceType } from '../../../../editor/model/telemetryBinding';
+import {
+  isAgvTelemetryDeviceType,
+  type TelemetryCoordinateMode,
+  type TelemetryGeoFieldMapping,
+} from '../../../../editor/model/telemetryBinding';
 
 /** 显式下线点位（暂定协议，后续按真实协议调整时只改这两个常量）。 */
 export const DEVICE_SPAWN_OFFLINE_POINT_NAME = 'status';
@@ -22,6 +26,14 @@ export type DeviceSpawnerConfig = {
   deviceType: string;
   /** AGV 条件模板规则，按列表顺序取首条命中。 */
   templateRules?: readonly DeviceSpawnerTemplateRule[];
+  /** 室外 GPS/北斗定位模式；缺省走本地米制坐标。 */
+  coordinateMode?: TelemetryCoordinateMode;
+  /** 室外 GPS/北斗自定义点位字段映射。 */
+  geoFields?: TelemetryGeoFieldMapping;
+  /** 是否绘制动态实例 GPS 轨迹尾迹。 */
+  geoTrackEnabled?: boolean;
+  /** 是否启用动态实例电子围栏越界告警。 */
+  geoGeofenceAlarmEnabled?: boolean;
 };
 
 export type SpawnedDeviceKey = string;

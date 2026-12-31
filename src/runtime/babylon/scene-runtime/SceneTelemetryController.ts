@@ -36,6 +36,10 @@ import type { SceneDocumentController } from './SceneDocumentController';
 import type { ScenePickingAndSelectionController } from './ScenePickingAndSelectionController';
 import type { EnvironmentAndSkyboxController } from './EnvironmentAndSkyboxController';
 import type { SceneTriangleAndReadinessController } from './SceneTriangleAndReadinessController';
+import type { SceneGisConfig } from '../../../../electron/shared/sceneGisContract.ts';
+import type { GeofenceEvaluationResult, GeofencePolygon, GeofenceTransitionEvent } from '../gis/gisGeofenceEvaluator';
+import type { GisGeoTelemetryRuntime } from '../gis/GisGeoTelemetryRuntime';
+import { isGeoTelemetryCoordinateMode } from '../../../editor/model/telemetryBinding';
 import { type ModelRuntimeEntry } from './sceneRuntimeTypes';
 
 /** 此领域仅能访问明确列出的协作能力，资源与缓存由所属 Controller 持有。 */
@@ -55,6 +59,11 @@ type Dependencies = {
   readonly selection: Pick<ScenePickingAndSelectionController, 'setLocalSlotHighlight' | 'outlinedModelArrayBatches' | 'rebuildModelSelectionOutline'>;
   readonly environment: Pick<EnvironmentAndSkyboxController, 'shadowRuntime' | 'lightingRuntime'>;
   readonly readiness: Pick<SceneTriangleAndReadinessController, 'invalidateModelStatistics'>;
+  readonly gis?: {
+    getSceneGisConfig: () => SceneGisConfig | null;
+    getGeoJsonGeofencePolygons: () => readonly GeofencePolygon[];
+    onGeofenceEvent?: (event: GeofenceTransitionEvent, result: GeofenceEvaluationResult) => void;
+  };
 };
 
 
@@ -97,6 +106,8 @@ export class SceneTelemetryController {
   private readonly primedConveyorProxies = new WeakMap<ModelRuntimeEntry, { assetHandle: unknown; parameterSignature: string }>();
   private modelEntranceHidden = false;
   get isModelEntranceHidden(): boolean { return this.modelEntranceHidden; }
+  private geoTelemetryRuntime: GisGeoTelemetryRuntime | null = null;
+  private geoTelemetryLoadPromise: Promise<GisGeoTelemetryRuntime | null> | null = null;
   private updatesStopped = false;
   private disposed = false;
 
@@ -130,6 +141,11 @@ export class SceneTelemetryController {
     runSceneRuntimeCleanup(this.context, 'RGV 箭头', () => this.rgvMotionArrowSystem.dispose());
     runSceneRuntimeCleanup(this.context, '提升机箭头', () => this.liftMotionArrowSystem.dispose());
     runSceneRuntimeCleanup(this.context, '专用遥测', () => this.specializedTelemetryRuntime.dispose());
+    runSceneRuntimeCleanup(this.context, 'GPS 遥测', () => {
+      this.geoTelemetryLoadPromise = null;
+      this.geoTelemetryRuntime?.dispose();
+      this.geoTelemetryRuntime = null;
+    });
     this.collectedModels = null;
     this.hasConveyorSurfaceArrows = this.hasStackerMotionArrows = this.hasRgvMotionArrows = this.hasLiftMotionArrows = false;
   }
@@ -287,6 +303,9 @@ export class SceneTelemetryController {
     this.dependencies.outputs.syncDeviceSpawnerMarkerVisibility();
     this.dependencies.outputs.configureDeviceSpawnersFromDocument();
     this.dependencies.locators.refreshAllBuiltInSlotRenderability();
+    if (this.hasGeoTelemetryConsumers()) {
+      void this.ensureGeoTelemetryRuntime();
+    }
   }
 
   /** 结束 MQTT 运行预览；该方法幂等，按驱动关闭、运行态清理、模型恢复的顺序回到编辑态。 */
@@ -326,6 +345,7 @@ export class SceneTelemetryController {
     // 点击单元产生的单格高亮属于预览交互产物，随预览结束一并清除。
     this.dependencies.selection.setLocalSlotHighlight('', null);
     runSceneRuntimeCleanup(this.context, '预览货物', () => this.specializedTelemetryRuntime.disposeAllCargo());
+    runSceneRuntimeCleanup(this.context, 'GPS 遥测状态', () => this.geoTelemetryRuntime?.reset());
     this.dependencies.fetch.resetPreview();
     for (const model of this.dependencies.assets.models.values()) {
       if (model.telemetryPreviewBaseline) {
@@ -454,6 +474,65 @@ export class SceneTelemetryController {
     );
   }
 
+  /** 判断当前场景是否存在需要 GPS/北斗投影驱动的实体或产生器；未配置时 0 懒加载开销。 */
+  private hasGeoTelemetryConsumers(): boolean {
+    const doc = this.dependencies.document.shadowDocument;
+    if (doc) {
+      for (const entityId of doc.entityIds) {
+        const entity = doc.entities[entityId];
+        if (!entity) continue;
+        if (isGeoTelemetryCoordinateMode(entity.components.telemetryBinding?.coordinateMode)) return true;
+        if (isGeoTelemetryCoordinateMode(entity.components.deviceSpawner?.coordinateMode)) return true;
+      }
+    }
+    for (const model of this.dependencies.outputs.spawnedDeviceModels.values()) {
+      if (isGeoTelemetryCoordinateMode(model.telemetryBinding?.coordinateMode)) return true;
+    }
+    return false;
+  }
+
+  /** 按需动态 import() 加载室外 GPS 遥测运行时，避免膨胀未启用场景与 Viewer 首屏主包。 */
+  public async ensureGeoTelemetryRuntime(): Promise<GisGeoTelemetryRuntime | null> {
+    if (this.disposed || this.updatesStopped || this.dependencies.document.disposed) return null;
+    if (this.geoTelemetryRuntime) return this.geoTelemetryRuntime;
+    if (!this.hasGeoTelemetryConsumers()) return null;
+    if (!this.geoTelemetryLoadPromise) {
+      const pending = import('../gis/GisGeoTelemetryRuntime')
+        .then(({ GisGeoTelemetryRuntime: RuntimeCtor }) => {
+          if (this.disposed || this.updatesStopped || this.dependencies.document.disposed) return null;
+          if (!this.geoTelemetryRuntime) {
+            this.geoTelemetryRuntime = new RuntimeCtor(this.context.scene, {
+              getSceneGisConfig: () => this.dependencies.gis?.getSceneGisConfig() ?? this.dependencies.document.shadowDocument?.sceneSettings.gis ?? null,
+              getDocument: () => this.dependencies.document.shadowDocument ?? null,
+              getGeoJsonGeofencePolygons: () => this.dependencies.gis?.getGeoJsonGeofencePolygons() ?? [],
+              collectModels: () => this.collectTelemetryModels(),
+              pushLog: (message) => Reflect.apply(this.context.pushLog, this.context.callbackReceiver, [message]),
+              onGeofenceEvent: (event, result) => this.dependencies.gis?.onGeofenceEvent?.(event, result),
+            });
+          }
+          return this.geoTelemetryRuntime;
+        })
+        .catch((error: unknown) => {
+          Reflect.apply(this.context.pushLog, this.context.callbackReceiver, [
+            `GPS 遥测模块按需加载失败：${error instanceof Error ? error.message : String(error)}`,
+          ]);
+          return null;
+        })
+        .finally(() => {
+          if (this.geoTelemetryLoadPromise === pending) this.geoTelemetryLoadPromise = null;
+        });
+      this.geoTelemetryLoadPromise = pending;
+    }
+    return this.geoTelemetryLoadPromise;
+  }
+
+  /** 回放关键帧注入前预加载按需 GPS 驱动，避免首帧快进错过地理投影。 */
+  async prepareHistoryReplay(): Promise<void> {
+    if (this.hasGeoTelemetryConsumers()) {
+      await this.ensureGeoTelemetryRuntime();
+    }
+  }
+
   /** 进入历史回放态：切换虚拟时钟、隔离实时遥测输入并把告警切为只读。 */
   enterHistoryReplay(initialTimeMs: number, onFrameTick: (realDeltaSeconds: number) => void): void {
     this.runtimeClock.enterReplay(initialTimeMs, true, 1);
@@ -470,6 +549,7 @@ export class SceneTelemetryController {
     this.replayFrameHook = null;
     this.runtimeClock.exitReplay();
     this.resetTelemetryPreview();
+    this.geoTelemetryRuntime?.reset();
     deviceTelemetryStore.clear();
     this.dependencies.effects.alarmRuntime.setReadOnlyReplay(false);
     setActiveTelemetryInputChannel('live');
@@ -478,6 +558,7 @@ export class SceneTelemetryController {
   /** Seek 前清空当前运行时设备位置、动态实体、告警与遥测仓库，准备注入历史关键帧。 */
   resetHistoryReplayState(): void {
     this.resetTelemetryPreview();
+    this.geoTelemetryRuntime?.reset();
     deviceTelemetryStore.clear();
   }
 
@@ -486,7 +567,14 @@ export class SceneTelemetryController {
     if (this.updatesStopped || this.dependencies.document.disposed) return;
     this.captureReadyTelemetryPreviewBaselines();
     this.specializedTelemetryRuntime.applyFrame(deltaSeconds, nowMs);
-    this.dependencies.outputs.revealDrivenSpawnedDevices();
+    if (this.geoTelemetryRuntime) {
+      this.geoTelemetryRuntime.applyFrame(deltaSeconds, nowMs, { replayReadOnly: true });
+    } else if (this.hasGeoTelemetryConsumers()) {
+      void this.ensureGeoTelemetryRuntime();
+    }
+    this.dependencies.outputs.revealDrivenSpawnedDevices({
+      deferGeoModels: !this.geoTelemetryRuntime && this.hasGeoTelemetryConsumers(),
+    });
     this.dependencies.outputs.deviceSpawnerRuntime.applyFrame(nowMs);
     for (const id of this.dependencies.effects.alarmManagerIds) this.dependencies.presentation.meshes.get(id)?.setEnabled(false);
     for (const id of this.dependencies.effects.deviceFloatingBoardIds) this.dependencies.presentation.meshes.get(id)?.setEnabled(false);
@@ -510,7 +598,14 @@ export class SceneTelemetryController {
       this.captureReadyTelemetryPreviewBaselines();
       if (diagnosticsFinished !== null) this.telemetryOuterStages.baselineMs = performance.now() - diagnosticsFinished;
       this.specializedTelemetryRuntime.applyFrame(realDeltaSeconds, Date.now());
-      this.dependencies.outputs.revealDrivenSpawnedDevices();
+      if (this.geoTelemetryRuntime) {
+        this.geoTelemetryRuntime.applyFrame(realDeltaSeconds, Date.now());
+      } else if (this.hasGeoTelemetryConsumers()) {
+        void this.ensureGeoTelemetryRuntime();
+      }
+      this.dependencies.outputs.revealDrivenSpawnedDevices({
+      deferGeoModels: !this.geoTelemetryRuntime && this.hasGeoTelemetryConsumers(),
+    });
       this.dependencies.outputs.deviceSpawnerRuntime.applyFrame(Date.now());
       const alarmsStarted = startedAt !== null ? performance.now() : null;
       const frameNow = Date.now();

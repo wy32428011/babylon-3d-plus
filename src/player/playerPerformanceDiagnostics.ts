@@ -3,6 +3,11 @@ import { copyFrameWorkTiming, FRAME_WORK_TIMING_SEMANTICS } from '../runtime/bab
 import type { FrameTimingReport } from '../runtime/babylon/FrameTimingWindow';
 import { copySceneRenderPassSnapshot } from '../runtime/babylon/SceneRenderPassDiagnostics.ts';
 import { copyTelemetryPerformanceStages, type TelemetryPerformanceStages } from '../runtime/babylon/telemetry/telemetryPerformanceStages.ts';
+import {
+  summarizeLatestScenePerformanceGis,
+  summarizeSceneGisMetrics,
+  type ScenePerformanceGisSummary,
+} from '../runtime/babylon/gis/gisPerformanceSummary.ts';
 
 const SAMPLE_INTERVAL_MS = 1_000;
 const HISTORY_WINDOW_MS = 60_000;
@@ -12,7 +17,9 @@ export type PlayerPerformanceSourceSnapshot = Pick<ScenePerformanceSnapshot,
   'sampledAt' | 'fps' | 'frameTimeMs' | 'renderTimeMs' | 'activeMeshesEvaluationMs'
   | 'gpuFrameTimeMs' | 'cpuFrameMs' | 'gpuFrameMs' | 'gpuTimingStatus' | 'gpuFrameSamples'
   | 'renderSurface' | 'renderPasses' | 'gpuParticles' | 'shaderCompilationMs' | 'drawCalls' | 'activeMeshes'
-  | 'totalMeshes' | 'totalVertices' | 'thinInstances' | 'longTaskCount' | 'longTaskDurationMs'>;
+  | 'totalMeshes' | 'totalVertices' | 'thinInstances' | 'longTaskCount' | 'longTaskDurationMs'> & {
+  gis?: ScenePerformanceSnapshot['gis'] | ScenePerformanceGisSummary;
+};
 
 export type PlayerPerformanceMonitor = {
   start(onSample: (snapshot: PlayerPerformanceSourceSnapshot) => void, intervalMs: number): void;
@@ -30,7 +37,8 @@ export type PlayerTelemetryPerformanceMetrics = {
   stages?: TelemetryPerformanceStages | null;
 };
 
-export type PlayerPerformanceSample = PlayerPerformanceSourceSnapshot & {
+export type PlayerPerformanceSample = Omit<PlayerPerformanceSourceSnapshot, 'gis'> & {
+  gis?: ScenePerformanceGisSummary;
   telemetry: PlayerTelemetryPerformanceMetrics | null;
 };
 
@@ -44,11 +52,15 @@ export function isPlayerPerformanceEnabled(search: string): boolean {
 }
 
 /** 使用固定白名单，避免把运行配置、资源名称或业务数据带入可复制报告。 */
-function selectPerformanceMetrics(sample: PlayerPerformanceSourceSnapshot): PlayerPerformanceSourceSnapshot {
+function selectPerformanceMetrics(
+  sample: PlayerPerformanceSourceSnapshot,
+): Omit<PlayerPerformanceSourceSnapshot, 'gis'> & { gis?: ScenePerformanceGisSummary } {
   const surface = sample.renderSurface;
   const renderSurface = surface && [surface.width, surface.height, surface.hardwareScalingLevel]
     .every(value => Number.isFinite(value) && value > 0)
     ? { width: surface.width, height: surface.height, hardwareScalingLevel: surface.hardwareScalingLevel } : null;
+  const runtimeGis = (sample as { runtime?: { gis?: ScenePerformanceSnapshot['gis'] } }).runtime?.gis;
+  const gisSummary = summarizeSceneGisMetrics(sample.gis ?? runtimeGis);
   return {
     sampledAt: sample.sampledAt,
     fps: sample.fps,
@@ -63,6 +75,7 @@ function selectPerformanceMetrics(sample: PlayerPerformanceSourceSnapshot): Play
       requested: sample.gpuParticles.requested, backend: sample.gpuParticles.backend, ready: sample.gpuParticles.ready,
       reason: sample.gpuParticles.reason, activeGpuSystems: sample.gpuParticles.activeGpuSystems, activeCpuSystems: sample.gpuParticles.activeCpuSystems,
     } } : {}),
+    ...(gisSummary ? { gis: gisSummary } : {}),
     shaderCompilationMs: nullableMetric(sample.shaderCompilationMs),
     drawCalls: nullableMetric(sample.drawCalls),
     activeMeshes: sample.activeMeshes,
@@ -96,6 +109,7 @@ function summarize(samples: PlayerPerformanceSourceSnapshot[]) {
   const frameTimes = samples.map((sample) => sample.frameTimeMs).filter((value): value is number => value !== null).sort((a, b) => a - b);
   const gpuTimes = samples.map((sample) => sample.gpuFrameTimeMs).filter((value): value is number => value !== null);
   const drawCounts = samples.map((sample) => sample.drawCalls).filter((value): value is number => value !== null);
+  const gisSummary = summarizeLatestScenePerformanceGis(samples);
   return {
     sampleCount: samples.length,
     averageFps: samples.length > 0 ? samples.reduce((total, sample) => total + sample.fps, 0) / samples.length : null,
@@ -108,6 +122,7 @@ function summarize(samples: PlayerPerformanceSourceSnapshot[]) {
     maximumActiveMeshes: samples.length > 0 ? Math.max(...samples.map((sample) => sample.activeMeshes)) : null,
     longTaskCount: samples.reduce((total, sample) => total + sample.longTaskCount, 0),
     longTaskDurationMs: samples.reduce((total, sample) => total + sample.longTaskDurationMs, 0),
+    ...(gisSummary ? { gis: gisSummary } : {}),
   };
 }
 

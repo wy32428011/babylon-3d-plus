@@ -7,6 +7,7 @@ import { normalizeSkyboxEnvironmentResource } from '../../../electron/shared/sce
 import { CURRENT_SCENE_FILE_VERSION, isSupportedSceneFileVersion } from '../../../electron/shared/sceneFileVersion.js';
 import { normalizeSceneModelEntranceSettings } from '../model/sceneModelEntrance';
 import { normalizeSceneSlotInteractionSettings } from '../model/sceneSlotInteraction';
+import { normalizeSceneGisConfig } from '../../../electron/shared/sceneGisContract';
 import { normalizeSceneOpeningConfig } from '../model/sceneOpeningAnimation';
 import { isConveyorArrowEffectKind } from '../model/conveyorArrowEffect';
 import type { ConveyorArrowEffectConfig } from '../model/components';
@@ -178,6 +179,7 @@ function createSerializableSceneSnapshot(scene: SceneDocument, includePrepared: 
   const sceneSettings = scene.sceneSettings as SceneSettings | undefined;
   if (sceneSettings === undefined) return { ...scene, entities };
   const slotInteraction = normalizeSceneSlotInteractionSettings(sceneSettings.slotInteraction);
+  const gis = normalizeSceneGisConfig(sceneSettings.gis);
   const nextSceneSettings: SceneSettings = {
     ...sceneSettings,
     skybox: preparedSkyboxSnapshot(normalizeSceneSkyboxSettings(sceneSettings.skybox), includePrepared),
@@ -187,6 +189,8 @@ function createSerializableSceneSnapshot(scene: SceneDocument, includePrepared: 
   };
   if (slotInteraction !== undefined) nextSceneSettings.slotInteraction = slotInteraction;
   else delete nextSceneSettings.slotInteraction;
+  if (gis !== undefined) nextSceneSettings.gis = gis;
+  else delete nextSceneSettings.gis;
   return {
     ...scene,
     entities,
@@ -394,6 +398,7 @@ function normalizeSceneSettings(value: unknown): SceneSettings {
   const sensitivity = settings.sensitivity === undefined ? undefined : assertPlainObject(settings.sensitivity);
 
   const slotInteraction = normalizeSceneSlotInteractionSettings(settings.slotInteraction);
+  const gis = normalizeSceneGisConfig(settings.gis);
   return sanitizeSceneSettings({
     ...settings,
     lighting: normalizeSceneLightingConfig(settings.lighting),
@@ -403,6 +408,7 @@ function normalizeSceneSettings(value: unknown): SceneSettings {
     openingAnimation: normalizeSceneOpeningConfig(settings.openingAnimation),
     modelEntrance: normalizeSceneModelEntranceSettings(settings.modelEntrance),
     ...(slotInteraction === undefined ? {} : { slotInteraction }),
+    ...(gis === undefined ? {} : { gis }),
     camera: {
       savedPose: normalizeSceneCameraPose(camera.savedPose),
       savedOrientation: normalizeSceneCameraOrientation(camera.savedOrientation),

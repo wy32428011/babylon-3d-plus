@@ -1,0 +1,48 @@
+export {
+  MODEL_OPTIMIZATION_TOOL_DEFINITIONS,
+  MODEL_OPTIMIZATION_TOOL_NAMES,
+  applyModelOptimizationAction,
+  auditModelOptimization,
+  createModelOptimizationCommand,
+  previewModelOptimizationAction,
+  type AuditModelOptimizationOptions,
+  type ModelEntityRuntimeTelemetry,
+  type ModelOptimizationActionChangeItem,
+  type ModelOptimizationActionPreview,
+  type ModelOptimizationActionRequest,
+  type ModelOptimizationAuditResult,
+  type ModelOptimizationSafeActionKind,
+  type ModelRuntimeTelemetrySnapshot,
+  type ModelTextureTelemetryItem,
+} from './modelOptimizationAdvisor.ts';
+
+export {
+  SCENE_OPTIMIZATION_TOOL_DEFINITIONS,
+  SCENE_OPTIMIZATION_TOOL_NAMES,
+  applySceneOptimizationAction,
+  auditSceneOptimization,
+  createSceneOptimizationCommand,
+  previewSceneOptimizationAction,
+  type AuditSceneOptimizationOptions,
+  type SceneOptimizationAuditResult,
+  type SceneOptimizationFieldDiff,
+  type SceneOptimizationSafeActionKind,
+  type SceneOptimizationTuningPreview,
+  type SceneOptimizationTuningRequest,
+  type SceneRuntimeTelemetrySnapshot,
+  type SceneSamplerTelemetryItem,
+} from './sceneOptimizationAdvisor.ts';
+
+export {
+  SPATIAL_ANOMALY_TOOL_DEFINITIONS,
+  SPATIAL_ANOMALY_TOOL_NAMES,
+  applySpatialAnomalyFix,
+  auditSpatialAnomalies,
+  estimateEntityWorldBox,
+  previewSpatialAnomalyFix,
+  resolveEntityWorldPosition,
+  type SpatialAnomalyAuditOptions,
+  type SpatialAnomalyFixKind,
+  type SpatialAnomalyFixRequest,
+  type SpatialEntityWorldBox,
+} from './spatialAnomalyAdvisor.ts';

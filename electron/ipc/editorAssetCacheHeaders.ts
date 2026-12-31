@@ -5,6 +5,12 @@ const IMAGE_CONTENT_TYPES: Readonly<Record<string, string>> = {
   '.webp': 'image/webp', '.gif': 'image/gif', '.svg': 'image/svg+xml',
 };
 
+const EXTRA_ASSET_CONTENT_TYPES: Readonly<Record<string, string>> = {
+  '.geojson': 'application/geo+json; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.b3dm': 'application/octet-stream',
+};
+
 /** 已登记图片按文件类型声明响应 MIME，供图片解码和受控读取共用。 */
 export function resolveEditorAssetImageContentType(filePath: string): string | undefined {
   return IMAGE_CONTENT_TYPES[path.extname(filePath).toLowerCase()];
@@ -13,6 +19,7 @@ export function resolveEditorAssetImageContentType(filePath: string): string | u
 const CACHEABLE_EDITOR_ASSET_EXTENSIONS = new Set([
   '.glb',
   '.gltf',
+  '.b3dm',
   '.bin',
   '.png',
   '.jpg',
@@ -55,7 +62,8 @@ export function resolveEditorAssetProtocolResponse(
 ): EditorAssetProtocolResponse {
   const cacheControl = resolveEditorAssetCacheControl(input.filePath);
   const etag = createEditorAssetEtag(input.size, input.mtimeMs);
-  const contentType = resolveEditorAssetImageContentType(input.filePath);
+  const ext = path.extname(input.filePath).toLowerCase();
+  const contentType = resolveEditorAssetImageContentType(input.filePath) ?? EXTRA_ASSET_CONTENT_TYPES[ext];
   const headers: Record<string, string> = {
     'Cache-Control': cacheControl,
     ETag: etag,

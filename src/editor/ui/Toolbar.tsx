@@ -45,6 +45,7 @@ import { APPLICATION_NAME, BrandLogo } from './BrandLogo';
 import { RETURN_TO_HOME_PAGE_LABEL } from '../home/returnToHomePage';
 import { FullscreenGlyph } from '../../shared/ui/FullscreenGlyph';
 import {
+  IconAgentSpark,
   IconAppUpdate,
   IconBackHome,
   IconCadBlueprint,
@@ -54,6 +55,7 @@ import {
   IconFetchData,
   IconGlobalSpace,
   IconHistoryReplay,
+  IconLicenseShield,
   IconLightingSun,
   IconLoadScene,
   IconLocalSpace,
@@ -71,6 +73,9 @@ import {
   IconTranslate,
   IconUndo,
 } from './PrismIcons';
+import type { EditorLicenseStatusSnapshot } from '../../../electron/shared/editorLicense';
+import type { AgentLicenseToolbarMeta } from '../agent/store/agentLicenseLiteStore';
+import { getLicenseToolbarButtonMeta } from '../license/licenseUiUtils';
 
 const TRANSFORM_TOOL_LABELS: Record<TransformTool, string> = {
   translate: '移动 (E)',
@@ -202,6 +207,10 @@ type ToolbarProps = {
   appUpdateStage?: import('../../../electron/shared/appUpdate').AppUpdateStage;
   appUpdateVersion?: string | null;
   onCheckForUpdate?: () => void;
+  licenseStatus?: EditorLicenseStatusSnapshot | null;
+  onOpenLicenseDialog?: () => void;
+  agentLicenseMeta?: AgentLicenseToolbarMeta;
+  onOpenAgentLicenseDialog?: () => void;
 };
 
 type PrismButtonTone = 'spatial' | 'view' | 'light' | 'sim' | 'asset' | 'danger' | 'cyan';
@@ -254,6 +263,7 @@ export function Toolbar(props: ToolbarProps) {
   const [fetchDraft, setFetchDraft] = useState<FetchConfig>(props.fetchConfig);
   const isPreview = props.runtimeMode === 'preview';
   const deploymentExportProgress = props.deploymentExportProgress;
+  const licenseMeta = getLicenseToolbarButtonMeta(props.licenseStatus);
   const [previewError, setPreviewError] = useState('');
   const mqttRuntimeStatus = useSyncExternalStore(
     mqttRuntimeStatusStore.subscribe,
@@ -867,6 +877,70 @@ export function Toolbar(props: ToolbarProps) {
             tone="sim"
             onClick={props.onCheckForUpdate}
           />
+        ) : null}
+        {props.onOpenLicenseDialog ? (
+          licenseMeta.expiringSoon ? (
+            <button
+              aria-label={licenseMeta.title}
+              className="toolbar-button toolbar-license-warning"
+              onClick={(event) => {
+                props.onOpenLicenseDialog?.();
+                event.currentTarget.blur();
+              }}
+              title={licenseMeta.title}
+              type="button"
+            >
+              <IconLicenseShield warning />
+              <span>{licenseMeta.label}</span>
+            </button>
+          ) : (
+            <ToolbarIconButton
+              icon={<IconLicenseShield />}
+              label={licenseMeta.title}
+              tone="spatial"
+              onClick={props.onOpenLicenseDialog}
+            />
+          )
+        ) : null}
+        {props.onOpenAgentLicenseDialog ? (
+          props.agentLicenseMeta?.expiringSoon ? (
+            <button
+              aria-label={props.agentLicenseMeta.title}
+              className="toolbar-button toolbar-license-warning"
+              data-agent-license-trigger="true"
+              onClick={(event) => {
+                props.onOpenAgentLicenseDialog?.();
+                event.currentTarget.blur();
+              }}
+              title={props.agentLicenseMeta.title}
+              type="button"
+            >
+              <IconAgentSpark active warning />
+              <span>{props.agentLicenseMeta.label}</span>
+            </button>
+          ) : (
+            <button
+              aria-label={props.agentLicenseMeta?.title ?? '智能体授权'}
+              aria-pressed={Boolean(props.agentLicenseMeta?.licensed)}
+              className={
+                props.agentLicenseMeta?.licensed
+                  ? 'toolbar-button active'
+                  : 'toolbar-button'
+              }
+              data-agent-license-trigger="true"
+              data-prism-tone="view"
+              onClick={(event) => {
+                props.onOpenAgentLicenseDialog?.();
+                event.currentTarget.blur();
+              }}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 5, padding: '0 9px', height: 30, fontSize: 12, whiteSpace: 'nowrap' }}
+              title={props.agentLicenseMeta?.title ?? '智能体离线商业授权'}
+              type="button"
+            >
+              <IconAgentSpark active={Boolean(props.agentLicenseMeta?.licensed)} />
+              <span>{props.agentLicenseMeta?.label ?? '智能体授权'}</span>
+            </button>
+          )
         ) : null}
       </div>
       </div>

@@ -4,7 +4,7 @@ import {
   LARGE_SCENE_PERFORMANCE_PRESETS,
   recommendPerformanceProfileForGpu,
   type LargeScenePerformanceProfileId,
-} from '../../../runtime/babylon/largeScenePerformanceProfile';
+} from '../../../runtime/babylon/largeScenePerformanceProfile.ts';
 import type { EditorPerformanceRunSnapshot } from '../../runtime/editorPerformanceRunSession';
 import type {
   ScenePerformanceHudStore,
@@ -42,6 +42,15 @@ const NOOP_SUBSCRIBE = (): (() => void) => () => {};
 /** HUD 只展示两位以内的稳定数字，原始报告仍保留完整精度。 */
 function formatPerformanceMetric(value: number | null, digits = 1): string {
   return value !== null && Number.isFinite(value) ? value.toFixed(digits) : 'N/A';
+}
+
+function formatSafeCount(value: number | null | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : 0;
+}
+
+function formatSafeMiB(bytes: number | null | undefined): string {
+  const safeBytes = typeof bytes === 'number' && Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  return `${(safeBytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
 /** 性能 HUD 叶组件：通过门控外部订阅承接 1Hz 采样更新，未打开 HUD 且无停止报告时零重绘。 */
@@ -95,6 +104,15 @@ export const ScenePerformanceHud = memo(function ScenePerformanceHud({
   const hasStoppedPerformanceReport = store
     ? (!isPerformanceRun && performanceRunSnapshot?.phase === 'stopped')
     : Boolean(explicitHasStoppedPerformanceReport);
+  const rawGisMetrics = performanceSnapshot?.gis !== undefined
+    ? performanceSnapshot.gis
+    : performanceSnapshot?.runtime?.gis;
+  const activeGisMetrics = rawGisMetrics?.enabled ? rawGisMetrics : null;
+  const gisVectorFeatureCount = activeGisMetrics
+    ? formatSafeCount(activeGisMetrics.vectors?.totalPoints)
+      + formatSafeCount(activeGisMetrics.vectors?.totalLines)
+      + formatSafeCount(activeGisMetrics.vectors?.totalPolygons)
+    : 0;
 
   return <>
         {showPerformanceHud || hasStoppedPerformanceReport ? (
@@ -147,6 +165,31 @@ export const ScenePerformanceHud = memo(function ScenePerformanceHud({
                   <div><dt>编辑态分组</dt><dd>{formatPerformanceMetric(performanceSnapshot.editThinInstancePlan.lastDurationMs)} ms / {performanceSnapshot.editThinInstancePlan.entityCount.toLocaleString()} 个</dd></div>
                   <div><dt>Long Task</dt><dd>{performanceSnapshot.longTaskCount} / {formatPerformanceMetric(performanceSnapshot.longTaskDurationMs)} ms</dd></div>
                   <div><dt>GPU 档位</dt><dd>{performanceSnapshot.gpuCapabilityProfile?.status === 'measured' && performanceSnapshot.gpuCapabilityProfile.tier ? performanceSnapshot.gpuCapabilityProfile.tier : 'N/A'}</dd></div>
+                  {activeGisMetrics ? <>
+                    <div>
+                      <dt>GIS 底图</dt>
+                      <dd>
+                        Z{formatSafeCount(activeGisMetrics.basemap?.activeZoom)}
+                        {activeGisMetrics.basemap?.visible === false ? '（隐藏）' : ''}
+                        {' · '}
+                        {formatSafeCount(activeGisMetrics.basemap?.visibleTileCount)}/{formatSafeCount(activeGisMetrics.basemap?.desiredTileCount)} 瓦片
+                        {' · '}
+                        {formatSafeMiB(activeGisMetrics.basemap?.cachedBytes)}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>GIS 3D Tiles</dt>
+                      <dd>
+                        {formatSafeCount(activeGisMetrics.tilesets?.visibleTiles)}/{formatSafeCount(activeGisMetrics.tilesets?.loadedTiles)} 瓦片
+                        {' · '}
+                        {formatSafeMiB(activeGisMetrics.tilesets?.cachedBytes)}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>GIS GeoJSON</dt>
+                      <dd>{`${gisVectorFeatureCount.toLocaleString()} 要素（点 ${formatSafeCount(activeGisMetrics.vectors?.totalPoints)} / 线 ${formatSafeCount(activeGisMetrics.vectors?.totalLines)} / 面 ${formatSafeCount(activeGisMetrics.vectors?.totalPolygons)}）`}</dd>
+                    </div>
+                  </> : null}
                   {isPerformanceRun && performanceRunSnapshot ? <>
                     <div><dt>遥测帧 / 峰值</dt><dd>{performanceRunSnapshot.telemetry.lastFrameTimeMs === null ? 'N/A' : formatPerformanceMetric(performanceRunSnapshot.telemetry.lastFrameTimeMs, 2)} / {performanceRunSnapshot.telemetry.maxFrameTimeMs === null ? 'N/A' : formatPerformanceMetric(performanceRunSnapshot.telemetry.maxFrameTimeMs, 2)} ms</dd></div>
                     <div><dt>候选重建（本次）</dt><dd>{performanceRunSnapshot.telemetry.candidateRebuilds.toLocaleString()}</dd></div>

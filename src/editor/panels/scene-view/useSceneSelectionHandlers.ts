@@ -2,7 +2,7 @@ import { Vector3 } from '@babylonjs/core/Maths/math.vector.js';
 import { paintingLinePick } from '../../model/paintingLineSelection';
 import { appendEffectPathDrawingPoint, getEffectPathDrawing, setEffectPathDrawingError } from '../../model/effectPathDrawing';
 import { findCompositionRoot } from '../../composition/composition';
-import { type PointerEvent, type WheelEvent } from 'react';
+import { useRef, type PointerEvent, type WheelEvent } from 'react';
 import { type BabylonViewport } from '../../../runtime/babylon/createEngine';
 import { DIGITAL_TWIN_CAMERA_CONTROL_STANDARD } from '../../../runtime/babylon/cameraControlStandard';
 import { completeSceneModelSelectionPointer, createSceneModelSelectionPointerSnapshot, updateSceneModelSelectionPointerSnapshot, type SceneModelSelectionPointerSnapshot } from '../../../shared/sceneModelSelectionPointer';
@@ -14,6 +14,13 @@ import { type TransformGizmoController } from '../../../runtime/babylon/Transfor
 import { useEditorStore } from '../../store/editorStore';
 import type { EditorRuntimeMode } from '../../model/editorRuntimeMode';
 import { toggleHierarchyEntitySelection } from '../../model/entityHierarchy';
+import {
+  getGisViewportToolSnapshot,
+  publishPickedGisVectorFeature,
+  recordGisViewportPickedPoint,
+  setGisViewportToolNotice,
+  undoLastGisViewportPickedPoint,
+} from '../gisViewportToolState';
 import { type ManualRoamRuntime } from '../../../runtime/roam/ManualRoamRuntime';
 import type { RefObject } from 'react';
 type EditorState = ReturnType<typeof useEditorStore.getState>;
@@ -38,6 +45,7 @@ type Options = {
 export function useSceneSelectionHandlers({
   runtimeModeRef, clickSnapshotRef, effectDrawingPointerRef, runtimeRef, gizmoRef, pauseHistoryReplay, autoPatrolPlaybackRef, isRuntimePreview, handleChartMarkerClick, manualRoamRef, viewportRef, clickProductHighlightIdRef, selectEntity,
 }: Options) {
+  const rightClickUndoRef = useRef<{ pointerId: number; x: number; y: number; maxTravel: number } | null>(null);
   /** 记录主指针左键按下位置与 Ctrl/Cmd 状态，用于区分多选点击和相机拖拽。 */
   function handleEffectPathPointerDownCapture(event: PointerEvent<HTMLCanvasElement>): void {
     const drawing = getEffectPathDrawing();
@@ -77,6 +85,20 @@ export function useSceneSelectionHandlers({
       return;
     }
 
+    if (event.button === 2) {
+      const gisMode = getGisViewportToolSnapshot().mode;
+      if (gisMode === 'measure' || gisMode === 'area') {
+        rightClickUndoRef.current = {
+          pointerId: event.pointerId,
+          x: event.clientX,
+          y: event.clientY,
+          maxTravel: 0,
+        };
+      } else {
+        rightClickUndoRef.current = null;
+      }
+    }
+
     clickSnapshotRef.current = createSceneModelSelectionPointerSnapshot({
       pointerId: event.pointerId,
       button: event.button,
@@ -96,6 +118,14 @@ export function useSceneSelectionHandlers({
 
   /** 只累计真实指针位移；超过点击阈值后才把本次会话视为相机手动接管。 */
   function handleCanvasPointerMove(event: PointerEvent<HTMLCanvasElement>): void {
+    const rightUndo = rightClickUndoRef.current;
+    if (rightUndo && rightUndo.pointerId === event.pointerId) {
+      rightUndo.maxTravel = Math.max(
+        rightUndo.maxTravel,
+        Math.hypot(event.clientX - rightUndo.x, event.clientY - rightUndo.y),
+      );
+    }
+
     const snapshot = clickSnapshotRef.current;
     if (!snapshot || snapshot.pointerId !== event.pointerId || (event.buttons & 1) === 0) return;
 
@@ -112,6 +142,22 @@ export function useSceneSelectionHandlers({
 
   /** 左键释放时只依据真实指针轨迹判断点击，自动巡检产生的相机位姿变化不会取消拾取。 */
   function handleCanvasPointerUp(event: PointerEvent<HTMLCanvasElement>): void {
+    const rightUndo = rightClickUndoRef.current;
+    if (rightUndo && rightUndo.pointerId === event.pointerId && event.button === 2) {
+      rightClickUndoRef.current = null;
+      const dist = Math.max(
+        rightUndo.maxTravel,
+        Math.hypot(event.clientX - rightUndo.x, event.clientY - rightUndo.y),
+      );
+      if (dist <= DIGITAL_TWIN_CAMERA_CONTROL_STANDARD.selection.clickTolerancePx) {
+        const gisMode = getGisViewportToolSnapshot().mode;
+        if (gisMode === 'measure' || gisMode === 'area') {
+          undoLastGisViewportPickedPoint();
+          return;
+        }
+      }
+    }
+
     const snapshot = clickSnapshotRef.current;
     if (!snapshot || snapshot.pointerId !== event.pointerId || snapshot.button !== event.button) return;
     clickSnapshotRef.current = null;
@@ -123,6 +169,19 @@ export function useSceneSelectionHandlers({
       DIGITAL_TWIN_CAMERA_CONTROL_STANDARD.selection.clickTolerancePx,
     );
     if (!selectionClick) return;
+    if (getGisViewportToolSnapshot().mode !== 'off') {
+      const picked = runtimeRef.current?.pickGeoCoordinateAtCanvasPoint(
+        selectionClick.clientX,
+        selectionClick.clientY,
+        event.currentTarget,
+      );
+      if (picked) {
+        recordGisViewportPickedPoint(picked);
+      } else {
+        setGisViewportToolNotice('未命中有效平面或 GIS 运行时尚未就绪，请调整视角后重试。');
+      }
+      return;
+    }
     pauseHistoryReplay();
     // 任何新点击先清空「忽略固定轨道」排除；点击事件 trigger 分支随后按需重建，避免残留污染手动选中。
     runtimeRef.current?.setClickHighlightTrackExclusion([]);
@@ -398,6 +457,19 @@ export function useSceneSelectionHandlers({
       return;
     }
 
+    if (!pickedEntityId && !pickedCell) {
+      const pickedVector = runtimeRef.current?.pickGisVectorFeatureAtCanvasPoint(
+        selectionClick.clientX,
+        selectionClick.clientY,
+        event.currentTarget,
+      ) ?? null;
+      if (pickedVector) {
+        publishPickedGisVectorFeature({ ...pickedVector, pickedAt: Date.now() });
+        return;
+      }
+    }
+    publishPickedGisVectorFeature(null);
+
     if (pickedEntityId) useEditorStore.getState().setEnvironmentAdjustmentActive(false);
     if (isRuntimePreview && pickedEntityId) {
       autoPatrolPlaybackRef.current?.triggerManualEventsForTarget(pickedEntityId);
@@ -410,6 +482,7 @@ export function useSceneSelectionHandlers({
   function handleCanvasPointerCancel(): void {
     effectDrawingPointerRef.current = null;
     clickSnapshotRef.current = null;
+    rightClickUndoRef.current = null;
     gizmoRef.current?.cancelActiveDrag();
   }
 

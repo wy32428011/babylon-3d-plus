@@ -24,6 +24,7 @@ ZENDING 3D EDITOR 是一个基于 Electron、Vite、React、TypeScript 与 Babyl
 - [设备零件爆炸图与大屏联动](docs/inspection-detail.md)：模型管理登记高低模及 meta，大屏按钮按设备类型配置固定高模版本；[图文操作教程](docs/inspection-guide.html)。
 - [提升机与换层提升机运动箭头](docs/lift-motion-arrows.md)
 - [Babylon 原生阴影与间接光烘焙](docs/hybrid-lighting.md)
+- [GIS 地理信息融合与实景底图](docs/gis-integration.md)：地理锚点、在线/离线瓦片底图、OGC 3D Tiles/B3DM、GeoJSON 矢量、大视距相机适配与发布约束。
 - [烘焙性能与大场景稳定性评估及处理方案](docs/数字孪生编辑器烘焙性能与大场景稳定性评估.md)
 - [最近完成与变更记录](docs/changelog.md)
 - [极致性能实施说明](docs/extreme-performance-implementation.md)

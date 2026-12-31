@@ -513,6 +513,7 @@ export type SceneRuntimePerformanceMetrics = {
   modelArrayFrameProxyEntityCount: number;
   modelArrayProxyEntityCount: number;
   modelArrayDetailedEntityCount: number;
+  gis?: import('../gis/SceneGisRuntime').SceneGisRuntimeMetrics | null;
 };
 
 /** 浏览器和 Node smoke 共用的高精度计时入口。 */

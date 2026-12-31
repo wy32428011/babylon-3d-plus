@@ -99,6 +99,49 @@ export function runTypeScript({ root = workspaceRoot, mode = 'root', stdio = 'in
       mkdirSync(output, { recursive: true });
       for (const name of readdirSync(source)) if (name.endsWith('.py')) copyFileSync(path.join(source, name), path.join(output, name));
     }
+
+    // 复制离线授权内置 Ed25519 公钥至 dist-electron/license/；仅允许构建期通过环境变量指定正式公钥文件。
+    const overrideKeyPath = process.env.ZENDING_EDITOR_PUBLIC_KEY_FILE?.trim();
+    const defaultKeyPath = path.join(root, 'electron', 'license', 'editor-license-public.key');
+    const licenseKeySource = overrideKeyPath ? path.resolve(root, overrideKeyPath) : defaultKeyPath;
+    if (overrideKeyPath && (!existsSync(licenseKeySource) || !statSync(licenseKeySource).isFile())) {
+      status = 1;
+      const diagnostic = `[typescript] 指定的授权公钥文件不存在或不是普通文件: ${licenseKeySource}\n`;
+      if (stdio === 'inherit') console.error(diagnostic.trimEnd());
+      else if (stdio === 'pipe') result.stderr = (result.stderr ?? '') + diagnostic;
+    } else if (existsSync(licenseKeySource) && statSync(licenseKeySource).isFile()) {
+      const licenseOutputDir = path.join(root, 'dist-electron', 'license');
+      mkdirSync(licenseOutputDir, { recursive: true });
+      copyFileSync(licenseKeySource, path.join(licenseOutputDir, 'editor-license-public.key'));
+    }
+
+    // 复制 3D 编辑器智能体独立 Ed25519 内置公钥至 dist-electron/editor-agent/。
+    const overrideAgentKeyPath = (
+      process.env.ZENDING_EDITOR_AGENT_PUBLIC_KEY_FILE ??
+      process.env.TWIN_EDITOR_AGENT_PUBLIC_KEY_PATH
+    )?.trim();
+    const defaultAgentKeyPath = path.join(
+      root,
+      'electron',
+      'editor-agent',
+      'editor-agent-license-public.key',
+    );
+    const agentKeySource = overrideAgentKeyPath
+      ? path.resolve(root, overrideAgentKeyPath)
+      : defaultAgentKeyPath;
+    if (
+      overrideAgentKeyPath &&
+      (!existsSync(agentKeySource) || !statSync(agentKeySource).isFile())
+    ) {
+      status = 1;
+      const diagnostic = `[typescript] 指定的智能体授权公钥文件不存在或不是普通文件: ${agentKeySource}\n`;
+      if (stdio === 'inherit') console.error(diagnostic.trimEnd());
+      else if (stdio === 'pipe') result.stderr = (result.stderr ?? '') + diagnostic;
+    } else if (existsSync(agentKeySource) && statSync(agentKeySource).isFile()) {
+      const agentOutputDir = path.join(root, 'dist-electron', 'editor-agent');
+      mkdirSync(agentOutputDir, { recursive: true });
+      copyFileSync(agentKeySource, path.join(agentOutputDir, 'editor-agent-license-public.key'));
+    }
   }
   return { status, signal: result.signal, forced, missing, expectedOutputs: outputs.length,
     ...(unresolvedImports.length ? { unresolvedImports } : {}),

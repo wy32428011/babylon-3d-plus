@@ -4,6 +4,13 @@ import { updateSceneModelEntranceCommand } from '../../commands/sceneModelEntran
 import { normalizeSceneModelEntranceSettings } from '../../model/sceneModelEntrance';
 import { updateSceneSlotInteractionCommand } from '../../commands/sceneSlotInteractionCommands';
 import { normalizeSceneSlotInteractionSettings } from '../../model/sceneSlotInteraction';
+import {
+  createLightWallFencesFromGisCommand,
+  syncSceneGisSolarAnglesCommand,
+  updateSceneGisCommand,
+} from '../../commands/sceneGisCommands';
+import { normalizeSceneGisConfig } from '../../../../electron/shared/sceneGisContract';
+import { sanitizeLightWallFence } from '../../model/lightWallFence';
 import { normalizeSceneOpeningConfig } from '../../model/sceneOpeningAnimation';
 import { updateSceneOpeningAnimationCommand } from '../../commands/sceneOpeningAnimationCommands';
 import { compositionDescendants } from '../../composition/composition';
@@ -102,6 +109,9 @@ export const createSceneDocumentSlice: EditorSlice<
   "setDefaultCargoGenerator" |
   "updateSceneModelEntranceSettings" |
   "updateSceneSlotInteractionSettings" |
+  "updateSceneGisConfig" |
+  "syncSceneGisSolarAngles" |
+  "createLightWallFencesFromGisPolygons" |
   "updateSceneOpeningAnimation" |
   "createMesh" |
   "createLocator" |
@@ -260,16 +270,122 @@ export const createSceneDocumentSlice: EditorSlice<
       );
     });
   },
+  updateSceneGisConfig: (next, label = '修改 GIS 地理融合配置') => {
+    set((state) => {
+      if (isRuntimePreviewState(state)) return guardRuntimePreviewMutation(state, label);
+      const before = state.scene.sceneSettings.gis;
+      const normalizedBefore = normalizeSceneGisConfig(before);
+      const after = next === null ? undefined : normalizeSceneGisConfig(next);
+      if (normalizedBefore === undefined && after === undefined) return state;
+      if (normalizedBefore !== undefined && after !== undefined && areJsonValuesEqual(normalizedBefore, after)) {
+        return state;
+      }
+      return executeCommand(
+        state.scene,
+        state.history,
+        updateSceneGisCommand(before, after, label),
+      );
+    });
+  },
+  syncSceneGisSolarAngles: (solar) => {
+    const state = get();
+    if (isRuntimePreviewState(state)) {
+      return { ok: false, message: '请停止运行预览后再同步真实太阳角。' };
+    }
+    const effectiveElevation = Math.max(5, Math.min(89, solar.elevationDegrees));
+    set((current) => {
+      if (isRuntimePreviewState(current)) return guardRuntimePreviewMutation(current, '同步真实太阳角');
+      const command = syncSceneGisSolarAnglesCommand(
+        solar.sceneAzimuthDegrees,
+        effectiveElevation,
+      );
+      const result = executeCommand(current.scene, current.history, command);
+      const daylightNote = solar.isDaylight
+        ? `高度角 ${solar.elevationDegrees.toFixed(1)}°`
+        : `当前时刻太阳位于地平线以下（${solar.elevationDegrees.toFixed(1)}°），已钳位主光高度角至 ${effectiveElevation.toFixed(1)}° 保持照明`;
+      return {
+        ...result,
+        logs: prependLog(
+          current.logs,
+          `已按地理锚点同步太阳角：方位 ${solar.sceneAzimuthDegrees.toFixed(1)}°，${daylightNote}。`,
+        ),
+      };
+    });
+    return {
+      ok: true,
+      message: `已同步太阳方位角 ${solar.sceneAzimuthDegrees.toFixed(1)}°、高度角 ${effectiveElevation.toFixed(1)}°。`,
+      azimuthDegrees: solar.sceneAzimuthDegrees,
+      elevationDegrees: effectiveElevation,
+    };
+  },
+  createLightWallFencesFromGisPolygons: (polygons, options = {}) => {
+    const state = get();
+    if (isRuntimePreviewState(state)) {
+      set((current) => guardRuntimePreviewMutation(current, '从 GeoJSON 生成光墙围栏'));
+      return 0;
+    }
+    const elevation = typeof options.elevation === 'number' && Number.isFinite(options.elevation)
+      ? options.elevation
+      : 0;
+    const height = typeof options.height === 'number' && Number.isFinite(options.height)
+      ? Math.max(0.5, Math.min(200, options.height))
+      : 6;
+    const opacity = typeof options.opacity === 'number' && Number.isFinite(options.opacity)
+      ? Math.max(0.1, Math.min(1, options.opacity))
+      : 0.75;
+    const color = typeof options.color === 'string' && /^#[0-9a-f]{6}$/i.test(options.color)
+      ? options.color.toLowerCase()
+      : '#22d3ee';
+
+    const createdEntities = polygons.slice(0, 64).map((poly, index) => {
+      const entity = createPoiEffectEntity('light-wall-fence', {
+        x: poly.center.x,
+        y: elevation,
+        z: poly.center.z,
+      });
+      entity.name = poly.name || `GIS光墙围栏 ${index + 1}`;
+      if (entity.components.poiEffect) {
+        entity.components.poiEffect.primaryColor = color;
+        entity.components.poiEffect.lightWall = sanitizeLightWallFence({
+          height,
+          opacity,
+          points: poly.points.map((pt) => ({ x: pt.x, z: pt.z })),
+        });
+      }
+      return entity;
+    });
+    if (createdEntities.length === 0) return 0;
+
+    set((current) => {
+      if (isRuntimePreviewState(current)) return guardRuntimePreviewMutation(current, '从 GeoJSON 生成光墙围栏');
+      const command = createLightWallFencesFromGisCommand(
+        createdEntities,
+        `从 GeoJSON 生成 ${createdEntities.length} 个光墙围栏`,
+      );
+      const result = executeCommand(current.scene, current.history, command);
+      const hierarchySelectionIds = [createdEntities[createdEntities.length - 1].id];
+      return {
+        ...result,
+        hierarchySelectionIds,
+        ...resolveSelectionTransformMode(current, result.scene, hierarchySelectionIds),
+        logs: prependLog(current.logs, command.label),
+      };
+    });
+    return createdEntities.length;
+  },
   updateSceneOpeningAnimation: patch => {
     set(state => {
       if (isRuntimePreviewState(state)) return guardRuntimePreviewMutation(state, '修改开场动画');
       const before = state.scene.sceneSettings.openingAnimation;
-      if (!before && patch && !patch.template && !patch.package && !patch.reference) return state;
+      if (!before && patch && !patch.template && !patch.package && !patch.reference && !patch.gisFlyIn) return state;
       const normalizedBefore = normalizeSceneOpeningConfig(before);
       const previousPackage = normalizedBefore?.package;
       const switchingPackage = patch?.template === 'package' && patch.package && (normalizedBefore?.template !== 'package'
         || patch.package.id !== previousPackage?.id || patch.package.version !== previousPackage?.version || patch.package.contentHash !== previousPackage?.contentHash);
-      const base = switchingPackage ? { enabled: normalizedBefore?.enabled, allowSkip: normalizedBefore?.allowSkip, motionPreference: normalizedBefore?.motionPreference } : normalizedBefore;
+      const switchingToGisFlyIn = patch?.template === 'gis-fly-in' && normalizedBefore?.template !== 'gis-fly-in';
+      const base = switchingPackage || switchingToGisFlyIn
+        ? { enabled: normalizedBefore?.enabled, allowSkip: normalizedBefore?.allowSkip, motionPreference: normalizedBefore?.motionPreference }
+        : normalizedBefore;
       const after = patch === null ? undefined : normalizeSceneOpeningConfig({ ...base, ...patch });
       if (JSON.stringify(normalizedBefore) === JSON.stringify(after)) return state;
       return executeCommand(state.scene, state.history, updateSceneOpeningAnimationCommand(before, after));

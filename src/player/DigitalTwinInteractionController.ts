@@ -1,3 +1,4 @@
+import type { GeoAnchorLike, GeoCoordinateSystem, LocalMetersPoint } from '../../electron/shared/geoTransform.ts';
 import type { DigitalTwinRegionViewItem, DigitalTwinRegionViewError } from './digitalTwinRegionViewProtocol';
 import { inspectionConfigurationMatches } from '../editor/model/inspectionBinding';
 import type { ModelAssetComponent } from '../editor/model/components';
@@ -5,23 +6,34 @@ import type { CameraTransitionCancelReason, CameraViewTransitionOptions } from '
 import { type DigitalTwinAssetIndex } from '../shared/digitalTwinAssetCodes';
 import { findDigitalTwinFocusTarget, type DigitalTwinSlotCoordinate, type DigitalTwinSlotIndex } from '../shared/digitalTwinSlotCodes';
 import {
+  DEFAULT_FOCUS_GEO_RADIUS_METERS,
   DIGITAL_TWIN_BRIDGE_CHANNEL,
   DIGITAL_TWIN_BRIDGE_VERSION,
   DIGITAL_TWIN_CLEAR_SELECTION_CAPABILITY,
   DIGITAL_TWIN_FOCUS_ASSET_CAPABILITY,
+  DIGITAL_TWIN_FOCUS_GEO_POINT_COMMAND_TYPE,
+  DIGITAL_TWIN_FOCUS_GEO_POINT_TYPE,
+  DIGITAL_TWIN_GEOFENCE_TRANSITION_EVENT_TYPE,
   DIGITAL_TWIN_GLOBAL_OVERVIEW_CAPABILITY,
   DIGITAL_TWIN_HARDWARE_GPU_CAPABILITY,
   DIGITAL_TWIN_START_AUTO_PATROL_CAPABILITY,
   DIGITAL_TWIN_START_MANUAL_ROAM_CAPABILITY,
+  MAX_FOCUS_GEO_RADIUS_METERS,
+  MIN_FOCUS_GEO_RADIUS_METERS,
+  extractFocusGeoPointRequestMeta,
   getInspectionDataIssue,
   isDigitalTwinInspectionBinding,
   parseDigitalTwinBridgeMessage,
+  parseDigitalTwinFocusGeoPointMessage,
   parseDigitalTwinInspectionMessage,
   type DigitalTwinAssetClickedEvent,
   type DigitalTwinBridgeMessage,
   type DigitalTwinCapability,
   type DigitalTwinCommandFailureResult,
   type DigitalTwinDeviceContext,
+  type DigitalTwinFocusGeoPointErrorCode,
+  type DigitalTwinFocusGeoPointPayload,
+  type DigitalTwinGeofenceTransitionPayload,
   type DigitalTwinInitialLoadPhase,
   type DigitalTwinInspectionAnyLoad,
   type DigitalTwinInspectionIdentity,
@@ -92,6 +104,18 @@ export type DigitalTwinInteractionRuntime = {
   globalOverview?: () => void;
   startAutoPatrol?: () => void;
   startManualRoam?: () => void;
+  /** 当场景启用 GIS 时返回当前地理锚点；未启用 GIS 时返回 null。 */
+  getGisAnchor?: () => GeoAnchorLike | null;
+  /** 聚焦经纬度成功后在 3D 视口展示 8 秒渐隐脉冲光圈、指示柱与标题浮标（按需懒加载）。 */
+  showGeoFocusBeacon?: (options: {
+    readonly position: LocalMetersPoint;
+    readonly label?: string;
+    readonly radiusMeters: number;
+  }) => void;
+  /** 聚焦地理坐标前取消占相机巡检/漫游与开场状态。 */
+  cancelOccupyingCameraModes?: () => void;
+  /** 输出可观测诊断日志（例如未启用 GIS 或非法经纬度安全忽略）。 */
+  onDiagnosticLog?: (message: string) => void;
 };
 
 export type DigitalTwinInteractionControllerOptions = {
@@ -206,6 +230,16 @@ export class DigitalTwinInteractionController {
   private highlightRequestId: string | null = null;
   private selectionRevision = 0;
   private sceneNavigationSequence = 0;
+  private focusGeoSequence = 0;
+  private pendingFocusGeoPoint: {
+    readonly payload: DigitalTwinFocusGeoPointPayload;
+    readonly requestId?: string;
+    readonly sessionId?: string;
+    readonly targetOrigin: string;
+  } | null = null;
+  private geoToLocalMetersLoader: Promise<
+    (anchor: GeoAnchorLike, point: { longitude: number; latitude: number; altitudeMeters?: number; crs?: GeoCoordinateSystem }) => LocalMetersPoint
+  > | null = null;
   private pendingSceneNavigation: { requestId: string; timer: unknown; onError: (message: string) => void } | null = null;
   private disposed = false;
 
@@ -232,6 +266,29 @@ export class DigitalTwinInteractionController {
     }
     this.runtime = runtime;
     this.postViewerReady();
+    if (this.pendingFocusGeoPoint) {
+      const queued = this.pendingFocusGeoPoint;
+      this.pendingFocusGeoPoint = null;
+      this.focusGeoPoint(queued.payload, {
+        requestId: queued.requestId,
+        sessionId: queued.sessionId,
+        targetOrigin: queued.targetOrigin,
+      });
+    }
+  }
+
+  /** 向已握手的父大屏宿主上报 GIS 电子围栏进入/越界边沿事件。 */
+  emitGeofenceTransition(payload: DigitalTwinGeofenceTransitionPayload): boolean {
+    if (this.disposed || !this.activeSessionId || !this.activeParentOrigin) return false;
+    this.postExtension(
+      {
+        ...bridgeEnvelope(this.activeSessionId),
+        type: DIGITAL_TWIN_GEOFENCE_TRANSITION_EVENT_TYPE,
+        payload,
+      },
+      this.activeParentOrigin,
+    );
+    return true;
   }
 
   markInitialLoadStarted(): void {
@@ -305,6 +362,7 @@ export class DigitalTwinInteractionController {
     this.cancelActiveRegionView('manual-input');
     const focusHadStarted = this.activeRequest?.focusStarted === true || this.highlightRequestId !== null;
     if (focusHadStarted) this.runtime.notifyCameraChangedWhilePaused();
+    this.focusGeoSequence++;
     const cancelled = this.cancelActiveRequest('manual-input', true);
     if (!cancelled && this.highlightRequestId !== null) this.clearHighlight();
   }
@@ -315,6 +373,8 @@ export class DigitalTwinInteractionController {
       this.cancelActiveRegionView('disposed');
     } finally {
       this.disposed = true;
+      this.focusGeoSequence++;
+      this.pendingFocusGeoPoint = null;
       this.appliedRegionView = null;
       this.regionViewsEnabled = false;
       this.inspectionNegotiated = false;
@@ -337,6 +397,13 @@ export class DigitalTwinInteractionController {
     const rawType = peekMessageType(event.data);
     if (rawType === 'host.inspectionHello' || rawType === 'command.openInspectionAsset') {
       this.handleSceneInspectionMessage(event);
+      return;
+    }
+    if (
+      rawType === DIGITAL_TWIN_FOCUS_GEO_POINT_TYPE
+      || rawType === DIGITAL_TWIN_FOCUS_GEO_POINT_COMMAND_TYPE
+    ) {
+      this.handleFocusGeoPointMessage(event);
       return;
     }
     const message = parseDigitalTwinBridgeMessage(event.data);
@@ -574,6 +641,224 @@ export class DigitalTwinInteractionController {
     };
     this.activeRequest = request;
     this.pollGeometry(request);
+  }
+
+  private handleFocusGeoPointMessage(event: DigitalTwinMessageEvent): void {
+    const parsed = parseDigitalTwinFocusGeoPointMessage(event.data);
+    if (!parsed) {
+      this.logDiagnostic('忽略 focusGeoPoint：经纬度或参数格式无效。');
+      const meta = extractFocusGeoPointRequestMeta(event.data);
+      if (meta?.requestId) {
+        const canReplyEnvelope = meta.kind === 'envelope'
+          && Boolean(this.activeSessionId)
+          && Boolean(this.activeParentOrigin)
+          && meta.sessionId === this.activeSessionId
+          && event.origin === this.activeParentOrigin;
+        if (canReplyEnvelope || meta.kind === 'direct') {
+          this.postFocusGeoPointFailure(
+            {
+              requestId: meta.requestId,
+              sessionId: meta.sessionId ?? this.activeSessionId ?? 'direct',
+              targetOrigin: event.origin,
+            },
+            'INVALID_PAYLOAD',
+            'focusGeoPoint 经纬度或参数格式无效。',
+          );
+        }
+      }
+      return;
+    }
+    if (parsed.kind === 'envelope') {
+      if (
+        !this.activeSessionId
+        || !this.activeParentOrigin
+        || parsed.sessionId !== this.activeSessionId
+        || event.origin !== this.activeParentOrigin
+      ) {
+        return;
+      }
+    }
+    this.focusGeoPoint(parsed.payload, {
+      requestId: parsed.requestId,
+      sessionId: parsed.sessionId ?? this.activeSessionId ?? undefined,
+      targetOrigin: event.origin,
+    });
+  }
+
+  private postExtension(message: Record<string, unknown>, targetOrigin: string): void {
+    if (this.disposed || !targetOrigin) return;
+    try {
+      this.options.postToParent(message as unknown as DigitalTwinBridgeMessage, targetOrigin);
+    } catch { /* 父窗口不可达时静默忽略 */ }
+  }
+
+  private postFocusGeoPointSuccess(
+    meta: { readonly requestId?: string; readonly sessionId?: string; readonly targetOrigin?: string },
+    payload: {
+      readonly longitude: number;
+      readonly latitude: number;
+      readonly localMeters: LocalMetersPoint;
+      readonly radiusMeters: number;
+    },
+  ): void {
+    if (!meta.requestId) return;
+    const targetOrigin = meta.targetOrigin ?? this.activeParentOrigin;
+    const sessionId = meta.sessionId ?? this.activeSessionId;
+    if (!targetOrigin || !sessionId) return;
+    this.postExtension(
+      {
+        ...bridgeEnvelope(sessionId),
+        requestId: meta.requestId,
+        type: 'command.result',
+        ok: true,
+        payload: {
+          action: DIGITAL_TWIN_FOCUS_GEO_POINT_TYPE,
+          longitude: payload.longitude,
+          latitude: payload.latitude,
+          localMeters: payload.localMeters,
+          radiusMeters: payload.radiusMeters,
+        },
+      },
+      targetOrigin,
+    );
+  }
+
+  private postFocusGeoPointFailure(
+    meta: { readonly requestId?: string; readonly sessionId?: string; readonly targetOrigin?: string },
+    code: DigitalTwinFocusGeoPointErrorCode,
+    message: string,
+  ): void {
+    if (!meta.requestId) return;
+    const targetOrigin = meta.targetOrigin ?? this.activeParentOrigin;
+    const sessionId = meta.sessionId ?? this.activeSessionId;
+    if (!targetOrigin || !sessionId) return;
+    this.postExtension(
+      {
+        ...bridgeEnvelope(sessionId),
+        requestId: meta.requestId,
+        type: 'command.result',
+        ok: false,
+        error: { code, message },
+      },
+      targetOrigin,
+    );
+  }
+
+  /** 按真实经纬度聚焦 3D 视口（按需懒加载 geoTransform，避免膨胀 Viewer 首屏）；未就绪时暂存最新一次待 ready 自动执行，带 requestId 时回发 command.result ACK。 */
+  private focusGeoPoint(
+    payload: DigitalTwinFocusGeoPointPayload,
+    meta: { readonly requestId?: string; readonly sessionId?: string; readonly targetOrigin?: string } = {},
+  ): void {
+    const runtime = this.runtime;
+    if (!runtime) {
+      if (this.pendingFocusGeoPoint?.requestId) {
+        this.postFocusGeoPointFailure(
+          this.pendingFocusGeoPoint,
+          'COMMAND_CANCELLED',
+          '已被更新的 focusGeoPoint 请求替代。',
+        );
+      }
+      this.pendingFocusGeoPoint = {
+        payload,
+        requestId: meta.requestId,
+        sessionId: meta.sessionId,
+        targetOrigin: meta.targetOrigin ?? this.activeParentOrigin ?? this.options.viewerOrigin,
+      };
+      this.logDiagnostic('Viewer 尚未就绪，已暂存最新 focusGeoPoint 请求待就绪后执行。');
+      return;
+    }
+    const anchor = runtime.getGisAnchor?.() ?? null;
+    if (!anchor) {
+      this.logDiagnostic('忽略 focusGeoPoint：当前场景未启用 GIS 地理融合。');
+      this.postFocusGeoPointFailure(meta, 'GIS_DISABLED', '当前场景未启用 GIS 地理融合。');
+      return;
+    }
+    const sequence = ++this.focusGeoSequence;
+    if (!this.geoToLocalMetersLoader) {
+      this.geoToLocalMetersLoader = import('../../electron/shared/geoTransform.ts').then(
+        (mod) => mod.geoToLocalMeters,
+      );
+    }
+    void this.geoToLocalMetersLoader
+      .then((projectGeoToLocalMeters) => {
+        if (this.disposed || this.runtime !== runtime) return;
+        if (this.focusGeoSequence !== sequence) {
+          this.postFocusGeoPointFailure(meta, 'COMMAND_CANCELLED', 'focusGeoPoint 已被取消或替代。');
+          return;
+        }
+        const currentAnchor = runtime.getGisAnchor?.() ?? null;
+        if (!currentAnchor) {
+          this.logDiagnostic('忽略 focusGeoPoint：当前场景未启用 GIS 地理融合。');
+          this.postFocusGeoPointFailure(meta, 'GIS_DISABLED', '当前场景未启用 GIS 地理融合。');
+          return;
+        }
+        try {
+          this.clearAppliedRegionView();
+          this.cancelActiveRegionView('replaced');
+          if (!this.cancelActiveRequest('replaced', true)) this.clearHighlight();
+          const patrolPhase = runtime.getPatrolPhase();
+          if (patrolPhase === 'moving' || patrolPhase === 'dwelling') runtime.pausePatrol();
+          runtime.cancelOccupyingCameraModes?.();
+
+          const local = projectGeoToLocalMeters(currentAnchor, {
+            longitude: payload.longitude,
+            latitude: payload.latitude,
+            altitudeMeters: payload.altitudeMeters,
+            crs: payload.crs ?? currentAnchor.crs,
+          });
+          const radiusMeters = Math.max(
+            MIN_FOCUS_GEO_RADIUS_METERS,
+            Math.min(MAX_FOCUS_GEO_RADIUS_METERS, payload.radiusMeters ?? DEFAULT_FOCUS_GEO_RADIUS_METERS),
+          );
+          const bounds: DigitalTwinFocusBounds = {
+            center: { x: local.x, y: local.y, z: local.z },
+            radiusMeters,
+            geometryReady: true,
+            requestedEntityCount: 1,
+            resolvedEntityCount: 1,
+            geometryReadyEntityCount: 1,
+          };
+          runtime.focusOnBounds(bounds, {
+            animate: true,
+            durationMs: 650,
+          });
+          runtime.showGeoFocusBeacon?.({
+            position: local,
+            label: payload.label,
+            radiusMeters,
+          });
+          const labelSuffix = payload.label ? `（${payload.label}）` : '';
+          this.logDiagnostic(
+            `已执行 focusGeoPoint${labelSuffix}：(${payload.longitude.toFixed(6)}, ${payload.latitude.toFixed(6)})`
+            + ` → local(${local.x.toFixed(1)}, ${local.y.toFixed(1)}, ${local.z.toFixed(1)})m, r=${radiusMeters}m`,
+          );
+          this.postFocusGeoPointSuccess(meta, {
+            longitude: payload.longitude,
+            latitude: payload.latitude,
+            localMeters: local,
+            radiusMeters,
+          });
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          this.logDiagnostic(`执行 focusGeoPoint 失败：${detail}`);
+          this.postFocusGeoPointFailure(meta, 'INTERNAL_ERROR', `执行 focusGeoPoint 失败：${detail}`);
+        }
+      })
+      .catch((error: unknown) => {
+        this.geoToLocalMetersLoader = null;
+        if (this.disposed) return;
+        const detail = error instanceof Error ? error.message : String(error);
+        this.logDiagnostic(`加载 GIS 坐标换算模块失败：${detail}`);
+        this.postFocusGeoPointFailure(meta, 'INTERNAL_ERROR', `加载 GIS 坐标换算模块失败：${detail}`);
+      });
+  }
+
+  private logDiagnostic(message: string): void {
+    if (this.runtime?.onDiagnosticLog) {
+      this.runtime.onDiagnosticLog(message);
+    } else {
+      console.info(`[DigitalTwinInteraction] ${message}`);
+    }
   }
 
   private applyRegionView(requestId: string, viewId: string, animate: boolean): void {

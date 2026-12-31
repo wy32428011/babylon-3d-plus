@@ -1,4 +1,7 @@
+import { useSyncExternalStore } from 'react';
 import { useEditorStore } from '../store/editorStore';
+import { gisGeofenceAlarmStore, type GeofenceAlarmStatusSnapshot } from '../../runtime/babylon/gis/gisGeofenceEvaluator';
+import { dispatchGisPanelRuntimeAction } from './gisViewportToolState';
 import type { DeviceSpawnerComponent, DeviceSpawnerTemplateRule } from '../model/components';
 import {
   DEVICE_SPAWNER_MAX_TEMPLATE_RULES,
@@ -8,6 +11,7 @@ import {
 } from '../model/deviceSpawner';
 import { SearchableSelect } from '../ui/SearchableSelect';
 import { createId } from '../../shared/ids';
+import { TelemetryGeoFieldsEditor } from './TelemetryGeoFieldsEditor';
 
 type DeviceSpawnerInspectorProps = {
   component: DeviceSpawnerComponent;
@@ -17,11 +21,38 @@ type DeviceSpawnerInspectorProps = {
 
 type TemplateProblem = 'missing' | 'invalid-type' | null;
 
+const subscribeGeofenceAlarms = (listener: () => void) => gisGeofenceAlarmStore.subscribe(listener);
+let cachedAllGeofenceAlarms: readonly GeofenceAlarmStatusSnapshot[] = Object.freeze([]);
+let cachedAllGeofenceVersion = -1;
+let geofenceStoreVersion = 0;
+const subscribeAllGeofenceAlarms = (listener: () => void) => subscribeGeofenceAlarms(() => {
+  geofenceStoreVersion += 1;
+  listener();
+});
+function getAllGeofenceSnapshots(): readonly GeofenceAlarmStatusSnapshot[] {
+  if (cachedAllGeofenceVersion === geofenceStoreVersion) return cachedAllGeofenceAlarms;
+  cachedAllGeofenceVersion = geofenceStoreVersion;
+  cachedAllGeofenceAlarms = Object.freeze(gisGeofenceAlarmStore.getAllSnapshots());
+  return cachedAllGeofenceAlarms;
+}
+const EMPTY_GEOFENCE_SNAPSHOTS: readonly GeofenceAlarmStatusSnapshot[] = Object.freeze([]);
+
 /** 渲染并编辑设备产生器配置：产生器 id、模板实体与离线超时。 */
 export function DeviceSpawnerInspector({ component, disabled = false, agvOnly = false }: DeviceSpawnerInspectorProps) {
   const updateSelectedDeviceSpawner = useEditorStore((state) => state.updateSelectedDeviceSpawner);
   const scene = useEditorStore((state) => state.scene);
   const templateRules = component.templateRules ?? [];
+  const allGeofenceSnapshots = useSyncExternalStore(
+    subscribeAllGeofenceAlarms,
+    getAllGeofenceSnapshots,
+    () => EMPTY_GEOFENCE_SNAPSHOTS,
+  );
+  const spawnerPrefix = component.spawnerCode.trim()
+    ? `spawned:${component.spawnerCode.trim()}:`
+    : null;
+  const spawnerGeofenceSnapshots = spawnerPrefix
+    ? allGeofenceSnapshots.filter((item) => item.deviceKey.startsWith(spawnerPrefix))
+    : EMPTY_GEOFENCE_SNAPSHOTS;
 
   const templateOptions = scene.entityIds
     .map((entityId) => scene.entities[entityId])
@@ -127,6 +158,38 @@ export function DeviceSpawnerInspector({ component, disabled = false, agvOnly = 
           onChange={(event) => commitComponent({ timeoutSeconds: Number(event.target.value) }, '更新设备产生器超时')}
         />
       </label>
+
+      <TelemetryGeoFieldsEditor
+        coordinateMode={component.coordinateMode}
+        geoFields={component.geoFields}
+        geoTrackEnabled={component.geoTrackEnabled}
+        geoGeofenceAlarmEnabled={component.geoGeofenceAlarmEnabled}
+        sceneGisEnabled={scene.sceneSettings.gis?.enabled === true}
+        disabled={disabled}
+        onChange={(patch) => commitComponent(patch, '更新设备产生器室外 GPS 配置')}
+      />
+
+      {spawnerGeofenceSnapshots.length > 0 ? (
+        <div className="telemetry-runtime-diagnostics" style={{ marginTop: 6 }}>
+          <strong>动态实例电子围栏状态（{spawnerGeofenceSnapshots.length}）</strong>
+          {spawnerGeofenceSnapshots.map((item) => (
+            <div
+              key={item.deviceKey}
+              style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginTop: 4 }}
+            >
+              <span className={item.breached ? 'telemetry-runtime-error' : 'muted'}>
+                {item.assetCode}：{item.breached ? '越界告警' : `正常（${item.insideFenceNames.join('、') || '围栏内'}）`}
+              </span>
+              <button
+                type="button"
+                onClick={() => dispatchGisPanelRuntimeAction({ kind: 'focus-geofence-device', deviceKey: item.deviceKey })}
+              >
+                聚焦
+              </button>
+            </div>
+          ))}
+        </div>
+      ) : null}
 
       {agvOnly ? (
         <>

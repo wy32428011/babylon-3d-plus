@@ -4,10 +4,16 @@ import type { Material } from '@babylonjs/core/Materials/material.js';
 import type { BaseTexture } from '@babylonjs/core/Materials/Textures/baseTexture.js';
 import { Frustum } from '@babylonjs/core/Maths/math.frustum.js';
 import { Plane } from '@babylonjs/core/Maths/math.plane.js';
-import { Matrix, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
+import { Matrix, Quaternion, Vector3 } from '@babylonjs/core/Maths/math.vector.js';
 import type { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 import type { Scene } from '@babylonjs/core/scene.js';
+import { isB3dmBuffer, parseB3dm } from '../../../../electron/shared/b3dmParser.ts';
+import {
+  applyGisDeploymentMountPrefix,
+  isSameOriginAsGisPage,
+  resolveGisRuntimeUrl,
+} from '../../../../electron/shared/gisRuntimeUrl.ts';
 
 export type Tileset3DRefineMode = 'ADD' | 'REPLACE';
 export type Tileset3DSourceUpAxis = 'z-up' | 'y-up';
@@ -50,6 +56,8 @@ export type Tileset3DJson = {
   readonly asset: {
     readonly version: string;
     readonly tilesetVersion?: string;
+    /** OGC 3D Tiles 规范可选声明内嵌 glTF 上轴（默认 'Y'）。 */
+    readonly gltfUpAxis?: 'X' | 'Y' | 'Z';
   };
   readonly geometricError: number;
   readonly root: Tileset3DNodeJson;
@@ -76,6 +84,16 @@ export type TileContentLoadContext = {
   readonly signal: AbortSignal;
   readonly parentNode: TransformNode;
   readonly scene: Scene;
+  /** 可选 B3DM RTC_CENTER 回调：将瓦片相对中心映射到当前场景局部偏移。 */
+  readonly resolveRtcOffset?: (rtcCenter: readonly [number, number, number]) => Vector3;
+  /**
+   * 精确施加 OGC 3D Tiles 瓦片变换矩阵到 `parentNode`（含 Float64 消抖、worldTransformColMajor、
+   * 可选 B3DM RTC_CENTER、gltfUpAxis 旋转与 Babylon 左手系 glTF `__root__` 手性抵消）。
+   */
+  readonly applyTileContentTransform?: (options?: {
+    readonly rtcCenter?: readonly [number, number, number] | null;
+    readonly babylonGltfRootApplied?: boolean;
+  }) => void;
 };
 
 export type TileContentLoader = (context: TileContentLoadContext) => Promise<LoadedTileContentResult>;
@@ -109,10 +127,25 @@ export type ExternalTileset3DOptions = {
   readonly worldOffset?: Tileset3DVector3Like;
   /** 源单位到米制比例（默认 1）。 */
   readonly unitScale?: number;
+  /**
+   * 可选外部 4×4 正交根旋转矩阵（16 浮点数，行向量右乘约定 `v_row * M`），
+   * 供 GIS GeoAnchor 将相对 ECEF 差值精确变换到当前场景左手米制坐标系。
+   */
+  readonly externalRootMatrix?: readonly number[] | null;
+  /** 单个瓦片网格加载完成后的钩子（例如地基压平、不可拾取标记等）。 */
+  readonly onTileContentLoaded?: (context: {
+    readonly tileId: string;
+    readonly tileNode: TransformNode;
+    readonly meshes: readonly AbstractMesh[];
+  }) => void;
   /** 自定义瓦片内容加载回调（便于注入业务缓存、离线协议或纯 Node 单测）。 */
   readonly loadTileContent?: TileContentLoader;
   /** 自定义 tileset.json 拉取回调（便于注入离线协议或纯 Node 单测）。 */
   readonly fetchTilesetJson?: TilesetJsonFetcher;
+  /** 可选页面基准地址，供站内相对路径适配发布态反代子路径挂载前缀。 */
+  readonly pageBaseUrl?: string;
+  /** 可选桌面预览中台服务基址，供站内相对路径 `/api/v1/gis/...` 在桌面端直连加载。 */
+  readonly platformBaseUrl?: string;
 };
 
 export type ExternalTileset3DUpdateResult = {
@@ -286,20 +319,123 @@ function geodeticToEcef(lonRad: number, latRad: number, heightMeters: number): [
   return [x, y, z];
 }
 
-function resolveTileUrl(uri: string, baseUrl: string): string {
-  if (/^(?:https?:|file:|editor-asset:|blob:|data:)/i.test(uri)) {
-    return uri;
+const LOCAL_EDITOR_ASSET_URL_PREFIX = 'editor-asset://local/';
+const DEV_EDITOR_ASSET_URL_MARKER = '/__editor_asset__/';
+
+/** 归一化相对路径段并拒绝 `..` 逃逸出基目录，用于本地 editor-asset tileset 相对子瓦片解析。 */
+function normalizeSafeRelativeSegments(rawRelative: string): string[] | null {
+  const withoutQuery = rawRelative.split(/[?#]/, 1)[0];
+  if (!withoutQuery || /^(?:[a-z][a-z\d+.-]*:|\/|\\)/i.test(withoutQuery)) return null;
+  const out: string[] = [];
+  for (const segment of withoutQuery.split(/[\\/]+/)) {
+    if (!segment || segment === '.') continue;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      return null;
+    }
+    if (decoded === '..' || decoded.includes('..') || decoded.includes('/') || decoded.includes('\\')) {
+      return null;
+    }
+    out.push(decoded);
+  }
+  return out.length > 0 ? out : null;
+}
+
+/**
+ * 解析 3D Tiles 子内容 URI：
+ * - 完整支持桌面端 `editor-asset://local/<encodedFullPath>` 与开发代理 `/__editor_asset__/<encodedFullPath>`，
+ *   按编码前的真实父目录安全拼接相对子瓦片（禁止 `..` 目录穿越）；
+ * - 对单 `/` 开头的站内相对子瓦片自动补齐发布态反代子路径前缀（防重复拼接）；
+ * - 普通 HTTP(S)/相对路径按标准 WHATWG URL 解析（含根相对 `baseUrl`）。
+ */
+export function resolveTilesetChildUrl(
+  uri: string,
+  baseUrl: string,
+  pageBaseUrl?: string,
+): string {
+  const trimmedUri = uri.trim();
+  if (/^(?:https?:|file:|editor-asset:|blob:|data:)/i.test(trimmedUri)) {
+    return trimmedUri;
+  }
+  if (
+    trimmedUri.startsWith('/')
+    && !trimmedUri.startsWith('//')
+    && !trimmedUri.startsWith(DEV_EDITOR_ASSET_URL_MARKER)
+  ) {
+    if (/^https?:\/\//i.test(baseUrl)) {
+      const effectivePath = isSameOriginAsGisPage(baseUrl, pageBaseUrl)
+        ? applyGisDeploymentMountPrefix(trimmedUri, pageBaseUrl)
+        : trimmedUri;
+      try {
+        return new URL(effectivePath, baseUrl).href;
+      } catch {
+        return effectivePath;
+      }
+    }
+    return applyGisDeploymentMountPrefix(trimmedUri, pageBaseUrl);
   }
   if (baseUrl) {
+    const queryHashIdx = trimmedUri.search(/[?#]/);
+    const suffix = queryHashIdx >= 0 ? trimmedUri.slice(queryHashIdx) : '';
+
+    if (baseUrl.startsWith(LOCAL_EDITOR_ASSET_URL_PREFIX)) {
+      const segments = normalizeSafeRelativeSegments(trimmedUri);
+      if (!segments) return trimmedUri;
+      try {
+        const parsedBase = new URL(baseUrl);
+        const decodedBase = decodeURIComponent(parsedBase.pathname.slice(1));
+        const sep = decodedBase.includes('\\') ? '\\' : '/';
+        const lastSep = Math.max(decodedBase.lastIndexOf('\\'), decodedBase.lastIndexOf('/'));
+        if (lastSep >= 0) {
+          const baseDir = decodedBase.slice(0, lastSep);
+          const joined = `${baseDir}${sep}${segments.join(sep)}`;
+          return `${LOCAL_EDITOR_ASSET_URL_PREFIX}${encodeURIComponent(joined)}${suffix}`;
+        }
+      } catch { /* fall through */ }
+    }
+
+    const devMarkerIdx = baseUrl.indexOf(DEV_EDITOR_ASSET_URL_MARKER);
+    if (devMarkerIdx >= 0) {
+      const segments = normalizeSafeRelativeSegments(trimmedUri);
+      if (!segments) return trimmedUri;
+      try {
+        const prefix = baseUrl.slice(0, devMarkerIdx + DEV_EDITOR_ASSET_URL_MARKER.length);
+        const encodedPart = baseUrl.slice(devMarkerIdx + DEV_EDITOR_ASSET_URL_MARKER.length).split(/[?#]/, 1)[0];
+        const decodedBase = decodeURIComponent(encodedPart);
+        const sep = decodedBase.includes('\\') ? '\\' : '/';
+        const lastSep = Math.max(decodedBase.lastIndexOf('\\'), decodedBase.lastIndexOf('/'));
+        if (lastSep >= 0) {
+          const baseDir = decodedBase.slice(0, lastSep);
+          const joined = `${baseDir}${sep}${segments.join(sep)}`;
+          return `${prefix}${encodeURIComponent(joined)}${suffix}`;
+        }
+      } catch { /* fall through */ }
+    }
+
+    if (baseUrl.startsWith('/') && !baseUrl.startsWith('//')) {
+      try {
+        const resolved = new URL(trimmedUri, `http://placeholder.local${baseUrl}`);
+        return `${resolved.pathname}${resolved.search}${resolved.hash}`;
+      } catch { /* fall through */ }
+    }
+
     try {
-      return new URL(uri, baseUrl).href;
+      return new URL(trimmedUri, baseUrl).href;
     } catch {
-      const trimmedBase = baseUrl.replace(/[^/\\]+$/, '');
-      const cleanUri = uri.replace(/^\/+/, '');
+      const baseQueryHashIdx = baseUrl.search(/[?#]/);
+      const baseWithoutQuery = baseQueryHashIdx >= 0 ? baseUrl.slice(0, baseQueryHashIdx) : baseUrl;
+      const trimmedBase = baseWithoutQuery.replace(/[^/\\]+$/, '');
+      const cleanUri = trimmedUri.replace(/^\/+/, '');
       return `${trimmedBase}${cleanUri}`;
     }
   }
-  return uri;
+  return trimmedUri;
+}
+
+function resolveTileUrl(uri: string, baseUrl: string, pageBaseUrl?: string): string {
+  return resolveTilesetChildUrl(uri, baseUrl, pageBaseUrl);
 }
 
 function extractRawVolumeCenter(
@@ -470,6 +606,11 @@ class TileResourceTracker {
     let releasedNow = 0;
     if (record.assetContainer) {
       try {
+        for (const rootNode of record.assetContainer.rootNodes) {
+          if (record.tileNode && rootNode.parent === record.tileNode) {
+            rootNode.parent = null;
+          }
+        }
         record.assetContainer.removeAllFromScene();
         record.assetContainer.dispose();
         releasedNow += 1;
@@ -596,7 +737,33 @@ class TileLruCache {
   }
 }
 
+const UNSUPPORTED_TILE_FORMAT_PATTERN = /\.(i3dm|pnts|cmpt)(?:$|[?#])/i;
+
+/** 检测二进制字节流是否为 GLB 且为旧版 glTF 1.0（常含 CESIUM_RTC，Babylon 仅支持 glTF 2.0）。 */
+export function detectGlbVersion(bytes: Uint8Array): number | null {
+  if (bytes.byteLength < 8) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const magic = view.getUint32(0, true);
+  if (magic !== 0x46546c67) return null;
+  return view.getUint32(4, true);
+}
+
+/** 从瓦片 URL 路径推导 Babylon SceneLoader 插件扩展名，带 query 或无后缀时默认 '.glb'。 */
+export function resolveTilesetContentPluginExtension(resolvedUrl: string): '.glb' | '.gltf' {
+  const queryHashIdx = resolvedUrl.search(/[?#]/);
+  const pathPart = (queryHashIdx >= 0 ? resolvedUrl.slice(0, queryHashIdx) : resolvedUrl).toLowerCase();
+  if (pathPart.endsWith('.gltf')) return '.gltf';
+  return '.glb';
+}
+
 async function defaultLoadGlbTileContent(context: TileContentLoadContext): Promise<LoadedTileContentResult> {
+  const unsupportedMatch = UNSUPPORTED_TILE_FORMAT_PATTERN.exec(context.resolvedUrl);
+  if (unsupportedMatch) {
+    throw new Error(
+      `暂不支持的 3D Tiles 瓦片格式（.${unsupportedMatch[1].toLowerCase()}），当前仅支持 .b3dm、.glb 与 .gltf。`,
+    );
+  }
+
   const [{ SceneLoader }] = await Promise.all([
     import('@babylonjs/core/Loading/sceneLoader.js'),
     import('../babylonGltfLoader.ts'),
@@ -604,13 +771,69 @@ async function defaultLoadGlbTileContent(context: TileContentLoadContext): Promi
   if (context.signal.aborted || context.scene.isDisposed) {
     throw new DOMException('Tile content load aborted', 'AbortError');
   }
-  const lastSlash = Math.max(context.resolvedUrl.lastIndexOf('/'), context.resolvedUrl.lastIndexOf('\\'));
-  const rootUrl = lastSlash >= 0 ? context.resolvedUrl.slice(0, lastSlash + 1) : '';
-  const fileName = lastSlash >= 0 ? context.resolvedUrl.slice(lastSlash + 1) : context.resolvedUrl;
-  const container = await SceneLoader.LoadAssetContainerAsync(rootUrl, fileName, context.scene);
+
+  const isB3dmUrl = /\.b3dm(?:$|[?#])/i.test(context.resolvedUrl);
+  let container: AssetContainer;
+  let parsedRtcCenter: readonly [number, number, number] | null = null;
+
+  if (isB3dmUrl) {
+    const response = await fetch(context.resolvedUrl, { signal: context.signal });
+    if (!response.ok) {
+      throw new Error(`加载 B3DM 瓦片失败（HTTP ${response.status}）：${context.resolvedUrl}`);
+    }
+    const rawBuffer = await response.arrayBuffer();
+    if (context.signal.aborted || context.scene.isDisposed) {
+      throw new DOMException('Tile content load aborted', 'AbortError');
+    }
+    let glbBytes: Uint8Array;
+    if (isB3dmBuffer(rawBuffer)) {
+      const parsed = parseB3dm(rawBuffer);
+      glbBytes = parsed.glbBytes;
+      parsedRtcCenter = parsed.rtcCenter;
+    } else {
+      glbBytes = new Uint8Array(rawBuffer);
+    }
+
+    const glbVersion = detectGlbVersion(glbBytes);
+    if (glbVersion === 1) {
+      throw new Error(
+        `该 B3DM 瓦片内嵌旧版 glTF 1.0（可能含 CESIUM_RTC 扩展），当前渲染器需要 glTF 2.0，请使用 3d-tiles-tools 升级后加载：${context.uri}`,
+      );
+    }
+
+    // 拷贝为 byteOffset=0 的独立 Uint8Array 直接交给 Babylon glTF Loader，避免 Blob URL 二次拉取、CSP 限制及 subarray 偏移风险
+    const ownedCopy = new Uint8Array(glbBytes.byteLength);
+    ownedCopy.set(glbBytes);
+    container = await SceneLoader.LoadAssetContainerAsync('', ownedCopy, context.scene, undefined, '.glb');
+  } else {
+    const queryHashIdx = context.resolvedUrl.search(/[?#]/);
+    const pathPart = queryHashIdx >= 0 ? context.resolvedUrl.slice(0, queryHashIdx) : context.resolvedUrl;
+    const lastSlash = Math.max(pathPart.lastIndexOf('/'), pathPart.lastIndexOf('\\'));
+    const rootUrl = lastSlash >= 0 ? context.resolvedUrl.slice(0, lastSlash + 1) : '';
+    const fileName = lastSlash >= 0 ? context.resolvedUrl.slice(lastSlash + 1) : context.resolvedUrl;
+    const pluginExtension = resolveTilesetContentPluginExtension(context.resolvedUrl);
+    container = await SceneLoader.LoadAssetContainerAsync(
+      rootUrl,
+      fileName,
+      context.scene,
+      undefined,
+      pluginExtension,
+    );
+  }
+
   if (context.signal.aborted || context.scene.isDisposed) {
     container.dispose();
     throw new DOMException('Tile content load aborted', 'AbortError');
+  }
+  const hasBabylonGltfRoot = container.rootNodes.some((node) => node.name === '__root__');
+  if (context.applyTileContentTransform) {
+    context.applyTileContentTransform({
+      rtcCenter: parsedRtcCenter,
+      babylonGltfRootApplied: hasBabylonGltfRoot,
+    });
+  } else if (parsedRtcCenter && context.resolveRtcOffset) {
+    const localPos = context.resolveRtcOffset(parsedRtcCenter);
+    context.parentNode.position.copyFrom(localPos);
   }
   container.addAllToScene();
   for (const rootNode of container.rootNodes) {
@@ -644,21 +867,27 @@ async function defaultFetchTilesetJson(url: string, signal: AbortSignal): Promis
  * - 内置基于估算字节数的 LRUCache + resourceTracker 精确资源释放追踪，零泄漏。
  */
 export class ExternalTileset3DController {
-  private readonly maxScreenSpaceError: number;
+  private maxScreenSpaceError: number;
   private readonly skipLevelOfDetail: boolean;
   private readonly baseScreenSpaceError: number;
   private readonly skipScreenSpaceErrorFactor: number;
   private readonly skipLevels: number;
   private readonly maxConcurrentRequests: number;
-  private readonly maxCacheBytes: number;
+  private maxCacheBytes: number;
   private readonly maxCachedTiles: number;
   private readonly sourceUpAxis: Tileset3DSourceUpAxis;
   private readonly explicitRtcCenter: Tileset3DVector3Like | null;
   private readonly autoComputeRtcCenter: boolean;
   private readonly worldOffset: Tileset3DVector3Like;
   private readonly unitScale: number;
+  private readonly externalRootMatrix: readonly number[] | null;
+  private readonly onTileContentLoaded?: ExternalTileset3DOptions['onTileContentLoaded'];
   private readonly loadTileContent: TileContentLoader;
   private readonly fetchTilesetJson: TilesetJsonFetcher;
+  private readonly pageBaseUrl?: string;
+  private readonly platformBaseUrl?: string;
+  private opacity = 1;
+  private readonly baseMaterialAlphas = new WeakMap<Material, number>();
 
   private readonly rootNode: TransformNode;
   private readonly initialSceneRightHanded: boolean;
@@ -672,7 +901,9 @@ export class ExternalTileset3DController {
 
   private rootTile: TileNode | null = null;
   private resolvedRtcCenter: Tileset3DVector3Like = { x: 0, y: 0, z: 0 };
+  private tilesetGltfUpAxis: 'X' | 'Y' | 'Z' = 'Y';
   private enabled = false;
+  private needsTraverse = false;
   private frameId = 0;
   private nextTileSeq = 0;
   private visibleTileCount = 0;
@@ -697,13 +928,23 @@ export class ExternalTileset3DController {
     this.maxCachedTiles = Math.max(1, Math.floor(options.maxCachedTiles ?? 512));
     this.sourceUpAxis = options.sourceUpAxis ?? 'z-up';
     this.explicitRtcCenter = options.rtcCenter ?? null;
+    if (this.explicitRtcCenter) {
+      this.resolvedRtcCenter = { ...this.explicitRtcCenter };
+    }
     this.autoComputeRtcCenter = options.autoComputeRtcCenter ?? true;
     this.worldOffset = options.worldOffset ?? { x: 0, y: 0, z: 0 };
     this.unitScale = Number.isFinite(options.unitScale) && (options.unitScale ?? 1) > 0
       ? (options.unitScale ?? 1)
       : 1;
+    this.externalRootMatrix =
+      options.externalRootMatrix && options.externalRootMatrix.length === 16
+        ? [...options.externalRootMatrix]
+        : null;
+    this.onTileContentLoaded = options.onTileContentLoaded;
     this.loadTileContent = options.loadTileContent ?? defaultLoadGlbTileContent;
     this.fetchTilesetJson = options.fetchTilesetJson ?? defaultFetchTilesetJson;
+    this.pageBaseUrl = options.pageBaseUrl;
+    this.platformBaseUrl = options.platformBaseUrl;
 
     this.initialSceneRightHanded = Boolean(this.scene.useRightHandedSystem);
     this.rootNode = new TransformNode(
@@ -721,6 +962,118 @@ export class ExternalTileset3DController {
   }
 
   /**
+   * 获取已加载根瓦片在世界坐标系中的包围球（含父级 wrapperNode 平移/旋转/缩放）。
+   * 尚未加载完成时返回 null，供大视距相机自适应与「一键聚焦」使用。
+   */
+  getRootBoundingSphere(): { readonly center: Vector3; readonly radius: number } | null {
+    if (!this.rootTile || this.disposed) return null;
+    const localCenter = this.rootTile.boundingVolume.center;
+    const localRadius = this.rootTile.boundingVolume.boundingRadius;
+    const parent = this.rootNode.parent as TransformNode | null;
+    if (!parent) {
+      return {
+        center: localCenter.clone(),
+        radius: Math.max(0, localRadius),
+      };
+    }
+    const parentWorld = parent.computeWorldMatrix(true);
+    const worldCenter = Vector3.TransformCoordinates(localCenter, parentWorld);
+    const scaling = new Vector3();
+    let maxScale = 1;
+    if (parentWorld.decompose(scaling)) {
+      maxScale = Math.max(Math.abs(scaling.x), Math.abs(scaling.y), Math.abs(scaling.z));
+      if (!Number.isFinite(maxScale) || maxScale <= 0) maxScale = 1;
+    }
+    return {
+      center: worldCenter,
+      radius: Math.max(0, localRadius * maxScale),
+    };
+  }
+
+  /** 动态热更新 SSE 阈值与显存缓存上限，零销毁重下全部瓦片。 */
+  updateStreamingOptions(patch: {
+    readonly maxScreenSpaceError?: number;
+    readonly maxCacheBytes?: number;
+  }): void {
+    if (this.disposed) return;
+    let changed = false;
+    if (typeof patch.maxScreenSpaceError === 'number' && Number.isFinite(patch.maxScreenSpaceError)) {
+      const nextSse = Math.max(0.5, patch.maxScreenSpaceError);
+      if (Math.abs(nextSse - this.maxScreenSpaceError) > 1e-4) {
+        this.maxScreenSpaceError = nextSse;
+        changed = true;
+      }
+    }
+    if (typeof patch.maxCacheBytes === 'number' && Number.isFinite(patch.maxCacheBytes)) {
+      const nextBytes = Math.max(1024, Math.floor(patch.maxCacheBytes));
+      if (nextBytes !== this.maxCacheBytes) {
+        this.maxCacheBytes = nextBytes;
+        this.evictedTileCount += this.lruCache.evictUnused(
+          this.frameId,
+          this.maxCacheBytes,
+          this.maxCachedTiles,
+          (tile) => this.evictTileResources(tile),
+        );
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.needsTraverse = true;
+    }
+  }
+
+  /** 重置所有已失败子瓦片状态并重新参与遍历下载。 */
+  retryFailedTiles(): number {
+    if (this.disposed) return 0;
+    let resetCount = 0;
+    for (const tile of this.allTiles.values()) {
+      if (tile.state === 'failed') {
+        tile.state = 'unloaded';
+        tile.skippedRecorded = false;
+        resetCount += 1;
+      }
+    }
+    this.failedTileCount = 0;
+    if (resetCount > 0) {
+      this.needsTraverse = true;
+    }
+    return resetCount;
+  }
+
+  /** 动态设置已加载及后续加载瓦片材质的不透明度（0.05..1，原地生效不重下）。 */
+  setOpacity(opacity: number): void {
+    const clamped = Number.isFinite(opacity) ? Math.max(0.05, Math.min(1, opacity)) : 1;
+    if (Math.abs(clamped - this.opacity) < 1e-4) return;
+    this.opacity = clamped;
+    for (const tile of this.allTiles.values()) {
+      if (tile.loadedContent) {
+        this.applyOpacityToLoadedContent(tile.loadedContent);
+      }
+    }
+  }
+
+  private applyOpacityToLoadedContent(content: LoadedTileContentResult): void {
+    const materials = new Set<Material>();
+    if (content.materials) {
+      for (const mat of content.materials) {
+        if (mat) materials.add(mat);
+      }
+    }
+    if (content.meshes) {
+      for (const mesh of content.meshes) {
+        if (mesh?.material) materials.add(mesh.material);
+      }
+    }
+    for (const mat of materials) {
+      if (!this.baseMaterialAlphas.has(mat)) {
+        this.baseMaterialAlphas.set(mat, Number.isFinite(mat.alpha) ? mat.alpha : 1);
+      }
+      const baseAlpha = this.baseMaterialAlphas.get(mat) ?? 1;
+      mat.alpha = baseAlpha * this.opacity;
+    }
+  }
+
+  /**
    * 返回标准右手系（Z-up 或 Y-up）→ 左手系 Y-up + RTC + 米制缩放偏移的 4×4 局部根变换矩阵（行向量右乘约定）。
    * 行列式为 -unitScale^3，无全局翻转 scene.useRightHandedSystem。
    */
@@ -732,6 +1085,19 @@ export class ExternalTileset3DController {
     const ox = this.worldOffset.x;
     const oy = this.worldOffset.y;
     const oz = this.worldOffset.z;
+
+    if (this.externalRootMatrix) {
+      const m = this.externalRootMatrix;
+      const tx = -(rx * m[0] + ry * m[4] + rz * m[8]) * s + ox;
+      const ty = -(rx * m[1] + ry * m[5] + rz * m[9]) * s + oy;
+      const tz = -(rx * m[2] + ry * m[6] + rz * m[10]) * s + oz;
+      return Matrix.FromValues(
+        m[0] * s, m[1] * s, m[2] * s, 0,
+        m[4] * s, m[5] * s, m[6] * s, 0,
+        m[8] * s, m[9] * s, m[10] * s, 0,
+        tx, ty, tz, 1,
+      );
+    }
 
     if (this.sourceUpAxis === 'z-up') {
       // (x, y, z) -> ((x - rx)*s + ox, (z - rz)*s + oy, (y - ry)*s + oz)
@@ -753,9 +1119,20 @@ export class ExternalTileset3DController {
 
   /** 将 OGC 3D Tiles 右手系坐标点（Float64 RTC 降精度后）转换为当前左手系场景米制坐标。 */
   convertTilesPointToScenePoint(point: Tileset3DVector3Like): Vector3 {
-    const lx = (point.x - this.resolvedRtcCenter.x) * this.unitScale;
-    const ly = (point.y - this.resolvedRtcCenter.y) * this.unitScale;
-    const lz = (point.z - this.resolvedRtcCenter.z) * this.unitScale;
+    const dx = point.x - this.resolvedRtcCenter.x;
+    const dy = point.y - this.resolvedRtcCenter.y;
+    const dz = point.z - this.resolvedRtcCenter.z;
+    if (this.externalRootMatrix) {
+      const m = this.externalRootMatrix;
+      return new Vector3(
+        (dx * m[0] + dy * m[4] + dz * m[8]) * this.unitScale + this.worldOffset.x,
+        (dx * m[1] + dy * m[5] + dz * m[9]) * this.unitScale + this.worldOffset.y,
+        (dx * m[2] + dy * m[6] + dz * m[10]) * this.unitScale + this.worldOffset.z,
+      );
+    }
+    const lx = dx * this.unitScale;
+    const ly = dy * this.unitScale;
+    const lz = dz * this.unitScale;
     if (this.sourceUpAxis === 'z-up') {
       return new Vector3(
         lx + this.worldOffset.x,
@@ -772,6 +1149,14 @@ export class ExternalTileset3DController {
 
   /** 将 OGC 3D Tiles 右手系方向/半轴向量转换为当前左手系场景米制方向向量。 */
   convertTilesDirectionToSceneDirection(dir: Tileset3DVector3Like): Vector3 {
+    if (this.externalRootMatrix) {
+      const m = this.externalRootMatrix;
+      return new Vector3(
+        (dir.x * m[0] + dir.y * m[4] + dir.z * m[8]) * this.unitScale,
+        (dir.x * m[1] + dir.y * m[5] + dir.z * m[9]) * this.unitScale,
+        (dir.x * m[2] + dir.y * m[6] + dir.z * m[10]) * this.unitScale,
+      );
+    }
     const lx = dir.x * this.unitScale;
     const ly = dir.y * this.unitScale;
     const lz = dir.z * this.unitScale;
@@ -786,11 +1171,19 @@ export class ExternalTileset3DController {
     if (this.disposed) return;
     this.enabled = Boolean(enabled);
     this.rootNode.setEnabled(this.enabled);
-    if (!this.enabled) {
+    if (this.enabled) {
+      this.needsTraverse = true;
+    } else {
+      this.needsTraverse = false;
       this.abortAllPendingDownloads();
       this.setAllLoadedTilesVisible(false);
       this.visibleTileCount = 0;
     }
+  }
+
+  /** 是否存在刚加载完成的瓦片或刚展开的子 tileset 需要下一帧执行遍历刷新。 */
+  hasPendingTraverse(): boolean {
+    return this.needsTraverse;
   }
 
   /** 从 URL 拉取并解析 OGC 3D Tiles 1.1 tileset.json。 */
@@ -799,10 +1192,11 @@ export class ExternalTileset3DController {
     this.rootLoadController?.abort();
     const controller = new AbortController();
     this.rootLoadController = controller;
+    const effectiveUrl = resolveGisRuntimeUrl(url, this.pageBaseUrl, this.platformBaseUrl);
     try {
-      const json = await this.fetchTilesetJson(url, controller.signal);
+      const json = await this.fetchTilesetJson(effectiveUrl, controller.signal);
       if (this.disposed || controller.signal.aborted) return;
-      this.loadTilesetFromJson(json, url);
+      this.loadTilesetFromJson(json, effectiveUrl);
     } finally {
       if (this.rootLoadController === controller) {
         this.rootLoadController = null;
@@ -817,6 +1211,11 @@ export class ExternalTileset3DController {
       throw new Error('无效的 3D Tiles tileset.json：缺少 root.boundingVolume。');
     }
     this.resetLoadedTree();
+
+    const rawUpAxis = json.asset?.gltfUpAxis;
+    this.tilesetGltfUpAxis = rawUpAxis === 'X' || rawUpAxis === 'Z' || rawUpAxis === 'Y'
+      ? rawUpAxis
+      : 'Y';
 
     const rootTransform = json.root.transform && json.root.transform.length === 16
       ? [...json.root.transform]
@@ -836,6 +1235,7 @@ export class ExternalTileset3DController {
       this.resolvedRtcCenter = { x: 0, y: 0, z: 0 };
     }
 
+    const normalizedBaseUrl = baseUrl ? resolveGisRuntimeUrl(baseUrl, this.pageBaseUrl, this.platformBaseUrl) : '';
     this.syncRootNodeMetadata();
     this.rootTile = this.buildTileNode(
       json.root,
@@ -843,9 +1243,10 @@ export class ExternalTileset3DController {
       0,
       IDENTITY_MAT4,
       json.root.refine ?? 'REPLACE',
-      baseUrl,
+      normalizedBaseUrl,
     );
     this.rootNode.setEnabled(this.enabled);
+    this.needsTraverse = true;
   }
 
   /**
@@ -858,6 +1259,7 @@ export class ExternalTileset3DController {
   ): ExternalTileset3DUpdateResult {
     this.frameId += 1;
     const currentFrame = this.frameId;
+    this.needsTraverse = false;
 
     if (this.disposed || !this.enabled || !this.rootTile) {
       return {
@@ -1181,7 +1583,9 @@ export class ExternalTileset3DController {
     const refine: Tileset3DRefineMode = json.refine ?? inheritedRefine;
     const contentEntry = json.content ?? json.contents?.[0];
     const contentUri = contentEntry?.uri ?? contentEntry?.url ?? null;
-    const contentResolvedUrl = contentUri ? resolveTileUrl(contentUri, baseUrl) : null;
+    const contentResolvedUrl = contentUri
+      ? resolveTileUrl(contentUri, baseUrl, this.pageBaseUrl)
+      : null;
     const contentIsExternalTileset = Boolean(
       contentResolvedUrl && /\.json(?:$|[?#])/i.test(contentResolvedUrl),
     );
@@ -1430,6 +1834,7 @@ export class ExternalTileset3DController {
 
     const tileNode = new TransformNode(`__tile_${tile.id}`, this.scene);
     tileNode.parent = this.rootNode;
+    this.applyTileTransformToNode(tileNode, tile, null, false);
     tileNode.setEnabled(false);
 
     const context: TileContentLoadContext = {
@@ -1441,6 +1846,27 @@ export class ExternalTileset3DController {
       signal: controller.signal,
       parentNode: tileNode,
       scene: this.scene,
+      resolveRtcOffset: (rtcCenter) => {
+        const scenePoint = this.convertTilesPointToScenePoint({
+          x: rtcCenter[0],
+          y: rtcCenter[1],
+          z: rtcCenter[2],
+        });
+        // rootNode 已包含 worldOffset 与 unitScale，扣除后转为 rootNode 局部坐标
+        return new Vector3(
+          (scenePoint.x - this.worldOffset.x) / this.unitScale,
+          (scenePoint.y - this.worldOffset.y) / this.unitScale,
+          (scenePoint.z - this.worldOffset.z) / this.unitScale,
+        );
+      },
+      applyTileContentTransform: (options) => {
+        this.applyTileTransformToNode(
+          tileNode,
+          tile,
+          options?.rtcCenter ?? null,
+          Boolean(options?.babylonGltfRootApplied),
+        );
+      },
     };
 
     void this.loadTileContent(context)
@@ -1473,7 +1899,20 @@ export class ExternalTileset3DController {
         tile.lastUsedFrame = this.frameId;
         this.resourceTracker.trackTile(tile.id, tileNode, result);
         this.lruCache.put(tile, estimatedBytes);
+        if (this.opacity < 0.9999) {
+          this.applyOpacityToLoadedContent(result);
+        }
+        if (this.onTileContentLoaded && result.meshes && result.meshes.length > 0) {
+          try {
+            this.onTileContentLoaded({
+              tileId: tile.id,
+              tileNode,
+              meshes: result.meshes,
+            });
+          } catch { /* 后处理异常不阻断瓦片展示 */ }
+        }
         this.setTileContentVisible(tile, false);
+        this.needsTraverse = true;
       })
       .catch(() => {
         const stillActive = this.activeDownloads.get(tile.id) === entry;
@@ -1518,6 +1957,7 @@ export class ExternalTileset3DController {
       }
       tile.externalTilesetExpanded = true;
       tile.state = 'loaded';
+      this.needsTraverse = true;
     } catch {
       const stillActive = this.activeDownloads.get(tile.id) === entry;
       if (stillActive) this.activeDownloads.delete(tile.id);
@@ -1529,6 +1969,187 @@ export class ExternalTileset3DController {
       }
     } finally {
       this.pumpDownloadQueue();
+    }
+  }
+
+  /**
+   * 计算并施加 OGC 3D Tiles 瓦片在 `rootNode` 局部空间下的精确刚体/仿射变换矩阵：
+   * - 全程 Float64 完成 `origin - resolvedRtcCenter` 减法消除 ECEF 大数抖动；
+   * - 组合 `R_scene * W_3x3 * M_up * B^-1`，当加载真实 Babylon glTF/B3DM 时抵消 `__root__` 的 `diag(-1, 1, 1)`，
+   *   使总行列式 = +1（零镜像、法线与正面绕序完全正确）。
+   */
+  private applyTileTransformToNode(
+    tileNode: TransformNode,
+    tile: TileNode,
+    rtcCenter: readonly [number, number, number] | null,
+    babylonGltfRootApplied: boolean,
+  ): void {
+    const w = tile.worldTransformColMajor;
+    const wtMag = Math.hypot(w[12], w[13], w[14]);
+    const rtcMag = rtcCenter ? Math.hypot(rtcCenter[0], rtcCenter[1], rtcCenter[2]) : 0;
+
+    // 计算瓦片原点在 tileset 空间（如 ECEF）的 Float64 坐标：
+    // 若 worldTransform 与 RTC_CENTER 同时为绝对 ECEF 大坐标（部分非标导出器），防止双倍叠加地心距。
+    let ox: number;
+    let oy: number;
+    let oz: number;
+    if (rtcCenter) {
+      if (wtMag > 1e6 && rtcMag > 1e6) {
+        ox = rtcCenter[0];
+        oy = rtcCenter[1];
+        oz = rtcCenter[2];
+      } else {
+        [ox, oy, oz] = transformPointColMajor(w, rtcCenter[0], rtcCenter[1], rtcCenter[2]);
+      }
+    } else {
+      ox = w[12];
+      oy = w[13];
+      oz = w[14];
+    }
+
+    const dx = ox - this.resolvedRtcCenter.x;
+    const dy = oy - this.resolvedRtcCenter.y;
+    const dz = oz - this.resolvedRtcCenter.z;
+
+    // 线性 3×3 变换 R_scene：tileset 空间向量 -> Babylon 左手局部米制向量（行主序 3×3，每行对应 scene X/Y/Z 轴）
+    let r00: number; let r01: number; let r02: number;
+    let r10: number; let r11: number; let r12: number;
+    let r20: number; let r21: number; let r22: number;
+    if (this.externalRootMatrix) {
+      const m = this.externalRootMatrix;
+      r00 = m[0]; r01 = m[4]; r02 = m[8];
+      r10 = m[1]; r11 = m[5]; r12 = m[9];
+      r20 = m[2]; r21 = m[6]; r22 = m[10];
+    } else if (this.sourceUpAxis === 'z-up') {
+      r00 = 1; r01 = 0; r02 = 0;
+      r10 = 0; r11 = 0; r12 = 1;
+      r20 = 0; r21 = 1; r22 = 0;
+    } else {
+      r00 = 1; r01 = 0; r02 = 0;
+      r10 = 0; r11 = 1; r12 = 0;
+      r20 = 0; r21 = 0; r22 = -1;
+    }
+
+    const tx = r00 * dx + r01 * dy + r02 * dz;
+    const ty = r10 * dx + r11 * dy + r12 * dz;
+    const tz = r20 * dx + r21 * dy + r22 * dz;
+
+    const isIdentityWorldLinear =
+      Math.abs(w[0] - 1) < 1e-12 && Math.abs(w[1]) < 1e-12 && Math.abs(w[2]) < 1e-12
+      && Math.abs(w[4]) < 1e-12 && Math.abs(w[5] - 1) < 1e-12 && Math.abs(w[6]) < 1e-12
+      && Math.abs(w[8]) < 1e-12 && Math.abs(w[9]) < 1e-12 && Math.abs(w[10] - 1) < 1e-12;
+
+    if (!babylonGltfRootApplied) {
+      // 非 Babylon glTF 加载（如纯 Node 单测挂原生 Babylon Mesh）：仅施加精确局部平移与非单位层级旋转
+      if (isIdentityWorldLinear && !this.externalRootMatrix) {
+        tileNode.position.set(tx, ty, tz);
+        tileNode.rotationQuaternion = null;
+        tileNode.rotation.set(0, 0, 0);
+        tileNode.scaling.set(1, 1, 1);
+        return;
+      }
+      // 将 tile 局部轴向变换到场景坐标系（保留右手转左手的 Y/Z 互换为正交旋转，不引入镜像翻转）
+      const m00 = r00 * w[0] + r01 * w[1] + r02 * w[2];
+      const m10 = r10 * w[0] + r11 * w[1] + r12 * w[2];
+      const m20 = r20 * w[0] + r21 * w[1] + r22 * w[2];
+      // tile 本地 Y-up 轴与 Z 轴映射（遵循 gltf Y-up -> tile Z-up）
+      const useZUpMap = Boolean(this.externalRootMatrix) || this.sourceUpAxis === 'z-up';
+      const u1x = useZUpMap ? w[8] : w[4];
+      const u1y = useZUpMap ? w[9] : w[5];
+      const u1z = useZUpMap ? w[10] : w[6];
+      const u2x = useZUpMap ? w[4] : -w[8];
+      const u2y = useZUpMap ? w[5] : -w[9];
+      const u2z = useZUpMap ? w[6] : -w[10];
+      const m01 = r00 * u1x + r01 * u1y + r02 * u1z;
+      const m11 = r10 * u1x + r11 * u1y + r12 * u1z;
+      const m21 = r20 * u1x + r21 * u1y + r22 * u1z;
+      const m02 = r00 * u2x + r01 * u2y + r02 * u2z;
+      const m12 = r10 * u2x + r11 * u2y + r12 * u2z;
+      const m22 = r20 * u2x + r21 * u2y + r22 * u2z;
+      const mat = Matrix.FromValues(
+        m00, m10, m20, 0,
+        m01, m11, m21, 0,
+        m02, m12, m22, 0,
+        tx, ty, tz, 1,
+      );
+      const scale = new Vector3();
+      const rot = tileNode.rotationQuaternion ? tileNode.rotationQuaternion.clone() : Quaternion.Identity();
+      const pos = new Vector3();
+      if (mat.decompose(scale, rot, pos)) {
+        tileNode.scaling.copyFrom(scale);
+        tileNode.position.copyFrom(pos);
+        tileNode.rotationQuaternion = rot;
+      } else {
+        tileNode.position.set(tx, ty, tz);
+      }
+      return;
+    }
+
+    // 完整 OGC 3D Tiles -> Babylon glTF __root__ 精确组合矩阵：L = R_scene * W_3x3 * M_up * B^-1
+    // 1. M_up: glTF 坐标 -> tileset 坐标（列主序 3×3 的三列 c0, c1, c2）
+    let up00 = 1; let up10 = 0; let up20 = 0;
+    let up01 = 0; let up11 = 1; let up21 = 0;
+    let up02 = 0; let up12 = 0; let up22 = 1;
+    const needsUpAxisToZ = Boolean(this.externalRootMatrix) || this.sourceUpAxis === 'z-up';
+    if (needsUpAxisToZ && this.tilesetGltfUpAxis === 'Y') {
+      // 标准 OGC 3D Tiles：glTF Y-up -> tile Z-up: (x, y, z) -> (x, -z, y)
+      up00 = 1; up10 = 0; up20 = 0;
+      up01 = 0; up11 = 0; up21 = 1;
+      up02 = 0; up12 = -1; up22 = 0;
+    } else if (needsUpAxisToZ && this.tilesetGltfUpAxis === 'X') {
+      up00 = 0; up10 = 0; up20 = 1;
+      up01 = 0; up11 = 1; up21 = 0;
+      up02 = -1; up12 = 0; up22 = 0;
+    }
+
+    // 2. B^-1: 抵消 Babylon 左手场景 glTF Loader 自动创建的 __root__ = diag(-1, 1, 1)
+    const bx = this.scene.useRightHandedSystem ? 1 : -1;
+    // M_up * B^-1 的三列
+    const a00 = up00 * bx; const a10 = up10 * bx; const a20 = up20 * bx;
+    const a01 = up01; const a11 = up11; const a21 = up21;
+    const a02 = up02; const a12 = up12; const a22 = up22;
+
+    // 3. W_3x3 * (M_up * B^-1) 的三列（W 为列主序）
+    const b00 = w[0] * a00 + w[4] * a10 + w[8] * a20;
+    const b10 = w[1] * a00 + w[5] * a10 + w[9] * a20;
+    const b20 = w[2] * a00 + w[6] * a10 + w[10] * a20;
+    const b01 = w[0] * a01 + w[4] * a11 + w[8] * a21;
+    const b11 = w[1] * a01 + w[5] * a11 + w[9] * a21;
+    const b21 = w[2] * a01 + w[6] * a11 + w[10] * a21;
+    const b02 = w[0] * a02 + w[4] * a12 + w[8] * a22;
+    const b12 = w[1] * a02 + w[5] * a12 + w[9] * a22;
+    const b22 = w[2] * a02 + w[6] * a12 + w[10] * a22;
+
+    // 4. L = R_scene * W_3x3 * M_up * B^-1 的三列（即行主序 Babylon Matrix 的前三行！）
+    const l00 = r00 * b00 + r01 * b10 + r02 * b20;
+    const l10 = r10 * b00 + r11 * b10 + r12 * b20;
+    const l20 = r20 * b00 + r21 * b10 + r22 * b20;
+
+    const l01 = r00 * b01 + r01 * b11 + r02 * b21;
+    const l11 = r10 * b01 + r11 * b11 + r12 * b21;
+    const l21 = r20 * b01 + r21 * b11 + r22 * b21;
+
+    const l02 = r00 * b02 + r01 * b12 + r02 * b22;
+    const l12 = r10 * b02 + r11 * b12 + r12 * b22;
+    const l22 = r20 * b02 + r21 * b12 + r22 * b22;
+
+    // Babylon 行向量右乘矩阵：第 0 行 = L 的第 0 列，第 1 行 = L 的第 1 列，第 2 行 = L 的第 2 列，第 3 行 = (tx, ty, tz, 1)
+    const rowMajor = Matrix.FromValues(
+      l00, l10, l20, 0,
+      l01, l11, l21, 0,
+      l02, l12, l22, 0,
+      tx, ty, tz, 1,
+    );
+
+    const scale = new Vector3();
+    const rot = tileNode.rotationQuaternion ? tileNode.rotationQuaternion.clone() : Quaternion.Identity();
+    const pos = new Vector3();
+    if (rowMajor.decompose(scale, rot, pos)) {
+      tileNode.scaling.copyFrom(scale);
+      tileNode.rotationQuaternion = rot;
+      tileNode.position.copyFrom(pos);
+    } else {
+      tileNode.position.set(tx, ty, tz);
     }
   }
 
