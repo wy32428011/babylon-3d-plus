@@ -11,7 +11,7 @@ export function OpeningAnimationOverlay({ settings, snapshot, onSkip, preview = 
 }) {
   return <section className={`opening-animation-overlay${snapshot ? ' is-ready' : ''}`} aria-label="开场动画" aria-busy={!snapshot}>
     {!snapshot && <div className="opening-animation-loading" role="status">
-      <i aria-hidden="true" /><h2>{settings.template === 'package' ? '正在准备开场动画' : '正在构建全域视野'}</h2><p>加载开场画面与场景资源</p>
+      <i aria-hidden="true" /><h2>{settings.template === 'package' ? '正在准备开场动画' : settings.template === 'gis-fly-in' ? '正在初始化地理飞行开场' : '正在构建全域视野'}</h2><p>加载开场画面与场景资源</p>
       {(settings.allowSkip || preview) && <button type="button" onClick={onSkip}>{preview ? '结束预览' : '跳过开场'}</button>}
     </div>}
     {snapshot && preview && <button type="button" className="opening-animation-preview-exit" onClick={onSkip}>结束预览 · Esc</button>}

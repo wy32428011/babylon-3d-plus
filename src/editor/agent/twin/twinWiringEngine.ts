@@ -1,3 +1,4 @@
+import { normalizeEntityLightingSettings } from '../../../../electron/shared/sceneLightingBakeContract.ts';
 import type {
   EditorAgentToolDefinition,
   TwinWiringPreviewCardPayload,
@@ -37,8 +38,12 @@ import { vector3 } from '../../model/math';
 import type { SceneDocument } from '../../model/SceneDocument';
 import {
   createDefaultTelemetryBinding,
+  isAgvTelemetryDeviceType,
+  isGeoTelemetryCoordinateMode,
   isSpecializedTelemetryDeviceType,
   normalizeTelemetryDeviceType,
+  normalizeTelemetryGeoFields,
+  type TelemetryGeoFieldMapping,
 } from '../../model/telemetryBinding';
 import { resolveEntityWorldPosition } from '../diagnostics/spatialAnomalyAdvisor';
 
@@ -64,19 +69,44 @@ export interface TwinSimulationAuditReport {
     name: string;
   }>;
   inspectionBoundEntityIds: string[];
+  outdoorGpsEntityIds?: string[];
+  geofenceAlarmEntityIds?: string[];
+  candidateOutdoorVehicleIds?: string[];
+  gisEnabled?: boolean;
+  hasActiveGeofencePolygons?: boolean;
 }
 
 export interface TwinWiringPlanOptions {
   scene: SceneDocument;
   syncedCharts?: readonly DataPlatformChartAssetEntry[];
   libraryAssets?: readonly AssetEntry[];
+  selectedEntityIds?: readonly string[];
+  targetEntityIds?: readonly string[];
   targetScreenId?: string;
   enableConveyorArrows?: boolean;
   enableAlarmManager?: boolean;
   enableFloatingBoard?: boolean;
   enableBuildingScanEffect?: boolean;
   bindScreenClickEvents?: boolean;
+  enableOutdoorGps?: boolean;
+  gpsCoordinateMode?: 'geo-wgs84' | 'geo-gcj02';
+  gpsFields?: TelemetryGeoFieldMapping;
+  gpsModelForwardAxis?: 'x' | '-x' | 'z' | '-z';
+  enableGpsTrack?: boolean;
+  enableGeofenceAlarm?: boolean;
   promptHint?: string;
+}
+
+export interface FrozenTwinGpsAttachmentSpec {
+  entityId: string;
+  targetKind: 'model' | 'spawner';
+  deviceType?: string;
+  coordinateMode: 'geo-wgs84' | 'geo-gcj02';
+  geoFields?: TelemetryGeoFieldMapping;
+  modelForwardAxis?: 'x' | '-x' | 'z' | '-z';
+  geoTrackEnabled: boolean;
+  geoGeofenceAlarmEnabled: boolean;
+  fixMobilityToDynamic?: boolean;
 }
 
 export interface FrozenTwinWiringPlan {
@@ -96,6 +126,7 @@ export interface FrozenTwinWiringPlan {
     aisleCode?: string;
     enableConveyorArrows?: boolean;
   }>;
+  gpsTelemetryToAttach?: FrozenTwinGpsAttachmentSpec[];
   inspectionsToAttach?: Array<{
     entityId: string;
     inspection: InspectionBinding;
@@ -148,6 +179,10 @@ export function auditTwinSimulationAndWiring(options: {
   const danglingSpawnerIds: string[] = [];
   const missingTelemetryDeviceIds: string[] = [];
   const inspectionBoundEntityIds: string[] = [];
+  const outdoorGpsEntityIds: string[] = [];
+  const geofenceAlarmEntityIds: string[] = [];
+  const candidateOutdoorVehicleIds: string[] = [];
+  let visibleFenceEntityCount = 0;
   let specializedDeviceCount = 0;
 
   const locatorAisles = new Set<string>();
@@ -171,9 +206,36 @@ export function auditTwinSimulationAndWiring(options: {
       if (!tplId || !scene.entities[tplId]) {
         danglingSpawnerIds.push(id);
       }
+      if (isGeoTelemetryCoordinateMode(ent.components.deviceSpawner.coordinateMode)) {
+        outdoorGpsEntityIds.push(id);
+        if (ent.components.deviceSpawner.geoGeofenceAlarmEnabled) {
+          geofenceAlarmEntityIds.push(id);
+        }
+      } else {
+        candidateOutdoorVehicleIds.push(id);
+      }
+    }
+
+    if (
+      ent.visible &&
+      ent.components.poiEffect?.enabled !== false &&
+      ent.components.poiEffect?.effectKind === 'light-wall-fence'
+    ) {
+      visibleFenceEntityCount += 1;
     }
 
     if (ent.components.modelAsset) {
+      const tb = ent.components.telemetryBinding;
+      if (tb?.enabled && isGeoTelemetryCoordinateMode(tb.coordinateMode)) {
+        outdoorGpsEntityIds.push(id);
+        if (tb.geoGeofenceAlarmEnabled) geofenceAlarmEntityIds.push(id);
+      } else if (
+        /卡车|货车|叉车|拖车|巡检车|无人机|车辆|工程车|船舶|外场|室外|truck|forklift|vehicle|van|drone|trailer|car|agv/i.test(
+          `${ent.name} ${ent.components.modelAsset.deviceType ?? ''} ${ent.components.modelAsset.sourcePath}`,
+        )
+      ) {
+        candidateOutdoorVehicleIds.push(id);
+      }
       const code = ent.components.modelAsset.assetCode.trim();
       if (!code) emptyAssetCodeEntityIds.push(id);
       else codeOwners.set(code, [...(codeOwners.get(code) ?? []), id]);
@@ -249,6 +311,12 @@ export function auditTwinSimulationAndWiring(options: {
       name: c.name || c.screenName || '已同步中台大屏',
     }));
 
+  const gisEnabled = scene.sceneSettings?.gis?.enabled === true;
+  const visibleGisVectorCount = gisEnabled
+    ? (scene.sceneSettings?.gis?.vectorLayers ?? []).filter((v) => v.visible).length
+    : 0;
+  const hasActiveGeofencePolygons = visibleFenceEntityCount > 0 || visibleGisVectorCount > 0;
+
   return {
     specializedDeviceCount,
     emptyAssetCodeEntityIds,
@@ -260,6 +328,11 @@ export function auditTwinSimulationAndWiring(options: {
     missingTelemetryDeviceIds,
     syncedScreensAvailable,
     inspectionBoundEntityIds,
+    outdoorGpsEntityIds,
+    geofenceAlarmEntityIds,
+    candidateOutdoorVehicleIds,
+    gisEnabled,
+    hasActiveGeofencePolygons,
   };
 }
 
@@ -435,6 +508,135 @@ export function previewTwinWiringPlan(options: TwinWiringPlanOptions): {
       detail: '自动启用 TelemetryBinding 实时遥测映射，并为输送线开启表面动态流向箭头（surfaceArrows）',
       entityIds: telemetryToAttach.map((t) => t.entityId),
     });
+  }
+
+  // 4.2 室外 GPS / 北斗定位遥测与电子围栏批量装配（支持普通非专用模型与 DeviceSpawner 产生器）
+  const wantOutdoorGps =
+    options.enableOutdoorGps === true ||
+    Boolean(options.gpsCoordinateMode) ||
+    Boolean(options.gpsFields) ||
+    options.enableGeofenceAlarm === true ||
+    /(gps|北斗|wgs-?84|gcj-?02|火星坐标|经纬度遥测|室外遥测|室外定位|室外车辆|电子围栏|geofence|轨迹尾迹)/i.test(
+      hint,
+    );
+
+  const gpsTelemetryToAttach: FrozenTwinGpsAttachmentSpec[] = [];
+  if (wantOutdoorGps) {
+    const resolvedCoordMode: 'geo-wgs84' | 'geo-gcj02' =
+      options.gpsCoordinateMode ??
+      (/gcj-?02|火星坐标|高德/i.test(hint)
+        ? 'geo-gcj02'
+        : scene.sceneSettings?.gis?.anchor.crs === 'GCJ02'
+          ? 'geo-gcj02'
+          : 'geo-wgs84');
+    const normalizedGeoFields = normalizeTelemetryGeoFields(options.gpsFields);
+    const trackEnabled =
+      options.enableGpsTrack ?? !/(关闭轨迹|不要轨迹|无轨迹)/.test(hint);
+    const geofenceEnabled =
+      options.enableGeofenceAlarm ??
+      (/(围栏|越界|geofence)/i.test(hint) || Boolean(audit.hasActiveGeofencePolygons));
+
+    const parsePromptAxis = (): 'x' | '-x' | 'z' | '-z' | undefined => {
+      if (options.gpsModelForwardAxis) return options.gpsModelForwardAxis;
+      if (/朝向\s*-x|forward\s*-x/i.test(hint)) return '-x';
+      if (/朝向\s*\+?x|forward\s*\+?x/i.test(hint)) return 'x';
+      if (/朝向\s*-z|forward\s*-z/i.test(hint)) return '-z';
+      if (/朝向\s*\+?z|forward\s*\+?z/i.test(hint)) return 'z';
+      return undefined;
+    };
+    const explicitForwardAxis = parsePromptAxis();
+
+    const candidateSet = new Set<string>();
+    const addIfEligible = (id: string) => {
+      const ent = scene.entities[id];
+      if (!ent || ent.isFolder || isEntityEffectivelyLocked(scene.entities, ent)) return;
+      if (ent.components.modelAsset || ent.components.deviceSpawner) {
+        candidateSet.add(id);
+      }
+    };
+
+    if (options.targetEntityIds && options.targetEntityIds.length > 0) {
+      options.targetEntityIds.forEach(addIfEligible);
+    } else if (options.selectedEntityIds && options.selectedEntityIds.length > 0) {
+      options.selectedEntityIds.forEach(addIfEligible);
+    }
+
+    if (candidateSet.size === 0) {
+      for (const id of audit.candidateOutdoorVehicleIds ?? []) {
+        addIfEligible(id);
+      }
+    }
+    if (candidateSet.size === 0) {
+      for (const id of scene.entityIds) {
+        const ent = scene.entities[id];
+        if (!ent || ent.isFolder || isEntityEffectivelyLocked(scene.entities, ent)) continue;
+        if (ent.components.deviceSpawner) {
+          candidateSet.add(id);
+        } else if (ent.components.modelAsset) {
+          const dev = resolveEntityDevType(ent);
+          // 排除明显固定机架（货架/输送线/提升机/堆垛机），将普通模型纳入室外载具装配候选
+          if (!dev || dev === 'agv') {
+            candidateSet.add(id);
+          }
+        }
+      }
+    }
+
+    for (const id of candidateSet) {
+      const ent = scene.entities[id];
+      if (!ent) continue;
+      if (ent.components.deviceSpawner) {
+        gpsTelemetryToAttach.push({
+          entityId: id,
+          targetKind: 'spawner',
+          coordinateMode: resolvedCoordMode,
+          ...(normalizedGeoFields ? { geoFields: normalizedGeoFields } : {}),
+          geoTrackEnabled: trackEnabled,
+          geoGeofenceAlarmEnabled: geofenceEnabled,
+        });
+      } else if (ent.components.modelAsset) {
+        const devType =
+          resolveEntityDevType(ent) ||
+          normalizeTelemetryDeviceType(ent.components.modelAsset.deviceType) ||
+          'vehicle';
+        const forwardAxis: 'x' | '-x' | 'z' | '-z' =
+          explicitForwardAxis ??
+          ent.components.telemetryBinding?.modelForwardAxis ??
+          (isAgvTelemetryDeviceType(devType) ? 'x' : 'z');
+        gpsTelemetryToAttach.push({
+          entityId: id,
+          targetKind: 'model',
+          deviceType: devType,
+          coordinateMode: resolvedCoordMode,
+          ...(normalizedGeoFields ? { geoFields: normalizedGeoFields } : {}),
+          modelForwardAxis: forwardAxis,
+          geoTrackEnabled: trackEnabled,
+          geoGeofenceAlarmEnabled: geofenceEnabled,
+          ...(ent.components.lighting?.mobility === 'static'
+            ? { fixMobilityToDynamic: true }
+            : {}),
+        });
+      }
+    }
+
+    if (gpsTelemetryToAttach.length > 0) {
+      actionsSummary.push({
+        category: '室外 GPS / 北斗定位与电子围栏',
+        targetLabel: `${gpsTelemetryToAttach.length} 个室外载具/设备产生器`,
+        detail: `配置 ${resolvedCoordMode.toUpperCase()} 经纬度实时投影${
+          trackEnabled ? ' + 动态轨迹尾迹' : ''
+        }${geofenceEnabled ? ' + 电子围栏越界告警' : ''}（自动校准车头朝向轴与动态光照防烘焙黑影）`,
+        entityIds: gpsTelemetryToAttach.map((g) => g.entityId),
+      });
+      warnings.push(
+        '室外 GPS 装配提示：确认执行后无需搭建外部 MQTT Broker，可直接点击顶部「运行预览」，在「场景设置 → 地理与 GIS」中启动内置零 Broker「GPS 轨迹一键试跑器」验证平滑航向、轨迹尾迹与电子围栏越界告警。',
+      );
+      if (!audit.gisEnabled) {
+        warnings.push(
+          '当前场景尚未启用 GIS 地理锚点（sceneSettings.gis.enabled=false），建议配合「🌍 GIS 实景配准」一键开启地理锚点与底图。',
+        );
+      }
+    }
   }
 
   // 4.5 离线同源设备爆炸图（InspectionBinding）批量克隆扩散与实例 device 映射补齐（严格守护雪花 Long ID 字符串）
@@ -741,11 +943,14 @@ export function previewTwinWiringPlan(options: TwinWiringPlanOptions): {
     }
   }
 
+  const totalTelemetryBindingsAdded =
+    telemetryToAttach.length + gpsTelemetryToAttach.length;
+
   const totalOperations =
     Object.keys(assetCodeFixes).length +
     (reconcileComposite ? reconcilePreview.createdCount : 0) +
     aisleAssignments.length +
-    telemetryToAttach.length +
+    totalTelemetryBindingsAdded +
     inspectionsToAttach.length +
     (clickBindingEntityToCreate ? 1 : 0) +
     (alarmEntityToCreate ? 1 : 0) +
@@ -762,6 +967,7 @@ export function previewTwinWiringPlan(options: TwinWiringPlanOptions): {
         assetCodeFixes,
         aisleAssignments,
         telemetryToAttach,
+        ...(gpsTelemetryToAttach.length > 0 ? { gpsTelemetryToAttach } : {}),
         ...(inspectionsToAttach.length > 0 ? { inspectionsToAttach } : {}),
         clickBindingEntityToCreate,
         alarmEntityToCreate,
@@ -775,21 +981,22 @@ export function previewTwinWiringPlan(options: TwinWiringPlanOptions): {
     (floatingBoardEntityToCreate ? 1 : 0) +
     (buildingScanEntityToCreate ? 1 : 0) +
     inspectionsToAttach.length +
-    telemetryToAttach.filter((t) => t.enableConveyorArrows).length;
+    telemetryToAttach.filter((t) => t.enableConveyorArrows).length +
+    gpsTelemetryToAttach.filter((g) => g.geoGeofenceAlarmEnabled).length;
 
   const card: TwinWiringPreviewCardPayload = {
     cardType: 'twin_wiring_preview',
     previewId,
     title: '数字孪生产线遥测、大屏与特效自动装配方案',
     summary: valid
-      ? `共扫描 ${audit.specializedDeviceCount} 台专用设备：准备补齐复合子部件 ${reconcilePreview.createdCount} 个、配对巷道 ${aisleAssignments.length} 项、挂载遥测 ${telemetryToAttach.length} 台、新增交互与告警看板 ${alarmAndEffectsAdded + (clickBindingEntityToCreate ? 1 : 0)} 项。`
+      ? `共扫描 ${audit.specializedDeviceCount} 台专用设备${gpsTelemetryToAttach.length > 0 ? `与 ${gpsTelemetryToAttach.length} 个室外 GPS 目标` : ''}：准备补齐复合子部件 ${reconcilePreview.createdCount} 个、配对巷道 ${aisleAssignments.length} 项、挂载遥测 ${totalTelemetryBindingsAdded} 台、新增交互与告警看板 ${alarmAndEffectsAdded + (clickBindingEntityToCreate ? 1 : 0)} 项。`
       : '当前场景所有专用产线设备的资产编码、巷道号、遥测绑定及交互组件均已完整就绪，无需重复装配。',
     valid,
     metrics: {
       specializedDevices: audit.specializedDeviceCount,
       compositePartsAdded: reconcilePreview.createdCount,
       aislePairsMatched: aisleAssignments.length,
-      telemetryBindingsAdded: telemetryToAttach.length,
+      telemetryBindingsAdded: totalTelemetryBindingsAdded,
       screenClicksBound: clickBindingEntityToCreate ? 1 : 0,
       alarmAndEffectsAdded,
     },
@@ -940,6 +1147,68 @@ export function applyTwinWiringPlan(
         affected.push(tbSpec.entityId);
       }
 
+      // 2.2 应用室外 GPS / 北斗定位遥测与电子围栏配置
+      for (const gpsSpec of plan.gpsTelemetryToAttach ?? []) {
+        const target = nextEntities[gpsSpec.entityId];
+        if (!target) continue;
+        if (gpsSpec.targetKind === 'spawner' && target.components.deviceSpawner) {
+          nextEntities[gpsSpec.entityId] = {
+            ...target,
+            components: {
+              ...target.components,
+              deviceSpawner: {
+                ...target.components.deviceSpawner,
+                coordinateMode: gpsSpec.coordinateMode,
+                ...(gpsSpec.geoFields ? { geoFields: { ...gpsSpec.geoFields } } : {}),
+                ...(gpsSpec.geoTrackEnabled ? { geoTrackEnabled: true } : { geoTrackEnabled: undefined }),
+                ...(gpsSpec.geoGeofenceAlarmEnabled
+                  ? { geoGeofenceAlarmEnabled: true }
+                  : { geoGeofenceAlarmEnabled: undefined }),
+              },
+            },
+          };
+          affected.push(gpsSpec.entityId);
+        } else if (gpsSpec.targetKind === 'model' && target.components.modelAsset) {
+          const devType = gpsSpec.deviceType || target.components.modelAsset.deviceType || 'vehicle';
+          const baseTb =
+            target.components.telemetryBinding ?? createDefaultTelemetryBinding(devType);
+          const effectiveCode =
+            baseTb.assetCode || target.components.modelAsset.assetCode || undefined;
+          nextEntities[gpsSpec.entityId] = {
+            ...target,
+            components: {
+              ...target.components,
+              telemetryBinding: {
+                ...baseTb,
+                enabled: true,
+                deviceType: baseTb.deviceType || devType,
+                ...(effectiveCode ? { assetCode: effectiveCode } : {}),
+                coordinateMode: gpsSpec.coordinateMode,
+                ...(gpsSpec.geoFields ? { geoFields: { ...gpsSpec.geoFields } } : {}),
+                ...(gpsSpec.modelForwardAxis
+                  ? { modelForwardAxis: gpsSpec.modelForwardAxis }
+                  : {}),
+                ...(gpsSpec.geoTrackEnabled
+                  ? { geoTrackEnabled: true }
+                  : { geoTrackEnabled: undefined }),
+                ...(gpsSpec.geoGeofenceAlarmEnabled
+                  ? { geoGeofenceAlarmEnabled: true }
+                  : { geoGeofenceAlarmEnabled: undefined }),
+              },
+              ...(gpsSpec.fixMobilityToDynamic
+                ? {
+                    lighting: {
+                      ...normalizeEntityLightingSettings(target.components.lighting),
+                      mobility: 'dynamic',
+                    },
+                  }
+                : {}),
+            },
+          };
+          affected.push(gpsSpec.entityId);
+        }
+      }
+
       // 3. 应用同巷道 aisleCode 配对
       for (const pair of plan.aisleAssignments ?? []) {
         const target = nextEntities[pair.entityId];
@@ -1058,6 +1327,31 @@ export const TWIN_WIRING_TOOL_DEFINITIONS: readonly EditorAgentToolDefinition[] 
         enableFloatingBoard: { type: 'boolean', description: '是否挂载移动设备跟随指标数据牌' },
         enableBuildingScanEffect: { type: 'boolean', description: '是否为建筑/厂房模型挂载流光扫描特效（model-scan）' },
         bindScreenClickEvents: { type: 'boolean', description: '是否生成点击高亮与大屏/爆炸图交互组件' },
+        enableOutdoorGps: {
+          type: 'boolean',
+          description: '是否为选定或匹配的普通模型/设备产生器批量配置室外 GPS/北斗遥测与电子围栏',
+        },
+        targetEntityIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选指定要配置室外 GPS 的目标实体 ID 列表',
+        },
+        gpsCoordinateMode: {
+          type: 'string',
+          enum: ['geo-wgs84', 'geo-gcj02'],
+          description: '室外 GPS 坐标系（WGS-84 或 GCJ-02）',
+        },
+        gpsFields: {
+          type: 'object',
+          description: '可选自定义 GPS 报文键名映射（longitude/latitude/altitude/heading/speed）',
+        },
+        gpsModelForwardAxis: {
+          type: 'string',
+          enum: ['x', '-x', 'z', '-z'],
+          description: '室外载具模型局部车头正向轴',
+        },
+        enableGpsTrack: { type: 'boolean', description: '是否开启室外 GPS 运行时轨迹尾迹' },
+        enableGeofenceAlarm: { type: 'boolean', description: '是否开启室外 GPS 电子围栏越界告警' },
         promptHint: { type: 'string' },
       },
     },

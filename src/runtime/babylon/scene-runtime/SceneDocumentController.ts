@@ -12,6 +12,7 @@ import type { TransformComponent } from '../../../editor/model/components';
 import { getCompositionArrayInfo } from '../../../editor/model/modelArray';
 import { type SceneDocument } from '../../../editor/model/SceneDocument';
 import type { SceneSlotInteractionSettings } from '../../../editor/model/sceneSlotInteraction';
+import type { SceneGisConfig } from '../../../editor/model/sceneGis';
 import { isConveyorModelAsset } from '../telemetry/specialized/specializedModelAssets';
 import { parseSpawnedDeviceEntityId } from '../telemetry/spawner/DeviceSpawnerRuntime';
 import { mergeSceneRuntimeHighlightEntityIds } from '../sceneRuntimeHighlight';
@@ -49,6 +50,7 @@ type Dependencies = {
   };
   readonly cad: Pick<SceneCadReferenceController, 'cadReferences' | 'disposeCadReference' | 'applyCadReferenceInteractivity' | 'syncCadReferenceEntity'>;
   readonly assets: Pick<ModelAssetRuntimeController, 'models' | 'disposeModel' | 'applyModelInteractivity' | 'syncModelArrayInstanceEntity' | 'syncModelEntity'>;
+  readonly syncGis?: (config?: SceneGisConfig) => void;
 };
 
 
@@ -448,6 +450,7 @@ export class SceneDocumentController {
     this.dependencies.environment.syncAppearance(document);
     this.dependencies.environment.syncLighting(document);
     this.dependencies.locators.setSlotInteractionSettings?.(document.sceneSettings.slotInteraction);
+    this.dependencies.syncGis?.(document.sceneSettings.gis);
     const previousEntityStates = new Map(this.entityStates);
     const previousHighlightedEntityIds = mergeSceneRuntimeHighlightEntityIds(
       this.dependencies.selection.selectedEntityIds,

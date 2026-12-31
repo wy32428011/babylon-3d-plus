@@ -49,7 +49,7 @@ const BUILTIN_MANAGED_ANCHOR_PATTERNS: readonly RegExp[] = [
  * 3. `Platforms/<64hex>/Projects/<projectId>/{Assets,.babylon-editor,Scenes}/<...>`
  */
 const PROJECT_MANAGED_ABSOLUTE_ANCHOR_PATTERNS: readonly RegExp[] = [
-  /(?:^|\/)assets\/(?:models|compositions|environments|skyboxes|images|cad|lightingbakes|openingpackages|openingassets)\/[^/]+/i,
+  /(?:^|\/)assets\/(?:models|compositions|environments|skyboxes|images|cad|gis|lightingbakes|openingpackages|openingassets)\/[^/]+/i,
   /(?:^|\/)\.babylon-editor\/(?:scene-model-versions|scene-model-sync|inspection-model-versions|data-platform-cache)\/[^/]+/i,
   /(?:^|\/)platforms\/[a-f0-9]{64}\/projects\/[^/]+\/(?:assets|\.babylon-editor|scenes)\/[^/]+/i,
 ];

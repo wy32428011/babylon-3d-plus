@@ -17,6 +17,7 @@ import type {
   EditorAgentToolCallTrace,
   EditorAgentUiCard,
   ExecutionResultCardPayload,
+  GisSetupPreviewCardPayload,
   LayoutArrayPreviewCardPayload,
   OptimizationSafeActionDescriptor,
   ParametricAdjustmentPreviewCardPayload,
@@ -478,6 +479,7 @@ export type PreviewConfirmableCard =
   | WorkbenchAuthoringPreviewCardPayload
   | LayoutArrayPreviewCardPayload
   | TwinWiringPreviewCardPayload
+  | GisSetupPreviewCardPayload
   | CinematicsPatrolPreviewCardPayload;
 
 export interface EditorAgentStoreState extends AgentStreamReductionSlice {
@@ -1717,6 +1719,43 @@ export const useEditorAgentStore = create<EditorAgentStoreState>((set, get) => (
               { label: '告警与特效挂载', value: `${card.metrics.alarmAndEffectsAdded} 项` },
             ],
             undoHint: '所有遥测、巷道号与交互组件均通过 CommandHistory 提交，按 Ctrl+Z 可一步撤销。',
+          },
+          explicitApi,
+        );
+      case 'gis_setup_preview':
+        return get().issueCardConfirmation(
+          {
+            supersedeConfirmToken: card.confirmToken ?? null,
+            sourcePreviewId: card.previewId,
+            sceneSessionId: sceneSessionId ?? null,
+            entityImpactCount: Math.max(1, card.metrics.extractedFenceCount),
+            toolName: 'apply_scene_gis_setup_plan',
+            title: card.title,
+            summary: card.summary,
+            requiredFeatures: ['agent.tools.write', 'agent.twin.wiring'],
+            frozenArgs: { frozenPlan: card.frozenPlan },
+            previewItems: [
+              {
+                label: '地理锚点与基准',
+                value: `(${card.anchor.longitude.toFixed(6)}°, ${card.anchor.latitude.toFixed(6)}°, ${card.anchor.crs})`,
+              },
+              {
+                label: '图层与地基融合',
+                value: `${card.metrics.basemapLabel} · 3D Tiles ${card.metrics.tilesetLayerCount} 层 · 挖洞 ${card.metrics.cutoutPolygonCount} / 压平 ${card.metrics.flattenPolygonCount}`,
+              },
+              ...(card.metrics.solarAzimuthDeg !== null && card.metrics.solarAzimuthDeg !== undefined
+                ? [
+                    {
+                      label: '真实物理太阳角',
+                      value: `方位 ${card.metrics.solarAzimuthDeg}° / 高度 ${card.metrics.solarElevationDeg}°`,
+                    },
+                  ]
+                : []),
+              ...(card.metrics.extractedFenceCount > 0
+                ? [{ label: '提取光墙围栏实体', value: `${card.metrics.extractedFenceCount} 个` }]
+                : []),
+            ],
+            undoHint: '锚点/图层、太阳角与光墙实体打包为单条复合原子 Command，按一次 Ctrl+Z 即可全部撤销。',
           },
           explicitApi,
         );

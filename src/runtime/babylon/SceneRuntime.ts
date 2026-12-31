@@ -94,6 +94,18 @@ import type {
   SceneP2OptimizationMetrics,
   SceneP2OptimizationsBridge,
 } from './sceneP2OptimizationsBridge';
+import type { SceneGisConfig } from '../../editor/model/sceneGis';
+import type {
+  GisLayerWorldBounds,
+  PickedGeoCoordinateResult,
+  SceneGisRuntime,
+  SceneGisRuntimeMetrics,
+} from './gis/SceneGisRuntime';
+import type { GisVectorPickedFeature } from './gis/GisVectorLayerRuntime';
+import type {
+  GeofenceEvaluationResult,
+  GeofenceTransitionEvent,
+} from './gis/gisGeofenceEvaluator';
 
 configureLocalBabylonDecoders();
 
@@ -150,6 +162,17 @@ export class SceneRuntime {
   /** P2 按需优化桥接实例及加载中 Promise（短命名压缩首屏体积）。 */
   private p2?: SceneP2OptimizationsBridge | null;
   private p2p?: Promise<SceneP2OptimizationsBridge | null> | null;
+  /** GIS 运行时（严格按需动态 import，旧场景 0 实例、0 首屏字节）。 */
+  private gisRuntime: SceneGisRuntime | null = null;
+  private gisRuntimeLoadPromise: Promise<SceneGisRuntime | null> | null = null;
+  private desiredGisConfig: SceneGisConfig | null = null;
+  private gisPlatformBaseUrl = '';
+  /** 可选电子围栏进入/越界回调，供编辑器与发布 Viewer 联动告警或大屏通知。 */
+  public onGeofenceEvent: ((event: GeofenceTransitionEvent, result: GeofenceEvaluationResult) => void) | null = null;
+  /** 可选 GIS 3D Tiles/矢量包围球变化回调，供视口大视距相机控制器实时同步外延。 */
+  public onGisBoundsChanged: ((extentMeters: number) => void) | null = null;
+  /** 可选 GeoJSON 可拾取矢量要素命中/清空回调，供只读属性浮卡展示。 */
+  public onGisVectorFeaturePicked: ((feature: GisVectorPickedFeature | null) => void) | null = null;
 
   constructor(
     private readonly scene: Scene,
@@ -185,7 +208,8 @@ export class SceneRuntime {
       get presentation() { return owner().presentation; },
       get locators() { return owner().locators; },
       get cad() { return owner().cad; },
-      get assets() { return owner().assets; }
+      get assets() { return owner().assets; },
+      syncGis: (config) => owner().syncSceneGis(config),
     });
     this.assets = new ModelAssetRuntimeController(context, {
       get selection() { return owner().selection; },
@@ -316,7 +340,12 @@ export class SceneRuntime {
       get document() { return owner().document; },
       get selection() { return owner().selection; },
       get environment() { return owner().environment; },
-      get readiness() { return owner().readiness; }
+      get readiness() { return owner().readiness; },
+      gis: {
+        getSceneGisConfig: () => owner().desiredGisConfig ?? owner().document.shadowDocument?.sceneSettings.gis ?? null,
+        getGeoJsonGeofencePolygons: () => owner().gisRuntime?.getGeofencePolygons() ?? [],
+        onGeofenceEvent: (event, result) => owner().onGeofenceEvent?.(event, result),
+      },
     });
     this.fetch = new SceneLocatorFetchController(context, {
       get assets() { return owner().assets; },
@@ -364,7 +393,8 @@ export class SceneRuntime {
       get selection() { return owner().selection; },
       get effects() { return owner().effects; },
       get transforms() { return owner().transforms; },
-      get telemetry() { return owner().telemetry; }
+      get telemetry() { return owner().telemetry; },
+      getGisMetrics: () => owner().getGisRuntimeMetrics(),
     });
     this.presentation = new SceneMeshPresentationController(context, {
       get document() { return owner().document; },
@@ -963,6 +993,10 @@ export class SceneRuntime {
     this.telemetry.enterHistoryReplay(initialTimeMs, onFrameTick);
   }
 
+  async prepareHistoryReplay(): Promise<void> {
+    await this.telemetry.prepareHistoryReplay();
+  }
+
   async exitHistoryReplay(): Promise<void> {
     this.telemetry.exitHistoryReplay();
     await this.fetch.resumeLiveFetch();
@@ -1157,11 +1191,17 @@ export class SceneRuntime {
     };
   }
 
-  setLocalHighlightEntityIds(entityIds: readonly string[]): void { return this.selection.setLocalHighlightEntityIds(entityIds); }
+  setLocalHighlightEntityIds(entityIds: readonly string[]): void {
+    this.onGisVectorFeaturePicked?.(null);
+    return this.selection.setLocalHighlightEntityIds(entityIds);
+  }
 
   setClickHighlightTrackExclusion(entityIds: readonly string[]): void { return this.selection.setClickHighlightTrackExclusion(entityIds); }
 
-  clearLocalHighlight(): void { return this.selection.clearLocalHighlight(); }
+  clearLocalHighlight(): void {
+    this.onGisVectorFeaturePicked?.(null);
+    return this.selection.clearLocalHighlight();
+  }
 
   setExternalHighlightEntityIds(entityIds: readonly string[]): void { return this.selection.setExternalHighlightEntityIds(entityIds); }
 
@@ -1223,6 +1263,231 @@ export class SceneRuntime {
   public getModelStatistics(): SceneModelStatisticsSnapshot { return this.readiness.getModelStatistics(); }
 
   getPerformanceMetrics(): SceneRuntimePerformanceMetrics { return this.readiness.getPerformanceMetrics(); }
+
+  /** 获取 GIS 运行时实时诊断快照（未启用 GIS 时返回 null）。 */
+  getGisRuntimeMetrics(): SceneGisRuntimeMetrics | null {
+    return this.gisRuntime ? this.gisRuntime.getMetrics() : null;
+  }
+
+  /** 设置桌面预览态使用的数据中台服务基址（用于中台站内相对路径 GIS 图层预览，不写入场景文件）。 */
+  setGisPlatformBaseUrl(baseUrl?: string | null): void {
+    const normalized = typeof baseUrl === 'string' ? baseUrl.trim() : '';
+    if (normalized === this.gisPlatformBaseUrl) return;
+    this.gisPlatformBaseUrl = normalized;
+    this.gisRuntime?.setPlatformBaseUrl(normalized);
+  }
+
+  /** 返回当前所有已加载可见 3D Tiles 与 GeoJSON 矢量层的最大世界外延半径（米）。 */
+  getGisDynamicWorldExtentMeters(): number {
+    return this.gisRuntime ? this.gisRuntime.getDynamicWorldExtentMeters() : 0;
+  }
+
+  /** 获取单个 3D Tiles 或 GeoJSON 图层的世界包围球，供面板一键聚焦使用。 */
+  getGisLayerWorldBounds(kind: 'tileset' | 'vector', layerId: string): GisLayerWorldBounds | null {
+    return this.gisRuntime ? this.gisRuntime.getLayerWorldBounds(kind, layerId) : null;
+  }
+
+  /** 返回当前可见 GeoJSON 图层的多边形电子围栏列表（供 GPS 试跑器/告警系统复用）。 */
+  getGeoJsonGeofencePolygons() {
+    return this.gisRuntime ? this.gisRuntime.getGeofencePolygons() : [];
+  }
+
+  /** 清空底图失败瓦片冷却并立即重试。 */
+  retryGisBasemapFailedTiles(): void {
+    this.gisRuntime?.retryBasemapFailedTiles();
+  }
+
+  /** 刷新底图缓存并重新加载。 */
+  refreshGisBasemap(): void {
+    this.gisRuntime?.refreshBasemap();
+  }
+
+  /** 重试指定 3D Tiles 图层。 */
+  retryGisTilesetLayer(layerId: string): boolean {
+    return this.gisRuntime ? this.gisRuntime.retryTilesetLayer(layerId) : false;
+  }
+
+  /** 重试指定 GeoJSON 矢量图层。 */
+  retryGisVectorLayer(layerId: string): boolean {
+    return this.gisRuntime ? this.gisRuntime.retryVectorLayer(layerId) : false;
+  }
+
+  /** 按设备键获取电子围栏告警设备的世界聚焦包围球（同时覆盖静态模型与动态产生器实例）。 */
+  getGeofenceDeviceFocusBounds(deviceKey: string): { center: Vector3Data; radiusMeters: number } | null {
+    if (deviceKey.startsWith('spawned:')) {
+      const spawnedKey = deviceKey.slice('spawned:'.length);
+      const model = this.outputs.spawnedDeviceModels.get(spawnedKey);
+      if (model && !model.root.isDisposed()) {
+        const bounds = this.bounds.getModelWorldBounds(model);
+        if (bounds) {
+          const cx = (bounds.minimum.x + bounds.maximum.x) * 0.5;
+          const cy = (bounds.minimum.y + bounds.maximum.y) * 0.5;
+          const cz = (bounds.minimum.z + bounds.maximum.z) * 0.5;
+          const r = Math.max(
+            3,
+            Math.hypot(bounds.maximum.x - cx, bounds.maximum.y - cy, bounds.maximum.z - cz),
+          );
+          return { center: { x: cx, y: cy, z: cz }, radiusMeters: r };
+        }
+        model.root.computeWorldMatrix(true);
+        const pos = model.root.getAbsolutePosition();
+        return { center: { x: pos.x, y: pos.y, z: pos.z }, radiusMeters: 12 };
+      }
+      return null;
+    }
+    const entityBounds = this.bounds.getEntitiesFocusBounds([deviceKey]);
+    if (entityBounds) {
+      return {
+        center: { ...entityBounds.center },
+        radiusMeters: Math.max(3, entityBounds.radiusMeters),
+      };
+    }
+    const staticModel = this.assets.models.get(deviceKey);
+    if (staticModel && !staticModel.root.isDisposed()) {
+      staticModel.root.computeWorldMatrix(true);
+      const pos = staticModel.root.getAbsolutePosition();
+      return { center: { x: pos.x, y: pos.y, z: pos.z }, radiusMeters: 12 };
+    }
+    return null;
+  }
+
+  /** 根据画布坐标拾取启用了 `pickable` 的 GeoJSON 矢量要素只读属性。 */
+  pickGisVectorFeatureAtCanvasPoint(
+    clientX: number,
+    clientY: number,
+    canvas: HTMLCanvasElement,
+  ): GisVectorPickedFeature | null {
+    if (!this.gisRuntime || !this.desiredGisConfig?.enabled) return null;
+    const point = this.selection.getCanvasPickPoint(clientX, clientY, canvas);
+    if (!point) return null;
+    try {
+      const pickInfo = this.scene.pick(
+        point.x,
+        point.y,
+        (mesh) => Boolean(
+          mesh
+          && mesh.isEnabled()
+          && mesh.isVisible
+          && mesh.isPickable
+          && (mesh.metadata as { gisVectorFeature?: boolean } | null)?.gisVectorFeature === true,
+        ),
+      );
+      if (!pickInfo?.hit || !pickInfo.pickedMesh || !pickInfo.pickedPoint) return null;
+      return this.gisRuntime.resolvePickedVectorFeature(
+        pickInfo.pickedMesh,
+        {
+          x: pickInfo.pickedPoint.x,
+          y: pickInfo.pickedPoint.y,
+          z: pickInfo.pickedPoint.z,
+        },
+        pickInfo.thinInstanceIndex ?? -1,
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  /** 尝试拾取启用了 `pickable` 的 GeoJSON 矢量要素并通知 `onGisVectorFeaturePicked`；命中返回 true。 */
+  tryPickGisVectorFeatureAtCanvasPoint(
+    clientX: number,
+    clientY: number,
+    canvas: HTMLCanvasElement,
+  ): boolean {
+    if (!this.gisRuntime || !this.desiredGisConfig?.enabled) return false;
+    const feature = this.pickGisVectorFeatureAtCanvasPoint(clientX, clientY, canvas);
+    this.onGisVectorFeaturePicked?.(feature);
+    return feature !== null;
+  }
+
+  /** 根据画布客户端坐标反算场景内点击点的真实经纬度（WGS-84 与 GCJ-02）与海拔。 */
+  pickGeoCoordinateAtCanvasPoint(
+    clientX: number,
+    clientY: number,
+    canvas: HTMLCanvasElement,
+  ): PickedGeoCoordinateResult | null {
+    if (!this.gisRuntime || !this.desiredGisConfig?.enabled) return null;
+    const point = this.selection.getCanvasPickPoint(clientX, clientY, canvas);
+    if (!point) return null;
+    let worldPoint: Vector3Data | null = null;
+    try {
+      const pickInfo = this.scene.pick(
+        point.x,
+        point.y,
+        (mesh) => Boolean(mesh && mesh.isEnabled() && mesh.isVisible && mesh.isPickable),
+      );
+      if (pickInfo?.hit && pickInfo.pickedPoint) {
+        worldPoint = {
+          x: pickInfo.pickedPoint.x,
+          y: pickInfo.pickedPoint.y,
+          z: pickInfo.pickedPoint.z,
+        };
+      }
+    } catch { /* 回退地面平面求交 */ }
+    if (!worldPoint) {
+      const planeY = this.desiredGisConfig.basemap.visible
+        ? this.desiredGisConfig.basemap.elevationOffsetMeters
+        : 0;
+      worldPoint = this.selection.getHorizontalPlanePointAtCanvasPoint(clientX, clientY, canvas, planeY);
+    }
+    if (!worldPoint) return null;
+    return this.gisRuntime.resolveGeoCoordinateForLocalPoint(worldPoint);
+  }
+
+  /** 按需懒加载/同步/释放 GIS 运行时；关闭或切回无 GIS 旧场景时立即释放显存。 */
+  private syncSceneGis(config?: SceneGisConfig): void {
+    if (this.document.disposed) return;
+    if (!config || !config.enabled) {
+      this.desiredGisConfig = null;
+      this.gisRuntimeLoadPromise = null;
+      if (this.gisRuntime) {
+        try {
+          this.gisRuntime.dispose();
+        } finally {
+          this.gisRuntime = null;
+        }
+      }
+      return;
+    }
+
+    this.desiredGisConfig = config;
+    if (this.gisRuntime) {
+      this.gisRuntime.sync(config);
+      return;
+    }
+
+    if (!this.gisRuntimeLoadPromise) {
+      const pending = import('./gis/SceneGisRuntime')
+        .then(({ SceneGisRuntime: RuntimeCtor }) => {
+          if (this.document.disposed || this.scene.isDisposed || this.gisRuntimeLoadPromise !== pending) {
+            return null;
+          }
+          if (!this.desiredGisConfig?.enabled) {
+            return null;
+          }
+          const instance = new RuntimeCtor(this.scene, {
+            vramLedger: this.vramBudgetLedger,
+            platformBaseUrl: this.gisPlatformBaseUrl || undefined,
+            onBoundsChanged: (extentMeters) => this.onGisBoundsChanged?.(extentMeters),
+          });
+          this.gisRuntime = instance;
+          instance.sync(this.desiredGisConfig);
+          this.onGisBoundsChanged?.(instance.getDynamicWorldExtentMeters());
+          return instance;
+        })
+        .catch((error: unknown) => {
+          this.lifecycleContext.pushLog(
+            `GIS 运行时按需加载失败：${error instanceof Error ? error.message : String(error)}`,
+          );
+          return null;
+        })
+        .finally(() => {
+          if (this.gisRuntimeLoadPromise === pending) {
+            this.gisRuntimeLoadPromise = null;
+          }
+        });
+      this.gisRuntimeLoadPromise = pending;
+    }
+  }
 
   /** 只读已完成的准备诊断；打开管理器不会启动离屏检测或分类。 */
   getGpuCapabilityProfile() { return readGpuCapabilityProfile(this.scene.getEngine()); }
@@ -1432,6 +1697,12 @@ export class SceneRuntime {
     cleanup('P2', () => {
       this.p2?.dispose();
       this.p2 = this.p2p = null;
+    });
+    cleanup('GIS 运行时', () => {
+      this.desiredGisConfig = null;
+      this.gisRuntimeLoadPromise = null;
+      this.gisRuntime?.dispose();
+      this.gisRuntime = null;
     });
     cleanup('VRAM 预算账本', () => {
       this.environment.environmentAssetCache.attachVramBudgetLedger(null);

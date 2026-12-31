@@ -7,6 +7,8 @@ import { EnvironmentBuildingEffectPanel } from './EnvironmentBuildingEffectPanel
 import { LightingBakeSettingsPanel } from './LightingBakeSettingsPanel';
 import { RegionViewsPanel } from './RegionViewsPanel';
 import {
+  Suspense,
+  lazy,
   useEffect,
   useMemo,
   useState,
@@ -16,6 +18,8 @@ import {
   type KeyboardEvent,
   type ReactElement,
 } from 'react';
+
+const SceneGisPanel = lazy(() => import('./SceneGisPanel'));
 import {
   decodeModelAssetDragPayload,
   decodeSkyboxAssetDragPayload,
@@ -575,6 +579,10 @@ export function SceneSettingsPanel(props: SceneSettingsPanelProps) {
       <SceneModelEntrancePanel readOnly={props.readOnly} />
 
       <SceneSlotInteractionPanel readOnly={props.readOnly} />
+
+      <Suspense fallback={null}>
+        <SceneGisPanel readOnly={props.readOnly} />
+      </Suspense>
 
       <CollapsibleFieldset title="相机运动幅度（统一标准）">
         <p className="muted">

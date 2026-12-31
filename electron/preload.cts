@@ -67,6 +67,15 @@ import type {
   SelectProjectDirectoryResult,
   WriteEntityClipboardRequest,
   WriteEntityClipboardResult,
+  PickGisOfflineTileDirectoryResult,
+  PickGisTilesetFileResult,
+  ImportGeoJsonFileResult,
+  ListPlatformGisLayersRequest,
+  ListPlatformGisLayersResult,
+  ReadGisGeoJsonTextsRequest,
+  ReadGisGeoJsonTextsResult,
+  StatGisLocalGeoJsonFilesRequest,
+  StatGisLocalGeoJsonFilesResult,
 } from './types.js';
 import type {
   DataPlatformChartLibrarySnapshot,
@@ -505,4 +514,17 @@ if (isTrustedPreloadPage()) contextBridge.exposeInMainWorld('editorApi', {
     ipcRenderer.invoke('clipboard:writeEntities', request),
   hasEntityClipboard: (): Promise<boolean> => ipcRenderer.invoke('clipboard:hasEntities'),
   readEntityClipboard: (): Promise<ReadEntityClipboardResult> => ipcRenderer.invoke('clipboard:readEntities'),
+  pickGisOfflineTileDirectory: (): Promise<PickGisOfflineTileDirectoryResult> => ipcRenderer.invoke('gis:pickOfflineTileDirectory'),
+  pickGisTilesetFile: (): Promise<PickGisTilesetFileResult> => ipcRenderer.invoke('gis:pickTilesetFile'),
+  importGisGeoJsonFile: (): Promise<ImportGeoJsonFileResult> => ipcRenderer.invoke('gis:importGeoJsonFile'),
+  listPlatformGisLayers: (request?: ListPlatformGisLayersRequest): Promise<ListPlatformGisLayersResult> =>
+    ipcRenderer.invoke('gis:listPlatformLayers', request),
+  statGisLocalGeoJsonFiles: (
+    request: StatGisLocalGeoJsonFilesRequest,
+  ): Promise<StatGisLocalGeoJsonFilesResult> =>
+    ipcRenderer.invoke('gis:statLocalGeoJsonFiles', request),
+  readGisGeoJsonTexts: (
+    request: ReadGisGeoJsonTextsRequest,
+  ): Promise<ReadGisGeoJsonTextsResult> =>
+    ipcRenderer.invoke('gis:readGeoJsonTexts', request),
 });

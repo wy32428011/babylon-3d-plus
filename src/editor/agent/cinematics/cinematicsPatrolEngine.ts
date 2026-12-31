@@ -28,7 +28,9 @@ import {
   type SceneModelEntranceEffect,
   type SceneModelEntranceSettings,
 } from '../../model/sceneModelEntrance';
+import { getOpeningPackageProblem } from '../../../shared/opening/openingPackage';
 import {
+  createDefaultSceneOpeningGisFlyIn,
   normalizeSceneOpeningAnimation,
   type SceneOpeningAnimationSettings,
 } from '../../model/sceneOpeningAnimation';
@@ -637,15 +639,47 @@ export function previewCinematicsAndPatrolPlan(
     : null;
 
   const wantOpening =
-    options.enableOpeningAnimation ?? /(开场动画|地理俯冲|地球开场|opening)/.test(hint);
-  const nextOpeningAnimation: SceneOpeningAnimationSettings | null = wantOpening
-    ? normalizeSceneOpeningAnimation({
-        ...(scene.sceneSettings?.openingAnimation ?? {}),
+    options.enableOpeningAnimation ??
+    /(开场动画|地理俯冲|地理飞行|地球飞入|下钻开场|地球开场|gis-fly-in|opening)/i.test(hint);
+  const existingOpening = scene.sceneSettings?.openingAnimation;
+  const hasValidOpeningPackage =
+    existingOpening?.template === 'package' && !getOpeningPackageProblem(existingOpening.package);
+  const preferGisFlyInOpening =
+    !hasValidOpeningPackage ||
+    scene.sceneSettings?.gis?.enabled === true ||
+    /(地理飞行|地球飞入|地理俯冲|下钻|gis-fly-in|gis)/i.test(hint);
+
+  let nextOpeningAnimation: SceneOpeningAnimationSettings | null = null;
+  if (wantOpening) {
+    if (preferGisFlyInOpening) {
+      const defaultFlyIn = createDefaultSceneOpeningGisFlyIn(scene.sceneSettings?.gis?.anchor);
+      const effectiveTitle = scene.name ? scene.name.slice(0, 60) : defaultFlyIn.title;
+      nextOpeningAnimation = normalizeSceneOpeningAnimation({
+        ...(existingOpening ?? {}),
+        enabled: true,
+        template: 'gis-fly-in',
+        allowSkip: true,
+        title: effectiveTitle,
+        afterOpening: wantPatrol ? 'auto-patrol' : 'stay',
+        gisFlyIn: {
+          ...defaultFlyIn,
+          ...(existingOpening?.gisFlyIn ?? {}),
+          crs:
+            scene.sceneSettings?.gis?.anchor.crs === 'GCJ02'
+              ? 'GCJ02'
+              : (existingOpening?.gisFlyIn?.crs ?? defaultFlyIn.crs),
+          title: effectiveTitle,
+        },
+      });
+    } else {
+      nextOpeningAnimation = normalizeSceneOpeningAnimation({
+        ...(existingOpening ?? {}),
         enabled: true,
         ...(scene.name ? { title: scene.name.slice(0, 60) } : {}),
         afterOpening: wantPatrol ? 'auto-patrol' : 'stay',
-      })
-    : null;
+      });
+    }
+  }
 
   const frozenPlan: FrozenCinematicsPatrolPlan = {
     schema: 'zending.editor-agent.cinematics-patrol-plan',

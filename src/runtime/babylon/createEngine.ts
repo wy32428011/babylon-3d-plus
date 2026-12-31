@@ -61,6 +61,8 @@ import {
   resolveLargeScenePerformancePreset,
   type LargeScenePerformanceProfileId,
 } from './largeScenePerformanceProfile';
+import type { SceneGisConfig } from '../../../electron/shared/sceneGisContract';
+import type { GisCameraViewDistanceController } from './gis/gisCameraAdaptation';
 import type { Observer } from '@babylonjs/core/Misc/observable.js';
 
 export { EDITOR_GRID_CELL_SIZES, DEFAULT_EDITOR_GRID_SETTINGS } from './EditorGroundGrid';
@@ -152,6 +154,10 @@ export type BabylonViewport = {
   followOnBounds: (getBounds: () => EditorWorldBounds | null, options?: BabylonFocusOptions) => boolean;
   cancelCameraTransition: (reason?: CameraTransitionCancelReason) => boolean;
   setViewDistance: (meters: number) => void;
+  /** 同步场景 GIS 配置以平滑扩展/恢复大视距相机 `maxZ` 与 `upperRadiusLimit`。 */
+  setGisCameraConfig: (gis?: SceneGisConfig | null) => void;
+  /** 同步已加载 3D Tiles/GeoJSON 真实世界包围球动态外延（米）至大视距相机控制器。 */
+  setGisDynamicExtentMeters?: (meters: number) => void;
   setSensitivity: (settings: SceneSensitivitySettings) => void;
   /** 在轨道相机与人物漫游之间移交输入所有权。 */
   setCameraControlsEnabled: (enabled: boolean) => void;
@@ -297,12 +303,248 @@ function assertWebGLSupported(): void {
  * 发布构建中 import.meta.env.DEV 恒为 false，此路径被静态消除，不影响发布结果。
  */
 export function isSoftwareWebGLFallbackAllowed(): boolean {
-  if (!import.meta.env.DEV) return false;
+  if (typeof import.meta.env === 'undefined' || !import.meta.env.DEV) return false;
   try {
     return globalThis.localStorage?.getItem('editor.allowSoftwareWebGL') === '1';
   } catch {
     return false;
   }
+}
+
+export type LazyGisCameraViewBridge = {
+  setBaseViewDistance: (meters: number) => void;
+  setGisConfig: (gis?: SceneGisConfig | null) => void;
+  setDynamicExtentMeters: (meters: number) => void;
+  syncDynamicFrame: () => void;
+};
+
+/**
+ * 按需动态加载 `gisCameraAdaptation` 的相机大视距桥接器：
+ * - 非 GIS 场景（`gis?.enabled !== true`）零动态 chunk 请求，完全保持同步 `baseViewDistanceMeters`；
+ * - GIS 场景在动态 chunk 尚未 resolve 的首帧/微任务窗口期内，立即施加零依赖临时保护上界，
+ *   防止紧随其后的高空鸟瞰 `savedPose.radius` 被首帧渲染或 `setViewDistance` 截断，并正确处理
+ *   悬空期内 `focusOnBounds(ensureBoundsVisible)`、`setViewDistance` 与 `setGisConfig(null)` 的交错竞态。
+ */
+export function createLazyGisCameraViewBridge(
+  camera: ArcRotateCamera,
+  bridgeOptions?: {
+    isDisposed?: () => boolean;
+    onLog?: (message: string) => void;
+    loadControllerModule?: () => Promise<typeof import('./gis/gisCameraAdaptation')>;
+  },
+): LazyGisCameraViewBridge {
+  const PROVISIONAL_BASEMAP_MIN_METERS = 200;
+  const PROVISIONAL_BASEMAP_MAX_METERS = 50_000;
+  const PROVISIONAL_TILESET_MIN_EXTENT_METERS = 2_000;
+  const PROVISIONAL_MAX_UPPER_RADIUS_METERS = 100_000;
+  const PROVISIONAL_MAX_FAR_CLIP_METERS = 250_000;
+
+  let baseViewDistanceMeters = sanitizeSceneViewDistance(SCENE_VIEW_DISTANCE_DEFAULT);
+  let desiredGisConfig: SceneGisConfig | null = null;
+  let desiredDynamicExtentMeters = 0;
+  let provisionalUpperRadius: number | null = null;
+  let provisionalMaxZ: number | null = null;
+  let loadedController: GisCameraViewDistanceController | null = null;
+  let loadingPromise: Promise<GisCameraViewDistanceController | null> | null = null;
+
+  camera.maxZ = baseViewDistanceMeters;
+  camera.upperRadiusLimit = baseViewDistanceMeters;
+
+  const applyBaseViewDistanceFallback = (): void => {
+    provisionalUpperRadius = null;
+    provisionalMaxZ = null;
+    camera.maxZ = baseViewDistanceMeters;
+    camera.upperRadiusLimit = baseViewDistanceMeters;
+    if (camera.radius > baseViewDistanceMeters) {
+      camera.radius = clampDigitalTwinCameraRadius(Math.min(camera.radius, baseViewDistanceMeters));
+    }
+    syncDigitalTwinCameraPanScale(camera);
+  };
+
+  const applyProvisionalGisBounds = (preserveExternal: boolean): void => {
+    const gis = desiredGisConfig;
+    if (!gis?.enabled) return;
+    const rawBasemapRadius = gis.basemap?.radiusMeters;
+    const basemapRadius =
+      typeof rawBasemapRadius === 'number' && Number.isFinite(rawBasemapRadius)
+        ? Math.min(
+            PROVISIONAL_BASEMAP_MAX_METERS,
+            Math.max(PROVISIONAL_BASEMAP_MIN_METERS, rawBasemapRadius),
+          )
+        : 5_000;
+    const visibleBasemap = gis.basemap?.visible ? basemapRadius : 0;
+    let maxTileset = 0;
+    if (Array.isArray(gis.tilesetLayers)) {
+      for (const layer of gis.tilesetLayers) {
+        if (!layer?.visible) continue;
+        const ox = Number.isFinite(layer.offsetMeters?.x) ? layer.offsetMeters.x : 0;
+        const oy = Number.isFinite(layer.offsetMeters?.y) ? layer.offsetMeters.y : 0;
+        const oz = Number.isFinite(layer.offsetMeters?.z) ? layer.offsetMeters.z : 0;
+        maxTileset = Math.max(
+          maxTileset,
+          Math.hypot(ox, oy, oz) +
+            Math.min(
+              PROVISIONAL_BASEMAP_MAX_METERS,
+              Math.max(PROVISIONAL_TILESET_MIN_EXTENT_METERS, basemapRadius),
+            ),
+        );
+      }
+    }
+    const vectorExtent =
+      Array.isArray(gis.vectorLayers) && gis.vectorLayers.some((l) => l?.visible)
+        ? basemapRadius
+        : 0;
+    const coverage = Math.min(
+      PROVISIONAL_MAX_UPPER_RADIUS_METERS,
+      Math.max(0, visibleBasemap, maxTileset, vectorExtent, desiredDynamicExtentMeters),
+    );
+    if (coverage <= 0) {
+      if (!preserveExternal) {
+        applyBaseViewDistanceFallback();
+      }
+      return;
+    }
+
+    const targetUpper = Math.max(
+      baseViewDistanceMeters,
+      Math.min(PROVISIONAL_MAX_UPPER_RADIUS_METERS, Math.ceil(coverage * 1.5)),
+    );
+    const safeRadius = Number.isFinite(camera.radius) && camera.radius > 0 ? camera.radius : 0;
+    const targetMaxZ = Math.min(
+      PROVISIONAL_MAX_FAR_CLIP_METERS,
+      Math.max(
+        baseViewDistanceMeters,
+        Math.ceil(coverage * 1.35),
+        Math.ceil((coverage + Math.min(safeRadius, targetUpper)) * 1.25),
+      ),
+    );
+    const refUpper = provisionalUpperRadius ?? baseViewDistanceMeters;
+    const refMaxZ = provisionalMaxZ ?? baseViewDistanceMeters;
+    const hasExternalUpper =
+      preserveExternal &&
+      camera.upperRadiusLimit !== null &&
+      Number.isFinite(camera.upperRadiusLimit) &&
+      camera.upperRadiusLimit > Math.max(targetUpper, refUpper);
+    const hasExternalMaxZ =
+      preserveExternal &&
+      Number.isFinite(camera.maxZ) &&
+      camera.maxZ > Math.max(targetMaxZ, refMaxZ);
+
+    if (!hasExternalUpper) {
+      camera.upperRadiusLimit = targetUpper;
+      provisionalUpperRadius = targetUpper;
+      if (camera.radius > targetUpper) {
+        camera.radius = clampDigitalTwinCameraRadius(Math.min(camera.radius, targetUpper));
+      }
+    }
+    if (!hasExternalMaxZ) {
+      camera.maxZ = targetMaxZ;
+      provisionalMaxZ = targetMaxZ;
+    }
+    syncDigitalTwinCameraPanScale(camera);
+  };
+
+  const loadModule =
+    bridgeOptions?.loadControllerModule ?? (() => import('./gis/gisCameraAdaptation'));
+
+  return {
+    setBaseViewDistance: (meters: number): void => {
+      baseViewDistanceMeters = sanitizeSceneViewDistance(meters);
+      if (loadedController) {
+        loadedController.setBaseViewDistance(baseViewDistanceMeters);
+        return;
+      }
+      if (desiredGisConfig) {
+        applyProvisionalGisBounds(false);
+        return;
+      }
+      applyBaseViewDistanceFallback();
+    },
+    setGisConfig: (gis?: SceneGisConfig | null): void => {
+      const nextConfig = gis?.enabled ? gis : null;
+      const hadConfig = desiredGisConfig !== null;
+      desiredGisConfig = nextConfig;
+      if (!nextConfig) {
+        desiredDynamicExtentMeters = 0;
+      }
+      if (loadedController) {
+        loadedController.setGisConfig(nextConfig);
+        return;
+      }
+      if (!nextConfig) {
+        if (hadConfig || provisionalMaxZ !== null || provisionalUpperRadius !== null) {
+          applyBaseViewDistanceFallback();
+        }
+        return;
+      }
+      applyProvisionalGisBounds(true);
+      if (loadingPromise) {
+        return;
+      }
+      loadingPromise = loadModule()
+        .then(({ createGisCameraViewDistanceController }) => {
+          if (bridgeOptions?.isDisposed?.()) return null;
+          const refMaxZ = Math.max(baseViewDistanceMeters, provisionalMaxZ ?? 0);
+          const refUpper = Math.max(baseViewDistanceMeters, provisionalUpperRadius ?? 0);
+          const externalMaxZ =
+            Number.isFinite(camera.maxZ) && camera.maxZ > refMaxZ ? camera.maxZ : null;
+          const externalUpper =
+            camera.upperRadiusLimit !== null &&
+            Number.isFinite(camera.upperRadiusLimit) &&
+            camera.upperRadiusLimit > refUpper
+              ? camera.upperRadiusLimit
+              : null;
+          provisionalMaxZ = null;
+          provisionalUpperRadius = null;
+
+          const ctrl = createGisCameraViewDistanceController(camera, baseViewDistanceMeters);
+          if (externalMaxZ !== null) {
+            camera.maxZ = externalMaxZ;
+          }
+          if (externalUpper !== null) {
+            camera.upperRadiusLimit = externalUpper;
+          }
+          loadedController = ctrl;
+          if (desiredDynamicExtentMeters > 0) {
+            ctrl.setDynamicExtentMeters(desiredDynamicExtentMeters);
+          }
+          if (desiredGisConfig) {
+            ctrl.setGisConfig(desiredGisConfig);
+          } else if (externalMaxZ === null && externalUpper === null) {
+            applyBaseViewDistanceFallback();
+          }
+          return ctrl;
+        })
+        .catch((error: unknown) => {
+          bridgeOptions?.onLog?.(
+            `GIS 相机大视距适配模块按需加载失败：${getErrorMessage(error)}`,
+          );
+          return null;
+        })
+        .finally(() => {
+          loadingPromise = null;
+        });
+    },
+    setDynamicExtentMeters: (meters: number): void => {
+      desiredDynamicExtentMeters = Number.isFinite(meters) && meters > 0 ? meters : 0;
+      if (loadedController) {
+        loadedController.setDynamicExtentMeters(desiredDynamicExtentMeters);
+        return;
+      }
+      if (desiredGisConfig) {
+        applyProvisionalGisBounds(true);
+      }
+    },
+    syncDynamicFrame: (): void => {
+      if (loadedController) {
+        loadedController.syncDynamicFrame();
+        return;
+      }
+      if (desiredGisConfig) {
+        applyProvisionalGisBounds(true);
+      }
+    },
+  };
 }
 
 /** 根据包围球、相机 FOV 与画布宽高比计算恰好完整容纳目标的理论距离（不含边距）。 */
@@ -900,8 +1142,11 @@ function createViewportResources(
     cameraControlAttached = false;
   };
   attachCameraControl();
-  camera.maxZ = SCENE_VIEW_DISTANCE_DEFAULT;
-  camera.upperRadiusLimit = SCENE_VIEW_DISTANCE_DEFAULT;
+  let disposed = false;
+  const gisCameraViewController = createLazyGisCameraViewBridge(camera, {
+    isDisposed: () => disposed,
+    onLog: options.onLog,
+  });
 
   /** 半球补光不投影；SceneShadowRuntime 在主阴影光就绪后会压低强度。 */
   const light = new HemisphericLight(EDITOR_FILL_LIGHT_NAME, new Vector3(0, 1, 0), scene);
@@ -922,6 +1167,7 @@ function createViewportResources(
     if (scene.skipPointerMovePicking !== shouldSkipPointerMove) {
       scene.skipPointerMovePicking = shouldSkipPointerMove;
     }
+    gisCameraViewController.syncDynamicFrame();
     syncDigitalTwinCameraPanScale(camera);
   });
   const flyControls = createCameraFlyKeyControls(
@@ -931,7 +1177,6 @@ function createViewportResources(
     () => cameraViewController.getNavigationMode(),
     () => cameraControlsEnabled,
   );
-  let disposed = false;
   let adaptiveResolution: AdaptiveResolutionController | null = null;
   let currentAdaptiveMotionScale = resolveEffectiveAdaptiveMotionScale(options);
   let observedCamera: Camera | null = null;
@@ -1063,11 +1308,13 @@ function createViewportResources(
     ),
     cancelCameraTransition: (reason) => cameraViewController.cancelTransition(reason),
     setViewDistance: (meters) => {
-      const viewDistance = sanitizeSceneViewDistance(meters);
-      camera.maxZ = viewDistance;
-      camera.upperRadiusLimit = viewDistance;
-      camera.radius = clampDigitalTwinCameraRadius(Math.min(camera.radius, viewDistance));
-      syncDigitalTwinCameraPanScale(camera);
+      gisCameraViewController.setBaseViewDistance(sanitizeSceneViewDistance(meters));
+    },
+    setGisCameraConfig: (gis) => {
+      gisCameraViewController.setGisConfig(gis);
+    },
+    setGisDynamicExtentMeters: (meters) => {
+      gisCameraViewController.setDynamicExtentMeters(meters);
     },
     setSensitivity: (settings) => {
       cameraSensitivity = { ...settings };
@@ -1090,9 +1337,11 @@ function createViewportResources(
     getCameraView: () => cameraViewController.getCameraView(),
     applyCameraPose: (pose, transitionOptions) => {
       cameraViewController.applyCameraPose(pose, transitionOptions);
+      gisCameraViewController.syncDynamicFrame();
     },
     applyCameraView: (settings, transitionOptions) => {
       cameraViewController.applyCameraView(settings, transitionOptions);
+      gisCameraViewController.syncDynamicFrame();
     },
     setCameraOrientation: (orientation, transitionOptions) => {
       cameraViewController.setCameraOrientation(orientation, transitionOptions);

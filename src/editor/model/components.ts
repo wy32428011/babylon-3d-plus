@@ -11,7 +11,12 @@ import type { InspectionBinding } from './inspectionBinding';
 import type { BuiltInSlotBindingConfig, LayerChangePlatformBindingConfig, LocatorBuiltInBinding } from './builtInSlotBinding';
 import type { ModelParameterConfig, ModelParameterValues } from './modelParameters';
 import type { ModelSourceLengthUnit } from './sceneUnits';
-import type { ModelDataDrivenConfig, TelemetryBindingComponent } from './telemetryBinding';
+import type {
+  ModelDataDrivenConfig,
+  TelemetryBindingComponent,
+  TelemetryCoordinateMode,
+  TelemetryGeoFieldMapping,
+} from './telemetryBinding';
 import type { CompositeDeviceFolderComponent, DevicePartBindingComponent } from './devicePartBinding';
 import type { EntityLightingSettings } from '../../../electron/shared/sceneLightingBakeContract';
 import type { AgvMapDefinition, AgvMapPoint, AgvMapSceneAxis, AgvRouteHighlightConfig } from './agvMap';
@@ -285,6 +290,14 @@ export type DeviceSpawnerComponent = {
   timeoutSeconds: number;
   /** 按顺序匹配消息字段并选择模板；当前由 AGV 产生器编辑和使用。 */
   templateRules: DeviceSpawnerTemplateRule[];
+  /** 室外 GPS/北斗遥测坐标模式；缺省视为 local-meters，旧场景不写入。 */
+  coordinateMode?: TelemetryCoordinateMode;
+  /** 室外 GPS/北斗遥测字段名自定义映射；缺省自动匹配常见别名。 */
+  geoFields?: TelemetryGeoFieldMapping;
+  /** 是否为生成的动态设备绘制轨迹尾迹；缺省关闭。 */
+  geoTrackEnabled?: boolean;
+  /** 是否为生成的动态设备启用电子围栏越界检测告警；缺省关闭。 */
+  geoGeofenceAlarmEnabled?: boolean;
 };
 
 /** AGV 产生器的地图显示配置；实体位置是地图 (0,0)，比例尺单位为米/地图单位。 */

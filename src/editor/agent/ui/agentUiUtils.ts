@@ -15,8 +15,11 @@ import {
   type EditorAgentModelAuthType,
   type EditorAgentModelProviderType,
   type EditorAgentSceneContextSummary,
+  type EditorAgentSceneGisSummary,
 } from '../../../../electron/shared/editorAgent';
+import { normalizeSceneGisConfig } from '../../../../electron/shared/sceneGisContract';
 import type { SceneDocument } from '../../model/SceneDocument';
+import { isGeoTelemetryCoordinateMode } from '../../model/telemetryBinding';
 import { getActiveCadReferenceSceneSummary } from '../cadReferenceSceneState';
 import { getCadRegionSelectionSnapshot } from '../cadRegionSelectionState';
 import { getRegisteredParametricWorkbenchSessionHook } from '../workbenchSessionBridge';
@@ -271,6 +274,15 @@ export const QUICK_COPILOT_ACTIONS: ReadonlyArray<QuickCopilotActionMeta> = [
     prompt: '请全面体检产线设备，生成巷道号空间配对、遥测驱动、本地已同步中台大屏交互及告警看板自动装配方案。',
     requiredFeature: 'agent.twin.wiring',
     accent: 'sim',
+    primary: true,
+  },
+  {
+    workflowId: 'gis_scene_setup',
+    title: '🌍 GIS 实景配准',
+    subtitle: '同步中台项目经纬度与托管底图/倾斜摄影，自动按厂房地基挖洞压平并同步真实太阳角',
+    prompt: '请读取当前项目的中台地理锚点与可用 GIS 图层，按场景厂房/CAD 外框自动生成底图地基挖洞与倾斜摄影压平，并同步真实物理太阳角。',
+    requiredFeature: 'agent.twin.wiring',
+    accent: 'view',
     primary: true,
   },
   {
@@ -648,6 +660,9 @@ export function buildEditorSceneContextSummary(
   let cadEntityCount = 0;
   let parametricEntityCount = 0;
   let modelEntityCount = 0;
+  let geoTelemetryEntityCount = 0;
+  let geofenceEnabledEntityCount = 0;
+  let lightWallFenceEntityCount = 0;
 
   for (const entity of entities) {
     if (entity.components.cadReference) cadEntityCount += 1;
@@ -659,6 +674,24 @@ export function buildEditorSceneContextSummary(
         entity.components.modelGenerator,
     );
     if (hasParamConfig) parametricEntityCount += 1;
+
+    const tb = entity.components.telemetryBinding;
+    const sp = entity.components.deviceSpawner;
+    const hasGeoTb = Boolean(tb?.enabled && isGeoTelemetryCoordinateMode(tb.coordinateMode));
+    const hasGeoSp = Boolean(sp && isGeoTelemetryCoordinateMode(sp.coordinateMode));
+    if (hasGeoTb || hasGeoSp) {
+      geoTelemetryEntityCount += 1;
+      if (tb?.geoGeofenceAlarmEnabled || sp?.geoGeofenceAlarmEnabled) {
+        geofenceEnabledEntityCount += 1;
+      }
+    }
+    if (
+      entity.visible &&
+      entity.components.poiEffect?.enabled !== false &&
+      entity.components.poiEffect?.effectKind === 'light-wall-fence'
+    ) {
+      lightWallFenceEntityCount += 1;
+    }
   }
 
   const effectiveSceneId =
@@ -681,6 +714,29 @@ export function buildEditorSceneContextSummary(
     ? getActiveCadReferenceSceneSummary()
     : null;
 
+  const normalizedGis = !activeWorkbench
+    ? normalizeSceneGisConfig(scene.sceneSettings?.gis)
+    : undefined;
+  const gisSummary: EditorAgentSceneGisSummary | undefined =
+    !activeWorkbench && (normalizedGis !== undefined || geoTelemetryEntityCount > 0)
+      ? {
+          enabled: normalizedGis?.enabled === true,
+          ...(normalizedGis
+            ? {
+                anchor: { ...normalizedGis.anchor },
+                basemapProviderKind: normalizedGis.basemap.providerKind,
+                basemapCrs: normalizedGis.basemap.crs,
+                cutoutPolygonCount: normalizedGis.basemap.cutoutPolygons?.length ?? 0,
+              }
+            : {}),
+          tilesetLayerCount: normalizedGis?.tilesetLayers.length ?? 0,
+          vectorLayerCount: normalizedGis?.vectorLayers.length ?? 0,
+          geoTelemetryEntityCount,
+          geofenceEnabledEntityCount,
+          lightWallFenceEntityCount,
+        }
+      : undefined;
+
   return {
     sceneId: effectiveSceneId,
     ...(opts.sceneSessionId ? { sceneSessionId: opts.sceneSessionId } : {}),
@@ -695,6 +751,7 @@ export function buildEditorSceneContextSummary(
     activeParametricWorkbench: activeWorkbench,
     ...(activeCadSelectionRegion ? { activeCadSelectionRegion } : {}),
     ...(activeCadReferenceScene ? { activeCadReferenceScene } : {}),
+    ...(gisSummary ? { gisSummary } : {}),
   };
 }
 

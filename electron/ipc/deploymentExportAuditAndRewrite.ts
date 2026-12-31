@@ -61,6 +61,7 @@ export type BundleCategory =
   | 'environments'
   | 'skyboxes'
   | 'cad'
+  | 'gis'
   | 'scripts'
   | 'images'
   | 'openings'
@@ -101,6 +102,11 @@ export type RewriteEnvironmentInput = {
 
 export type RewriteCadInput = {
   cad: PlainObject;
+  sourcePath: string;
+};
+
+export type RewriteGisVectorInput = {
+  layer: PlainObject;
   sourcePath: string;
 };
 
@@ -349,6 +355,17 @@ export function rewriteCadReferences(references: RewriteCadInput[], sourceUrlMap
   }
 }
 
+/** 将本地 GeoJSON 矢量图层 sourceUrl 改写为部署虚拟 URL，保证 DIST 自包含且无本机路径泄露。 */
+export function rewriteGisVectorReferences(
+  references: RewriteGisVectorInput[],
+  sourceUrlMap: Map<string, string>,
+): void {
+  for (const reference of references) {
+    const vectorUrl = requireMappedUrl(sourceUrlMap, reference.sourcePath, 'GIS GeoJSON 矢量资源');
+    reference.layer.sourceUrl = vectorUrl;
+  }
+}
+
 /** 从映射表取得资源虚拟 URL；遗漏表示预检与场景引用不一致。 */
 export function requireMappedUrl(sourceUrlMap: Map<string, string>, sourcePath: string, label: string): string {
   const logicalUrl = sourceUrlMap.get(toLocalPathKey(sourcePath));
@@ -416,7 +433,7 @@ export function inferAssetKind(category: BundleCategory, relativePath: string): 
   if (lowerPath.endsWith(SCRIPT_EXTENSION) || ['.ts', '.js', '.mjs', '.cjs'].includes(extension)) return 'script';
   if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.dds', '.ktx', '.ktx2', '.hdr', '.env', '.exr'].includes(extension)) return 'texture';
   if (['.bin', '.wasm'].includes(extension)) return 'buffer';
-  if (extension === '.json') return 'metadata';
+  if (extension === '.json' || extension === '.geojson') return 'metadata';
   if (extension === '.dxf' || category === 'cad') return 'cad';
   if (MODEL_EXTENSIONS.has(extension)) return category === 'environments' ? 'environment' : 'model';
   return 'asset';

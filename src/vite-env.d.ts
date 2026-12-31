@@ -744,5 +744,17 @@ interface Window {
     writeEntityClipboard?: (request: import('../electron/types').WriteEntityClipboardRequest) => Promise<import('../electron/types').WriteEntityClipboardResult>;
     hasEntityClipboard?: () => Promise<boolean>;
     readEntityClipboard?: () => Promise<import('../electron/types').ReadEntityClipboardResult>;
+    pickGisOfflineTileDirectory?: () => Promise<import('../electron/types').PickGisOfflineTileDirectoryResult>;
+    pickGisTilesetFile?: () => Promise<import('../electron/types').PickGisTilesetFileResult>;
+    importGisGeoJsonFile?: () => Promise<import('../electron/types').ImportGeoJsonFileResult>;
+    listPlatformGisLayers?: (
+      request?: import('../electron/types').ListPlatformGisLayersRequest,
+    ) => Promise<import('../electron/types').ListPlatformGisLayersResult>;
+    statGisLocalGeoJsonFiles?: (
+      request: import('../electron/types').StatGisLocalGeoJsonFilesRequest,
+    ) => Promise<import('../electron/types').StatGisLocalGeoJsonFilesResult>;
+    readGisGeoJsonTexts?: (
+      request: import('../electron/types').ReadGisGeoJsonTextsRequest,
+    ) => Promise<import('../electron/types').ReadGisGeoJsonTextsResult>;
   };
 }

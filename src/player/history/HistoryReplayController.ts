@@ -6,7 +6,11 @@ import type {
   HistoryTimelineEvent,
   HistoryVersionBoundary,
 } from '../../runtime/history/historyReplayContract';
-import { ingestDeviceTelemetryMessage, type TelemetryAdapterConfig } from '../../runtime/mqtt/deviceTelemetry.ts';
+import {
+  ingestDeviceTelemetryMessage,
+  parseDeviceTelemetryTopic,
+  type TelemetryAdapterConfig,
+} from '../../runtime/mqtt/deviceTelemetry.ts';
 import type { FetchContainerRecord } from '../../runtime/babylon/LocatorFetchRuntime';
 import type { RuntimeClock } from '../../runtime/clock/RuntimeClock.ts';
 import type {
@@ -23,6 +27,8 @@ const MAX_PRE_ROLL_STEPS = 2400; // 最长 120s 预热保护
 /** 宿主运行端适配器：复用现有 Babylon SceneRuntime，无需另写第二套 3D 物理引擎。 */
 export interface HistoryReplayRuntimeHost {
   readonly runtimeClock: RuntimeClock;
+  /** 可选预加载钩子：在首帧关键帧注入与快进前确保按需模块（如 GPS 遥测驱动）就绪。 */
+  prepareHistoryReplay?(): Promise<void>;
   enterHistoryReplay(initialTimeMs: number, onFrameTick: (realDeltaSeconds: number) => void): void;
   exitHistoryReplay(): Promise<void>;
   resetHistoryReplayState(): void;
@@ -61,6 +67,76 @@ export type HistoryReplayControllerOptions = {
   mqttAdapter?: TelemetryAdapterConfig;
   onExitLive?: () => void;
 };
+
+/**
+ * 兼容历史快照中的扁平室外 GPS / 预换算位姿 JSON 报文：
+ * - 标准 EPV 格式（含 `data: [...]` 数组）直接原样透传；
+ * - 若历史归档存为扁平 JSON 对象（如 `{ lng, lat, alt, heading, speed }` 或 `{ localPose: { x, y, z, yaw } }`），
+ *   则展平转换为标准 EPV `data` 数组供统一遥测入口与 GPS 驱动消费，确保历史回放无缝还原轨迹与朝向。
+ */
+export function normalizeHistoryReplayMqttPayload(
+  topic: string,
+  payloadText: string,
+  adapter: TelemetryAdapterConfig,
+): string {
+  if (adapter.kind === 'json-path') return payloadText;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payloadText);
+  } catch {
+    return payloadText;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return payloadText;
+  const record = parsed as Record<string, unknown>;
+  if (Array.isArray(record.data)) return payloadText;
+
+  const topicInfo = parseDeviceTelemetryTopic(topic);
+  const assetCode = (typeof record.assetCode === 'string' && record.assetCode.trim())
+    || (typeof record.e === 'string' && record.e.trim())
+    || topicInfo?.assetCode
+    || '';
+  const spawnerCode = typeof record.spawnerCode === 'string' && record.spawnerCode.trim()
+    ? record.spawnerCode.trim()
+    : typeof record.s === 'string' && record.s.trim()
+      ? record.s.trim()
+      : undefined;
+
+  const entries: Array<{ e: string; p: string; v: unknown; s?: string }> = [];
+  const pushPoint = (key: string, value: unknown): void => {
+    if (value === undefined || value === null || typeof value === 'object') return;
+    entries.push({
+      e: assetCode,
+      p: key,
+      v: value,
+      ...(spawnerCode ? { s: spawnerCode } : {}),
+    });
+  };
+
+  const ignoredMetaKeys = new Set(['ts', 'timestamp', 'seq', 'sequence', 'assetCode', 'spawnerCode', 'e', 's', 'localPose', 'position']);
+  for (const [key, value] of Object.entries(record)) {
+    if (ignoredMetaKeys.has(key)) continue;
+    pushPoint(key, value);
+  }
+  const nestedPose = (record.localPose && typeof record.localPose === 'object' && !Array.isArray(record.localPose))
+    ? (record.localPose as Record<string, unknown>)
+    : (record.position && typeof record.position === 'object' && !Array.isArray(record.position))
+      ? (record.position as Record<string, unknown>)
+      : null;
+  if (nestedPose) {
+    if (nestedPose.x !== undefined && record.x === undefined) pushPoint('x', nestedPose.x);
+    if (nestedPose.z !== undefined && record.y === undefined) pushPoint('y', nestedPose.z);
+    if (nestedPose.y !== undefined && record.y === undefined && nestedPose.z === undefined) pushPoint('y', nestedPose.y);
+    if (nestedPose.yaw !== undefined && record.r === undefined && record.yaw === undefined) pushPoint('r', nestedPose.yaw);
+    if (nestedPose.heading !== undefined && record.heading === undefined) pushPoint('heading', nestedPose.heading);
+  }
+  if (entries.length === 0) return payloadText;
+
+  return JSON.stringify({
+    ...(record.ts !== undefined ? { ts: record.ts } : record.timestamp !== undefined ? { ts: record.timestamp } : {}),
+    ...(record.seq !== undefined ? { seq: record.seq } : record.sequence !== undefined ? { seq: record.sequence } : {}),
+    data: entries,
+  });
+}
 
 function findGapAt(gaps: readonly HistoryCoverageGap[], timeMs: number): HistoryCoverageGap | undefined {
   return gaps.find((gap) => timeMs >= gap.from && timeMs < gap.to);
@@ -344,6 +420,8 @@ export class HistoryReplayController {
 
     // 1. 进入回放模式并清空现场
     this.#ensureReplayEntered(preRollFrom);
+    await this.#host.prepareHistoryReplay?.();
+    if (!this.#isCurrent(generation, signal)) return;
     this.#host.resetHistoryReplayState();
 
     // 2. 注入 I 帧基线（设备最新帧 + 历史库存快照）
@@ -429,7 +507,8 @@ export class HistoryReplayController {
   #applyStreamEvent(event: HistoryStreamEvent): void {
     if (event.kind === 'mqtt') {
       try {
-        ingestDeviceTelemetryMessage(event.topic, event.payload, {
+        const normalizedPayload = normalizeHistoryReplayMqttPayload(event.topic, event.payload, this.#mqttAdapter);
+        ingestDeviceTelemetryMessage(event.topic, normalizedPayload, {
           adapter: this.#mqttAdapter,
           receivedAt: event.at,
           channel: 'replay',

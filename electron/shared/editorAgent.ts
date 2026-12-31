@@ -351,6 +351,7 @@ export interface EditorAgentModelConfigTestResult {
 }
 
 export type EditorAgentKnowledgeCategory =
+  | 'gis_spatial'
   | 'cad_units'
   | 'parametric'
   | 'hybrid_lighting'
@@ -447,6 +448,7 @@ export type EditorAgentToolRiskTier = 'L0' | 'L1' | 'L2' | 'L3';
 
 export type EditorAgentToolDomain =
   | 'knowledge'
+  | 'gis'
   | 'cad'
   | 'parametric'
   | 'optimization'
@@ -1175,9 +1177,71 @@ export interface CinematicsPatrolPreviewCardPayload {
   confirmationExpiresAt?: string | null;
 }
 
+export interface GisSetupLayerActionItem {
+  category:
+    | 'anchor'
+    | 'basemap'
+    | 'tileset'
+    | 'geojson'
+    | 'cutout_flatten'
+    | 'solar'
+    | 'light_wall_fence'
+    | 'coord_convert';
+  label: string;
+  detail: string;
+}
+
+export interface GisSetupCoordinateConversionItem {
+  label: string;
+  direction: 'geo_to_local' | 'local_to_geo';
+  wgs84: { longitude: number; latitude: number; altitudeMeters: number };
+  gcj02: { longitude: number; latitude: number; altitudeMeters: number };
+  localMeters: { x: number; y: number; z: number };
+}
+
+export interface GisSetupPreviewCardPayload {
+  cardType: 'gis_setup_preview';
+  previewId: string;
+  title: string;
+  summary: string;
+  valid: boolean;
+  anchorSource: 'explicit' | 'platform_project_geo' | 'existing_scene' | 'default_fallback';
+  anchor: {
+    longitude: number;
+    latitude: number;
+    altitudeMeters: number;
+    northYawDegrees: number;
+    crs: 'WGS84' | 'GCJ02';
+  };
+  footprintSource?: 'environment_bounds' | 'cad_footprint' | 'static_building_models' | 'none';
+  metrics: {
+    basemapLabel: string;
+    tilesetLayerCount: number;
+    vectorLayerCount: number;
+    cutoutPolygonCount: number;
+    flattenPolygonCount: number;
+    extractedFenceCount: number;
+    solarAzimuthDeg?: number | null;
+    solarElevationDeg?: number | null;
+  };
+  actionsSummary: GisSetupLayerActionItem[];
+  coordinateConversions?: GisSetupCoordinateConversionItem[];
+  warnings: string[];
+  frozenPlan?: Record<string, unknown> | unknown;
+  confirmToken?: string | null;
+  confirmationExpiresAt?: string | null;
+}
+
 export interface PublishReadinessCheckItem {
   id: string;
-  domain: 'hybrid_bake' | 'asset_code' | 'resource_link' | 'data_platform_ref' | 'security_url' | 'history_replay';
+  domain:
+    | 'hybrid_bake'
+    | 'asset_code'
+    | 'resource_link'
+    | 'data_platform_ref'
+    | 'security_url'
+    | 'history_replay'
+    | 'gis_publish';
   status: 'pass' | 'warn' | 'blocker';
   title: string;
   detail: string;
@@ -1318,6 +1382,7 @@ export type EditorAgentUiCard =
   | SpatialAnomalyReportCardPayload
   | LayoutArrayPreviewCardPayload
   | TwinWiringPreviewCardPayload
+  | GisSetupPreviewCardPayload
   | CinematicsPatrolPreviewCardPayload
   | PublishReadinessReportCardPayload
   | ViewportVisionReportCardPayload
@@ -1338,9 +1403,29 @@ export type EditorAgentCopilotWorkflowId =
   | 'spatial_anomaly_audit'
   | 'smart_layout_array'
   | 'twin_wiring_setup'
+  | 'gis_scene_setup'
   | 'cinematics_patrol_plan'
   | 'publish_readiness_audit'
   | 'viewport_vision_diagnose';
+
+export interface EditorAgentSceneGisSummary {
+  enabled: boolean;
+  anchor?: {
+    longitude: number;
+    latitude: number;
+    altitudeMeters: number;
+    northYawDegrees: number;
+    crs: 'WGS84' | 'GCJ02';
+  };
+  basemapProviderKind?: string;
+  basemapCrs?: 'WGS84' | 'GCJ02';
+  cutoutPolygonCount?: number;
+  tilesetLayerCount: number;
+  vectorLayerCount: number;
+  geoTelemetryEntityCount: number;
+  geofenceEnabledEntityCount: number;
+  lightWallFenceEntityCount: number;
+}
 
 export interface EditorAgentSceneContextSummary {
   sceneId?: string;
@@ -1356,6 +1441,7 @@ export interface EditorAgentSceneContextSummary {
   activeParametricWorkbench?: boolean;
   activeCadSelectionRegion?: CadSelectionRegionBoundsMeters | null;
   activeCadReferenceScene?: CadReferenceSceneProfileSummary | null;
+  gisSummary?: EditorAgentSceneGisSummary;
 }
 
 export type EditorAgentMessageRole = 'user' | 'assistant' | 'system' | 'tool';

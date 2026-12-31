@@ -922,6 +922,20 @@ function collectResourceBundles(
   for (const sceneValue of sceneValues) visitSceneResourceValues(sceneValue, (value, { field: fieldName, parent, key }) => {
     // 稳定天空盒的地址由固定版本解析器负责，不再按普通包扫描。
     if (parent && stableSkyboxObjects.has(parent) && typeof key === 'string' && STABLE_SKYBOX_PATH_FIELDS.has(key)) return false;
+    // 大体积 GIS 本机离线瓦片目录与本机 3D Tiles 清单不打包进 SOURCE ZIP（避免把数万张瓦片或孤立 tileset.json 塞入源包）。
+    if (parent && key === 'localRootUrl' && 'providerKind' in parent) {
+      if (typeof value === 'string' && value.startsWith(LOCAL_ASSET_URL_PREFIX)) {
+        warnings.push('GIS 瓦片底图引用了桌面端本机离线目录，大体积离线瓦片不随 SOURCE 源工程打包；如需跨机使用请在 GIS 面板配置托管 URL 模板。');
+      }
+      return false;
+    }
+    if (parent && key === 'url' && (parent as PlainObject).sourceKind === 'local-file' && 'geoAlignMode' in parent) {
+      if (typeof value === 'string' && value.startsWith(LOCAL_ASSET_URL_PREFIX)) {
+        const layerName = typeof (parent as PlainObject).name === 'string' ? String((parent as PlainObject).name) : '倾斜摄影图层';
+        warnings.push(`GIS 倾斜摄影图层「${layerName}」引用了桌面端本地 tileset.json，大体积 3D Tiles 不随 SOURCE 源工程打包；跨机打开前请配置托管 URL。`);
+      }
+      return false;
+    }
     if (typeof value === 'string') {
       const platformBundle = cadBundleMap.get(value) ?? platformImageBundleMap.get(value);
       if (platformBundle) { registerBundle(platformBundle); return; }
@@ -1127,6 +1141,13 @@ function rewriteSceneToPortableAssets(
         childKey,
         mapChild(childValue, childKey),
       ]));
+      // SOURCE 便携副本中清除未随包打包的本机大体积 GIS 离线目录与本机 3D Tiles 盘符路径（不修改原 entryScene.parsed）
+      if (rewritten.providerKind === 'offline-local-xyz' && typeof rewritten.localRootUrl === 'string' && rewritten.localRootUrl.startsWith(LOCAL_ASSET_URL_PREFIX)) {
+        delete rewritten.localRootUrl;
+      }
+      if (rewritten.sourceKind === 'local-file' && 'geoAlignMode' in rewritten && typeof rewritten.url === 'string' && rewritten.url.startsWith(LOCAL_ASSET_URL_PREFIX)) {
+        rewritten.url = '';
+      }
       const model = typeof value.sourcePath === 'string' ? resourcePlan?.reference(value.sourcePath) : null;
       if (skyboxMetadata.has(value) && value.format !== 'env' && model?.kind === 'file') {
         rewritten.packagePath = path.posix.dirname(model.destination);
@@ -1175,7 +1196,7 @@ function toPortableAssetReference(value: string): string | null {
     const relativePath = segments.slice(environmentCachePath.revisionEndIndex).join('/');
     return relativePath ? `${packagePath}/${relativePath}` : packagePath;
   }
-  const match = /(?:^|\/)(Assets\/(?:Models|Environments|Skyboxes|Cad|Images|Compositions|OpeningPackages|OpeningAssets|LightingBakes)(?:\/.*|$))/i.exec(normalized);
+  const match = /(?:^|\/)(Assets\/(?:Models|Environments|Skyboxes|Cad|Images|Compositions|OpeningPackages|OpeningAssets|LightingBakes|Gis)(?:\/.*|$))/i.exec(normalized);
   return match ? path.posix.normalize(match[1]) : null;
 }
 

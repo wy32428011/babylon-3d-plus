@@ -1,10 +1,17 @@
-import type {
-  EditorAgentFeatureCode,
-  EditorAgentToolDefinition,
-  OptimizationSafeActionDescriptor,
-  PublishReadinessCheckItem,
-  PublishReadinessReportCardPayload,
+import {
+  getEditorAgentUtf8ByteLength,
+  type EditorAgentFeatureCode,
+  type EditorAgentToolDefinition,
+  type OptimizationSafeActionDescriptor,
+  type PublishReadinessCheckItem,
+  type PublishReadinessReportCardPayload,
 } from '../../../../electron/shared/editorAgent.ts';
+import {
+  cloneSceneGisConfig,
+  GIS_GEOJSON_MAX_BYTES,
+  isSafeGisUrl,
+  normalizeSceneGisConfig,
+} from '../../../../electron/shared/sceneGisContract.ts';
 import { normalizeEntityLightingSettings } from '../../../../electron/shared/sceneLightingBakeContract.ts';
 import { normalizeSceneLightingConfig } from '../../../../electron/shared/sceneLightingConfig.ts';
 import type { DataPlatformChartAssetEntry } from '../../assets/dataPlatformChartLibrary';
@@ -20,10 +27,12 @@ import { isEntityEffectivelyLocked } from '../../model/entityHierarchy';
 import { getSceneSkyboxSettings, type SceneDocument } from '../../model/SceneDocument';
 import {
   hasModelDataDrivenMotionKey,
+  isGeoTelemetryCoordinateMode,
   isSpecializedTelemetryDeviceType,
   normalizeTelemetryDeviceType,
 } from '../../model/telemetryBinding';
 import {
+  classifyManagedAssetPath,
   inspectManagedAssetReference,
   isExternalUnmanagedAssetPath,
   type ManagedAssetPathOptions,
@@ -58,6 +67,7 @@ function isEntityMotionDriven(entity: Entity): boolean {
   }
   const tb = entity.components.telemetryBinding;
   if (tb?.enabled && isSpecializedTelemetryDeviceType(tb.deviceType)) return true;
+  if (tb?.enabled && isGeoTelemetryCoordinateMode(tb.coordinateMode)) return true;
   return false;
 }
 
@@ -76,7 +86,9 @@ function stripUrlCredentialsSafe(rawUrl: string): string {
     const parsed = new URL(rawUrl.trim());
     parsed.username = '';
     parsed.password = '';
-    return parsed.toString();
+    return parsed
+      .toString()
+      .replace(/%7B(-?[zxy]|s)%7D/gi, '{$1}');
   } catch {
     return rawUrl.replace(/:\/\/[^/\s@]+@/, '://');
   }
@@ -97,6 +109,9 @@ export function auditBakeAndPublishReadiness(options: {
   scene: SceneDocument;
   syncedCharts?: readonly DataPlatformChartAssetEntry[];
   projectRoot?: string | null;
+  localGeoJsonFileStats?: Readonly<
+    Record<string, { readonly exists: boolean; readonly sizeBytes?: number }>
+  >;
 }): {
   card: PublishReadinessReportCardPayload;
   dynamicMisclassifiedAsStaticIds: string[];
@@ -104,7 +119,12 @@ export function auditBakeAndPublishReadiness(options: {
   emptyOrDuplicateAssetCodeIds: string[];
   credentialLeakTargets: string[];
 } {
-  const { scene, syncedCharts = [], projectRoot = null } = options;
+  const {
+    scene,
+    syncedCharts = [],
+    projectRoot = null,
+    localGeoJsonFileStats,
+  } = options;
   const pathOptions: ManagedAssetPathOptions | undefined = projectRoot
     ? { projectRoot }
     : undefined;
@@ -280,6 +300,149 @@ export function auditBakeAndPublishReadiness(options: {
   }
   if (hasEmbeddedUrlCredentials(scene.mqttConfig?.address)) {
     credentialLeakTargets.push('scene:mqttConfig.address');
+  }
+
+  // 5. GIS 实景图层、室外 GPS 与电子围栏发布一致性检查
+  const gis = normalizeSceneGisConfig(scene.sceneSettings?.gis);
+  const activeGeoDrivenEntityIds: string[] = [];
+  const activeGeofenceAlarmEntityIds: string[] = [];
+  let visibleLightWallFenceCount = 0;
+
+  for (const id of scene.entityIds) {
+    const ent = scene.entities[id];
+    if (!ent || ent.isFolder || !ent.visible) continue;
+    const tb = ent.components.telemetryBinding;
+    if (tb?.enabled && isGeoTelemetryCoordinateMode(tb.coordinateMode)) {
+      activeGeoDrivenEntityIds.push(id);
+      if (tb.geoGeofenceAlarmEnabled) activeGeofenceAlarmEntityIds.push(id);
+    }
+    const sp = ent.components.deviceSpawner;
+    if (sp && isGeoTelemetryCoordinateMode(sp.coordinateMode)) {
+      activeGeoDrivenEntityIds.push(id);
+      if (sp.geoGeofenceAlarmEnabled) activeGeofenceAlarmEntityIds.push(id);
+    }
+    if (
+      ent.components.poiEffect?.enabled !== false &&
+      ent.components.poiEffect?.effectKind === 'light-wall-fence'
+    ) {
+      visibleLightWallFenceCount += 1;
+    }
+  }
+
+  const gisBlockers: string[] = [];
+  const gisWarnings: string[] = [];
+  const gisRelatedEntityIds = new Set<string>();
+  let brokenGisGeoJsonCount = 0;
+
+  if (gis) {
+    if (hasEmbeddedUrlCredentials(gis.basemap.urlTemplate)) {
+      credentialLeakTargets.push('scene:gis.basemap.urlTemplate');
+      gisBlockers.push('GIS 底图 urlTemplate 内嵌 user:password@ 明文凭据');
+    }
+    if (hasEmbeddedUrlCredentials(gis.basemap.publishedUrlTemplate)) {
+      credentialLeakTargets.push('scene:gis.basemap.publishedUrlTemplate');
+      gisBlockers.push('GIS 底图 publishedUrlTemplate 内嵌 user:password@ 明文凭据');
+    }
+    for (const ts of gis.tilesetLayers) {
+      if (hasEmbeddedUrlCredentials(ts.url)) {
+        credentialLeakTargets.push(`scene:gis.tilesetLayers:${ts.id}:url`);
+        gisBlockers.push(`3D Tiles 图层「${ts.name}」url 内嵌明文凭据`);
+      }
+      if (hasEmbeddedUrlCredentials(ts.publishedUrl)) {
+        credentialLeakTargets.push(`scene:gis.tilesetLayers:${ts.id}:publishedUrl`);
+        gisBlockers.push(`3D Tiles 图层「${ts.name}」publishedUrl 内嵌明文凭据`);
+      }
+    }
+    for (const vec of gis.vectorLayers) {
+      if (hasEmbeddedUrlCredentials(vec.sourceUrl)) {
+        credentialLeakTargets.push(`scene:gis.vectorLayers:${vec.id}:sourceUrl`);
+        gisBlockers.push(`GeoJSON 图层「${vec.name}」sourceUrl 内嵌明文凭据`);
+      }
+    }
+  }
+
+  if (activeGeoDrivenEntityIds.length > 0 && !gis?.enabled) {
+    activeGeoDrivenEntityIds.forEach((id) => gisRelatedEntityIds.add(id));
+    gisBlockers.push(
+      `场景包含 ${activeGeoDrivenEntityIds.length} 个已启用室外 GPS/北斗遥测（geo-wgs84/geo-gcj02）的实体或产生器，但尚未启用场景级 GIS 地理锚点（sceneSettings.gis.enabled=false），运行态无法将经纬度投影至局部空间`,
+    );
+  }
+
+  if (gis?.enabled) {
+    if (
+      gis.basemap.visible &&
+      gis.basemap.providerKind === 'offline-local-xyz' &&
+      !gis.basemap.publishedUrlTemplate?.trim()
+    ) {
+      gisWarnings.push(
+        '底图使用桌面本地离线瓦片目录（offline-local-xyz）但未填写发布托管地址 publishedUrlTemplate，DIST 发布时将自动剥离本机路径并隐藏底图',
+      );
+    }
+
+    const tiandituTpl = `${gis.basemap.urlTemplate ?? ''} ${gis.basemap.publishedUrlTemplate ?? ''}`;
+    if (gis.basemap.visible && /YOUR_TIANDITU_TOKEN/i.test(tiandituTpl)) {
+      gisWarnings.push(
+        '天地图底图模板仍保留 YOUR_TIANDITU_TOKEN 占位符，请替换为真实天地图业务 tk 否则瓦片请求将返回鉴权失败',
+      );
+    }
+
+    for (const ts of gis.tilesetLayers) {
+      if (!ts.visible) continue;
+      if (ts.sourceKind === 'local-file' && !ts.publishedUrl?.trim()) {
+        gisWarnings.push(
+          `本地 3D Tiles 倾斜摄影「${ts.name}」未填写发布托管地址 publishedUrl，DIST 发布时将自动剥离本机盘符路径并隐藏该图层`,
+        );
+      }
+    }
+
+    for (const vec of gis.vectorLayers) {
+      if (vec.sourceKind === 'local-file') {
+        const rawUrl = vec.sourceUrl?.trim() ?? '';
+        const pathClass = classifyManagedAssetPath(rawUrl, pathOptions);
+        const fileStat = rawUrl ? localGeoJsonFileStats?.[rawUrl] : undefined;
+        if (
+          !rawUrl ||
+          !isSafeGisUrl(rawUrl, { allowEditorAsset: true }) ||
+          pathClass === 'empty' ||
+          pathClass === 'unsafe' ||
+          pathClass === 'external_unmanaged' ||
+          fileStat?.exists === false
+        ) {
+          brokenGisGeoJsonCount += 1;
+          gisBlockers.push(
+            `本地 GeoJSON 图层「${vec.name}」路径缺失、失效或指向非受控项目外目录，SOURCE/DIST 打包将失败`,
+          );
+        } else if (
+          typeof fileStat?.sizeBytes === 'number' &&
+          fileStat.sizeBytes > GIS_GEOJSON_MAX_BYTES
+        ) {
+          brokenGisGeoJsonCount += 1;
+          gisBlockers.push(
+            `本地 GeoJSON 图层「${vec.name}」文件体积（${(fileStat.sizeBytes / (1024 * 1024)).toFixed(1)} MiB）超过 16 MiB 发布打包上限`,
+          );
+        }
+      } else if (vec.sourceKind === 'inline' && vec.inlineGeoJson) {
+        const byteLen = getEditorAgentUtf8ByteLength(vec.inlineGeoJson);
+        if (byteLen > GIS_GEOJSON_MAX_BYTES) {
+          brokenGisGeoJsonCount += 1;
+          gisBlockers.push(`内联 GeoJSON 图层「${vec.name}」体积超过 16 MiB 上限`);
+        }
+      }
+    }
+  }
+
+  const visibleVectorFenceLayerCount = gis?.enabled
+    ? gis.vectorLayers.filter((v) => v.visible).length
+    : 0;
+  if (
+    activeGeofenceAlarmEntityIds.length > 0 &&
+    visibleLightWallFenceCount === 0 &&
+    visibleVectorFenceLayerCount === 0
+  ) {
+    activeGeofenceAlarmEntityIds.forEach((id) => gisRelatedEntityIds.add(id));
+    gisWarnings.push(
+      `有 ${activeGeofenceAlarmEntityIds.length} 个室外 GPS 实体开启了电子围栏告警（geoGeofenceAlarmEnabled），但场景内既无可见的 LightWallFence 光墙围栏实体也无可见的 GeoJSON 矢量围栏图层`,
+    );
   }
 
   const duplicateIds: string[] = [];
@@ -466,6 +629,38 @@ export function auditBakeAndPublishReadiness(options: {
     });
   }
 
+  if (gisBlockers.length > 0) {
+    checks.push({
+      id: 'chk_gis_publish_blocker',
+      domain: 'gis_publish',
+      status: 'blocker',
+      title: 'GIS 实景图层、本地 GeoJSON 或室外 GPS 锚点存在上线阻断项',
+      detail: `${gisBlockers.join('；')}。`,
+      ...(gisRelatedEntityIds.size > 0 ? { entityIds: [...gisRelatedEntityIds] } : {}),
+    });
+  } else if (gisWarnings.length > 0) {
+    checks.push({
+      id: 'chk_gis_publish_warn',
+      domain: 'gis_publish',
+      status: 'warn',
+      title: 'GIS 离线图层发布托管 URL 或电子围栏覆盖待完善',
+      detail: `${gisWarnings.join('；')}。`,
+      ...(gisRelatedEntityIds.size > 0 ? { entityIds: [...gisRelatedEntityIds] } : {}),
+    });
+  } else {
+    checks.push({
+      id: 'chk_gis_publish_ok',
+      domain: 'gis_publish',
+      status: 'pass',
+      title: gis?.enabled
+        ? 'GIS 实景图层、离线发布 URL 与室外 GPS 电子围栏契约就绪'
+        : 'GIS 与室外 GPS 发布契约兼容正常（无未配准 GPS 或死链风险）',
+      detail: gis?.enabled
+        ? '场景地理锚点、图层 URL 安全白名单及室外 GPS 围栏关联均已通过上线校验。'
+        : '当前场景保持标准米制室内/园区兼容状态，零 GIS 字段冗余漂移。',
+    });
+  }
+
   const writeFeatures: EditorAgentFeatureCode[] = ['agent.publish.audit', 'agent.tools.write'];
   const inEditorActions: OptimizationSafeActionDescriptor[] = [];
 
@@ -524,7 +719,7 @@ export function auditBakeAndPublishReadiness(options: {
       passedCount,
       misclassifiedMobilityCount: misclassifiedCount,
       duplicateOrEmptyAssetCodes: emptyOrDuplicateAssetCodeIds.length,
-      brokenResourceLinks: brokenResourceEntityIds.length,
+      brokenResourceLinks: brokenResourceEntityIds.length + brokenGisGeoJsonCount,
     },
     checks,
     inEditorActions,
@@ -702,6 +897,7 @@ export function applyBakeAndPublishFixes(
         }
       }
 
+      let nextSceneSettings = current.sceneSettings;
       if (fixCreds) {
         if (hasEmbeddedUrlCredentials(nextFetch?.url)) {
           nextFetch = { ...nextFetch, url: stripUrlCredentialsSafe(nextFetch.url) };
@@ -710,6 +906,57 @@ export function applyBakeAndPublishFixes(
         if (hasEmbeddedUrlCredentials(nextMqtt?.address)) {
           nextMqtt = { ...nextMqtt, address: stripUrlCredentialsSafe(nextMqtt.address) };
           changedCount += 1;
+        }
+        if (current.sceneSettings?.gis) {
+          const clonedGis = cloneSceneGisConfig(current.sceneSettings.gis);
+          if (clonedGis) {
+            let gisCredStripped = false;
+            if (hasEmbeddedUrlCredentials(clonedGis.basemap.urlTemplate)) {
+              clonedGis.basemap.urlTemplate = stripUrlCredentialsSafe(
+                clonedGis.basemap.urlTemplate,
+              );
+              changedCount += 1;
+              gisCredStripped = true;
+            }
+            if (hasEmbeddedUrlCredentials(clonedGis.basemap.publishedUrlTemplate)) {
+              clonedGis.basemap.publishedUrlTemplate = stripUrlCredentialsSafe(
+                clonedGis.basemap.publishedUrlTemplate!,
+              );
+              changedCount += 1;
+              gisCredStripped = true;
+            }
+            clonedGis.tilesetLayers = clonedGis.tilesetLayers.map((ts) => {
+              let updated = ts;
+              if (hasEmbeddedUrlCredentials(updated.url)) {
+                updated = { ...updated, url: stripUrlCredentialsSafe(updated.url) };
+                changedCount += 1;
+                gisCredStripped = true;
+              }
+              if (hasEmbeddedUrlCredentials(updated.publishedUrl)) {
+                updated = {
+                  ...updated,
+                  publishedUrl: stripUrlCredentialsSafe(updated.publishedUrl!),
+                };
+                changedCount += 1;
+                gisCredStripped = true;
+              }
+              return updated;
+            });
+            clonedGis.vectorLayers = clonedGis.vectorLayers.map((vec) => {
+              if (hasEmbeddedUrlCredentials(vec.sourceUrl)) {
+                changedCount += 1;
+                gisCredStripped = true;
+                return { ...vec, sourceUrl: stripUrlCredentialsSafe(vec.sourceUrl!) };
+              }
+              return vec;
+            });
+            if (gisCredStripped) {
+              nextSceneSettings = {
+                ...current.sceneSettings,
+                gis: clonedGis,
+              };
+            }
+          }
         }
         for (const ent of Object.values(nextEntities)) {
           if (hasEmbeddedUrlCredentials(ent.components.alarmManager?.contentUrl)) {
@@ -748,6 +995,9 @@ export function applyBakeAndPublishFixes(
         entities: nextEntities,
         fetchConfig: nextFetch,
         mqttConfig: nextMqtt,
+        ...(nextSceneSettings !== current.sceneSettings
+          ? { sceneSettings: nextSceneSettings }
+          : {}),
       };
       recorder.capture(current, nextScene);
       return nextScene;

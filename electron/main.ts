@@ -22,6 +22,7 @@ import { initDefaultAgentLicenseService } from './editor-agent/agentLicenseServi
 import { createEditorAgentRuntime, registerEditorAgentIpc } from './ipc/editorAgentIpc.js';
 import { guardEditorWindowClose, registerWindowCloseIpc } from './windowCloseGuard.js';
 import { registerAssetIpc } from './ipc/assetIpc.js';
+import { registerGisAssetIpc } from './ipc/gisAssetIpc.js';
 import { registerPaintingLineMapIpc } from './ipc/paintingLineMapIpc.js';
 import { decodeAssetUrl, openAuthorizedAssetFile } from './ipc/assetRegistry.js';
 import { registerEffectDataIpc } from './ipc/effectDataIpc.js';
@@ -445,6 +446,7 @@ if (instanceMode !== 'quit-for-deep-link') app.whenReady().then(() => {
   registerDataPlatformIpc();
   registerInspectionModelIpc();
   registerAssetIpc();
+  registerGisAssetIpc();
   registerPaintingLineMapIpc();
   registerMqttIpc();
   registerDeploymentExportIpc();

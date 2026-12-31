@@ -30,6 +30,7 @@ const AUTHORITATIVE_L2_TOOL_REQUIRED_FEATURES: Readonly<
   apply_workbench_authoring_plan: ['agent.tools.write', 'agent.parametric'],
   apply_smart_layout_and_array: ['agent.tools.write', 'agent.layout.array'],
   apply_twin_wiring_plan: ['agent.tools.write', 'agent.twin.wiring'],
+  apply_scene_gis_setup_plan: ['agent.tools.write', 'agent.twin.wiring'],
   apply_cinematics_and_patrol_plan: ['agent.tools.write', 'agent.cinematics.patrol'],
   apply_bake_and_publish_fixes: ['agent.tools.write', 'agent.publish.audit'],
 };
@@ -149,9 +150,17 @@ function inferPayloadEntityImpactCount(frozenArgs: Record<string, unknown>): num
       candidates.push(pLen + rLen);
     }
     if (
+      plan.schema === 'zending.editor-agent.gis-setup-plan' ||
+      Array.isArray(plan.fencesToCreate)
+    ) {
+      const fencesLen = Array.isArray(plan.fencesToCreate) ? plan.fencesToCreate.length : 0;
+      candidates.push(Math.max(1, fencesLen));
+    }
+    if (
       plan.schema === 'zending.editor-agent.twin-wiring-plan' ||
       Array.isArray(plan.aisleAssignments) ||
-      Array.isArray(plan.telemetryToAttach)
+      Array.isArray(plan.telemetryToAttach) ||
+      Array.isArray(plan.gpsTelemetryToAttach)
     ) {
       const codeFixLen =
         plan.assetCodeFixes && typeof plan.assetCodeFixes === 'object'
@@ -159,6 +168,9 @@ function inferPayloadEntityImpactCount(frozenArgs: Record<string, unknown>): num
           : 0;
       const aisleLen = Array.isArray(plan.aisleAssignments) ? plan.aisleAssignments.length : 0;
       const teleLen = Array.isArray(plan.telemetryToAttach) ? plan.telemetryToAttach.length : 0;
+      const gpsLen = Array.isArray(plan.gpsTelemetryToAttach)
+        ? plan.gpsTelemetryToAttach.length
+        : 0;
       const inspectLen = Array.isArray(plan.inspectionsToAttach)
         ? plan.inspectionsToAttach.length
         : 0;
@@ -167,7 +179,7 @@ function inferPayloadEntityImpactCount(frozenArgs: Record<string, unknown>): num
         (plan.alarmEntityToCreate ? 1 : 0) +
         (plan.floatingBoardEntityToCreate ? 1 : 0) +
         (plan.buildingScanEntityToCreate ? 1 : 0);
-      candidates.push(codeFixLen + aisleLen + teleLen + inspectLen + extraEnts);
+      candidates.push(codeFixLen + aisleLen + teleLen + gpsLen + inspectLen + extraEnts);
     }
   }
 

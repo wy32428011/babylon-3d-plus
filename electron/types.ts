@@ -893,3 +893,63 @@ export type {
   CinematicsPatrolPreviewCardPayload,
   LayoutArrayPreviewCardPayload,
 } from './shared/editorAgent.js';
+
+export type PickGisOfflineTileDirectoryResult = {
+  canceled: boolean;
+  localRootUrl: string | null;
+  displayName: string | null;
+  minZoom: number;
+  maxZoom: number;
+  tileExtension: 'png' | 'jpg' | 'webp';
+  sampledTileCount: number;
+};
+
+export type PickGisTilesetFileResult = {
+  canceled: boolean;
+  sourceUrl: string | null;
+  displayName: string | null;
+  assetVersion: string | null;
+  boundingVolumeKind: 'region' | 'box' | 'sphere' | 'unknown';
+  hasTransform: boolean;
+};
+
+export type ImportGeoJsonFileResult = {
+  canceled: boolean;
+  sourceUrl: string | null;
+  fileName: string | null;
+  fileSizeBytes: number;
+  featureCount: number;
+};
+
+export type ListPlatformGisLayersRequest = {
+  projectId?: string;
+  layerType?: string;
+};
+
+export type ListPlatformGisLayersResult = {
+  baseUrl: string;
+  projectId: string | null;
+  layers: import('./shared/gisPlatformLayerContract.js').GisPublicLayerOptionDTO[];
+  projectGeo?: import('./shared/gisPlatformLayerContract.js').GisPlatformProjectGeoDTO | null;
+};
+
+export type StatGisLocalGeoJsonFilesRequest = {
+  urls: string[];
+};
+
+export type GisLocalGeoJsonFileStat = {
+  exists: boolean;
+  sizeBytes?: number;
+};
+
+export type StatGisLocalGeoJsonFilesResult = {
+  stats: Record<string, GisLocalGeoJsonFileStat>;
+};
+
+export type ReadGisGeoJsonTextsRequest = {
+  urls: string[];
+};
+
+export type ReadGisGeoJsonTextsResult = {
+  texts: Record<string, string>;
+};

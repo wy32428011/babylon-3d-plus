@@ -3,6 +3,11 @@ import { copyFrameWorkTiming, FRAME_WORK_TIMING_SEMANTICS } from '../../runtime/
 import type { FrameTimingReport } from '../../runtime/babylon/FrameTimingWindow';
 import { copySceneRenderPassSnapshot } from '../../runtime/babylon/SceneRenderPassDiagnostics.ts';
 import { copyTelemetryPerformanceStages, type TelemetryPerformanceStages } from '../../runtime/babylon/telemetry/telemetryPerformanceStages.ts';
+import {
+  summarizeLatestScenePerformanceGis,
+  summarizeSceneGisMetrics,
+  type ScenePerformanceGisSummary,
+} from '../../runtime/babylon/gis/gisPerformanceSummary.ts';
 
 const SAMPLE_INTERVAL_MS = 1_000;
 const HISTORY_WINDOW_MS = 60_000;
@@ -16,7 +21,9 @@ export type EditorPerformanceSourceSnapshot = Pick<ScenePerformanceSnapshot,
   | 'renderPasses' | 'gpuParticles' | 'renderSurface' | 'shaderCompilationMs' | 'drawCalls' | 'activeMeshes'
   | 'totalMeshes' | 'totalVertices' | 'thinInstances' | 'activeThinInstances'
   | 'estimatedActiveVertexInvocations' | 'estimatedActiveTriangleInvocations'
-  | 'longTaskCount' | 'longTaskDurationMs'>;
+  | 'longTaskCount' | 'longTaskDurationMs'> & {
+  gis?: ScenePerformanceSnapshot['gis'] | ScenePerformanceGisSummary;
+};
 
 export type EditorTelemetryPerformanceMetrics = {
   frames: number;
@@ -59,6 +66,8 @@ function selectSample(snapshot: EditorPerformanceSourceSnapshot, sampledAt: numb
   const renderSurface = surface && [surface.width, surface.height, surface.hardwareScalingLevel]
     .every(value => Number.isFinite(value) && value > 0)
     ? { width: surface.width, height: surface.height, hardwareScalingLevel: surface.hardwareScalingLevel } : null;
+  const runtimeGis = (snapshot as { runtime?: { gis?: ScenePerformanceSnapshot['gis'] } }).runtime?.gis;
+  const gisSummary = summarizeSceneGisMetrics(snapshot.gis ?? runtimeGis);
   return {
     sampledAt: new Date(sampledAt).toISOString(),
     fps: finiteMetric(snapshot.fps),
@@ -73,6 +82,7 @@ function selectSample(snapshot: EditorPerformanceSourceSnapshot, sampledAt: numb
       reason: snapshot.gpuParticles.reason, activeGpuSystems: snapshot.gpuParticles.activeGpuSystems, activeCpuSystems: snapshot.gpuParticles.activeCpuSystems,
     } } : {}),
     ...(surface !== undefined ? { renderSurface } : {}),
+    ...(gisSummary ? { gis: gisSummary } : {}),
     shaderCompilationMs: nullableMetric(snapshot.shaderCompilationMs),
     drawCalls: nullableMetric(snapshot.drawCalls),
     activeMeshes: finiteMetric(snapshot.activeMeshes),
@@ -106,6 +116,7 @@ function summarize(samples: readonly EditorPerformanceSample[]) {
   const frameTimes = samples.map((sample) => sample.frameTimeMs).filter((value): value is number => value !== null).sort((a, b) => a - b);
   const gpuTimes = samples.map((sample) => sample.gpuFrameTimeMs).filter((value): value is number => value !== null);
   const drawCounts = samples.map((sample) => sample.drawCalls).filter((value): value is number => value !== null);
+  const gisSummary = summarizeLatestScenePerformanceGis(samples);
   return {
     sampleCount: samples.length,
     averageFps: samples.length ? samples.reduce((sum, sample) => sum + sample.fps, 0) / samples.length : null,
@@ -117,6 +128,7 @@ function summarize(samples: readonly EditorPerformanceSample[]) {
     maximumActiveMeshes: samples.length ? Math.max(...samples.map((sample) => sample.activeMeshes)) : null,
     longTaskCount: samples.reduce((sum, sample) => sum + sample.longTaskCount, 0),
     longTaskDurationMs: samples.reduce((sum, sample) => sum + sample.longTaskDurationMs, 0),
+    ...(gisSummary ? { gis: gisSummary } : {}),
   };
 }
 

@@ -15,6 +15,18 @@ import { useSceneLightingPreview } from './scene-view/useSceneLightingPreview';
 import { useSceneAssetDropHandler } from './scene-view/useSceneAssetDropHandler';
 import { useSceneSelectionHandlers } from './scene-view/useSceneSelectionHandlers';
 import { SceneViewportOverlays } from './scene-view/SceneViewportOverlays';
+import {
+  getGisPlatformBaseUrlSnapshot,
+  getGisViewportToolSnapshot,
+  publishGisPlatformBaseUrl,
+  publishGisRuntimeMetrics,
+  publishPickedGisVectorFeature,
+  registerGisGeoJsonFencesProvider,
+  stopGisViewportTool,
+  subscribeGisPanelRuntimeActions,
+  subscribeGisPlatformBaseUrl,
+  subscribeGisViewportTool,
+} from './gisViewportToolState';
 import { ScenePerformanceHud } from './scene-view/ScenePerformanceHud';
 import { createScenePerformanceHudStore } from './scene-view/scenePerformanceHudStore';
 import { useEffectPathDrawingPreview } from './scene-view/useEffectPathDrawingPreview';
@@ -1061,6 +1073,8 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
       initialSceneSessionId = initialState.sceneSessionId;
       const savedCamera = initialState.scene.sceneSettings.camera;
       const preservedView = preservedViewportViewRef.current;
+      viewport.setViewDistance(savedCamera.viewDistance);
+      viewport.setGisCameraConfig?.(initialState.scene.sceneSettings.gis);
       viewport.applyCameraView(preservedView?.sceneSessionId === initialSceneSessionId
         ? { ...savedCamera, ...preservedView.view }
         : savedCamera, { animate: false });
@@ -1508,6 +1522,10 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
       }
       if (event.theme) pushLog('告警主题“' + event.theme.name + '”已触发，发布后在数据中台大屏中展示。');
     };
+    runtime.setGisPlatformBaseUrl(getGisPlatformBaseUrlSnapshot());
+    runtime.onGisBoundsChanged = (extentMeters) => {
+      viewportRef.current?.setGisDynamicExtentMeters?.(extentMeters);
+    };
     runtimeRef.current = runtime;
     gizmoRef.current = gizmo;
     autoPatrolPlaybackRef.current = autoPatrolPlayback;
@@ -1633,6 +1651,7 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
             totalVertices: perfSnap?.totalVertices ?? null,
             totalTriangles:
               perfSnap?.estimatedActiveTriangleInvocations ?? totalTriFallback,
+            ...(perfSnap?.gis ? { gis: perfSnap.gis } : {}),
           },
           modelTelemetry: {
             entities: entityTelemetry,
@@ -2805,12 +2824,23 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
 
   useEffect(() => {
     const viewport = viewportRef.current;
+    if (!viewport) return;
+    viewport.setViewDistance(sceneDocument.sceneSettings.camera.viewDistance);
+    viewport.setGisCameraConfig?.(sceneDocument.sceneSettings.gis);
+  }, [
+    runtimeReadyGeneration,
+    sceneSessionId,
+    sceneDocument.sceneSettings.camera.viewDistance,
+    sceneDocument.sceneSettings.gis,
+  ]);
+
+  useEffect(() => {
+    const viewport = viewportRef.current;
     const runtime = runtimeRef.current;
     // 场景设置单独同步，实体/选区变化不扩大此effect的触发边界。
     const currentDocument = sceneDocumentRef.current;
     if (!viewport || !runtime || !currentDocument) return;
 
-    viewport.setViewDistance(currentDocument.sceneSettings.camera.viewDistance);
     viewport.setSensitivity(currentDocument.sceneSettings.sensitivity);
     if (sceneRuntimeStartupDeferred) return;
     runtime.syncDefaultCargoGenerator(currentDocument.sceneSettings.defaultCargoGeneratorId);
@@ -2947,6 +2977,147 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
 
   const overlayViewport = viewportRef.current;
   const overlayRuntime = runtimeRef.current;
+  const gisEnabled = sceneDocument.sceneSettings.gis?.enabled === true;
+  const gisViewportToolSnapshot = useSyncExternalStore(
+    subscribeGisViewportTool,
+    getGisViewportToolSnapshot,
+    getGisViewportToolSnapshot,
+  );
+  const gisMeasureCursorActive = gisEnabled && gisViewportToolSnapshot.mode !== 'off';
+
+  // 桌面端初始化同步数据中台地址给 GIS 运行时（仅用于桌面预览拼接站内相对路径，不写入场景文件）。
+  useEffect(() => {
+    let cancelled = false;
+    const syncBaseUrl = (): void => {
+      runtimeRef.current?.setGisPlatformBaseUrl(getGisPlatformBaseUrlSnapshot());
+    };
+    syncBaseUrl();
+    const unsubscribe = subscribeGisPlatformBaseUrl(syncBaseUrl);
+    if (window.editorApi?.getDataPlatformConfig) {
+      void window.editorApi.getDataPlatformConfig()
+        .then((cfg) => {
+          if (!cancelled && cfg?.baseUrl?.trim()) {
+            publishGisPlatformBaseUrl(cfg.baseUrl.trim());
+          }
+        })
+        .catch(() => undefined);
+    }
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [runtimeReadyGeneration]);
+
+  // 注册 GeoJSON 电子围栏实时读取器与 GIS 面板指令通道（一键聚焦、重试/刷新、越界设备定位）。
+  useEffect(() => {
+    const unregisterFences = registerGisGeoJsonFencesProvider(
+      () => runtimeRef.current?.getGeoJsonGeofencePolygons() ?? [],
+    );
+    const focusGisBounds = (bounds: { center: { x: number; y: number; z: number }; radiusMeters: number }): void => {
+      const viewport = viewportRef.current;
+      if (!viewport) return;
+      pauseHistoryReplay();
+      autoPatrolPlaybackRef.current?.stop();
+      manualRoamRef.current?.setEnabled(false);
+      viewport.focusOnBounds(bounds, {
+        animate: true,
+        durationMs: CLICK_EVENT_FOCUS_DURATION_MS,
+        ensureBoundsVisible: true,
+        maxRadiusMeters: Infinity,
+        useModelFocusAngle: false,
+      });
+    };
+    const unsubscribeActions = subscribeGisPanelRuntimeActions((action) => {
+      const runtime = runtimeRef.current;
+      if (!runtime) return;
+      switch (action.kind) {
+        case 'focus-anchor':
+          focusGisBounds({ center: { x: 0, y: 0, z: 0 }, radiusMeters: 80 });
+          break;
+        case 'focus-tileset': {
+          const bounds = runtime.getGisLayerWorldBounds('tileset', action.layerId);
+          if (bounds) focusGisBounds(bounds);
+          else pushLog('该 3D Tiles 图层尚未加载包围球，暂时无法一键聚焦。');
+          break;
+        }
+        case 'focus-vector': {
+          const bounds = runtime.getGisLayerWorldBounds('vector', action.layerId);
+          if (bounds) focusGisBounds(bounds);
+          else pushLog('该 GeoJSON 图层暂无有效可见要素，暂时无法一键聚焦。');
+          break;
+        }
+        case 'retry-basemap':
+          runtime.retryGisBasemapFailedTiles();
+          break;
+        case 'refresh-basemap':
+          runtime.refreshGisBasemap();
+          break;
+        case 'retry-tileset':
+          runtime.retryGisTilesetLayer(action.layerId);
+          break;
+        case 'retry-vector':
+          runtime.retryGisVectorLayer(action.layerId);
+          break;
+        case 'focus-geofence-device': {
+          const bounds = runtime.getGeofenceDeviceFocusBounds(action.deviceKey);
+          if (bounds) focusGisBounds(bounds);
+          else pushLog('越界设备尚未生成可见包围盒，暂时无法聚焦。');
+          break;
+        }
+      }
+    });
+    return () => {
+      unregisterFences();
+      unsubscribeActions();
+    };
+  }, [pauseHistoryReplay, pushLog, runtimeReadyGeneration]);
+
+  // 3D 视口测距 / 测面覆盖层（按需动态 import()，不启用时零加载、零残留）。
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!gisMeasureCursorActive || !viewport || viewport.scene.isDisposed) return undefined;
+    let disposed = false;
+    let overlay: import('../../runtime/babylon/gis/GisViewportMeasureOverlay').GisViewportMeasureOverlay | null = null;
+    const syncOverlay = (): void => {
+      overlay?.sync(getGisViewportToolSnapshot());
+    };
+    const unsubscribe = subscribeGisViewportTool(syncOverlay);
+    void import('../../runtime/babylon/gis/GisViewportMeasureOverlay')
+      .then(({ GisViewportMeasureOverlay }) => {
+        if (disposed || viewport.scene.isDisposed) return;
+        overlay = new GisViewportMeasureOverlay(viewport.scene);
+        syncOverlay();
+      })
+      .catch((error) => {
+        if (!disposed) pushLog(`加载 3D 视口测量覆盖层失败：${getErrorMessage(error)}`);
+      });
+    return () => {
+      disposed = true;
+      unsubscribe();
+      overlay?.dispose();
+      overlay = null;
+    };
+  }, [gisMeasureCursorActive, pushLog, runtimeReadyGeneration]);
+
+  useEffect(() => {
+    if (!gisEnabled) {
+      publishGisRuntimeMetrics(null);
+      publishPickedGisVectorFeature(null);
+      stopGisViewportTool();
+      viewportRef.current?.setGisDynamicExtentMeters?.(0);
+      return;
+    }
+    const pushSnapshot = (): void => {
+      const runtime = runtimeRef.current;
+      publishGisRuntimeMetrics(runtime?.getGisRuntimeMetrics() ?? null);
+      viewportRef.current?.setGisDynamicExtentMeters?.(runtime?.getGisDynamicWorldExtentMeters() ?? 0);
+    };
+    pushSnapshot();
+    const timer = window.setInterval(pushSnapshot, 1000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [gisEnabled, runtimeReadyGeneration]);
 
   return (
     <section className={isRuntimePreview ? 'scene-panel scene-panel-preview' : 'scene-panel'}>
@@ -2956,6 +3127,7 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
           key={`${viewportSessionKey}:${canvasRevision}`}
           ref={attachCanvas}
           className="scene-canvas"
+          style={gisMeasureCursorActive ? { cursor: 'crosshair' } : undefined}
           onDragOver={handleCanvasDragOver}
           onDoubleClick={event => {
             if (isRuntimePreview) return;

@@ -123,7 +123,7 @@ export function resolveRuntimeAssetUrl(sourceUrl: string): string {
     return sourceUrl;
   }
 
-  if (!import.meta.env.DEV) {
+  if (!import.meta.env?.DEV) {
     return sourceUrl;
   }
 

@@ -33,7 +33,11 @@ const PaintingLineGeneratorInspector = lazy(() => import('./PaintingLineGenerato
   .then(module => ({ default: module.PaintingLineGeneratorInspector })));
 import { ModelParametersInspector } from './ModelParametersInspector';
 import { InspectionBindingInspector } from './InspectionBindingInspector';
-import { TelemetryBindingInspector, CargoGeneratorInspector } from './TelemetryBindingInspector';
+import {
+  TelemetryBindingInspector,
+  CargoGeneratorInspector,
+  GenericGeoTelemetryInspector,
+} from './TelemetryBindingInspector';
 import { SceneSettingsPanel } from './SceneSettingsPanel';
 import { LightingBakeInspector } from './LightingBakeInspector';
 import { AutoPatrolInspector } from './AutoPatrolInspector';
@@ -881,7 +885,15 @@ export function InspectorPanel(props: InspectorPanelProps) {
                 />
               ) : null}
             </>
-          ) : null}
+          ) : (
+            <GenericGeoTelemetryInspector
+              entityId={selectedEntity.id}
+              binding={selectedEntity.components.telemetryBinding}
+              disabled={isLocked}
+              modelAssetCode={modelAsset.assetCode}
+              onChange={updateSelectedTelemetryBinding}
+            />
+          )}
           <ModelParametersInspector modelAsset={modelAsset} disabled={isLocked} compact={isCompactModelInspector} />
           <InspectionBindingInspector key={selectedEntity.id} modelAsset={modelAsset} disabled={isLocked} />
         </>

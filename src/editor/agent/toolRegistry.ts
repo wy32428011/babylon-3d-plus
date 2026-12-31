@@ -16,14 +16,22 @@ import {
   type EditorAgentToolDefinition,
   type EditorAgentUiCard,
 } from '../../../electron/shared/editorAgent';
+import { resolveGisRuntimeUrl } from '../../../electron/shared/gisRuntimeUrl';
+import { resolveRuntimeAssetUrl } from '../../runtime/assets/editorAssetUrl';
 import { createId } from '../../shared/ids';
 import type { AssetEntry } from '../assets/AssetDatabase';
 import type { DataPlatformChartAssetEntry } from '../assets/dataPlatformChartLibrary';
 import type { CadReferenceParseResult } from '../cad/cadReferenceCore';
 import type { CommandHistory } from '../commands/CommandHistory';
 import type { SceneDocument } from '../model/SceneDocument';
+import { classifyPlatformGisLayerType } from '../model/sceneGisPlatformLayers';
 import type { SceneModelEntranceEffect } from '../model/sceneModelEntrance';
 import type { SceneModelStatisticsSnapshot } from '../model/sceneModelStatistics';
+import type { TelemetryGeoFieldMapping } from '../model/telemetryBinding';
+import {
+  getGisPlatformBaseUrlSnapshot,
+  publishGisPlatformBaseUrl,
+} from '../panels/gisViewportToolState';
 import { useEditorStore } from '../store/editorStore';
 import {
   clearActiveCadReferenceSceneProfile,
@@ -92,6 +100,27 @@ import {
   type SpatialAnomalyFixKind,
 } from './diagnostics/index';
 import {
+  applySceneGisSetupPlan,
+  hasGisFenceExtractionPromptIntent,
+  inspectSceneGisAndPlatformLayers,
+  previewSceneGisSetupPlan,
+  SCENE_GIS_COPILOT_TOOL_DEFINITIONS,
+  SCENE_GIS_COPILOT_TOOL_NAMES,
+  type GisCoordinateConvertRequestItem,
+  type GisEnvironmentBoundsLike,
+  type PlatformGisCatalogSnapshot,
+} from './gis/sceneGisCopilotEngine';
+import {
+  GIS_GEOJSON_MAX_BYTES,
+  GIS_MAX_VECTOR_LAYERS,
+  isSafeGisUrl,
+  normalizeSceneGisConfig,
+  sanitizeGisUrl,
+  type GisBasemapFilterPreset,
+  type GisGeoAnchor,
+  type GisVectorPolygonMode,
+} from '../../../electron/shared/sceneGisContract';
+import {
   applySmartLayoutAndArray,
   inspectSpatialLayoutCandidates,
   previewSmartLayoutAndArray,
@@ -154,6 +183,10 @@ export interface EditorAgentHostSnapshot {
   projectAssets?: AssetEntry[];
   syncedCharts?: DataPlatformChartAssetEntry[];
   sceneModelStatistics?: SceneModelStatisticsSnapshot | null;
+  environmentBounds?: GisEnvironmentBoundsLike | null;
+  localGeoJsonFileStats?: Readonly<
+    Record<string, { readonly exists: boolean; readonly sizeBytes?: number }>
+  >;
 }
 
 export interface EditorAgentProjectAssetsSnapshot {
@@ -177,6 +210,19 @@ export interface EditorAgentHostAdapter {
   loadProjectRoot?: () => Promise<string | null>;
   loadLibraryAssets?: () => Promise<AssetEntry[]>;
   loadSyncedCharts?: () => Promise<DataPlatformChartAssetEntry[]>;
+  loadPlatformGisCatalog?: (request?: {
+    projectId?: string;
+    layerType?: string;
+  }) => Promise<PlatformGisCatalogSnapshot | null>;
+  loadGeoJsonTextsByUrl?: (
+    urls: readonly string[],
+    options?: { platformBaseUrl?: string },
+  ) => Promise<Record<string, string>>;
+  loadLocalGeoJsonFileStats?: (
+    urls: readonly string[],
+    options?: { projectRoot?: string | null },
+  ) => Promise<Record<string, { exists: boolean; sizeBytes?: number }>>;
+  geoJsonTextsByUrl?: Readonly<Record<string, string>>;
   workbench?: ParametricWorkbenchSessionHook | null;
 }
 
@@ -305,6 +351,232 @@ async function resolveProjectAssetsAndRoot(
   };
 }
 
+const DEFAULT_GEOJSON_FETCH_TIMEOUT_MS = 10_000;
+
+async function fetchBoundedGeoJsonText(
+  rawUrl: string,
+  platformBaseUrl?: string,
+): Promise<string | null> {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || !isSafeGisUrl(trimmed, { allowEditorAsset: true })) {
+    return null;
+  }
+  if (typeof fetch !== 'function') {
+    return null;
+  }
+  const resolvedUrl = resolveGisRuntimeUrl(
+    resolveRuntimeAssetUrl(trimmed),
+    undefined,
+    platformBaseUrl || getGisPlatformBaseUrlSnapshot(),
+  );
+  if (!resolvedUrl) {
+    return null;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DEFAULT_GEOJSON_FETCH_TIMEOUT_MS);
+  try {
+    const response = await fetch(resolvedUrl, { signal: controller.signal });
+    if (!response.ok) {
+      return null;
+    }
+    const contentLengthHeader = response.headers?.get?.('content-length');
+    if (contentLengthHeader) {
+      const parsedLen = Number(contentLengthHeader);
+      if (Number.isFinite(parsedLen) && parsedLen > GIS_GEOJSON_MAX_BYTES) {
+        controller.abort();
+        return null;
+      }
+    }
+    if (typeof response.body?.getReader === 'function') {
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > GIS_GEOJSON_MAX_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          controller.abort();
+          return null;
+        }
+        chunks.push(value);
+      }
+      const merged = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return new TextDecoder('utf-8').decode(merged);
+    }
+    const text = await response.text();
+    if (new TextEncoder().encode(text).byteLength > GIS_GEOJSON_MAX_BYTES) {
+      return null;
+    }
+    return text;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchDefaultGeoJsonTextsByUrl(
+  urls: readonly string[],
+  options?: { platformBaseUrl?: string },
+): Promise<Record<string, string>> {
+  const uniqueKeys = [
+    ...new Set(
+      urls
+        .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+        .slice(0, Math.max(16, GIS_MAX_VECTOR_LAYERS * 2)),
+    ),
+  ];
+  if (uniqueKeys.length === 0) {
+    return {};
+  }
+  const result: Record<string, string> = {};
+
+  // 优先通过主进程受控 IPC 读取本地 editor-asset://（含项目相对路径）与已配置数据中台同源 GeoJSON（避免打包态 file:// CORS 与 PAT 鉴权丢失）
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.editorApi?.readGisGeoJsonTexts === 'function'
+  ) {
+    const ipcCandidates = uniqueKeys.filter((raw) => {
+      const trimmed = raw.trim();
+      return /^editor-asset:/i.test(trimmed) || (trimmed.startsWith('/') && !trimmed.startsWith('//'));
+    });
+    if (ipcCandidates.length > 0) {
+      try {
+        const ipcRes = await window.editorApi.readGisGeoJsonTexts({ urls: ipcCandidates });
+        if (ipcRes?.texts && typeof ipcRes.texts === 'object') {
+          for (const [k, text] of Object.entries(ipcRes.texts)) {
+            if (typeof text === 'string' && text.trim()) {
+              result[k] = text;
+              result[k.trim()] = text;
+            }
+          }
+        }
+      } catch {
+        // IPC 不可用或模拟抛出时自动降级到下方受控 fetch
+      }
+    }
+  }
+
+  const remainingKeys = uniqueKeys.filter(
+    (k) => !result[k] && !result[k.trim()],
+  );
+  if (remainingKeys.length === 0) {
+    return result;
+  }
+
+  const concurrency = Math.min(4, remainingKeys.length);
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: concurrency }, async () => {
+      while (cursor < remainingKeys.length) {
+        const rawKey = remainingKeys[cursor];
+        cursor += 1;
+        const text = await fetchBoundedGeoJsonText(rawKey, options?.platformBaseUrl);
+        if (text && text.trim()) {
+          result[rawKey] = text;
+          result[rawKey.trim()] = text;
+        }
+      }
+    }),
+  );
+  return result;
+}
+
+async function probeLocalGeoJsonStatViaFetch(
+  rawUrl: string,
+): Promise<{ exists: boolean; sizeBytes?: number }> {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || !isSafeGisUrl(trimmed, { allowEditorAsset: true })) {
+    return { exists: false };
+  }
+  if (typeof fetch !== 'function') {
+    return { exists: false };
+  }
+  const resolvedUrl = resolveRuntimeAssetUrl(trimmed);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DEFAULT_GEOJSON_FETCH_TIMEOUT_MS);
+  try {
+    const response = await fetch(resolvedUrl, { signal: controller.signal });
+    if (!response.ok) {
+      return { exists: false };
+    }
+    const contentLengthHeader = response.headers?.get?.('content-length');
+    if (contentLengthHeader !== null && contentLengthHeader !== undefined && contentLengthHeader !== '') {
+      const parsedLen = Number(contentLengthHeader);
+      if (Number.isFinite(parsedLen) && parsedLen >= 0) {
+        controller.abort();
+        return { exists: true, sizeBytes: Math.trunc(parsedLen) };
+      }
+    }
+    if (typeof response.body?.getReader === 'function') {
+      const reader = response.body.getReader();
+      let totalBytes = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > GIS_GEOJSON_MAX_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          controller.abort();
+          return { exists: true, sizeBytes: totalBytes };
+        }
+      }
+      return { exists: true, sizeBytes: totalBytes };
+    }
+    const buf = await response.arrayBuffer();
+    return { exists: true, sizeBytes: buf.byteLength };
+  } catch {
+    return { exists: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchDefaultLocalGeoJsonFileStats(
+  urls: readonly string[],
+): Promise<Record<string, { exists: boolean; sizeBytes?: number }>> {
+  const uniqueUrls = [
+    ...new Set(
+      urls
+        .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+        .map((u) => u.trim())
+        .slice(0, 64),
+    ),
+  ];
+  if (uniqueUrls.length === 0) {
+    return {};
+  }
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.editorApi?.statGisLocalGeoJsonFiles === 'function'
+  ) {
+    try {
+      const ipcResult = await window.editorApi.statGisLocalGeoJsonFiles({ urls: uniqueUrls });
+      if (ipcResult && ipcResult.stats && typeof ipcResult.stats === 'object') {
+        return ipcResult.stats;
+      }
+    } catch {
+      // IPC 不可用时降级到受控协议探测
+    }
+  }
+  if (typeof fetch !== 'function') {
+    return {};
+  }
+  const entries = await Promise.all(
+    uniqueUrls.map(async (url) => [url, await probeLocalGeoJsonStatViaFetch(url)] as const),
+  );
+  return Object.fromEntries(entries);
+}
+
 /** 默认宿主适配器：连接编辑器唯一权威 Zustand Store (useEditorStore)、CommandHistory 与本地离线资产/大屏缓存。 */
 export function createDefaultEditorAgentHostAdapter(): EditorAgentHostAdapter {
   let inFlightProjectAssetsSnapshot: Promise<EditorAgentProjectAssetsSnapshot> | null = null;
@@ -338,6 +610,7 @@ export function createDefaultEditorAgentHostAdapter(): EditorAgentHostAdapter {
         hierarchySelectionIds: state.hierarchySelectionIds,
         runtimeMode: state.runtimeMode,
         sceneModelStatistics: state.sceneModelStatistics,
+        environmentBounds: state.environmentRuntimeSnapshot?.bounds ?? null,
       };
     },
     commitSceneAndHistory: ({ scene, history, affectedEntityIds, logMessage }) => {
@@ -378,6 +651,33 @@ export function createDefaultEditorAgentHostAdapter(): EditorAgentHostAdapter {
       const res = await chartApi.listDataPlatformCharts().catch(() => null);
       return res?.charts ?? [];
     },
+    loadPlatformGisCatalog: async (req) => {
+      if (typeof window === 'undefined' || !window.editorApi?.listPlatformGisLayers) {
+        return null;
+      }
+      try {
+        const res = await window.editorApi.listPlatformGisLayers(req);
+        if (res.baseUrl) {
+          publishGisPlatformBaseUrl(res.baseUrl);
+        }
+        return {
+          baseUrl: res.baseUrl,
+          projectId: res.projectId,
+          layers: res.layers,
+          projectGeo: res.projectGeo ?? null,
+        };
+      } catch (error) {
+        return {
+          baseUrl: '',
+          projectId: req?.projectId ?? null,
+          layers: [],
+          projectGeo: null,
+          errorMessage: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+    loadGeoJsonTextsByUrl: (urls, options) => fetchDefaultGeoJsonTextsByUrl(urls, options),
+    loadLocalGeoJsonFileStats: (urls) => fetchDefaultLocalGeoJsonFileStats(urls),
   };
 }
 
@@ -396,9 +696,10 @@ const SCENE_SAFE_ACTION_KINDS = new Set<SceneOptimizationSafeActionKind>([
   'trim_postprocess_and_view_distance',
   'pause_day_night_for_bake',
   'downgrade_iframe_screens_to_texture',
+  'tune_gis_streaming_budget',
 ]);
 
-/** 汇总注册到 Electron 主进程 Orchestrator 的全部 8 大能力域渲染进程工具定义（含主进程工作流别名）。 */
+/** 汇总注册到 Electron 主进程 Orchestrator 的全部能力域渲染进程工具定义（含主进程工作流别名）。 */
 export const EDITOR_AGENT_RENDERER_TOOL_DEFINITIONS: readonly EditorAgentToolDefinition[] = (() => {
   const base: EditorAgentToolDefinition[] = [
     ...CAD_AGENT_TOOL_DEFINITIONS,
@@ -411,6 +712,7 @@ export const EDITOR_AGENT_RENDERER_TOOL_DEFINITIONS: readonly EditorAgentToolDef
     ...WORKBENCH_AUTHORING_TOOL_DEFINITIONS,
     ...SMART_LAYOUT_TOOL_DEFINITIONS,
     ...TWIN_WIRING_TOOL_DEFINITIONS,
+    ...SCENE_GIS_COPILOT_TOOL_DEFINITIONS,
     ...CINEMATICS_PATROL_TOOL_DEFINITIONS,
     ...PUBLISH_READINESS_TOOL_DEFINITIONS,
     ...VIEWPORT_VISION_TOOL_DEFINITIONS,
@@ -467,6 +769,9 @@ export const EDITOR_AGENT_RENDERER_TOOL_DEFINITIONS: readonly EditorAgentToolDef
           maxActiveSceneLights: { type: 'number' },
           targetViewDistanceMeters: { type: 'number' },
           skipSmallCastersMeters: { type: 'number' },
+          targetMaxScreenSpaceError: { type: 'number' },
+          targetMaxCacheMiB: { type: 'number' },
+          targetBasemapRadiusMeters: { type: 'number' },
         },
         required: ['actionKind'],
       },
@@ -1919,6 +2224,10 @@ export async function invokeEditorAgentRendererTool(
           scene,
           syncedCharts,
           libraryAssets,
+          selectedEntityIds: selectedIds,
+          ...(extractStringArray(args.targetEntityIds)
+            ? { targetEntityIds: extractStringArray(args.targetEntityIds) }
+            : {}),
           ...(typeof args.targetScreenId === 'string'
             ? { targetScreenId: args.targetScreenId }
             : {}),
@@ -1936,6 +2245,27 @@ export async function invokeEditorAgentRendererTool(
             : {}),
           ...(typeof args.bindScreenClickEvents === 'boolean'
             ? { bindScreenClickEvents: args.bindScreenClickEvents }
+            : {}),
+          ...(typeof args.enableOutdoorGps === 'boolean'
+            ? { enableOutdoorGps: args.enableOutdoorGps }
+            : {}),
+          ...(args.gpsCoordinateMode === 'geo-wgs84' || args.gpsCoordinateMode === 'geo-gcj02'
+            ? { gpsCoordinateMode: args.gpsCoordinateMode }
+            : {}),
+          ...(args.gpsFields && typeof args.gpsFields === 'object' && !Array.isArray(args.gpsFields)
+            ? { gpsFields: args.gpsFields as TelemetryGeoFieldMapping }
+            : {}),
+          ...(args.gpsModelForwardAxis === 'x' ||
+          args.gpsModelForwardAxis === '-x' ||
+          args.gpsModelForwardAxis === 'z' ||
+          args.gpsModelForwardAxis === '-z'
+            ? { gpsModelForwardAxis: args.gpsModelForwardAxis }
+            : {}),
+          ...(typeof args.enableGpsTrack === 'boolean'
+            ? { enableGpsTrack: args.enableGpsTrack }
+            : {}),
+          ...(typeof args.enableGeofenceAlarm === 'boolean'
+            ? { enableGeofenceAlarm: args.enableGeofenceAlarm }
             : {}),
           ...(typeof args.promptHint === 'string' ? { promptHint: args.promptHint } : {}),
         });
@@ -1974,6 +2304,252 @@ export async function invokeEditorAgentRendererTool(
           ok: card.valid,
           summary: card.summary,
           data: card.metrics,
+          uiCards: [card],
+          pendingConfirmation,
+          ...(card.valid ? {} : { errorMessage: card.summary }),
+        };
+      }
+
+      case SCENE_GIS_COPILOT_TOOL_NAMES.inspect: {
+        const platformCatalog = adapter.loadPlatformGisCatalog
+          ? await adapter.loadPlatformGisCatalog({
+              ...(typeof args.projectId === 'string' && args.projectId.trim()
+                ? { projectId: args.projectId.trim() }
+                : {}),
+              ...(typeof args.layerType === 'string' && args.layerType.trim()
+                ? { layerType: args.layerType.trim() }
+                : {}),
+            })
+          : null;
+        const report = inspectSceneGisAndPlatformLayers({
+          scene,
+          environmentBounds: snapshot.environmentBounds ?? null,
+          modelTelemetry: liveTelemetry?.modelTelemetry ?? null,
+          platformCatalog,
+        });
+        const summary = [
+          `场景 GIS 状态：${report.enabled ? '已启用' : report.hasExplicitGisConfig ? '已配置但未启用' : '未启用（旧场景默认兼容）'}`,
+          `锚点 (${report.anchor.longitude.toFixed(5)}°, ${report.anchor.latitude.toFixed(5)}°, ${report.anchor.crs})`,
+          `挖洞候选源：${report.footprint.label}`,
+          `室外 GPS 驱动：模型 ${report.outdoorGps.geoModelEntityIds.length} 台 / 产生器 ${report.outdoorGps.geoSpawnerEntityIds.length} 个`,
+          report.platform.statusNote,
+        ].join('；');
+        return {
+          invocationId,
+          ok: true,
+          summary,
+          data: report,
+        };
+      }
+
+      case SCENE_GIS_COPILOT_TOOL_NAMES.preview: {
+        const platformCatalog = adapter.loadPlatformGisCatalog
+          ? await adapter.loadPlatformGisCatalog()
+          : null;
+        const rawAnchor =
+          args.anchor && typeof args.anchor === 'object' && !Array.isArray(args.anchor)
+            ? (args.anchor as Partial<GisGeoAnchor>)
+            : undefined;
+        const pointsToConvert = Array.isArray(args.pointsToConvert)
+          ? (args.pointsToConvert.filter(
+              (p): p is GisCoordinateConvertRequestItem =>
+                Boolean(p && typeof p === 'object' && !Array.isArray(p)),
+            ))
+          : undefined;
+
+        const promptHintText = typeof args.promptHint === 'string' ? args.promptHint : '';
+        const promptHintLower = promptHintText.toLowerCase();
+        const hasInlineFenceText =
+          typeof args.fenceGeoJsonText === 'string' && args.fenceGeoJsonText.trim().length > 0;
+        const shouldLoadGeoJsonForFences =
+          !hasInlineFenceText &&
+          (args.extractFencesFromGeoJson === true ||
+            (args.extractFencesFromGeoJson !== false &&
+              hasGisFenceExtractionPromptIntent(promptHintLower)));
+
+        let effectiveGeoJsonTextsByUrl: Readonly<Record<string, string>> | undefined =
+          adapter.geoJsonTextsByUrl;
+        if (shouldLoadGeoJsonForFences && adapter.loadGeoJsonTextsByUrl) {
+          const candidateUrls: string[] = [];
+          if (typeof args.geoJsonUrl === 'string' && args.geoJsonUrl.trim()) {
+            const safeArgUrl = sanitizeGisUrl(args.geoJsonUrl, '', { allowEditorAsset: false });
+            if (safeArgUrl) candidateUrls.push(safeArgUrl);
+          }
+          const requestedPlatformIds = extractStringArray(args.platformLayerIds);
+          const requestedPlatformIdSet = requestedPlatformIds
+            ? new Set(requestedPlatformIds)
+            : null;
+          const catalogLayers = platformCatalog?.layers ?? [];
+          const shouldAutoAttachPlatform =
+            typeof args.autoAttachPlatformLayers === 'boolean'
+              ? args.autoAttachPlatformLayers
+              : requestedPlatformIdSet !== null ||
+                (catalogLayers.length > 0 && !/不拉取中台|不用中台图层/.test(promptHintLower));
+          if (shouldAutoAttachPlatform) {
+            for (const layer of catalogLayers) {
+              if (classifyPlatformGisLayerType(layer.layerType) !== 'geojson') continue;
+              if (
+                requestedPlatformIdSet &&
+                requestedPlatformIdSet.size > 0 &&
+                !requestedPlatformIdSet.has(layer.id)
+              ) {
+                continue;
+              }
+              if (layer.publicUrl && layer.publicUrl.trim()) {
+                candidateUrls.push(layer.publicUrl);
+              }
+            }
+          }
+          const normalizedCurrentGis = normalizeSceneGisConfig(scene.sceneSettings?.gis);
+          for (const vec of normalizedCurrentGis?.vectorLayers ?? []) {
+            if (vec.sourceKind !== 'inline' && vec.sourceUrl && vec.sourceUrl.trim()) {
+              candidateUrls.push(vec.sourceUrl);
+            }
+          }
+          const missingUrls = candidateUrls.filter(
+            (url) => !adapter.geoJsonTextsByUrl || !adapter.geoJsonTextsByUrl[url],
+          );
+          if (missingUrls.length > 0) {
+            const loadedTexts = await adapter.loadGeoJsonTextsByUrl(missingUrls, {
+              platformBaseUrl: platformCatalog?.baseUrl,
+            });
+            if (Object.keys(loadedTexts).length > 0 || adapter.geoJsonTextsByUrl) {
+              effectiveGeoJsonTextsByUrl = {
+                ...loadedTexts,
+                ...(adapter.geoJsonTextsByUrl ?? {}),
+              };
+            }
+          }
+        }
+
+        const { card, frozenPlan } = previewSceneGisSetupPlan({
+          scene,
+          environmentBounds: snapshot.environmentBounds ?? null,
+          modelTelemetry: liveTelemetry?.modelTelemetry ?? null,
+          platformCatalog,
+          geoJsonTextsByUrl: effectiveGeoJsonTextsByUrl,
+          ...(typeof args.enabled === 'boolean' ? { enabled: args.enabled } : {}),
+          ...(rawAnchor ? { anchor: rawAnchor } : {}),
+          ...(typeof args.syncPlatformProjectGeo === 'boolean'
+            ? { syncPlatformProjectGeo: args.syncPlatformProjectGeo }
+            : {}),
+          ...(typeof args.basemapPresetId === 'string'
+            ? { basemapPresetId: args.basemapPresetId }
+            : {}),
+          ...(typeof args.basemapUrlTemplate === 'string'
+            ? { basemapUrlTemplate: args.basemapUrlTemplate }
+            : {}),
+          ...(typeof args.publishedBasemapUrlTemplate === 'string'
+            ? { publishedBasemapUrlTemplate: args.publishedBasemapUrlTemplate }
+            : {}),
+          ...(typeof args.basemapFilterPreset === 'string'
+            ? { basemapFilterPreset: args.basemapFilterPreset as GisBasemapFilterPreset }
+            : {}),
+          ...(typeof args.basemapRadiusMeters === 'number'
+            ? { basemapRadiusMeters: args.basemapRadiusMeters }
+            : {}),
+          ...(extractStringArray(args.platformLayerIds)
+            ? { platformLayerIds: extractStringArray(args.platformLayerIds) }
+            : {}),
+          ...(typeof args.autoAttachPlatformLayers === 'boolean'
+            ? { autoAttachPlatformLayers: args.autoAttachPlatformLayers }
+            : {}),
+          ...(typeof args.tilesetUrl === 'string' ? { tilesetUrl: args.tilesetUrl } : {}),
+          ...(typeof args.tilesetName === 'string' ? { tilesetName: args.tilesetName } : {}),
+          ...(typeof args.publishedTilesetUrl === 'string'
+            ? { publishedTilesetUrl: args.publishedTilesetUrl }
+            : {}),
+          ...(typeof args.geoJsonUrl === 'string' ? { geoJsonUrl: args.geoJsonUrl } : {}),
+          ...(typeof args.geoJsonName === 'string' ? { geoJsonName: args.geoJsonName } : {}),
+          ...(typeof args.inlineGeoJson === 'string' ? { inlineGeoJson: args.inlineGeoJson } : {}),
+          ...(typeof args.vectorPolygonMode === 'string'
+            ? { vectorPolygonMode: args.vectorPolygonMode as GisVectorPolygonMode }
+            : {}),
+          ...(typeof args.autoGenerateCutout === 'boolean'
+            ? { autoGenerateCutout: args.autoGenerateCutout }
+            : {}),
+          ...(typeof args.cutoutPaddingMeters === 'number'
+            ? { cutoutPaddingMeters: args.cutoutPaddingMeters }
+            : {}),
+          ...(typeof args.autoFlattenTilesets === 'boolean'
+            ? { autoFlattenTilesets: args.autoFlattenTilesets }
+            : {}),
+          ...(typeof args.flattenElevationMeters === 'number'
+            ? { flattenElevationMeters: args.flattenElevationMeters }
+            : {}),
+          ...(typeof args.syncSolarAngles === 'boolean'
+            ? { syncSolarAngles: args.syncSolarAngles }
+            : {}),
+          ...(typeof args.solarDateTimeIso === 'string'
+            ? { solarDateTimeIso: args.solarDateTimeIso }
+            : {}),
+          ...(typeof args.extractFencesFromGeoJson === 'boolean'
+            ? { extractFencesFromGeoJson: args.extractFencesFromGeoJson }
+            : {}),
+          ...(typeof args.fenceGeoJsonText === 'string'
+            ? { fenceGeoJsonText: args.fenceGeoJsonText }
+            : {}),
+          ...(typeof args.fenceHeightMeters === 'number'
+            ? { fenceHeightMeters: args.fenceHeightMeters }
+            : {}),
+          ...(typeof args.fenceColor === 'string' ? { fenceColor: args.fenceColor } : {}),
+          ...(pointsToConvert ? { pointsToConvert } : {}),
+          ...(typeof args.promptHint === 'string' ? { promptHint: args.promptHint } : {}),
+        });
+
+        const pendingConfirmation: Omit<EditorAgentIssueConfirmationRequest, 'sessionId'> | null =
+          card.valid && frozenPlan
+            ? {
+                sceneSessionId: sceneSessionId ?? null,
+                entityImpactCount: Math.max(1, card.metrics.extractedFenceCount),
+                toolName: SCENE_GIS_COPILOT_TOOL_NAMES.apply,
+                title: card.title,
+                summary: card.summary,
+                requiredFeatures: ['agent.tools.write', 'agent.twin.wiring'],
+                frozenArgs: { frozenPlan },
+                previewItems: [
+                  {
+                    label: '地理锚点与坐标系',
+                    value: `(${card.anchor.longitude.toFixed(6)}°, ${card.anchor.latitude.toFixed(6)}°, ${card.anchor.crs})`,
+                  },
+                  {
+                    label: '图层与地基融合',
+                    value: `${card.metrics.basemapLabel} · 3D Tiles ${card.metrics.tilesetLayerCount} 层 · 挖洞 ${card.metrics.cutoutPolygonCount} / 压平 ${card.metrics.flattenPolygonCount}`,
+                  },
+                  ...(card.metrics.solarAzimuthDeg !== null &&
+                  card.metrics.solarAzimuthDeg !== undefined
+                    ? [
+                        {
+                          label: '真实物理太阳角',
+                          value: `方位 ${card.metrics.solarAzimuthDeg}° / 高度 ${card.metrics.solarElevationDeg}°`,
+                        },
+                      ]
+                    : []),
+                  ...(card.metrics.extractedFenceCount > 0
+                    ? [
+                        {
+                          label: '提取光墙围栏实体',
+                          value: `${card.metrics.extractedFenceCount} 个`,
+                        },
+                      ]
+                    : []),
+                ],
+                undoHint:
+                  '将锚点/图层、真实太阳角与光墙围栏打包为单条复合原子 Command，按一次 Ctrl+Z 即可全部撤销回滚。',
+              }
+            : null;
+
+        return {
+          invocationId,
+          ok: card.valid,
+          summary: card.summary,
+          data: {
+            anchor: card.anchor,
+            anchorSource: card.anchorSource,
+            footprintSource: card.footprintSource,
+            metrics: card.metrics,
+            coordinateConversions: card.coordinateConversions ?? [],
+          },
           uiCards: [card],
           pendingConfirmation,
           ...(card.valid ? {} : { errorMessage: card.summary }),
@@ -2070,7 +2646,38 @@ export async function invokeEditorAgentRendererTool(
               : Promise.resolve([]),
           resolveProjectRoot(),
         ]);
-        const audited = auditBakeAndPublishReadiness({ scene, syncedCharts, projectRoot });
+        let effectiveLocalGeoJsonFileStats = snapshot.localGeoJsonFileStats;
+        if (adapter.loadLocalGeoJsonFileStats) {
+          const normalizedGis = normalizeSceneGisConfig(scene.sceneSettings?.gis);
+          if (normalizedGis?.enabled) {
+            const missingStatUrls = normalizedGis.vectorLayers
+              .filter((vec) => vec.sourceKind === 'local-file')
+              .map((vec) => vec.sourceUrl?.trim() ?? '')
+              .filter(
+                (rawUrl) =>
+                  rawUrl.length > 0 &&
+                  (!snapshot.localGeoJsonFileStats ||
+                    !Object.prototype.hasOwnProperty.call(snapshot.localGeoJsonFileStats, rawUrl)),
+              );
+            if (missingStatUrls.length > 0) {
+              const loadedStats = await adapter.loadLocalGeoJsonFileStats(missingStatUrls, {
+                projectRoot,
+              });
+              if (Object.keys(loadedStats).length > 0 || snapshot.localGeoJsonFileStats) {
+                effectiveLocalGeoJsonFileStats = {
+                  ...loadedStats,
+                  ...(snapshot.localGeoJsonFileStats ?? {}),
+                };
+              }
+            }
+          }
+        }
+        const audited = auditBakeAndPublishReadiness({
+          scene,
+          syncedCharts,
+          projectRoot,
+          localGeoJsonFileStats: effectiveLocalGeoJsonFileStats,
+        });
         return {
           invocationId,
           ok: true,
@@ -2399,6 +3006,15 @@ export async function executeConfirmedEditorAgentL2Tool(
       ...(typeof frozenArgs.skipSmallCastersMeters === 'number'
         ? { skipSmallCastersMeters: frozenArgs.skipSmallCastersMeters }
         : {}),
+      ...(typeof frozenArgs.targetMaxScreenSpaceError === 'number'
+        ? { targetMaxScreenSpaceError: frozenArgs.targetMaxScreenSpaceError }
+        : {}),
+      ...(typeof frozenArgs.targetMaxCacheMiB === 'number'
+        ? { targetMaxCacheMiB: frozenArgs.targetMaxCacheMiB }
+        : {}),
+      ...(typeof frozenArgs.targetBasemapRadiusMeters === 'number'
+        ? { targetBasemapRadiusMeters: frozenArgs.targetBasemapRadiusMeters }
+        : {}),
       targetEntityIds: extractStringArray(frozenArgs.targetEntityIds),
     };
     const applied = applySceneOptimizationAction(snapshot.scene, snapshot.history, req);
@@ -2599,6 +3215,42 @@ export async function executeConfirmedEditorAgentL2Tool(
     };
   }
 
+  if (toolName === SCENE_GIS_COPILOT_TOOL_NAMES.apply) {
+    const applied = applySceneGisSetupPlan(
+      snapshot.scene,
+      snapshot.history,
+      frozenArgs.frozenPlan ?? frozenArgs,
+    );
+    if (!applied.ok) {
+      return {
+        ok: false,
+        title: applied.title,
+        summary: applied.summary,
+        undoAvailable: false,
+      };
+    }
+    adapter.commitSceneAndHistory({
+      scene: applied.scene,
+      history: applied.history,
+      affectedEntityIds: applied.affectedEntityIds,
+      logMessage: `[智能体 L2] ${applied.summary}`,
+    });
+    return {
+      ok: true,
+      title: applied.title,
+      summary: applied.summary,
+      affectedEntityIds: applied.affectedEntityIds,
+      metrics: [
+        { label: '复合原子命令', value: '1 步（支持一次 Ctrl+Z 全回滚）' },
+        ...(applied.affectedEntityIds.length > 0
+          ? [{ label: '新增光墙围栏实体', value: `${applied.affectedEntityIds.length} 个` }]
+          : []),
+      ],
+      undoAvailable: true,
+      undoHint: '锚点/图层、真实太阳角与光墙实体已通过单条复合原子 Command 提交，按 Ctrl+Z 可一键全部撤销。',
+    };
+  }
+
   if (toolName === CINEMATICS_PATROL_TOOL_NAMES.apply) {
     const applied = applyCinematicsAndPatrolPlan(
       snapshot.scene,
@@ -2782,6 +3434,14 @@ export async function runLocalFallbackCopilotWorkflow(
     }
     case 'twin_wiring_setup': {
       const res = await invoke(TWIN_WIRING_TOOL_NAMES.preview);
+      return {
+        content: res.summary,
+        uiCards: res.uiCards ?? [],
+        pendingConfirmation: res.pendingConfirmation,
+      };
+    }
+    case 'gis_scene_setup': {
+      const res = await invoke(SCENE_GIS_COPILOT_TOOL_NAMES.preview);
       return {
         content: res.summary,
         uiCards: res.uiCards ?? [],

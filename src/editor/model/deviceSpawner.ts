@@ -1,6 +1,10 @@
 import type { DeviceSpawnerComponent, DeviceSpawnerTemplateRule } from './components';
 import type { Entity } from './Entity';
-import { isAgvTelemetryDeviceType } from './telemetryBinding';
+import {
+  isAgvTelemetryDeviceType,
+  normalizeTelemetryCoordinateMode,
+  normalizeTelemetryGeoFields,
+} from './telemetryBinding';
 
 /** 设备产生器离线超时取值范围（秒）。 */
 export const DEVICE_SPAWNER_MIN_TIMEOUT_SECONDS = 1;
@@ -78,6 +82,17 @@ export function sanitizeDeviceSpawnerComponent(value: unknown): DeviceSpawnerCom
     ? record.templateRules.slice(0, DEVICE_SPAWNER_MAX_TEMPLATE_RULES).map(sanitizeTemplateRule)
       .filter((rule): rule is DeviceSpawnerTemplateRule => Boolean(rule))
     : [];
+  const coordinateMode = normalizeTelemetryCoordinateMode(record.coordinateMode);
+  const geoFields = normalizeTelemetryGeoFields(record.geoFields);
 
-  return { spawnerCode, templateEntityId, timeoutSeconds, templateRules };
+  return {
+    spawnerCode,
+    templateEntityId,
+    timeoutSeconds,
+    templateRules,
+    ...(coordinateMode ? { coordinateMode } : {}),
+    ...(geoFields ? { geoFields } : {}),
+    ...(record.geoTrackEnabled === true ? { geoTrackEnabled: true } : {}),
+    ...(record.geoGeofenceAlarmEnabled === true ? { geoGeofenceAlarmEnabled: true } : {}),
+  };
 }

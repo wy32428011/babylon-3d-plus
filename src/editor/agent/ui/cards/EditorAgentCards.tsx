@@ -13,6 +13,7 @@ import {
   type CinematicsPatrolPreviewCardPayload,
   type EditorAgentUiCard,
   type ExecutionResultCardPayload,
+  type GisSetupPreviewCardPayload,
   type LayoutArrayPreviewCardPayload,
   type ModelOptimizationReportCardPayload,
   type OptimizationFindingItem,
@@ -3043,7 +3044,120 @@ export function WarehouseCadAuditReportCard({
   );
 }
 
-/** 统一分发渲染全部 16 种结构化智能体业务卡片。 */
+export function GisSetupPreviewCard({ card }: { card: GisSetupPreviewCardPayload }) {
+  const licenseStatus = useAgentLicenseLiteStore((s) => s.licenseStatus);
+  const sceneSessionId = useEditorStore((s) => s.sceneSessionId);
+  const issueConfirmationForPreviewCard = useEditorAgentStore(
+    (s) => s.issueConfirmationForPreviewCard,
+  );
+  const canExecute =
+    hasEditorAgentFeature(licenseStatus, 'agent.tools.write') &&
+    hasEditorAgentFeature(licenseStatus, 'agent.twin.wiring');
+
+  const anchorSourceLabel: Record<GisSetupPreviewCardPayload['anchorSource'], string> = {
+    explicit: '显式经纬度配准',
+    platform_project_geo: '同步中台项目坐标',
+    existing_scene: '沿用场景既有锚点',
+    default_fallback: '默认参考锚点',
+  };
+
+  return (
+    <section className={styles.card} data-agent-card="gis_setup_preview">
+      <div className={styles.cardHeader}>
+        <div className={styles.cardTitle}>{card.title}</div>
+        <span className={`${styles.cardTag} ${card.valid ? styles.cardTagSuccess : styles.cardTagWarning}`}>
+          {anchorSourceLabel[card.anchorSource]}
+        </span>
+      </div>
+
+      <div className={styles.cardSummary}>{card.summary}</div>
+
+      <div className={styles.metricGrid}>
+        <div className={styles.metricCell}>
+          <span className={styles.metricLabel}>地理锚点 ({card.anchor.crs})</span>
+          <span className={styles.metricValue}>
+            {card.anchor.longitude.toFixed(5)}°, {card.anchor.latitude.toFixed(5)}°
+          </span>
+        </div>
+        <div className={styles.metricCell}>
+          <span className={styles.metricLabel}>底图 / 倾斜摄影 / 矢量</span>
+          <span className={styles.metricValue}>
+            1 / {card.metrics.tilesetLayerCount} / {card.metrics.vectorLayerCount}
+          </span>
+        </div>
+        <div className={styles.metricCell}>
+          <span className={styles.metricLabel}>地基挖洞 / 3D Tiles 压平</span>
+          <span className={styles.metricValue}>
+            {card.metrics.cutoutPolygonCount} 处 / {card.metrics.flattenPolygonCount} 处
+          </span>
+        </div>
+        <div className={styles.metricCell}>
+          <span className={styles.metricLabel}>太阳角 / 提取光墙实体</span>
+          <span className={styles.metricValue}>
+            {card.metrics.solarAzimuthDeg !== null && card.metrics.solarAzimuthDeg !== undefined
+              ? `${card.metrics.solarAzimuthDeg}°/${card.metrics.solarElevationDeg}°`
+              : '不变'}{' '}
+            · {card.metrics.extractedFenceCount} 个
+          </span>
+        </div>
+      </div>
+
+      {card.actionsSummary.length > 0 ? (
+        <div className={styles.itemList}>
+          {card.actionsSummary.map((item, idx) => (
+            <div key={`${item.category}_${idx}`} className={styles.itemRow}>
+              <strong style={{ color: '#e0f2fe' }}>{item.label}</strong>
+              <span style={{ color: '#cbd5e1' }}>{item.detail}</span>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {card.coordinateConversions && card.coordinateConversions.length > 0 ? (
+        <div className={styles.itemList}>
+          {card.coordinateConversions.map((conv, idx) => (
+            <div key={`conv_${idx}`} className={styles.itemRow}>
+              <strong style={{ color: '#bae6fd' }}>
+                坐标换算：{conv.label}（{conv.direction === 'geo_to_local' ? '经纬度 → 场景米制' : '场景米制 → 经纬度'}）
+              </strong>
+              <span style={{ color: '#cbd5e1', fontSize: 11.5 }}>
+                WGS-84: ({conv.wgs84.longitude}, {conv.wgs84.latitude}) · GCJ-02: ({conv.gcj02.longitude},{' '}
+                {conv.gcj02.latitude}) ↔ 局部米制: ({conv.localMeters.x}m, {conv.localMeters.y}m,{' '}
+                {conv.localMeters.z}m)
+              </span>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {card.warnings.length > 0 ? (
+        <div className={styles.warningBox}>
+          {card.warnings.map((w, idx) => (
+            <span key={idx}>• {w}</span>
+          ))}
+        </div>
+      ) : null}
+
+      <div className={styles.cardActions}>
+        <span style={{ fontSize: 11, color: '#94a3b8' }}>
+          {card.confirmToken
+            ? '已在下方生成 L2 二次确认卡片，确认后按单条原子 Command 写入（一次 Ctrl+Z 全部回滚）'
+            : '核对无误后点击申请确认单写入场景'}
+        </span>
+        <button
+          className={styles.primaryBtn}
+          disabled={!canExecute || !card.valid || !card.frozenPlan}
+          onClick={() => void issueConfirmationForPreviewCard(card, sceneSessionId)}
+          type="button"
+        >
+          {card.confirmToken ? '重新生成确认单' : '申请 GIS 配准确认单'}
+        </button>
+      </div>
+    </section>
+  );
+}
+
+/** 统一分发渲染全部 17 种结构化智能体业务卡片。 */
 export function EditorAgentCardRenderer({ card }: { card: EditorAgentUiCard }) {
   switch (card.cardType) {
     case 'cad_env_plan':
@@ -3068,6 +3182,8 @@ export function EditorAgentCardRenderer({ card }: { card: EditorAgentUiCard }) {
       return <LayoutArrayPreviewCard card={card} />;
     case 'twin_wiring_preview':
       return <TwinWiringPreviewCard card={card} />;
+    case 'gis_setup_preview':
+      return <GisSetupPreviewCard card={card} />;
     case 'cinematics_patrol_preview':
       return <CinematicsPatrolPreviewCard card={card} />;
     case 'publish_readiness_report':

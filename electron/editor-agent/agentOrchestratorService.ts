@@ -106,7 +106,7 @@ const DEFAULT_BUILTIN_TOOLS: readonly EditorAgentToolDefinition[] = [
     name: 'search_editor_knowledge',
     title: '检索编辑器双层领域知识库',
     description:
-      '检索 ZENDING 3D EDITOR 内置 60+ 篇权威工程规范与企业私有台账，涵盖 CAD 米制单位换算、参数化工作台、混合光照烘焙、模型优化、遥测驱动与发布规范。',
+      '检索 ZENDING 3D EDITOR 内置 60+ 篇权威工程规范与企业私有台账，涵盖 GIS 地理实景配准与电子围栏、CAD 米制单位换算、参数化工作台、混合光照烘焙、模型优化、遥测驱动与发布规范。',
     riskTier: 'L0',
     requiredFeatures: ['agent.knowledge'],
     executesIn: 'main',
@@ -118,6 +118,7 @@ const DEFAULT_BUILTIN_TOOLS: readonly EditorAgentToolDefinition[] = [
         category: {
           type: 'string',
           enum: [
+            'gis_spatial',
             'cad_units',
             'parametric',
             'hybrid_lighting',
@@ -344,6 +345,7 @@ function workflowRequiredFeatures(
     case 'smart_layout_array':
       return ['agent.layout.array'];
     case 'twin_wiring_setup':
+    case 'gis_scene_setup':
       return ['agent.twin.wiring'];
     case 'cinematics_patrol_plan':
       return ['agent.cinematics.patrol'];
@@ -378,6 +380,8 @@ function workflowDisplayTitle(workflowId: EditorAgentCopilotWorkflowId): string 
       return '智能矩阵阵列与空间布局治理';
     case 'twin_wiring_setup':
       return '产线遥测、大屏/爆炸图与特效装配';
+    case 'gis_scene_setup':
+      return 'GIS 实景底图、中台图层与地理锚点配准';
     case 'cinematics_patrol_plan':
       return '镜头导演、自动巡检与漫游出生点';
     case 'publish_readiness_audit':
@@ -391,6 +395,7 @@ function inferToolDomain(tool: EditorAgentToolDefinition): EditorAgentToolDomain
   if (tool.domain) return tool.domain;
   const n = tool.name.toLowerCase();
   if (n.includes('knowledge')) return 'knowledge';
+  if (n.includes('gis')) return 'gis';
   if (n.includes('cad')) return 'cad';
   if (n.includes('workbench') || n.includes('parametric')) return 'parametric';
   if (n.includes('spatial')) return 'spatial';
@@ -417,10 +422,11 @@ function detectPromptRelevantDomains(
   if (sceneContext?.activeParametricWorkbench || /(参数|尺寸|工作台|拉伸|stretch|长宽高|mm|毫米|厘米)/.test(lower)) {
     domains.add('parametric');
   }
+  const cadDomainLower = lower.replace(/光墙(?:围栏|实体)?/g, '');
   if (
     sceneContext?.activeCadSelectionRegion ||
     /(cad|dxf|图纸|框选|选区|墙|门洞|立柱|安全光墙|车间搭建|环境搭建|对齐cad|模型对齐|摆放设备|摆放模型|按图摆放|按图纸|立库|横梁式|货架|堆垛机|链条机|交接站台|挡板|叉号|巷道|导轨|流向箭头|未匹配|图例)/.test(
-      lower,
+      cadDomainLower,
     )
   ) {
     domains.add('cad');
@@ -431,16 +437,32 @@ function detectPromptRelevantDomains(
   if (/(阵列|排布|行列|拼接|对齐|正交|重命名|归组|编号)/.test(lower)) {
     domains.add('layout');
   }
-  if (/(堆垛机|提升机|输送|涂装|rgv|agv|巷道|aisle|遥测|mqtt|大屏|爆炸图|告警|看板|箭头|点位)/.test(lower)) {
+  if (
+    sceneContext?.gisSummary ||
+    /(\bgis\b|地理|经纬度|锚点|wgs-?84|gcj-?02|火星坐标|瓦片|底图|basemap|3d\s*tiles|tileset|b3dm|倾斜摄影|实景|geojson|矢量图层|挖洞|cutout|压平|flatten|太阳角|日照角|光墙围栏|电子围栏|geofence|\bgps\b|北斗)/.test(
+      lower,
+    )
+  ) {
+    domains.add('gis');
+  }
+  if (
+    /(堆垛机|提升机|输送|涂装|rgv|agv|巷道|aisle|遥测|mqtt|大屏|爆炸图|告警|看板|箭头|点位|\bgps\b|北斗|电子围栏|geofence|室外车辆|卡车|叉车|产生器|spawner|轨迹尾迹)/.test(
+      lower,
+    )
+  ) {
     domains.add('twin_wiring');
   }
-  if (/(视角|镜头|巡检|航点|patrol|漫游|出生点|开场|入场动画)/.test(lower)) {
+  if (/(视角|镜头|巡检|航点|patrol|漫游|出生点|开场|入场动画|地理飞行|地球飞入|下钻|gis-fly-in)/.test(lower)) {
     domains.add('cinematics');
   }
-  if (/(发布|导出|上线|烘焙|cycles|blender|断链|时光回溯|守门|mobility|recovermodels|缺少可用场景模型|中台模型)/.test(lower)) {
+  if (
+    /(发布|导出|上线|烘焙|cycles|blender|断链|时光回溯|守门|mobility|recovermodels|缺少可用场景模型|中台模型|publishedurl|离线瓦片|天地图)/.test(
+      lower,
+    )
+  ) {
     domains.add('publish');
   }
-  if (/(优化|帧率|fps|draw\s*call|阴影|光照|减面|ktx2|thin\s*instance|实例化|缩放)/.test(lower)) {
+  if (/(优化|帧率|fps|draw\s*call|阴影|光照|减面|ktx2|thin\s*instance|实例化|缩放|sse|瓦片预算|缓存超限)/.test(lower)) {
     domains.add('optimization');
   }
 
@@ -458,6 +480,7 @@ function attachConfirmTokenToPreviewCard(
       card.cardType === 'workbench_authoring_preview' ||
       card.cardType === 'layout_array_preview' ||
       card.cardType === 'twin_wiring_preview' ||
+      card.cardType === 'gis_setup_preview' ||
       card.cardType === 'cinematics_patrol_preview') &&
     !card.confirmToken
   ) {
@@ -517,6 +540,10 @@ function buildTurnArtifactDigest(msg: EditorAgentChatMessage): string | null {
       ].slice(0, 12);
       parts.push(
         `[publish_readiness_report] ready=${card.readyToPublish} blockers=${card.metrics.blockerCount} warnings=${card.metrics.warningCount}${ids.length ? ` entityIds=[${ids.join(',')}]` : ''}`,
+      );
+    } else if (card.cardType === 'gis_setup_preview') {
+      parts.push(
+        `[gis_setup_preview] previewId=${card.previewId} anchor=(${card.anchor.longitude},${card.anchor.latitude},${card.anchor.crs}) source=${card.anchorSource} tilesets=${card.metrics.tilesetLayerCount} vectors=${card.metrics.vectorLayerCount} cutouts=${card.metrics.cutoutPolygonCount} fences=${card.metrics.extractedFenceCount}`,
       );
     } else if (card.cardType === 'execution_result') {
       const ids = (card.affectedEntityIds ?? []).slice(0, 12);
@@ -1258,6 +1285,23 @@ export class AgentOrchestratorService {
           assistantMessage,
           '已完成产线专用设备部件、同巷道 aisleCode 配对、本地已同步数据中台大屏/爆炸图点击交互及告警/流向箭头自动装配方案预览。',
         );
+      } else if (workflowId === 'gis_scene_setup') {
+        await this.runSingleToolStep(
+          streamId,
+          session,
+          assistantMessage,
+          'preview_scene_gis_setup_plan',
+          params.params,
+          signal,
+          undefined,
+          params.sceneContext,
+        );
+        this.appendDelta(
+          streamId,
+          session,
+          assistantMessage,
+          '已完成场景 GIS 地理锚点（自动同步中台绑定项目坐标）、瓦片底图/倾斜摄影/GeoJSON 图层、多级回退厂房地基挖洞与压平及 NOAA 真实物理太阳角配准方案预览。核对上方卡片后点击确认即可单步原子写入（支持一次 Ctrl+Z 全部撤销）。',
+        );
       } else if (workflowId === 'cinematics_patrol_plan') {
         await this.runSingleToolStep(
           streamId,
@@ -1912,9 +1956,75 @@ export class AgentOrchestratorService {
       return;
     }
 
+    const isExplicitBasemapOrTileSetupIntent =
+      /(?:配置|开启|启用|设置|切换|加载|挂载|填入|配准|设为|改为|换成|使用|采用).*(?:底图|天地图|离线瓦片)|(?:底图|瓦片|天地图|离线瓦片).*(?:配置|开启|启用|设置|切换|加载|挂载|填入|配准|设为|改为|换成|作为底图)/.test(
+        lower,
+      );
+
+    const wantsBakeOrPublishReadinessAudit =
+      /(发布|导出|上线|烘焙预检|断链|守门|时光回溯|recovermodels|缺少可用场景模型|中台模型|publishedurl)/.test(
+        lower,
+      ) ||
+      /(?:烘焙|cycles|blender).*(?:预检|体检|检查|核查|排查|审计|排雷|守门|就绪|前检|错标|黑影|残影|隐患|mobility)|(?:预检|体检|检查|核查|排查|审计|排雷).*(?:烘焙|cycles|blender|mobility)|动静(?:分类|光照).*(?:检查|排查|审计|错标)|mobility.*(?:错标|检查|排查)/.test(
+        lower,
+      ) ||
+      (/(离线瓦片|天地图)/.test(lower) &&
+        !isExplicitBasemapOrTileSetupIntent &&
+        /(预检|体检|检查|核查|排查|审计|排雷|守门|隐患|占位|token|\btk\b|漏填|未填|死链|打包|鉴权)/.test(
+          lower,
+        ));
+
+    const wantsCinematicsOrGisFlyIn =
+      /(区域视角|巡检|航线|漫游出生点|开场动画|入场动画|地理飞行|地球飞入|地理俯冲|下钻开场|飞行下钻|gis-fly-in)/.test(
+        lower,
+      );
+
+    const lowerWithoutCadSafetyWall = lower.replace(/安全光墙/g, '');
+    const isExplicitCadDrawingEnvPrompt =
+      /(cad|dxf|图纸)/.test(lower) &&
+      /(车间搭建|环境搭建|门洞|立柱|安全光墙)/.test(lower) &&
+      !/(\bgis\b|geojson|实景|地理锚点|瓦片底图|3d\s*tiles|tileset|倾斜摄影|挖洞|cutout|压平|flatten)/.test(
+        lower,
+      );
+
+    const hasExplicitGisLayerOrFenceSetupIntent =
+      !isExplicitCadDrawingEnvPrompt &&
+      (/(地理锚点|实景配准|实景底图|实景融合|瓦片底图|底图挖洞|地基挖洞|挖洞|basemap|3d\s*tiles|tileset|倾斜摄影|geojson|矢量图层|园区红线|厂区红线|边界红线|cutout|压平|flatten|真实太阳角|太阳方位角|高德卫星|经纬度换算|光墙围栏|(?:红线|围栏|园区|厂区|边界|geojson).*光墙|(?:提取|生成|转为|转成|转换|创建).*(?:光墙围栏|光墙实体|围栏实体)|(?:光墙围栏|光墙实体).*(?:提取|生成|转为|转成|转换|创建))/.test(
+        lowerWithoutCadSafetyWall,
+      ) ||
+        (/(天地图|离线瓦片)/.test(lower) && !wantsBakeOrPublishReadinessAudit));
+
+    const isReadonlyGisInspectPrompt =
+      /(\bgis\b|地理锚点|实景配准|实景底图|3d\s*tiles|tileset|倾斜摄影|geojson)/.test(lower) &&
+      /(查看|盘点|检查|有哪些|状态)/.test(lower) &&
+      !/(配置|开启|启用|装配|设置|同步|挖洞|压平|生成|提取|转为|转成|转换|预览|配准|切换|绑定)/.test(
+        lower,
+      );
+
+    const wantsOutdoorGpsDeviceWiring =
+      !wantsBakeOrPublishReadinessAudit &&
+      !wantsCinematicsOrGisFlyIn &&
+      !isReadonlyGisInspectPrompt &&
+      !hasExplicitGisLayerOrFenceSetupIntent &&
+      /(\bgps\b|北斗|室外车辆|室外卡车|室外叉车|(?:室外|卡车|叉车|车辆).*产生器|产生器.*(?:gps|北斗|经纬度|wgs-?84|gcj-?02)|spawner.*(?:gps|北斗|经纬度)|经纬度(?:遥测|驱动)|轨迹尾迹|(?:wgs-?84|gcj-?02).*(?:驱动|遥测|车辆|卡车|叉车|产生器))/.test(
+        lower,
+      );
+
+    const wantsGisSceneSetupOrInspect =
+      !wantsBakeOrPublishReadinessAudit &&
+      !wantsCinematicsOrGisFlyIn &&
+      !wantsOutdoorGpsDeviceWiring &&
+      (hasExplicitGisLayerOrFenceSetupIntent || /\bgis\b/.test(lower));
+
+    const cadEnvLower = lower
+      .replace(/光墙(?:围栏|实体)?/g, '')
+      .replace(/(?:园区|厂区|建筑|厂房|红线|边界|geojson|gis|电子围栏).*(?:围墙|外墙)/g, '')
+      .replace(/(?:围墙|外墙).*(?:红线|边界|geojson|gis|挖洞|压平|围栏|底图)/g, '');
+
     if (
       this.licenseService.hasFeature('agent.cad.build') &&
-      /(cad|dxf|图纸|墙|门洞|立柱|安全光墙|车间搭建|环境搭建)/.test(lower)
+      (!wantsGisSceneSetupOrInspect || /(cad|dxf).*(车间搭建|环境搭建|建墙)/.test(lower)) &&
+      /(cad|dxf|图纸|墙|门洞|立柱|安全光墙|车间搭建|环境搭建)/.test(cadEnvLower)
     ) {
       await this.runSingleToolStep(
         streamId,
@@ -1981,9 +2091,58 @@ export class AgentOrchestratorService {
       return;
     }
 
+    if (this.licenseService.hasFeature('agent.twin.wiring') && wantsGisSceneSetupOrInspect) {
+      const isReadonlyGisInspect =
+        isReadonlyGisInspectPrompt ||
+        (/(查看|盘点|检查|有哪些|状态)/.test(lower) &&
+          !/(配置|开启|启用|装配|设置|同步|挖洞|压平|生成|提取|预览|配准|切换|绑定)/.test(lower));
+      if (isReadonlyGisInspect) {
+        const gisInspectRes = await this.runSingleToolStep(
+          streamId,
+          session,
+          assistantMessage,
+          'inspect_scene_gis_and_platform_layers',
+          {},
+          signal,
+          projectScopeId,
+          sceneContext,
+        );
+        this.appendDelta(
+          streamId,
+          session,
+          assistantMessage,
+          gisInspectRes.summary ||
+            '已完成当前场景 GIS 锚点、挖洞包围盒、室外 GPS 电子围栏覆盖及数据中台可用图层盘点。',
+        );
+      } else {
+        await this.runSingleToolStep(
+          streamId,
+          session,
+          assistantMessage,
+          'preview_scene_gis_setup_plan',
+          { promptHint: prompt },
+          signal,
+          projectScopeId,
+          sceneContext,
+        );
+        this.appendDelta(
+          streamId,
+          session,
+          assistantMessage,
+          '已通过本地 GIS 实景配准引擎生成地理锚点、底图/中台图层、多级回退厂房挖洞压平与真实太阳角配准方案预览（确认后支持一次 Ctrl+Z 单步撤销）。',
+        );
+      }
+      return;
+    }
+
     if (
       this.licenseService.hasFeature('agent.twin.wiring') &&
-      /(堆垛机|提升机|输送线|涂装线|巷道|aisle|遥测|大屏|爆炸图|告警|跟随看板|表面箭头)/.test(lower)
+      !wantsBakeOrPublishReadinessAudit &&
+      !wantsCinematicsOrGisFlyIn &&
+      (wantsOutdoorGpsDeviceWiring ||
+        /(堆垛机|提升机|输送线|涂装线|巷道|aisle|遥测|大屏|爆炸图|告警|跟随看板|表面箭头|\bgps\b|北斗|电子围栏|geofence|室外车辆|产生器|spawner|轨迹尾迹|经纬度遥测)/.test(
+          lower,
+        ))
     ) {
       await this.runSingleToolStep(
         streamId,
@@ -1999,14 +2158,15 @@ export class AgentOrchestratorService {
         streamId,
         session,
         assistantMessage,
-        '已通过本地产线装配引擎完成设备部件、巷道号、本地同步大屏与告警特效配对方案预览。',
+        '已通过本地产线与室外 GPS 装配引擎完成设备遥测、电子围栏、巷道号、本地同步大屏与告警特效配对方案预览。',
       );
       return;
     }
 
     if (
       this.licenseService.hasFeature('agent.cinematics.patrol') &&
-      /(区域视角|巡检|航线|漫游出生点|开场动画|入场动画)/.test(lower)
+      !wantsBakeOrPublishReadinessAudit &&
+      wantsCinematicsOrGisFlyIn
     ) {
       await this.runSingleToolStep(
         streamId,
@@ -2022,16 +2182,14 @@ export class AgentOrchestratorService {
         streamId,
         session,
         assistantMessage,
-        '已通过本地镜头导演引擎生成区域视角、自动巡检航线与安全漫游出生点方案。',
+        '已通过本地镜头导演引擎生成区域视角、自动巡检航线、安全漫游出生点与可播放地理飞行开场方案。',
       );
       return;
     }
 
     if (
       this.licenseService.hasFeature('agent.publish.audit') &&
-      /(发布|导出|上线|烘焙预检|断链|守门|时光回溯|recovermodels|缺少可用场景模型|中台模型)/.test(
-        lower,
-      )
+      wantsBakeOrPublishReadinessAudit
     ) {
       await this.runSingleToolStep(
         streamId,
@@ -2047,14 +2205,14 @@ export class AgentOrchestratorService {
         streamId,
         session,
         assistantMessage,
-        '已完成混合光照烘焙预检与发布/导出上线前全量守门核查。',
+        '已完成混合光照烘焙预检（含室外 GPS 车辆动态分类排雷）与 GIS/模型发布导出上线前全量守门核查。',
       );
       return;
     }
 
     if (
       this.licenseService.hasFeature('agent.optimize') &&
-      /(场景优化|光照|阴影|shadow|烘焙|cycles|帧率|fps)/.test(lower)
+      /(场景优化|光照|阴影|shadow|烘焙|cycles|帧率|fps|瓦片预算|sse|倾斜摄影卡顿)/.test(lower)
     ) {
       await this.runSingleToolStep(
         streamId,
@@ -2166,7 +2324,7 @@ export class AgentOrchestratorService {
       session,
       assistantMessage,
       '当前智能体处于**本地确定性副驾驶模式**（尚未启用外部 OpenAI 兼容大模型）。您可以：\n' +
-        '1. 直接点击上方快捷功能按钮（**CAD 环境搭建 2.0**、**模型/场景/空间体检**、**参数化与工作台**、**智能阵列**、**孪生装配**、**巡检导演**、**发布守门员**、**视口识图**）立即执行深度诊断与方案预览；\n' +
+        '1. 直接点击上方快捷功能按钮（**CAD 环境搭建 2.0**、**模型/场景/空间体检**、**参数化与工作台**、**智能阵列**、**GIS 实景配准**、**孪生装配**、**巡检导演**、**发布守门员**、**视口识图**）立即执行深度诊断与方案预览；\n' +
         '2. 点击右上角「模型」配置企业内网（如 Ollama / vLLM `http://`）或公网 `https://` OpenAI 兼容网关，解锁完整自然语言多轮编排。',
     );
   }
@@ -2786,7 +2944,11 @@ export class AgentOrchestratorService {
         '   - 【参考样板场景校准】用户要求参考一份已搭好的 .scene.json 或用当前成品场景校准 CAD 识别/选模/落地标高/缩放/参数默认值时，调用 load_cad_reference_scene 或 inspect_cad_reference_scene；\n' +
         '   - 按 CAD 轮廓/标注调准已有设备参数：调用 preview_fit_parameters_to_cad；搭建厂房围护/门洞/AGV路网/安全光墙：调用 plan_cad_environment；核验模型与 CAD 贴合度：调用 audit_cad_scene_alignment；\n' +
         '   - 遇到 digital-twin-publish:recoverModels 或模型发布缺项时调用 audit_bake_and_publish_readiness 并结合五步规范指导；\n' +
-        '   - 【诚实交付原则】仅报告能从图纸/场景数据确认的结论，满载入库扫掠、RGV 短停、翻转线运动包络、LED 门架净口、绕库巡检完整一圈净空等未在运行预览实测的项目必须明确标注为「待视口/运行预览实测核验」。',
+        '   - 【诚实交付原则】仅报告能从图纸/场景数据确认的结论，满载入库扫掠、RGV 短停、翻转线运动包络、LED 门架净口、绕库巡检完整一圈净空等未在运行预览实测的项目必须明确标注为「待视口/运行预览实测核验」。\n' +
+        '7. GIS 实景融合与室外 GPS 电子围栏指引：\n' +
+        '   - 盘点场景 GIS 状态、中台托管图层与绑定项目 projectGeo 坐标：调用 inspect_scene_gis_and_platform_layers；\n' +
+        '   - 配准地理锚点、装配底图/中台瓦片/3D Tiles/GeoJSON、多源回退厂房挖洞与压平、计算 NOAA 真实太阳角或提取光墙围栏实体：调用 preview_scene_gis_setup_plan；\n' +
+        '   - 为普通室外车辆或产生器批量装配 GPS/北斗定位与电子围栏：调用 preview_twin_wiring_plan（enableOutdoorGps: true）；动态地理飞行下钻开场：调用 preview_cinematics_and_patrol_plan（enableOpeningAnimation: true）。',
     ];
 
     if (sceneContext) {
@@ -2798,6 +2960,10 @@ export class AgentOrchestratorService {
       const refSceneText = refScene
         ? `，已关联参考样板场景=「${refScene.sceneName}」（${refScene.modelGroupCount} 类官方模型、主标高 Y=${refScene.dominantGroundYMeters.toFixed(3)}m、${refScene.textAnchorCount} 条中文锚点${refScene.nonUnitScaleModels.length > 0 ? `、非单位缩放：${refScene.nonUnitScaleModels.map((m) => `${m.officialName}(${m.scale.join(',')})`).join('、')}` : ''}）——CAD 识别、选模与摆放会自动复用该样板的官方名、参数默认值、落地标高与缩放比例`
         : '';
+      const gisSum = sceneContext.gisSummary;
+      const gisText = gisSum
+        ? `，GIS状态=${gisSum.enabled ? '已启用' : '未启用'}${gisSum.anchor ? `(${gisSum.anchor.longitude.toFixed(5)},${gisSum.anchor.latitude.toFixed(5)},${gisSum.anchor.crs})` : ''}(3DTiles=${gisSum.tilesetLayerCount},GeoJSON=${gisSum.vectorLayerCount},室外GPS设备=${gisSum.geoTelemetryEntityCount},光墙围栏=${gisSum.lightWallFenceEntityCount})`
+        : '';
       sections.push(
         `当前编辑器上下文：场景名=${sceneContext.sceneName ?? '未命名'}，` +
           `运行模式=${sceneContext.runtimeMode ?? 'edit'}，` +
@@ -2805,7 +2971,7 @@ export class AgentOrchestratorService {
           `选中实体=${sceneContext.selectedEntityNames?.join(', ') || sceneContext.selectedEntityIds?.join(', ') || '无'}，` +
           `CAD 图纸实体=${sceneContext.cadEntityCount ?? 0}，` +
           `参数化实体=${sceneContext.parametricEntityCount ?? 0}，` +
-          `活跃参数化工作台=${sceneContext.activeParametricWorkbench ? '是' : '否'}${regionText}${refSceneText}。`,
+          `活跃参数化工作台=${sceneContext.activeParametricWorkbench ? '是' : '否'}${regionText}${refSceneText}${gisText}。`,
       );
     }
 

@@ -23,6 +23,7 @@ export interface EditorAgentKnowledgeDialogProps {
 }
 
 const CATEGORY_OPTIONS: ReadonlyArray<{ value: EditorAgentKnowledgeCategory; label: string }> = [
+  { value: 'gis_spatial', label: 'GIS 地理配准与电子围栏规范' },
   { value: 'twin_telemetry', label: '设备编码与遥测台账' },
   { value: 'cad_units', label: 'CAD 图层与米制工艺标准' },
   { value: 'parametric', label: '参数化模型与尺寸规范' },

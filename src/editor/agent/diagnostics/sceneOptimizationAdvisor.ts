@@ -7,6 +7,10 @@ import type {
   SceneOptimizationReportCardPayload,
 } from '../../../../electron/shared/editorAgent.ts';
 import {
+  cloneSceneGisConfig,
+  normalizeSceneGisConfig,
+} from '../../../../electron/shared/sceneGisContract.ts';
+import {
   normalizeSceneAppearanceConfig,
   normalizeSceneLightingConfig,
   type SceneAppearanceConfig,
@@ -30,6 +34,7 @@ import {
 } from '../../model/SceneDocument';
 import {
   hasModelDataDrivenMotionKey,
+  isGeoTelemetryCoordinateMode,
   isSpecializedTelemetryDeviceType,
   normalizeTelemetryDeviceType,
 } from '../../model/telemetryBinding';
@@ -39,6 +44,36 @@ export interface SceneSamplerTelemetryItem {
   requiredSamplers: number;
   limit: number;
   severity: 'near-limit' | 'over-limit';
+}
+
+export interface SceneGisTelemetrySnapshot {
+  readonly enabled: boolean;
+  readonly basemap?: {
+    readonly visible?: boolean;
+    readonly activeZoom?: number;
+    readonly desiredTileCount?: number;
+    readonly visibleTileCount?: number;
+    readonly cachedTileCount?: number;
+    readonly cachedBytes?: number;
+    readonly failedTileCount?: number;
+  };
+  readonly tilesets?: {
+    readonly layerCount?: number;
+    readonly visibleLayerCount?: number;
+    readonly totalTiles?: number;
+    readonly loadedTiles?: number;
+    readonly visibleTiles?: number;
+    readonly cachedBytes?: number;
+    readonly failedTileCount?: number;
+  };
+  readonly vectors?: {
+    readonly layerCount?: number;
+    readonly visibleLayerCount?: number;
+    readonly totalPoints?: number;
+    readonly totalLines?: number;
+    readonly totalPolygons?: number;
+  };
+  readonly dynamicWorldExtentMeters?: number;
 }
 
 export interface SceneRuntimeTelemetrySnapshot {
@@ -51,6 +86,7 @@ export interface SceneRuntimeTelemetrySnapshot {
   shadowMapBytes?: number | null;
   samplerDiagnostics?: readonly SceneSamplerTelemetryItem[];
   bakeStatus?: 'valid' | 'expired' | 'missing' | 'disabled';
+  gis?: SceneGisTelemetrySnapshot | null;
 }
 
 export interface AuditSceneOptimizationOptions {
@@ -66,7 +102,8 @@ export type SceneOptimizationSafeActionKind =
   | 'switch_to_warehouse_realtime_lighting'
   | 'trim_postprocess_and_view_distance'
   | 'pause_day_night_for_bake'
-  | 'downgrade_iframe_screens_to_texture';
+  | 'downgrade_iframe_screens_to_texture'
+  | 'tune_gis_streaming_budget';
 
 export interface SceneOptimizationTuningRequest {
   actionKind: SceneOptimizationSafeActionKind;
@@ -75,6 +112,9 @@ export interface SceneOptimizationTuningRequest {
   targetViewDistanceMeters?: number;
   skipSmallCastersMeters?: number;
   targetEntityIds?: readonly string[];
+  targetMaxScreenSpaceError?: number;
+  targetMaxCacheMiB?: number;
+  targetBasemapRadiusMeters?: number;
 }
 
 export interface SceneOptimizationFieldDiff {
@@ -149,7 +189,11 @@ function isEntityIntrinsicallyDynamic(entity: Entity): boolean {
     if (isSpecializedTelemetryDeviceType(devType)) return true;
   }
   const binding = entity.components.telemetryBinding;
-  if (binding?.enabled && isSpecializedTelemetryDeviceType(binding.deviceType)) {
+  if (
+    binding?.enabled &&
+    (isSpecializedTelemetryDeviceType(binding.deviceType) ||
+      isGeoTelemetryCoordinateMode(binding.coordinateMode))
+  ) {
     return true;
   }
   return false;
@@ -628,12 +672,14 @@ export function auditSceneOptimization(
     });
   }
 
-  // 5. 后处理、POI 特效、悬浮看板、IFrame 大屏与相机远裁剪面审计
+  // 5. 后处理、POI 特效、悬浮看板、IFrame 大屏与相机远裁剪面审计（启用 GIS 时大视距由 gisCameraAdaptation 动态托管，豁免室内 4000m 视距裁剪告警）
+  const gisConfig = normalizeSceneGisConfig(scene.sceneSettings.gis);
+  const gisEnabled = gisConfig?.enabled === true;
   const viewDistance = scene.sceneSettings.camera.viewDistance;
   const heavyPostProcess =
     (appearance.bloomEnabled && appearance.bloomMsaaEnabled === true) ||
     appearance.ssaoMode === 'high';
-  const excessiveViewDistance = viewDistance >= EXCESSIVE_VIEW_DISTANCE_METERS;
+  const excessiveViewDistance = !gisEnabled && viewDistance >= EXCESSIVE_VIEW_DISTANCE_METERS;
 
   if (heavyPostProcess || excessiveViewDistance) {
     findings.push({
@@ -653,23 +699,139 @@ export function auditSceneOptimization(
         .filter(Boolean)
         .join('；') + '。',
       metricText: `后处理 ${postProcessActiveCount} 项 / 视距 ${viewDistance} m`,
-      recommendation:
-        '关闭 Bloom 离屏 MSAA（保留默认 FXAA）、将 SSAO2 调整为半分辨率 balanced 档，并将室内/园区相机视距收敛至 3000–5000 m。',
+      recommendation: gisEnabled
+        ? '关闭 Bloom 离屏 MSAA（保留默认 FXAA）并将 SSAO2 调整为半分辨率 balanced 档（GIS 大视距继续由 gisCameraAdaptation 动态自适应托管）。'
+        : '关闭 Bloom 离屏 MSAA（保留默认 FXAA）、将 SSAO2 调整为半分辨率 balanced 档，并将室内/园区相机视距收敛至 3000–5000 m。',
       actionKind: 'in_editor_safe',
     });
 
     inEditorActions.push({
       actionId: 'action_trim_postprocess_and_view_distance',
-      title: '优化离屏后处理采样与相机远裁剪视距',
-      summary: `收敛重型离屏后处理（关闭 Bloom MSAA，SSAO2 降至 balanced）并将过大的相机可视距离收敛至 ${RECOMMENDED_MAX_VIEW_DISTANCE_METERS} m（支持 Ctrl+Z 单步撤销）。`,
+      title: gisEnabled ? '优化重型离屏后处理采样' : '优化离屏后处理采样与相机远裁剪视距',
+      summary: gisEnabled
+        ? '收敛重型离屏后处理（关闭 Bloom MSAA，SSAO2 降至 balanced，保留 GIS 动态大视距不变，支持 Ctrl+Z 单步撤销）。'
+        : `收敛重型离屏后处理（关闭 Bloom MSAA，SSAO2 降至 balanced）并将过大的相机可视距离收敛至 ${RECOMMENDED_MAX_VIEW_DISTANCE_METERS} m（支持 Ctrl+Z 单步撤销）。`,
       toolName: SCENE_OPTIMIZATION_TOOL_NAMES.applyAction,
       requiredFeatures: writeFeatures,
       args: {
         actionKind: 'trim_postprocess_and_view_distance',
-        targetViewDistanceMeters: RECOMMENDED_MAX_VIEW_DISTANCE_METERS,
+        ...(gisEnabled ? {} : { targetViewDistanceMeters: RECOMMENDED_MAX_VIEW_DISTANCE_METERS }),
       },
       targetCount: 1,
     });
+  }
+
+  // 5.5 GIS 瓦片底图与 3D Tiles 倾斜摄影流式预算与运行态健康诊断
+  if (gisEnabled && gisConfig) {
+    const visibleTilesets = gisConfig.tilesetLayers.filter((l) => l.visible);
+    const lowSseLayers = visibleTilesets.filter((l) => l.maxScreenSpaceError < 8);
+    const highCacheLayers = visibleTilesets.filter((l) => l.maxCacheMiB > 512);
+    const totalConfiguredCacheMiB = visibleTilesets.reduce((s, l) => s + l.maxCacheMiB, 0);
+    const oversizedBasemapRadius =
+      gisConfig.basemap.visible && gisConfig.basemap.radiusMeters > 20_000;
+
+    const rtGis = runtimeTelemetry?.gis?.enabled ? runtimeTelemetry.gis : null;
+    const rtTilesetCachedMiB = rtGis?.tilesets?.cachedBytes
+      ? roundTo(rtGis.tilesets.cachedBytes / (1024 * 1024), 1)
+      : null;
+    const rtBasemapCachedMiB = rtGis?.basemap?.cachedBytes
+      ? roundTo(rtGis.basemap.cachedBytes / (1024 * 1024), 1)
+      : null;
+    const rtFailedBasemapTiles = rtGis?.basemap?.failedTileCount ?? 0;
+    const rtFailedTilesetTiles = rtGis?.tilesets?.failedTileCount ?? 0;
+    const totalFailedTiles = rtFailedBasemapTiles + rtFailedTilesetTiles;
+    const runtimeCacheHigh =
+      (rtTilesetCachedMiB !== null &&
+        totalConfiguredCacheMiB > 0 &&
+        rtTilesetCachedMiB >= Math.max(384, totalConfiguredCacheMiB * 0.9)) ||
+      (rtBasemapCachedMiB !== null && rtBasemapCachedMiB >= 220);
+
+    const canTuneGisConfig =
+      lowSseLayers.length > 0 ||
+      highCacheLayers.length > 0 ||
+      totalConfiguredCacheMiB > 1024 ||
+      oversizedBasemapRadius;
+
+    if (canTuneGisConfig || runtimeCacheHigh) {
+      const detailParts: string[] = [];
+      if (lowSseLayers.length > 0) {
+        detailParts.push(
+          `${lowSseLayers.length} 个 3D Tiles 图层的最大屏幕空间误差过低（SSE < 8：${lowSseLayers.map((l) => `${l.name}=${l.maxScreenSpaceError}`).join('、')}），迫使远景提前加载海量精细叶子 B3DM 瓦片`,
+        );
+      }
+      if (highCacheLayers.length > 0 || totalConfiguredCacheMiB > 1024) {
+        detailParts.push(
+          `可见 3D Tiles 显存缓存上限偏高（累计 ${totalConfiguredCacheMiB} MiB）`,
+        );
+      }
+      if (oversizedBasemapRadius) {
+        detailParts.push(
+          `瓦片底图覆盖半径达 ${gisConfig.basemap.radiusMeters} m（> 20 km）`,
+        );
+      }
+      if (runtimeCacheHigh) {
+        detailParts.push(
+          `视口实时 GIS 缓存占用较高（${[
+            rtBasemapCachedMiB !== null ? `底图 ${rtBasemapCachedMiB} MiB` : '',
+            rtTilesetCachedMiB !== null ? `倾斜摄影 ${rtTilesetCachedMiB} MiB` : '',
+          ]
+            .filter(Boolean)
+            .join('，')}）`,
+        );
+      }
+
+      findings.push({
+        id: 'gis_streaming_budget_overrun',
+        severity: lowSseLayers.some((l) => l.maxScreenSpaceError <= 4) ? 'high' : 'medium',
+        category: 'GIS 3D Tiles 与瓦片流式显存预算',
+        targetEntityIds: [],
+        targetLabel: `GIS 实景图层（3D Tiles ${visibleTilesets.length} 层）`,
+        detail: `${detailParts.join('；')}。`,
+        metricText: [
+          lowSseLayers.length > 0 ? `低 SSE ${lowSseLayers.length} 层` : '',
+          `缓存预算 ${totalConfiguredCacheMiB} MiB`,
+          rtTilesetCachedMiB !== null ? `实测 ${rtTilesetCachedMiB} MiB` : '',
+        ]
+          .filter(Boolean)
+          .join(' / '),
+        recommendation:
+          '建议将 3D Tiles 最大屏幕空间误差（maxScreenSpaceError）收敛至 16、单层缓存上限控制在 256–384 MiB，并将园区底图覆盖半径控制在 5000–15000 m。',
+        actionKind: canTuneGisConfig ? 'in_editor_safe' : 'asset_pipeline',
+      });
+
+      if (canTuneGisConfig) {
+        inEditorActions.push({
+          actionId: 'action_tune_gis_streaming_budget',
+          title: '收敛 GIS 3D Tiles 屏幕空间误差与流式缓存预算',
+          summary:
+            '将过低的 3D Tiles maxScreenSpaceError 提升至 16、单层超高缓存收敛至 384 MiB 并限制超大底图半径至 <=15km（原地热更新零重下，支持 Ctrl+Z 单步撤销）。',
+          toolName: SCENE_OPTIMIZATION_TOOL_NAMES.applyAction,
+          requiredFeatures: writeFeatures,
+          args: {
+            actionKind: 'tune_gis_streaming_budget',
+            targetMaxScreenSpaceError: 16,
+            targetMaxCacheMiB: 384,
+            targetBasemapRadiusMeters: 15_000,
+          },
+          targetCount: Math.max(1, lowSseLayers.length + highCacheLayers.length),
+        });
+      }
+    }
+
+    if (totalFailedTiles > 0) {
+      findings.push({
+        id: 'gis_failed_tiles_accumulation',
+        severity: totalFailedTiles >= 12 ? 'medium' : 'low',
+        category: 'GIS 瓦片网络/离线流式加载健康度',
+        targetEntityIds: [],
+        targetLabel: '当前运行态 GIS 图源',
+        detail: `视口实时监测到 GIS 失败瓦片堆积共 ${totalFailedTiles} 块（底图失败 ${rtFailedBasemapTiles} 块，3D Tiles 失败 ${rtFailedTilesetTiles} 块），已进入退避冷却队列。`,
+        metricText: `失败瓦片 ${totalFailedTiles} 块`,
+        recommendation:
+          '请核查底图 maxZoom 是否超出离线包实际最大层级、天地图 tk 或内网中台图源连通性，恢复后可在「场景设置 → 地理与 GIS」点击一键重试失败瓦片。',
+        actionKind: 'asset_pipeline',
+      });
+    }
   }
 
   if (cameraEntitiesWithClipWarning.length > 0) {
@@ -1121,20 +1283,23 @@ function computeSceneOptimizationMutation(
       });
     }
 
-    const targetDistance = sanitizeSceneViewDistance(
-      request.targetViewDistanceMeters ?? RECOMMENDED_MAX_VIEW_DISTANCE_METERS,
-    );
+    const gisActive = scene.sceneSettings.gis?.enabled === true;
     let nextCamera = scene.sceneSettings.camera;
-    if (scene.sceneSettings.camera.viewDistance > targetDistance) {
-      fieldDiffs.push({
-        path: 'sceneSettings.camera.viewDistance',
-        before: scene.sceneSettings.camera.viewDistance,
-        after: targetDistance,
-      });
-      nextCamera = {
-        ...scene.sceneSettings.camera,
-        viewDistance: targetDistance,
-      };
+    if (!gisActive || request.targetViewDistanceMeters !== undefined) {
+      const targetDistance = sanitizeSceneViewDistance(
+        request.targetViewDistanceMeters ?? RECOMMENDED_MAX_VIEW_DISTANCE_METERS,
+      );
+      if (scene.sceneSettings.camera.viewDistance > targetDistance) {
+        fieldDiffs.push({
+          path: 'sceneSettings.camera.viewDistance',
+          before: scene.sceneSettings.camera.viewDistance,
+          after: targetDistance,
+        });
+        nextCamera = {
+          ...scene.sceneSettings.camera,
+          viewDistance: targetDistance,
+        };
+      }
     }
 
     if (fieldDiffs.length === 0) {
@@ -1158,6 +1323,98 @@ function computeSceneOptimizationMutation(
       fieldDiffs,
       warnings,
       title: '优化离屏后处理采样与相机远裁剪视距',
+    };
+  }
+
+  if (request.actionKind === 'tune_gis_streaming_budget') {
+    const currentGis = normalizeSceneGisConfig(scene.sceneSettings.gis);
+    if (!currentGis || !currentGis.enabled) {
+      return {
+        nextScene: scene,
+        fieldDiffs,
+        warnings,
+        title: '收敛 GIS 3D Tiles 屏幕空间误差与流式缓存预算',
+      };
+    }
+
+    const nextGis = cloneSceneGisConfig(currentGis)!;
+    const targetSse = Math.max(8, Math.min(64, Math.round(request.targetMaxScreenSpaceError ?? 16)));
+    const targetCacheMiB = Math.max(64, Math.min(1024, Math.round(request.targetMaxCacheMiB ?? 384)));
+    const targetRadius = Math.max(
+      1000,
+      Math.min(30_000, Math.round(request.targetBasemapRadiusMeters ?? 15_000)),
+    );
+
+    nextGis.tilesetLayers = nextGis.tilesetLayers.map((layer, idx) => {
+      if (!layer.visible) return layer;
+      let updated = layer;
+      if (updated.maxScreenSpaceError < 8 && updated.maxScreenSpaceError < targetSse) {
+        fieldDiffs.push({
+          path: `sceneSettings.gis.tilesetLayers[${idx}].maxScreenSpaceError`,
+          before: updated.maxScreenSpaceError,
+          after: targetSse,
+        });
+        updated = { ...updated, maxScreenSpaceError: targetSse };
+      }
+      if (updated.maxCacheMiB > 512 && updated.maxCacheMiB > targetCacheMiB) {
+        fieldDiffs.push({
+          path: `sceneSettings.gis.tilesetLayers[${idx}].maxCacheMiB`,
+          before: updated.maxCacheMiB,
+          after: targetCacheMiB,
+        });
+        updated = { ...updated, maxCacheMiB: targetCacheMiB };
+      }
+      return updated;
+    });
+
+    // 若多层累计缓存 > 1024 MiB 且单层尚未触发 > 512，按单层 targetCacheMiB 适度收敛超过 targetCacheMiB 的可见层
+    const visibleTotalAfter = nextGis.tilesetLayers
+      .filter((l) => l.visible)
+      .reduce((s, l) => s + l.maxCacheMiB, 0);
+    if (visibleTotalAfter > 1024) {
+      nextGis.tilesetLayers = nextGis.tilesetLayers.map((layer, idx) => {
+        if (!layer.visible || layer.maxCacheMiB <= targetCacheMiB) return layer;
+        fieldDiffs.push({
+          path: `sceneSettings.gis.tilesetLayers[${idx}].maxCacheMiB`,
+          before: layer.maxCacheMiB,
+          after: targetCacheMiB,
+        });
+        return { ...layer, maxCacheMiB: targetCacheMiB };
+      });
+    }
+
+    if (nextGis.basemap.visible && nextGis.basemap.radiusMeters > 20_000 && nextGis.basemap.radiusMeters > targetRadius) {
+      fieldDiffs.push({
+        path: 'sceneSettings.gis.basemap.radiusMeters',
+        before: nextGis.basemap.radiusMeters,
+        after: targetRadius,
+      });
+      nextGis.basemap = {
+        ...nextGis.basemap,
+        radiusMeters: targetRadius,
+      };
+    }
+
+    if (fieldDiffs.length === 0) {
+      return {
+        nextScene: scene,
+        fieldDiffs,
+        warnings,
+        title: '收敛 GIS 3D Tiles 屏幕空间误差与流式缓存预算',
+      };
+    }
+
+    return {
+      nextScene: {
+        ...scene,
+        sceneSettings: {
+          ...scene.sceneSettings,
+          gis: nextGis,
+        },
+      },
+      fieldDiffs,
+      warnings,
+      title: '收敛 GIS 3D Tiles 屏幕空间误差与流式缓存预算',
     };
   }
 
@@ -1231,6 +1488,15 @@ export function previewSceneOptimizationAction(
       ? { skipSmallCastersMeters: request.skipSmallCastersMeters }
       : {}),
     ...(request.targetEntityIds ? { targetEntityIds: [...request.targetEntityIds] } : {}),
+    ...(request.targetMaxScreenSpaceError !== undefined
+      ? { targetMaxScreenSpaceError: request.targetMaxScreenSpaceError }
+      : {}),
+    ...(request.targetMaxCacheMiB !== undefined
+      ? { targetMaxCacheMiB: request.targetMaxCacheMiB }
+      : {}),
+    ...(request.targetBasemapRadiusMeters !== undefined
+      ? { targetBasemapRadiusMeters: request.targetBasemapRadiusMeters }
+      : {}),
   };
 
   return {
@@ -1261,6 +1527,7 @@ export function createSceneOptimizationCommand(
     trim_postprocess_and_view_distance: '智能体优化：优化后处理与相机视距',
     pause_day_night_for_bake: '智能体优化：关闭昼夜光照接管',
     downgrade_iframe_screens_to_texture: '智能体优化：内嵌大屏降级纹理渲染',
+    tune_gis_streaming_budget: '智能体优化：收敛 GIS 流式瓦片与显存预算',
   };
 
   return {
@@ -1329,6 +1596,7 @@ export const SCENE_OPTIMIZATION_TOOL_DEFINITIONS: readonly EditorAgentToolDefini
             'trim_postprocess_and_view_distance',
             'pause_day_night_for_bake',
             'downgrade_iframe_screens_to_texture',
+            'tune_gis_streaming_budget',
           ],
         },
         targetShadowQuality: {
@@ -1342,6 +1610,15 @@ export const SCENE_OPTIMIZATION_TOOL_DEFINITIONS: readonly EditorAgentToolDefini
           type: 'number',
         },
         skipSmallCastersMeters: {
+          type: 'number',
+        },
+        targetMaxScreenSpaceError: {
+          type: 'number',
+        },
+        targetMaxCacheMiB: {
+          type: 'number',
+        },
+        targetBasemapRadiusMeters: {
           type: 'number',
         },
         targetEntityIds: {
@@ -1374,6 +1651,7 @@ export const SCENE_OPTIMIZATION_TOOL_DEFINITIONS: readonly EditorAgentToolDefini
             'trim_postprocess_and_view_distance',
             'pause_day_night_for_bake',
             'downgrade_iframe_screens_to_texture',
+            'tune_gis_streaming_budget',
           ],
         },
         targetShadowQuality: {
@@ -1387,6 +1665,15 @@ export const SCENE_OPTIMIZATION_TOOL_DEFINITIONS: readonly EditorAgentToolDefini
           type: 'number',
         },
         skipSmallCastersMeters: {
+          type: 'number',
+        },
+        targetMaxScreenSpaceError: {
+          type: 'number',
+        },
+        targetMaxCacheMiB: {
+          type: 'number',
+        },
+        targetBasemapRadiusMeters: {
           type: 'number',
         },
         targetEntityIds: {

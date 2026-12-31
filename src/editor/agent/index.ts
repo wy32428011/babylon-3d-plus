@@ -1,6 +1,7 @@
 export * from './cad/index';
 export * from './cinematics/cinematicsPatrolEngine';
 export * from './diagnostics/index';
+export * from './gis/sceneGisCopilotEngine';
 export * from './layout/smartLayoutEngine';
 export * from './parametric/index';
 export * from './publish/publishReadinessAuditor';

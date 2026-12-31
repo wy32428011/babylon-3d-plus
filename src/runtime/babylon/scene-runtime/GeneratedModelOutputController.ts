@@ -10,7 +10,12 @@ import type { MeshKind, ModelAssetComponent, ModelGeneratorComponent, ModelGener
 import { BUILT_IN_BOX_SIZE_METERS, BUILT_IN_PLANE_SIZE_METERS, BUILT_IN_SPHERE_DIAMETER_METERS, getBuiltInMeshGroundOffsetMeters } from '../../../editor/model/builtInMeshGeometry';
 import { createModelAssetCode } from '../../../editor/model/SceneDocument';
 import { createId } from '../../../shared/ids';
-import { createDefaultTelemetryBinding, isAgvTelemetryDeviceType, type TelemetryBindingComponent } from '../../../editor/model/telemetryBinding';
+import {
+  createDefaultTelemetryBinding,
+  isAgvTelemetryDeviceType,
+  isGeoTelemetryCoordinateMode,
+  type TelemetryBindingComponent,
+} from '../../../editor/model/telemetryBinding';
 import { isAgvSpawnerTemplateEntity, resolveDeviceSpawnerTemplateDeviceType } from '../../../editor/model/deviceSpawner';
 import { createModelGeneratorTargetSignature, createRuntimeModelAssetFromTarget, resolveModelGeneratorCargoContactSupport, sanitizeModelAssetTemplate } from '../../../editor/model/modelGenerator';
 import { resolveModelGeneratorTargetFromSnapshot } from '../modelGeneratorRuntime';
@@ -1445,6 +1450,10 @@ export class GeneratedModelOutputController {
         timeoutSeconds: component.timeoutSeconds,
         deviceType,
         templateRules,
+        ...(component.coordinateMode ? { coordinateMode: component.coordinateMode } : {}),
+        ...(component.geoFields ? { geoFields: component.geoFields } : {}),
+        ...(component.geoTrackEnabled ? { geoTrackEnabled: true } : {}),
+        ...(component.geoGeofenceAlarmEnabled ? { geoGeofenceAlarmEnabled: true } : {}),
       });
     }
     this.deviceSpawnerRuntime.configure(configs);
@@ -1499,21 +1508,31 @@ export class GeneratedModelOutputController {
       assetCode,
     };
     const templateBinding = templateEntity.components.telemetryBinding;
-    const telemetryBinding: TelemetryBindingComponent | null = templateBinding
+    const baseBinding: TelemetryBindingComponent | null = templateBinding
       ? {
           ...(JSON.parse(JSON.stringify(templateBinding)) as TelemetryBindingComponent),
           ...(isAgvTelemetryDeviceType(spawner.deviceType) ? { deviceType: spawner.deviceType } : {}),
           assetCode,
         }
-      : spawner.deviceType
+      : spawner.deviceType || (spawner.coordinateMode && spawner.coordinateMode !== 'local-meters')
         ? {
             ...createDefaultTelemetryBinding(
-              spawner.deviceType,
+              spawner.deviceType || 'device',
               templateModelAsset.dataDrivenConfig?.device.modelForwardAxis,
             ),
             assetCode,
           }
         : null;
+    const spawnerUsesGeo = spawner.coordinateMode === 'geo-wgs84' || spawner.coordinateMode === 'geo-gcj02';
+    const telemetryBinding: TelemetryBindingComponent | null = baseBinding
+      ? {
+          ...baseBinding,
+          ...(spawnerUsesGeo ? { coordinateMode: spawner.coordinateMode } : {}),
+          ...(spawner.geoFields ? { geoFields: { ...baseBinding.geoFields, ...spawner.geoFields } } : {}),
+          ...(spawner.geoTrackEnabled ? { geoTrackEnabled: true } : {}),
+          ...(spawner.geoGeofenceAlarmEnabled ? { geoGeofenceAlarmEnabled: true } : {}),
+        }
+      : null;
     // 合成实体快照供驱动读取参数（shuttle/stacker 经 entitySnapshot 取 parameterValues）。
     const entitySnapshot: Entity = {
       ...(JSON.parse(JSON.stringify(templateEntity)) as Entity),
@@ -1650,7 +1669,7 @@ export class GeneratedModelOutputController {
    * 首帧驱动已在同一帧把它吸附到 MQTT 目标位，此时显示即直接出现在目标位、无模板位闪现。
    * 无有效快照的设备不会被驱动，按模板位姿显示（本就不产生位移）。
    */
-  public revealDrivenSpawnedDevices(): void {
+  public revealDrivenSpawnedDevices(options: { deferGeoModels?: boolean } = {}): void {
     if (this.spawnedDeviceRevealPending.size === 0) return;
     for (const key of [...this.spawnedDeviceRevealPending]) {
       const model = this.spawnedDeviceModels.get(key);
@@ -1659,6 +1678,10 @@ export class GeneratedModelOutputController {
         continue;
       }
       if (!model.assetHandle || !model.stackerTelemetryReady) continue;
+      // GPS 遥测运行时仍在按需动态加载时暂不揭示室外 GPS 产生器实例，避免模板原位闪现
+      if (options.deferGeoModels && isGeoTelemetryCoordinateMode(model.telemetryBinding?.coordinateMode)) {
+        continue;
+      }
       this.setSpawnedDeviceMeshesVisible(model, true);
       this.spawnedDeviceRevealPending.delete(key);
     }

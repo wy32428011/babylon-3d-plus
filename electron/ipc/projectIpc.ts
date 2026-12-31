@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { isSupportedSceneFileVersion } from '../shared/sceneFileVersion.js';
 import { dialog } from 'electron';
 import { editorIpc as ipcMain } from './trustedEditorIpc.js';
@@ -16,7 +17,7 @@ import type {
   SaveSceneResult,
   SelectProjectDirectoryResult,
 } from '../types.js';
-import { authorizeAssetFile, authorizeSceneFile, decodeAssetUrl, isAuthorizedAssetFile, isAuthorizedSceneFile, normalizeFilePath } from './assetRegistry.js';
+import { authorizeAssetFile, authorizeAssetRoot, authorizeSceneFile, decodeAssetUrl, isAuthorizedAssetFile, isAuthorizedSceneFile, normalizeFilePath } from './assetRegistry.js';
 import { isSupportedSceneFilePath } from './sceneFilePath.js';
 import { readUtf8File } from '../shared/strictUtf8.js';
 import { registerOpeningPackageIpc } from './openingPackageIpc.js';
@@ -470,9 +471,46 @@ function authorizeModelAssetsFromSceneContent(content: string): void {
       }
 
       authorizeSceneSkyboxFile(parsed.scene.sceneSettings.skybox);
+      authorizeSceneGisAssets(parsed.scene.sceneSettings.gis);
     }
   } catch {
     // 场景内容的完整格式校验由 renderer 的 SceneSerializer 负责；这里失败时只是不额外授权资源文件。
+  }
+}
+
+/** 登记场景 GIS 配置引用的受控本地离线瓦片目录、本地 tileset 目录与本地 GeoJSON 文件。 */
+function authorizeSceneGisAssets(value: unknown): void {
+  if (!isPlainObject(value)) return;
+  const basemap = value.basemap;
+  if (isPlainObject(basemap) && basemap.providerKind === 'offline-local-xyz' && typeof basemap.localRootUrl === 'string') {
+    try {
+      const dirPath = decodeAssetUrl(basemap.localRootUrl);
+      authorizeAssetRoot(dirPath);
+    } catch { /* 非 editor-asset://local/ 不予授权 */ }
+  }
+  if (Array.isArray(value.tilesetLayers)) {
+    for (const layer of value.tilesetLayers) {
+      if (!isPlainObject(layer) || layer.sourceKind !== 'local-file' || typeof layer.url !== 'string') continue;
+      try {
+        const filePath = decodeAssetUrl(layer.url);
+        if (filePath.toLowerCase().endsWith('.json')) {
+          authorizeAssetRoot(path.dirname(filePath));
+          authorizeAssetFile(filePath);
+        }
+      } catch { /* ignore */ }
+    }
+  }
+  if (Array.isArray(value.vectorLayers)) {
+    for (const layer of value.vectorLayers) {
+      if (!isPlainObject(layer) || layer.sourceKind !== 'local-file' || typeof layer.sourceUrl !== 'string') continue;
+      try {
+        const filePath = decodeAssetUrl(layer.sourceUrl);
+        const lower = filePath.toLowerCase();
+        if (lower.endsWith('.geojson') || lower.endsWith('.json')) {
+          authorizeAssetFile(filePath);
+        }
+      } catch { /* ignore */ }
+    }
   }
 }
 

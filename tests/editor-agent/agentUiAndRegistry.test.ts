@@ -2639,3 +2639,114 @@ test('CAD 框选完成后询问选模闭环：目录排序筛选、派发构建�
     '已有框选区时点击快捷工作流「按 CAD 摆模型」必须走模型选择询问弹窗，不得绕过用户直接自动摆放',
   );
 });
+
+test('GIS 实景配准：GisSetupPreviewCard SSR 零虚假健康分、快捷入口与本地回退工作流', async () => {
+  liteStoreMod.useAgentLicenseLiteStore.getState().setLicenseStatus(
+    makeLicenseSnapshot('ACTIVE', {
+      features: [
+        'agent.chat',
+        'agent.tools.write',
+        'agent.twin.wiring',
+        'agent.knowledge',
+      ],
+    }),
+  );
+
+  const gisAction = uiUtilsMod.QUICK_COPILOT_ACTIONS.find(
+    (item) => item.workflowId === 'gis_scene_setup',
+  );
+  assert.ok(gisAction, 'QUICK_COPILOT_ACTIONS 必须注册 gis_scene_setup');
+  assert.equal(gisAction.title, '🌍 GIS 实景配准');
+  assert.equal(gisAction.requiredFeature, 'agent.twin.wiring');
+
+  const sampleGisCard: EditorAgentUiCard = {
+    cardType: 'gis_setup_preview',
+    previewId: 'gis_ssr_01',
+    title: 'GIS 实景底图、中台图层与地理锚点配准方案',
+    summary: '已同步中台项目坐标并装配瓦片底图、3D Tiles 与地基挖洞',
+    valid: true,
+    anchorSource: 'platform_project_geo',
+    anchor: {
+      longitude: 120.1551,
+      latitude: 30.2741,
+      altitudeMeters: 12,
+      northYawDegrees: 0,
+      crs: 'GCJ02',
+    },
+    footprintSource: 'environment_bounds',
+    metrics: {
+      basemapLabel: '中台/同源瓦片底图',
+      tilesetLayerCount: 1,
+      vectorLayerCount: 1,
+      cutoutPolygonCount: 1,
+      flattenPolygonCount: 1,
+      extractedFenceCount: 2,
+      solarAzimuthDeg: 238.5,
+      solarElevationDeg: 68.2,
+    },
+    actionsSummary: [
+      {
+        category: 'anchor',
+        label: '同步中台项目地理锚点「杭州数字物流园」',
+        detail: '(120.155100°, 30.274100°), GCJ02',
+      },
+    ],
+    coordinateConversions: [
+      {
+        label: '一号门岗',
+        direction: 'geo_to_local',
+        wgs84: { longitude: 120.1506, latitude: 30.2765, altitudeMeters: 12 },
+        gcj02: { longitude: 120.1551, latitude: 30.2741, altitudeMeters: 12 },
+        localMeters: { x: 0, y: 0, z: 0 },
+      },
+    ],
+    warnings: [],
+    frozenPlan: { schema: 'zending.editor-agent.gis-setup-plan', version: 1 },
+  };
+
+  const html = renderToStaticMarkup(
+    React.createElement(cardsMod.EditorAgentCardRenderer, { card: sampleGisCard }),
+  );
+  assert.match(html, /data-agent-card="gis_setup_preview"/);
+  assert.match(html, /同步中台项目坐标/);
+  assert.match(html, /一号门岗/);
+  assert.doesNotMatch(html, /健康分|health\s*score/i);
+
+  const scene = sceneDocMod.createEmptySceneDocument();
+  const history = historyMod.createCommandHistory();
+  const fallbackRes = await registryMod.runLocalFallbackCopilotWorkflow(
+    {
+      workflowId: 'gis_scene_setup',
+      sessionId: 'ses_gis_fallback',
+    },
+    {
+      getSnapshot: () => ({
+        scene,
+        sceneSessionId: 'ss_gis_1',
+        history,
+        hierarchySelectionIds: [],
+        runtimeMode: 'edit',
+        environmentBounds: {
+          minimum: { x: -40, y: 0, z: -25 },
+          maximum: { x: 40, y: 12, z: 25 },
+        },
+      }),
+      commitSceneAndHistory: () => undefined,
+      loadPlatformGisCatalog: async () => ({
+        baseUrl: 'http://127.0.0.1:8000',
+        projectId: '1880000000000000001',
+        layers: [],
+        projectGeo: {
+          projectId: '1880000000000000001',
+          projectName: '测试园区',
+          longitude: 121.4998,
+          latitude: 31.2397,
+          altitudeMeters: 4.5,
+          crs: 'WGS84',
+        },
+      }),
+    },
+  );
+  assert.equal(fallbackRes.uiCards[0]?.cardType, 'gis_setup_preview');
+  assert.equal(fallbackRes.pendingConfirmation?.toolName, 'apply_scene_gis_setup_plan');
+});

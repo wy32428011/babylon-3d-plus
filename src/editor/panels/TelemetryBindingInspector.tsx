@@ -7,6 +7,7 @@ import {
 } from '../model/paintingLineLift';
 import {
   createDefaultTelemetryBinding,
+  isGeoTelemetryCoordinateMode,
   normalizeTelemetryBindingComponent,
 } from '../model/telemetryBinding';
 import { deviceTelemetryStore } from '../../runtime/mqtt/deviceTelemetry';
@@ -19,6 +20,8 @@ import { StackerMotionArrowsInspector } from './StackerMotionArrowsInspector';
 import { RgvMotionArrowsInspector } from './RgvMotionArrowsInspector';
 import { LiftMotionArrowsInspector } from './LiftMotionArrowsInspector';
 import { RobotJointCalibrationInspector } from './RobotJointCalibrationInspector';
+import { TelemetryGeoFieldsEditor } from './TelemetryGeoFieldsEditor';
+import { gisGeofenceAlarmStore } from '../../runtime/babylon/gis/gisGeofenceEvaluator';
 
 /** RGV 列绑定/提升机层绑定共用的目标选项：除自身外的 conveyor 设备。 */
 function buildConveyorTargetOptions(scene: SceneDocument, excludeEntityId: string): { id: string; name: string }[] {
@@ -184,6 +187,7 @@ function formatDiagnosticStatus(diagnostic: TelemetryRuntimeDiagnosticSnapshot |
 }
 
 const subscribeDiagnostics = (listener: () => void) => telemetryRuntimeDiagnosticsStore.subscribe(listener);
+const subscribeGeofenceAlarms = (listener: () => void) => gisGeofenceAlarmStore.subscribe(listener);
 
 /** 订阅运行时诊断和设备遥测，显示最新只读闭环状态。 */
 function TelemetryRuntimeDiagnosticsView(props: Pick<Props, 'entityId' | 'binding' | 'modelAssetCode'>) {
@@ -212,6 +216,11 @@ function TelemetryRuntimeDiagnosticsView(props: Pick<Props, 'entityId' | 'bindin
     subscribeDiagnostics,
     () => telemetryRuntimeDiagnosticsStore.getSnapshot(props.entityId),
     () => telemetryRuntimeDiagnosticsStore.getSnapshot(props.entityId),
+  );
+  const geofenceStatus = useSyncExternalStore(
+    subscribeGeofenceAlarms,
+    () => gisGeofenceAlarmStore.getSnapshot(props.entityId),
+    () => null,
   );
   const deviceSnapshot = useSyncExternalStore(
     subscribeSelectedTelemetry,
@@ -243,6 +252,14 @@ function TelemetryRuntimeDiagnosticsView(props: Pick<Props, 'entityId' | 'bindin
       ) : null}
       <div className="telemetry-runtime-fields-wrap"><span>标准化 fields</span><pre className="telemetry-runtime-fields">{formatFields(fields)}</pre></div>
       {(diagnostic?.message || deviceSnapshot?.message) ? <p className="muted">设备 message：{diagnostic?.message || deviceSnapshot?.message}</p> : null}
+      {geofenceStatus ? (
+        <p className={geofenceStatus.breached ? 'telemetry-runtime-error' : 'muted'}>
+          电子围栏：{geofenceStatus.breached ? '越界告警（位于全部围栏外）' : `正常（位于 ${geofenceStatus.insideFenceNames.join('、') || '围栏内'}）`}
+          {geofenceStatus.lastEvent
+            ? ` · 最近事件：${geofenceStatus.lastEvent.kind === 'enter' ? '进入' : '离开'}「${geofenceStatus.lastEvent.fenceName}」`
+            : ''}
+        </p>
+      ) : null}
       {diagnostic?.conflict ? <p className="telemetry-runtime-error">重复绑定冲突：同一 sourceId/deviceType/assetCode 命中多个模型，运行时已停止驱动。</p> : null}
       {errors.length > 0 ? <p className="telemetry-runtime-error">映射错误：{errors.join('；')}</p> : null}
     </div>
@@ -630,6 +647,7 @@ function PaintingLineLiftTelemetryEditor(props: {
 }
 
 /** 数据驱动 Inspector：编辑实体级 telemetryBinding 与实例校准，默认驱动映射由模型包声明。 */export function TelemetryBindingInspector(props: Props) {
+  const sceneGisEnabled = useEditorStore((state) => state.scene.sceneSettings.gis?.enabled === true);
   const binding = props.binding;
   const isPaintingLineLift = props.dataDrivenConfig?.device.devType === 'lift_tz';
   if (!binding) {
@@ -676,6 +694,15 @@ function PaintingLineLiftTelemetryEditor(props: {
       <label className="number-row"><span>expected(ms)</span><input type="number" disabled={props.disabled} min="1" value={binding.expectedIntervalMs} onChange={(event) => commit({ expectedIntervalMs: Number(event.target.value) })} /></label>
       <label className="number-row"><span>stale(ms)</span><input type="number" disabled={props.disabled} min="1" value={binding.staleAfterMs} onChange={(event) => commit({ staleAfterMs: Number(event.target.value) })} /></label>
       <p className="muted">deviceType：{binding.deviceType}（{binding.deviceType === 'lift_tz' ? '涂装线提升机 lift_tz 驱动' : '由模型包 dataDriven 声明，只读'}）</p>
+      <TelemetryGeoFieldsEditor
+        coordinateMode={binding.coordinateMode}
+        geoFields={binding.geoFields}
+        geoTrackEnabled={binding.geoTrackEnabled}
+        geoGeofenceAlarmEnabled={binding.geoGeofenceAlarmEnabled}
+        sceneGisEnabled={sceneGisEnabled}
+        disabled={props.disabled}
+        onChange={(patch) => commit(patch)}
+      />
       {props.secondAssetCodeRequired && !(binding.assetCode ?? props.modelAssetCode).trim() ? (
         <p className="telemetry-runtime-error">第二设备号未填写。请手动输入 assetCode；未填写前该逻辑设备不参与 MQTT 驱动。</p>
       ) : null}
@@ -689,13 +716,18 @@ function PaintingLineLiftTelemetryEditor(props: {
           onChange={(robotJointCalibration) => commit({ robotJointCalibration })}
         />
       ) : null}
-      {binding.deviceType.startsWith('agv') ? (
+      {(binding.deviceType.startsWith('agv') || isGeoTelemetryCoordinateMode(binding.coordinateMode)) ? (
         <>
           <label className="inspector-row">
-            <span>模型正方向轴</span>
+            <span>模型车头朝向轴</span>
             <select
+              aria-label="模型车头朝向轴"
               disabled={props.disabled}
-              value={binding.modelForwardAxis ?? props.dataDrivenConfig?.device.modelForwardAxis ?? 'x'}
+              value={
+                binding.modelForwardAxis
+                ?? props.dataDrivenConfig?.device.modelForwardAxis
+                ?? (binding.deviceType.startsWith('agv') ? 'x' : 'z')
+              }
               onChange={(event) => commit({ modelForwardAxis: event.target.value as TelemetryBindingComponent['modelForwardAxis'] })}
             >
               <option value="x">+X</option>
@@ -704,7 +736,11 @@ function PaintingLineLiftTelemetryEditor(props: {
               <option value="-z">-Z</option>
             </select>
           </label>
-          <p className="muted">模型包通过 dataDriven.device.modelForwardAxis 提供默认值，此处可校准当前模板实例。MQTT r=0 对应场景 +X，顺时针为正；x/y 当前直接驱动场景 X/Z，单位为米。</p>
+          <p className="muted">
+            {isGeoTelemetryCoordinateMode(binding.coordinateMode)
+              ? '用于室外 GPS/北斗航向角与位移推算朝向校准（AGV 默认 +X，普通车辆/设备默认 +Z）。'
+              : '模型包通过 dataDriven.device.modelForwardAxis 提供默认值，此处可校准当前模板实例。MQTT r=0 对应场景 +X，顺时针为正；x/y 当前直接驱动场景 X/Z，单位为米。'}
+          </p>
         </>
       ) : null}
       {binding.deviceType === 'rgv' ? (
@@ -907,6 +943,152 @@ function PaintingLineLiftTelemetryEditor(props: {
       ) : null}
       <TelemetryRuntimeDiagnosticsView entityId={props.entityId} binding={binding} modelAssetCode={props.modelAssetCode} />
       <SpecializedDataDrivenSummary config={props.dataDrivenConfig} />
+    </fieldset>
+  );
+}
+
+/** 普通非专用模型（卡车/无人机/船只/人员等 GLB）的室外 GPS/北斗定位配置面板；默认关闭且不写入场景 JSON。 */
+export function GenericGeoTelemetryInspector(props: {
+  entityId: string;
+  binding: TelemetryBindingComponent | undefined;
+  disabled: boolean;
+  modelAssetCode: string;
+  onChange: (binding: TelemetryBindingComponent | null) => void;
+}) {
+  const sceneGisEnabled = useEditorStore((state) => state.scene.sceneSettings.gis?.enabled === true);
+  const binding = props.binding;
+  const geoEnabled = Boolean(binding && isGeoTelemetryCoordinateMode(binding.coordinateMode));
+
+  function handleToggleGeo(enabled: boolean): void {
+    if (props.disabled) return;
+    if (!enabled) {
+      props.onChange(null);
+      return;
+    }
+    const next = normalizeTelemetryBindingComponent({
+      ...(binding ? cloneBinding(binding) : createDefaultTelemetryBinding('geo', 'z')),
+      enabled: true,
+      coordinateMode: 'geo-wgs84',
+      modelForwardAxis: binding?.modelForwardAxis ?? 'z',
+    });
+    if (next) props.onChange(next);
+  }
+
+  function commit(patch: Partial<TelemetryBindingComponent>): void {
+    if (!binding || props.disabled) return;
+    const merged = { ...cloneBinding(binding) };
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === undefined) {
+        delete (merged as Record<string, unknown>)[key];
+      } else {
+        (merged as Record<string, unknown>)[key] = value;
+      }
+    }
+    // 当普通非专用模型将定位坐标系切回本地米制时，清除绑定保持旧场景 JSON 洁净
+    if ('coordinateMode' in patch && patch.coordinateMode === undefined) {
+      props.onChange(null);
+      return;
+    }
+    const next = normalizeTelemetryBindingComponent(merged);
+    if (next) props.onChange(next);
+  }
+
+  return (
+    <fieldset className="transform-fieldset telemetry-binding-inspector">
+      <legend>室外 GPS / 北斗定位</legend>
+      <label className="mqtt-config-dialog-checkbox">
+        <input
+          aria-label="启用室外 GPS 定位"
+          type="checkbox"
+          disabled={props.disabled}
+          checked={geoEnabled}
+          onChange={(event) => handleToggleGeo(event.target.checked)}
+        />
+        启用室外 GPS / 北斗遥测驱动（默认关闭）
+      </label>
+
+      {!geoEnabled ? (
+        <p className="muted">
+          普通 3D 模型（如卡车、无人机、船舶、巡检人员）开启后可订阅 MQTT 经纬度实时驱动位姿、尾迹与电子围栏告警；关闭时不写入场景 JSON。
+        </p>
+      ) : binding ? (
+        <>
+          <label className="inspector-row">
+            <span>sourceId</span>
+            <input
+              disabled={props.disabled}
+              value={binding.sourceId}
+              onChange={(event) => commit({ sourceId: event.target.value })}
+            />
+          </label>
+          <label className="inspector-row">
+            <span>deviceType</span>
+            <input
+              disabled={props.disabled}
+              placeholder="默认 geo（须匹配 MQTT topic）"
+              value={binding.deviceType}
+              onChange={(event) => commit({ deviceType: event.target.value || 'geo' })}
+            />
+          </label>
+          <label className="inspector-row">
+            <span>assetCode 覆盖</span>
+            <input
+              disabled={props.disabled}
+              placeholder={props.modelAssetCode || '留空跟随资产编号'}
+              value={binding.assetCode ?? ''}
+              onChange={(event) => commit({ assetCode: event.target.value || undefined })}
+            />
+          </label>
+          <label className="number-row">
+            <span>expected(ms)</span>
+            <input
+              type="number"
+              disabled={props.disabled}
+              min="1"
+              value={binding.expectedIntervalMs}
+              onChange={(event) => commit({ expectedIntervalMs: Number(event.target.value) })}
+            />
+          </label>
+          <label className="number-row">
+            <span>stale(ms)</span>
+            <input
+              type="number"
+              disabled={props.disabled}
+              min="1"
+              value={binding.staleAfterMs}
+              onChange={(event) => commit({ staleAfterMs: Number(event.target.value) })}
+            />
+          </label>
+          <label className="inspector-row">
+            <span>模型车头朝向轴</span>
+            <select
+              aria-label="模型车头朝向轴"
+              disabled={props.disabled}
+              value={binding.modelForwardAxis ?? 'z'}
+              onChange={(event) => commit({ modelForwardAxis: event.target.value as TelemetryBindingComponent['modelForwardAxis'] })}
+            >
+              <option value="z">+Z（常规 GLB 前向）</option>
+              <option value="-z">-Z</option>
+              <option value="x">+X</option>
+              <option value="-x">-X</option>
+            </select>
+          </label>
+          <TelemetryGeoFieldsEditor
+            coordinateMode={binding.coordinateMode}
+            geoFields={binding.geoFields}
+            geoTrackEnabled={binding.geoTrackEnabled}
+            geoGeofenceAlarmEnabled={binding.geoGeofenceAlarmEnabled}
+            sceneGisEnabled={sceneGisEnabled}
+            disabled={props.disabled}
+            onChange={(patch) => commit(patch)}
+          />
+          <TelemetryRuntimeDiagnosticsView
+            entityId={props.entityId}
+            binding={binding}
+            modelAssetCode={props.modelAssetCode}
+          />
+        </>
+      ) : null}
     </fieldset>
   );
 }

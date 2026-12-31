@@ -19,6 +19,13 @@ const EXCLUDED_FILE_NAMES = new Set([
 
 function inferCategory(fileName, title, body) {
   const hay = `${fileName} ${title} ${body.slice(0, 240)}`.toLowerCase();
+  if (
+    /\bgis\b|3d-?tiles?\b|\btilesets?\b|\bb3dm\b|\bgeojson\b|\bwgs-?84\b|\bgcj-?02\b|\becef\b|\bgeofence\b|\bbasemap\b|瓦片底图|离线瓦片|倾斜摄影|经纬度|地理锚点|电子围栏/.test(
+      hay,
+    )
+  ) {
+    return 'gis_spatial';
+  }
   if (/cad|dxf|agv-map|agv-dxf|unit|米制/.test(hay)) return 'cad_units';
   if (/parametric|authoring|workbench|generator|parameter/.test(hay)) return 'parametric';
   if (/lighting|hybrid-lighting|shadow|skybox|bake|cycles|ibl/.test(hay)) return 'hybrid_lighting';
@@ -114,7 +121,7 @@ function splitMarkdownIntoChunks(fileName, content) {
       tags: extractTags(fileName, fullTitle, truncated),
       content: truncated,
     });
-    if (idx >= 3) break;
+    if (idx >= 10) break;
   }
 
   return out;

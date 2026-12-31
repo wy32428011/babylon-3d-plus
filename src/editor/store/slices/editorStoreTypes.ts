@@ -258,6 +258,28 @@ export type EditorState = {
     next: SceneSlotInteractionSettings | null,
     label?: string,
   ) => void;
+  updateSceneGisConfig: (
+    next: import('../../model/sceneGis').SceneGisConfig | null,
+    label?: string,
+  ) => void;
+  syncSceneGisSolarAngles: (solar: {
+    sceneAzimuthDegrees: number;
+    elevationDegrees: number;
+    isDaylight: boolean;
+  }) => {
+    ok: boolean;
+    message: string;
+    azimuthDegrees?: number;
+    elevationDegrees?: number;
+  };
+  createLightWallFencesFromGisPolygons: (
+    polygons: ReadonlyArray<{
+      name: string;
+      points: ReadonlyArray<{ x: number; z: number }>;
+      center: { x: number; z: number };
+    }>,
+    options?: { height?: number; color?: string; opacity?: number; elevation?: number },
+  ) => number;
   requestOpeningAnimationPreview: (action: OpeningAnimationPreviewRequest['action']) => void;
   consumeOpeningAnimationPreviewRequest: (requestId: string, sceneSessionId: string) => void;
   regionViewRequest: RegionViewRequest | null;
