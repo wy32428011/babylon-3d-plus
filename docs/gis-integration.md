@@ -152,6 +152,8 @@ ZENDING 3D EDITOR 支持在工业厂房/仓储数字孪生场景中融合真实�
   - **大视距豁免与瓦片流式预算收敛（`sceneOptimizationAdvisor.ts`）**：启用 GIS 时豁免室内 `4000m` `viewDistance` 裁剪误报；联合 `runtimeTelemetry.gis` 诊断 3D Tiles 过低屏幕空间误差（`SSE < 8`）、显存缓存超限与失败瓦片堆积，提供单步可撤的 `tune_gis_streaming_budget` 收敛动作。
 - **双层知识库 `'gis_spatial'` 知识域**：内置知识编译器（单文档最高 10 节切片）与私有知识库弹窗完整接入 `'gis_spatial'` 分类及核心红线。
 
+- **面板内置使用说明与全流程图标 Tip**：`SceneGisPanel` 顶部内置可折叠「GIS 使用说明」速查卡片（涵盖 4 步快速上手、视口测量、室外 GPS / 电子围栏、地理飞行开场、中台图层/AI 配准与发布防踩坑），并在地理锚点、中台图层、瓦片底图、3D Tiles、GeoJSON、`TelemetryGeoFieldsEditor`（室外 GPS / 北斗）及 `SceneOpeningAnimationPanel`（`gis-fly-in`）等关键分区与参数旁接入通用轻量 `HelpTip`（`src/editor/ui/HelpTip.tsx`）图标提示，支持悬停、聚焦与点击锁定，且在只读/运行预览态下保持可随时查阅。
+
 ## 验证入口与限制说明
 
 - **领域单元测试**（已纳入 `npm test` core 组）：

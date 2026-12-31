@@ -587,7 +587,7 @@
 | tests/gis/b3dmParser.test.ts | Node 测试候选 | test、test:ci、test:gis | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/gis/geoTransform.test.ts | Node 测试候选 | test、test:ci、test:gis | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/gis/gisPhase3Capabilities.test.ts | NullEngine | test、test:ci、test:gis | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
-| tests/gis/gisRefinement.test.ts | NullEngine | test、test:ci、test:gis | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
+| tests/gis/gisRefinement.test.ts | NullEngine；包含文件/源码断言候选 | test、test:ci、test:gis | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/gis/gisRuntime.test.ts | NullEngine；包含文件/源码断言候选 | test、test:ci、test:gis | 未证明跨平台 | Node 原生 transform-types；含全局状态/环境变量；保留独立进程；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/gis/sceneGisDocument.test.ts | Node 测试候选 | test、test:ci、test:gis | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/license/editorLicenseIpcGuard.test.ts | 包含文件/源码断言候选 | test、test:ci、test:license | 未证明跨平台 | Node 原生 strip-types；含全局状态/环境变量；保留独立进程；引用 dist-electron；核对 build:electron 前置；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |

@@ -1030,3 +1030,198 @@ test('P0-12/13 + P1-5：中台双态 URL、ApiResult 严格校验、focusGeoPoin
     engine.dispose();
   }
 });
+
+test('GIS 面板内置可折叠使用说明与全流程图标 Tip，且运行预览态保持可查看', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { createRequire } = await import('node:module');
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const ts = (await import('typescript')).default;
+
+  const req = createRequire(import.meta.url);
+
+  async function compileTsxModule(relativePath: string, mocks: Record<string, unknown>) {
+    const source = await readFile(new URL(relativePath, import.meta.url), 'utf8');
+    const transpiled = ts.transpileModule(source, {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+        jsx: ts.JsxEmit.ReactJSX,
+        esModuleInterop: true,
+      },
+    }).outputText;
+    const mod: { exports: Record<string, unknown> } = { exports: {} };
+    new Function('require', 'module', 'exports', transpiled)(
+      (id: string) => (id in mocks ? mocks[id] : req(id)),
+      mod,
+      mod.exports,
+    );
+    return mod.exports;
+  }
+
+  const helpTipExports = await compileTsxModule('../../src/editor/ui/HelpTip.tsx', {
+    './HelpTip.css': {},
+  });
+  const HelpTip = helpTipExports.HelpTip as React.ComponentType<{
+    label: string;
+    title?: string;
+    children: React.ReactNode;
+    variant?: 'info' | 'help';
+  }>;
+
+  // 1. HelpTip 无障碍与原生 Popover 契约
+  const tipHtml = renderToStaticMarkup(
+    React.createElement(HelpTip, { label: '测试提示', title: '提示标题' }, '提示正文'),
+  );
+  assert.match(tipHtml, /aria-label="测试提示"/);
+  assert.match(tipHtml, /aria-expanded="false"/);
+  assert.match(tipHtml, /popovertarget="help-tip-/i);
+  assert.match(tipHtml, /popovertargetaction="show"/i);
+  assert.match(tipHtml, /role="tooltip"/);
+  assert.match(tipHtml, /popover="(auto|hint)"/);
+  assert.ok(tipHtml.includes('提示标题'));
+  assert.ok(tipHtml.includes('提示正文'));
+  assert.doesNotMatch(tipHtml, /\bdisabled\b/);
+
+  // 2. SceneGisPanel：未启用 GIS + 运行预览态仍显示可折叠「GIS 使用说明」与非禁用图标 Tip
+  const collapsibleExports = await compileTsxModule('../../src/editor/ui/CollapsibleFieldset.tsx', {
+    './CollapsibleFieldset.css': {},
+  });
+  const sceneGisModel = await import('../../src/editor/model/sceneGis.ts');
+  const sceneGisPresets = await import('../../src/editor/model/sceneGisPresets.ts');
+  const sceneGisFenceExtract = await import('../../src/editor/model/sceneGisFenceExtract.ts');
+  const sceneGisPlatformLayers = await import('../../src/editor/model/sceneGisPlatformLayers.ts');
+  const geoTransform = await import('../../electron/shared/geoTransform.ts');
+  const editorAssetUrl = await import('../../src/runtime/assets/editorAssetUrl.ts');
+  const gisViewportToolState = await import('../../src/editor/panels/gisViewportToolState.ts');
+
+  const createStoreMock = (gisConfig: unknown, runtimeMode: 'edit' | 'preview') => {
+    const storeState = {
+      scene: { sceneSettings: { gis: gisConfig } },
+      runtimeMode,
+      environmentRuntimeSnapshot: { bounds: null },
+      updateSceneGisConfig: () => {},
+      syncSceneGisSolarAngles: () => {},
+      createLightWallFencesFromGisPolygons: () => 0,
+      pushLog: () => {},
+    };
+    return {
+      useEditorStore: (selector: (s: typeof storeState) => unknown) => selector(storeState),
+    };
+  };
+
+  const renderGisPanel = async (gisConfig: unknown, runtimeMode: 'edit' | 'preview') => {
+    const panelExports = await compileTsxModule('../../src/editor/panels/SceneGisPanel.tsx', {
+      '../model/sceneGis': sceneGisModel,
+      '../model/sceneGisPresets': sceneGisPresets,
+      '../model/sceneGisFenceExtract': sceneGisFenceExtract,
+      '../model/sceneGisPlatformLayers': sceneGisPlatformLayers,
+      '../../../electron/shared/geoTransform.ts': geoTransform,
+      '../../runtime/assets/editorAssetUrl': editorAssetUrl,
+      '../store/editorStore': createStoreMock(gisConfig, runtimeMode),
+      '../ui/CollapsibleFieldset': collapsibleExports,
+      '../ui/HelpTip': helpTipExports,
+      './gisViewportToolState': gisViewportToolState,
+      './SceneGisPanel.css': {},
+    });
+    const SceneGisPanel = panelExports.SceneGisPanel as React.ComponentType<{ readOnly?: boolean }>;
+    return renderToStaticMarkup(React.createElement(SceneGisPanel, { readOnly: runtimeMode === 'preview' }));
+  };
+
+  const previewDisabledHtml = await renderGisPanel(undefined, 'preview');
+  assert.match(previewDisabledHtml, /<details class="gis-guide-details">/);
+  assert.ok(previewDisabledHtml.includes('GIS 使用说明'));
+  assert.ok(previewDisabledHtml.includes('4 步上手'));
+  assert.ok(previewDisabledHtml.includes('发布防踩坑'));
+  assert.match(previewDisabledHtml, /aria-label="启用 GIS 融合说明"/);
+  assert.match(previewDisabledHtml, /aria-label="视口地理测量工具说明"/);
+  // 图标 Tip 按钮在预览只读态也不应被 disabled，保证随时可点开查看说明
+  assert.doesNotMatch(previewDisabledHtml, /class="help-tip-trigger[^"]*"[^>]*disabled/);
+
+  // 3. 启用 GIS 且含 3D Tiles 与 GeoJSON 图层时，各分区与关键参数均展示对应图标 Tip
+  const enabledConfig = createDefaultSceneGisConfig(true);
+  enabledConfig.tilesetLayers = [
+    {
+      id: 'ts-1',
+      name: '周边倾斜摄影',
+      visible: true,
+      sourceKind: 'local-file',
+      url: 'editor-asset://local/park/tileset.json',
+      geoAlignMode: 'auto-anchor',
+      sourceUpAxis: 'z-up',
+      offsetMeters: { x: 0, y: 0, z: 0 },
+      yawDegrees: 0,
+      scale: 1,
+      maxScreenSpaceError: 16,
+      maxCacheMiB: 256,
+    },
+  ];
+  enabledConfig.vectorLayers = [
+    {
+      id: 'vec-1',
+      name: '园区围栏',
+      visible: true,
+      sourceKind: 'url',
+      sourceUrl: '/api/v1/gis/layers/1/geojson',
+      crs: 'WGS84',
+      elevationOffsetMeters: 0.1,
+      style: { ...sceneGisModel.DEFAULT_GIS_VECTOR_LAYER_STYLE },
+    },
+  ];
+  const enabledHtml = await renderGisPanel(enabledConfig, 'edit');
+  for (const label of [
+    '地理锚点说明',
+    '一键试跑 GPS 轨迹说明',
+    '锚点坐标系说明',
+    '正北偏角 (°)说明',
+    '从中台选择 GIS 图层说明',
+    '瓦片底图说明',
+    '瓦片来源模式说明',
+    '工业色调滤镜说明',
+    '底图地基挖洞说明',
+    '3D Tiles 倾斜摄影说明',
+    '发布态 URL说明',
+    'SSE 误差阈值说明',
+    '倾斜摄影地基压平说明',
+    'GeoJSON 矢量图层说明',
+    '允许点击查属性说明',
+    '面渲染模式说明',
+    '转为独立光墙围栏说明',
+  ]) {
+    assert.ok(enabledHtml.includes(`aria-label="${label}"`), `缺少图标 Tip：${label}`);
+  }
+
+  // 4. TelemetryGeoFieldsEditor 室外 GPS 定位图标 Tip
+  const telemetryGeoExports = await compileTsxModule('../../src/editor/panels/TelemetryGeoFieldsEditor.tsx', {
+    '../ui/HelpTip': helpTipExports,
+  });
+  const TelemetryGeoFieldsEditor = telemetryGeoExports.TelemetryGeoFieldsEditor as React.ComponentType<{
+    coordinateMode?: 'local-meters' | 'geo-wgs84' | 'geo-gcj02';
+    geoFields?: Record<string, string>;
+    geoTrackEnabled?: boolean;
+    geoGeofenceAlarmEnabled?: boolean;
+    sceneGisEnabled: boolean;
+    disabled: boolean;
+    onChange: () => void;
+  }>;
+  const geoFieldsHtml = renderToStaticMarkup(
+    React.createElement(TelemetryGeoFieldsEditor, {
+      coordinateMode: 'geo-wgs84',
+      geoFields: undefined,
+      geoTrackEnabled: true,
+      geoGeofenceAlarmEnabled: true,
+      sceneGisEnabled: true,
+      disabled: false,
+      onChange: () => {},
+    }),
+  );
+  for (const label of [
+    '室外定位坐标系说明',
+    'GPS 经纬度与航向字段映射说明',
+    '航向字段说明',
+    '运行时轨迹尾迹说明',
+    '电子围栏越界告警说明',
+  ]) {
+    assert.ok(geoFieldsHtml.includes(`aria-label="${label}"`), `室外 GPS 表单缺少图标 Tip：${label}`);
+  }
+});

@@ -1,0 +1,235 @@
+/* ============================================================================
+ * GIS 地理与实景融合面板样式（使用说明折叠卡、带图标 Tip 的表单行与分区头）
+ * ============================================================================ */
+
+.scene-gis-panel .inspector-row {
+  grid-template-columns: minmax(96px, 44%) minmax(0, 1fr);
+}
+
+.scene-gis-panel .gis-field-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  color: var(--prism-text-primary, #d7d7d7);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.scene-gis-panel .gis-field-label > label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.scene-gis-panel .gis-section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 5px 8px;
+  border: 1px solid var(--prism-border-subtle, rgb(148 179 219 / 16%));
+  border-radius: var(--prism-radius-sm, 5px);
+  color: var(--prism-text-primary, #e6eef9);
+  background: var(--prism-surface-well, #141c28);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.scene-gis-panel .gis-section-heading-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.scene-gis-panel .gis-section-icon {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  color: var(--prism-spatial, #38bdf8);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6px;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.scene-gis-panel .gis-toolbar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--prism-text-secondary, #98acc7);
+}
+
+.scene-gis-panel .gis-inline-action-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.scene-gis-panel .gis-inline-action-group > button {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 可折叠「GIS 使用说明」速查卡片（原生 details/summary + 现代展开过渡） */
+.gis-guide-details {
+  border: 1px solid rgb(56 189 248 / 26%);
+  border-radius: var(--prism-radius-md, 8px);
+  background: linear-gradient(180deg, rgb(22 35 52 / 92%), rgb(16 24 37 / 88%));
+  overflow: hidden;
+}
+
+.gis-guide-summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 9px;
+  list-style: none;
+  color: #bae6fd;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.gis-guide-summary::-webkit-details-marker {
+  display: none;
+}
+
+.gis-guide-summary:hover {
+  color: #e0f2fe;
+  background: rgb(56 189 248 / 12%);
+}
+
+.gis-guide-summary:focus-visible {
+  outline: 2px solid var(--prism-spatial, #38bdf8);
+  outline-offset: -2px;
+}
+
+.gis-guide-chevron {
+  flex-shrink: 0;
+  width: 12px;
+  height: 12px;
+  color: var(--prism-spatial, #38bdf8);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8px;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transform: rotate(-90deg);
+}
+
+.gis-guide-details[open] > .gis-guide-summary .gis-guide-chevron {
+  transform: rotate(0deg);
+}
+
+.gis-guide-book-icon {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  color: var(--prism-spatial, #38bdf8);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.65px;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.gis-guide-badge {
+  margin-left: auto;
+  padding: 1px 6px;
+  border: 1px solid rgb(56 189 248 / 28%);
+  border-radius: 999px;
+  color: #7dd3fc;
+  background: rgb(56 189 248 / 12%);
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.gis-guide-content {
+  display: grid;
+  gap: 8px;
+  padding: 0 10px 10px;
+  border-top: 1px solid rgb(148 179 219 / 14%);
+  color: #cbd5e1;
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.gis-guide-details::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+.gis-guide-details:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .gis-guide-chevron {
+    transition: transform 200ms var(--prism-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .gis-guide-details::details-content {
+    transition: block-size 220ms ease, content-visibility 220ms ease;
+    transition-behavior: allow-discrete;
+  }
+}
+
+.gis-guide-block {
+  padding-top: 8px;
+}
+
+.gis-guide-block + .gis-guide-block {
+  border-top: 1px dashed rgb(148 179 219 / 16%);
+}
+
+.gis-guide-block-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 4px;
+  color: #e2e8f0;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.gis-guide-steps,
+.gis-guide-list {
+  margin: 0;
+  padding-left: 16px;
+}
+
+.gis-guide-steps li + li,
+.gis-guide-list li + li {
+  margin-top: 3px;
+}
+
+.gis-guide-steps strong,
+.gis-guide-list strong {
+  color: #f1f5f9;
+}
+
+.gis-guide-warn {
+  padding: 6px 8px;
+  border: 1px solid rgb(251 191 36 / 30%);
+  border-radius: 6px;
+  color: #fde68a;
+  background: rgb(251 191 36 / 9%);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.gis-guide-warn strong {
+  color: #fef08a;
+}

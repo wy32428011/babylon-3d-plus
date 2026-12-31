@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   GIS_FLY_IN_MAX_ALTITUDE_METERS,
   GIS_FLY_IN_MAX_DURATION_SECONDS,
@@ -14,8 +14,10 @@ import {
 import { OpeningPackagePanel } from '../opening/OpeningPackagePanel';
 import { useEditorStore } from '../store/editorStore';
 import { CollapsibleFieldset } from '../ui/CollapsibleFieldset';
+import { HelpTip } from '../ui/HelpTip';
 
 function GisFlyInOpeningEditor({ disabled }: { disabled: boolean }) {
+  const idPrefix = useId();
   const stored = useEditorStore((state) => state.scene.sceneSettings.openingAnimation);
   const gisConfig = useEditorStore((state) => state.scene.sceneSettings.gis);
   const update = useEditorStore((state) => state.updateSceneOpeningAnimation);
@@ -66,16 +68,25 @@ function GisFlyInOpeningEditor({ disabled }: { disabled: boolean }) {
         基于真实经纬度与 Web Mercator 投影执行“高空全景 + 发光飞线 → 平滑俯冲下钻项目锚点 → 柔和淡出衔接 3D 视角”；离线无瓦片时自动回退科技经纬网与国界/省界轮廓。
       </p>
 
-      <label className="inspector-row">
-        <span>启用地理飞行开场</span>
+      <div className="inspector-row">
+        <span className="help-tip-label">
+          <label htmlFor={`${idPrefix}-flyin-enabled`}>启用地理飞行开场</label>
+          <HelpTip label="动态地理飞行开场说明" title="动态地理飞行下钻（gis-fly-in）">
+            <p>
+              进入发布后的数字孪生场景时，先从高空展示全球/区域飞线，再平滑俯冲到工厂锚点并柔和淡出衔接 3D
+              主视角；无需外部开场包，纯离线无瓦片时会自动回退内置经纬网与国界/省界轮廓，绝不白屏。
+            </p>
+          </HelpTip>
+        </span>
         <input
+          id={`${idPrefix}-flyin-enabled`}
           aria-label="启用地理飞行开场"
           type="checkbox"
           disabled={disabled}
           checked={isActiveTemplate && stored?.enabled === true}
           onChange={(event) => commitGisFlyIn({}, event.target.checked)}
         />
-      </label>
+      </div>
 
       <label className="inspector-row">
         <span>主标题</span>
@@ -138,9 +149,17 @@ function GisFlyInOpeningEditor({ disabled }: { disabled: boolean }) {
         </select>
       </label>
 
-      <label className="number-row">
-        <span>目标经度 (留空复用锚点)</span>
+      <div className="number-row">
+        <span className="help-tip-label">
+          <label htmlFor={`${idPrefix}-flyin-lng`}>目标经度 (留空复用锚点)</label>
+          <HelpTip label="飞行落点复用说明" title="自动复用场景 GIS 锚点">
+            <p>
+              目标经度、纬度留空时，会自动沿用下方「地理与 GIS（实景融合）」中配置的地理锚点；如希望飞向独立指定位置，直接填写目标经纬度即可覆盖。
+            </p>
+          </HelpTip>
+        </span>
         <input
+          id={`${idPrefix}-flyin-lng`}
           type="number"
           disabled={disabled}
           min={-180}
@@ -153,7 +172,7 @@ function GisFlyInOpeningEditor({ disabled }: { disabled: boolean }) {
             commitGisFlyIn({ targetLongitude: raw === '' ? undefined : Number(raw) });
           }}
         />
-      </label>
+      </div>
 
       <label className="number-row">
         <span>目标纬度 (留空复用锚点)</span>

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import {
   DEFAULT_GIS_VECTOR_LAYER_STYLE,
   createDefaultSceneGisConfig,
@@ -30,6 +30,8 @@ import type {
 } from '../../runtime/babylon/gis/GisGeoTelemetrySimulator';
 import { useEditorStore } from '../store/editorStore';
 import { CollapsibleFieldset } from '../ui/CollapsibleFieldset';
+import { HelpTip } from '../ui/HelpTip';
+import './SceneGisPanel.css';
 import {
   dispatchGisPanelRuntimeAction,
   getGisPlatformBaseUrlSnapshot,
@@ -87,7 +89,132 @@ const SAMPLE_INLINE_GEOJSON = (anchor: GisGeoAnchor): string => {
   );
 };
 
+function GisSectionHeading({
+  icon,
+  title,
+  tipLabel,
+  tipTitle,
+  tip,
+}: {
+  icon: ReactNode;
+  title: ReactNode;
+  tipLabel: string;
+  tipTitle: string;
+  tip: ReactNode;
+}) {
+  return (
+    <div className="gis-section-heading">
+      <span className="gis-section-heading-main">
+        {icon}
+        <span>{title}</span>
+      </span>
+      <HelpTip label={tipLabel} title={tipTitle}>
+        {tip}
+      </HelpTip>
+    </div>
+  );
+}
+
+function GisFieldRow({
+  label,
+  htmlFor,
+  tipLabel,
+  tipTitle,
+  tip,
+  children,
+}: {
+  label: string;
+  htmlFor?: string;
+  tipLabel?: string;
+  tipTitle?: string;
+  tip?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <div className="inspector-row">
+      <span className="gis-field-label">
+        {htmlFor ? <label htmlFor={htmlFor}>{label}</label> : <span>{label}</span>}
+        {tip ? (
+          <HelpTip label={tipLabel ?? `${label}说明`} title={tipTitle ?? label}>
+            {tip}
+          </HelpTip>
+        ) : null}
+      </span>
+      {children}
+    </div>
+  );
+}
+
+function GisUsageGuide() {
+  return (
+    <details className="gis-guide-details">
+      <summary className="gis-guide-summary">
+        <svg className="gis-guide-chevron" viewBox="0 0 12 12" aria-hidden="true" focusable="false">
+          <path d="m3 4.5 3 3 3-3" />
+        </svg>
+        <svg className="gis-guide-book-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <path d="M2.5 3.2A1.7 1.7 0 0 1 4.2 1.5H8v12H4.2a1.7 1.7 0 0 0-1.7 1.5V3.2Z" />
+          <path d="M13.5 3.2a1.7 1.7 0 0 0-1.7-1.7H8v12h3.8a1.7 1.7 0 0 1 1.7 1.5V3.2Z" />
+        </svg>
+        <span>GIS 使用说明</span>
+        <span className="gis-guide-badge">4 步上手</span>
+      </summary>
+      <div className="gis-guide-content">
+        <div className="gis-guide-block">
+          <div className="gis-guide-block-title">快速配置 4 步（所有操作支持 Ctrl+Z 撤销）</div>
+          <ol className="gis-guide-steps">
+            <li>
+              <strong>钉地理锚点</strong>：勾选「启用 GIS 融合」，填写厂房原点 <code>(0,0,0)</code>{' '}
+              的经纬度、海拔、正北偏角与坐标系（GPS/天地图选 <code>WGS-84</code>，高德选{' '}
+              <code>GCJ-02</code>），可按时刻一键同步真实太阳光。
+            </li>
+            <li>
+              <strong>铺瓦片底图</strong>：开启「显示瓦片底图」，选用内置预设、本地离线{' '}
+              <code>{'{z}/{x}/{y}'}</code> 目录，或点「拉取中台 GIS 图层」一键填入；若底图穿透厂房地面，点「按环境包围盒地基挖洞」。
+            </li>
+            <li>
+              <strong>叠 3D Tiles 倾斜摄影</strong>：添加中台/公网 URL 或本地{' '}
+              <code>tileset.json</code>（支持 <code>.glb</code>/<code>.gltf</code>/
+              <code>.b3dm</code>）；粗糙航拍网格遮挡厂房时点「按环境包围盒压平」。
+            </li>
+            <li>
+              <strong>加 GeoJSON 矢量与围栏</strong>：导入 <code>.geojson</code>{' '}
+              或添加园区围栏示例，支持贴地着色、3D 白模挤出与动态光墙围栏，可一键转为独立可编辑光墙实体。
+            </li>
+          </ol>
+        </div>
+
+        <div className="gis-guide-block">
+          <div className="gis-guide-block-title">联动玩法与快捷入口</div>
+          <ul className="gis-guide-list">
+            <li>
+              <strong>视口测量</strong>：使用下方拾取/测距/测面按钮在画面左键点选，按{' '}
+              <code>Backspace</code> 或短右键撤销上一点，<code>Esc</code> 退出。
+            </li>
+            <li>
+              <strong>室外 GPS / 北斗与电子围栏</strong>：选中车辆或设备产生器，在右侧 Inspector 的「室外 GPS / 北斗定位」切为{' '}
+              <code>WGS-84</code> / <code>GCJ-02</code> 并开启轨迹与围栏告警；点击顶部「运行预览」后，可点下方「一键试跑 GPS 轨迹」免 MQTT 体验。
+            </li>
+            <li>
+              <strong>地理飞行开场</strong>：在上方「开场动画」中切换为「动态地理飞行下钻（gis-fly-in）」，目标留空将自动飞向当前 GIS 锚点。
+            </li>
+            <li>
+              <strong>中台图层与 AI 快捷配准</strong>：可在数据中台「GIS 图层」统一上传托管离线瓦片/3D Tiles/GeoJSON；若已授权内置智能体，可点「🌍 GIS 实景配准」自动完成全套配置。
+            </li>
+          </ul>
+        </div>
+
+        <div className="gis-guide-warn">
+          <strong>发布防踩坑：</strong>本地导入的轻量 GeoJSON（≤ 16 MiB）会自动打进发布包；大体积本机离线瓦片目录与本地{' '}
+          <code>tileset.json</code> 不会塞入发布包，导出 Web 前请填写「发布态托管模板 / 发布态 URL」或直接选用中台托管图层。
+        </div>
+      </div>
+    </details>
+  );
+}
+
 export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
+  const idPrefix = useId();
   const configured = useEditorStore((state) => state.scene.sceneSettings.gis);
   const runtimeMode = useEditorStore((state) => state.runtimeMode);
   const envSnapshot = useEditorStore((state) => state.environmentRuntimeSnapshot);
@@ -529,12 +656,21 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
     min: number;
     max: number;
     step: number;
+    tip?: ReactNode;
+    tipTitle?: string;
     onCommit: (v: number) => void;
   }) {
+    const inputId = `${idPrefix}-${options.keyId}`;
     return (
-      <label className="inspector-row" key={options.keyId}>
-        <span>{options.label}</span>
+      <GisFieldRow
+        key={options.keyId}
+        htmlFor={inputId}
+        label={options.label}
+        tip={options.tip}
+        tipTitle={options.tipTitle}
+      >
         <input
+          id={inputId}
           key={`${options.keyId}-${options.value}`}
           type="number"
           min={options.min}
@@ -556,28 +692,57 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
             }
           }}
         />
-      </label>
+      </GisFieldRow>
     );
   }
 
   return (
     <CollapsibleFieldset title="地理与 GIS（实景融合）" className="scene-gis-panel">
+      <GisUsageGuide />
+
       <p className="muted">
         {gis.enabled
           ? 'GIS 地理融合已启用：原生接入 Babylon.js 米制坐标系与烘焙光照，支持公网在线与内网离线。'
           : '默认关闭且不写入旧场景文件；启用后可叠加瓦片底图、倾斜摄影 3D Tiles 与 GeoJSON 矢量图层。'}
       </p>
 
-      <label className="inspector-row">
-        <span>启用 GIS 融合</span>
+      <GisFieldRow
+        htmlFor={`${idPrefix}-gis-enabled`}
+        label="启用 GIS 融合"
+        tip={
+          <p>
+            默认关闭且绝不改写旧场景文件。勾选后按需懒加载 GIS 运行时，并自动放宽大视距相机范围，适配广域厂区与周边实景；全部改动支持{' '}
+            <code>Ctrl+Z</code> / <code>Ctrl+Y</code> 撤销重做。
+          </p>
+        }
+      >
         <input
+          id={`${idPrefix}-gis-enabled`}
           aria-label="启用 GIS 融合"
           type="checkbox"
           disabled={disabled}
           checked={gis.enabled}
           onChange={(e) => handleToggleEnabled(e.target.checked)}
         />
-      </label>
+      </GisFieldRow>
+
+      <div className="gis-toolbar-header">
+        <span>视口地理测量工具</span>
+        <HelpTip label="视口地理测量工具说明" title="视口经纬度拾取 / 测距 / 测面">
+          <p>启用 GIS 后，点击按钮并在 3D 视口左键点击底图或模型：</p>
+          <ul>
+            <li>
+              <strong>经纬度拾取</strong>：实时反算 WGS-84 / GCJ-02 经纬度、海拔与米制坐标。
+            </li>
+            <li>
+              <strong>地理测距 / 面积量测</strong>：连续布点按地球球面公式计算分段距、总长或闭合面积（上限 64 点）。
+            </li>
+          </ul>
+          <p>
+            按 <code>Backspace</code> 或短右键撤销上一点，按 <code>Esc</code> 退出；测量覆盖层绝不污染场景文件。
+          </p>
+        </HelpTip>
+      </div>
 
       <div className="scene-settings-button-row">
         <button
@@ -612,7 +777,23 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
 
       {gis.enabled ? (
         <>
-          <span className="scene-effect-title">1. 地理锚点（场景原点 0,0,0）</span>
+          <GisSectionHeading
+            icon={
+              <svg className="gis-section-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                <path d="M8 14s4.5-4.1 4.5-7.6a4.5 4.5 0 1 0-9 0C3.5 9.9 8 14 8 14Z" />
+                <circle cx="8" cy="6.4" r="1.6" />
+              </svg>
+            }
+            title="1. 地理锚点（场景原点 0,0,0）"
+            tipLabel="地理锚点说明"
+            tipTitle="1. 地理锚点（场景原点绑定）"
+            tip={
+              <p>
+                把 3D 场景的原点 <code>(0, 0, 0)</code> 钉在地球真实经纬度上。所有瓦片底图、倾斜摄影、GeoJSON
+                矢量与室外 GPS 遥测都会以该锚点为基准做高精度双精度 ENU 换算，避免大坐标抖动。
+              </p>
+            }
+          />
 
           <div className="scene-settings-button-row">
             <button
@@ -621,20 +802,42 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
             >
               聚焦到锚点
             </button>
-            <button
-              type="button"
-              disabled={busyAction === 'geo-sim'}
-              onClick={() => void handleToggleGeoSimulator()}
-              title="在运行预览态零 MQTT Broker 模拟室外 GPS 设备沿锚点/围栏自动进出巡航"
-            >
-              {simStatus?.running ? '停止 GPS 轨迹试跑' : '一键试跑 GPS 轨迹'}
-            </button>
+            <div className="gis-inline-action-group">
+              <button
+                type="button"
+                disabled={busyAction === 'geo-sim'}
+                onClick={() => void handleToggleGeoSimulator()}
+                title="在运行预览态零 MQTT Broker 模拟室外 GPS 设备沿锚点/围栏自动进出巡航"
+              >
+                {simStatus?.running ? '停止 GPS 轨迹试跑' : '一键试跑 GPS 轨迹'}
+              </button>
+              <HelpTip label="一键试跑 GPS 轨迹说明" title="零 Broker 室外 GPS 轨迹试跑器">
+                <p>
+                  先点击顶部 <strong>运行预览</strong>，再点此按钮，即可在不连接真实 MQTT Broker
+                  的情况下，驱动场景中开启「室外 GPS / 北斗定位」的车辆绕锚点或围栏自动进出巡航，方便快速验证车头朝向、轨迹尾迹与电子围栏告警。
+                </p>
+              </HelpTip>
+            </div>
           </div>
           {simStatus ? <p className="muted">{simStatus.summary}</p> : null}
 
-          <label className="inspector-row">
-            <span>锚点坐标系</span>
+          <GisFieldRow
+            htmlFor={`${idPrefix}-anchor-crs`}
+            label="锚点坐标系"
+            tip={
+              <ul>
+                <li>
+                  <code>WGS-84</code>：国际标准 GPS / 北斗 / 天地图 / OpenStreetMap 常用坐标系。
+                </li>
+                <li>
+                  <code>GCJ-02</code>：高德 / 腾讯地图使用的火星坐标系。
+                </li>
+                <li>锚点与底图/矢量/设备坐标系不一致时，引擎会自动执行双向精确纠偏。</li>
+              </ul>
+            }
+          >
             <select
+              id={`${idPrefix}-anchor-crs`}
               aria-label="锚点坐标系"
               disabled={disabled}
               value={gis.anchor.crs}
@@ -643,7 +846,7 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
               <option value="WGS84">WGS-84（国际 GPS / 天地图 / OSM）</option>
               <option value="GCJ02">GCJ-02（高德 / 腾讯火星坐标）</option>
             </select>
-          </label>
+          </GisFieldRow>
 
           {renderNumberField({
             keyId: 'gis-anchor-lng',
@@ -652,6 +855,7 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
             min: -180,
             max: 180,
             step: 0.0001,
+            tip: '厂房场景原点 (0, 0, 0) 对应的十进制度经度（东经为正，范围 -180 ~ 180）。',
             onCommit: (longitude) => commitAnchor({ longitude }),
           })}
           {renderNumberField({
@@ -661,6 +865,7 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
             min: -85.05,
             max: 85.05,
             step: 0.0001,
+            tip: '厂房场景原点 (0, 0, 0) 对应的十进制度纬度（北纬为正，范围 -85.05 ~ 85.05）。',
             onCommit: (latitude) => commitAnchor({ latitude }),
           })}
           {renderNumberField({
@@ -670,6 +875,7 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
             min: -500,
             max: 9000,
             step: 1,
+            tip: '场景地坪 Y = 0 对应的真实海拔高度（米），用于与 3D Tiles 倾斜摄影及室外 GPS 海拔高程对齐。',
             onCommit: (altitudeMeters) => commitAnchor({ altitudeMeters }),
           })}
           {renderNumberField({
@@ -679,25 +885,45 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
             min: -180,
             max: 180,
             step: 1,
+            tip: '场景 +Z 轴相对地理正北顺时针偏转的角度（度）。0° 表示标准方位（+X 东、+Z 北、+Y 上）；厂房非正南北朝向时微调此值对齐底图。',
             onCommit: (northYawDegrees) => commitAnchor({ northYawDegrees }),
           })}
 
-          <label className="inspector-row">
-            <span>日照时刻</span>
+          <GisFieldRow
+            htmlFor={`${idPrefix}-solar-time`}
+            label="日照时刻"
+            tip="选择需要模拟的日期与本地时间，配合下方按钮将场景主太阳光同步为该经纬度此刻的真实日照方向与高度角。"
+          >
             <input
+              id={`${idPrefix}-solar-time`}
               type="datetime-local"
               disabled={disabled}
               value={solarTimeText}
               onChange={(e) => setSolarTimeText(e.target.value)}
             />
-          </label>
+          </GisFieldRow>
           <div className="scene-settings-button-row">
             <button type="button" disabled={disabled} onClick={handleSyncSolar}>
               按锚点同步真实太阳角
             </button>
           </div>
 
-          <span className="scene-effect-title">从中台选择 GIS 图层</span>
+          <GisSectionHeading
+            icon={
+              <svg className="gis-section-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                <path d="M4.5 12h7.2a2.8 2.8 0 0 0 .4-5.57A4 4 0 0 0 4.4 5.5 2.7 2.7 0 0 0 4.5 12Z" />
+              </svg>
+            }
+            title="从中台选择 GIS 图层"
+            tipLabel="从中台选择 GIS 图层说明"
+            tipTitle="对接数据中台 GIS 图层库"
+            tip={
+              <p>
+                从已关联的数据中台「GIS 图层」（<code>/gis-layers</code>）一键拉取已发布的离线瓦片、3D Tiles 与
+                GeoJSON 图层。点击「一键填入」后，桌面预览自动走中台地址，发布导出 Web 时自动保持站内相对路径且适配反代子路径。
+              </p>
+            }
+          />
           <div className="scene-settings-button-row">
             <button
               type="button"
@@ -753,12 +979,30 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
             </div>
           ) : null}
 
-          <span className="scene-effect-title">
-            2. 瓦片底图
-            {gisMetrics
-              ? `（Z${gisMetrics.basemap.activeZoom} · 可见 ${gisMetrics.basemap.visibleTileCount} · 缓存 ${formatBytesMiB(gisMetrics.basemap.cachedBytes)}${gisMetrics.basemap.failedTileCount > 0 ? ` · 失败 ${gisMetrics.basemap.failedTileCount}` : ''}）`
-              : ''}
-          </span>
+          <GisSectionHeading
+            icon={
+              <svg className="gis-section-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                <path d="M1.8 4.2 5.8 2.5l4.4 1.7 4-1.7v9.3l-4 1.7-4.4-1.7-4 1.7V4.2Z" />
+                <path d="M5.8 2.5v9.3M10.2 4.2v9.3" />
+              </svg>
+            }
+            title={
+              <>
+                2. 瓦片底图
+                {gisMetrics
+                  ? `（Z${gisMetrics.basemap.activeZoom} · 可见 ${gisMetrics.basemap.visibleTileCount} · 缓存 ${formatBytesMiB(gisMetrics.basemap.cachedBytes)}${gisMetrics.basemap.failedTileCount > 0 ? ` · 失败 ${gisMetrics.basemap.failedTileCount}` : ''}）`
+                  : ''}
+              </>
+            }
+            tipLabel="瓦片底图说明"
+            tipTitle="2. 四叉树 LOD 瓦片底图"
+            tip={
+              <p>
+                按相机高度自动切换清晰度的贴地实景地图，支持在线预设、内网/中台相对路径与本机离线 XYZ
+                目录；网格默认不可拾取，不会干扰场景模型点选。
+              </p>
+            }
+          />
 
           {gisMetrics && gisMetrics.basemap.failedTileCount > 0 ? (
             <p className="telemetry-runtime-error">
@@ -794,9 +1038,13 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
             />
           </label>
 
-          <label className="inspector-row">
-            <span>底图预设</span>
+          <GisFieldRow
+            htmlFor={`${idPrefix}-basemap-preset`}
+            label="底图预设"
+            tip="快速套用常用公网地图模板（如暗色科技底图、OpenStreetMap、高德卫星、天地图等）；选用天地图时请把模板里的 YOUR_TIANDITU_TOKEN 替换为实际业务 tk。"
+          >
             <select
+              id={`${idPrefix}-basemap-preset`}
               aria-label="GIS 底图预设"
               disabled={disabled}
               value={gis.basemap.presetId ?? 'custom'}
@@ -808,11 +1056,27 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
                 </option>
               ))}
             </select>
-          </label>
+          </GisFieldRow>
 
-          <label className="inspector-row">
-            <span>瓦片来源模式</span>
+          <GisFieldRow
+            htmlFor={`${idPrefix}-basemap-provider`}
+            label="瓦片来源模式"
+            tip={
+              <ul>
+                <li>
+                  <strong>在线 HTTP(S)</strong>：直接请求公网或内网完整 URL 瓦片服务。
+                </li>
+                <li>
+                  <strong>内网 / 中台相对路径</strong>：使用以 <code>/</code> 开头的站内路径，发布后自动适配外网反代子路径。
+                </li>
+                <li>
+                  <strong>本地离线 XYZ 目录</strong>：桌面端直读本机 <code>{'{z}/{x}/{y}'}</code> 文件夹（发布需填托管模板）。
+                </li>
+              </ul>
+            }
+          >
             <select
+              id={`${idPrefix}-basemap-provider`}
               aria-label="瓦片来源模式"
               disabled={disabled}
               value={gis.basemap.providerKind}
@@ -822,7 +1086,7 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
               <option value="platform-relative-xyz">内网 / 中台相对路径模板</option>
               <option value="offline-local-xyz">桌面端本地离线 XYZ 目录</option>
             </select>
-          </label>
+          </GisFieldRow>
 
           {gis.basemap.providerKind === 'offline-local-xyz' ? (
             <>
@@ -835,9 +1099,13 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
                   {busyAction === 'offline-tiles' ? '扫描目录中…' : '选择本地离线 XYZ 目录'}
                 </button>
               </div>
-              <label className="inspector-row" title="导出 Web DIST 包时自动改写为此托管模板，避免泄露本机目录">
-                <span>发布态托管模板</span>
+              <GisFieldRow
+                htmlFor={`${idPrefix}-basemap-pub`}
+                label="发布态托管模板"
+                tip="本机离线瓦片目录体积较大，不会打进发布包。填写线上或中台托管地址后，导出 Web DIST 包时会自动替换为该模板；留空则会隐藏底图并给出告警。"
+              >
                 <input
+                  id={`${idPrefix}-basemap-pub`}
                   key={`gis-basemap-pub-${gis.basemap.publishedUrlTemplate ?? ''}`}
                   type="text"
                   placeholder="/tiles/{z}/{x}/{y}.png 或 https://..."
@@ -845,12 +1113,22 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
                   disabled={disabled}
                   onBlur={(e) => commitBasemap({ publishedUrlTemplate: e.currentTarget.value.trim() || undefined })}
                 />
-              </label>
+              </GisFieldRow>
             </>
           ) : (
-            <label className="inspector-row" title="支持 {z}/{x}/{y}、{-y}(TMS)、{s}(子域)">
-              <span>瓦片 URL 模板</span>
+            <GisFieldRow
+              htmlFor={`${idPrefix}-basemap-url`}
+              label="瓦片 URL 模板"
+              tip={
+                <p>
+                  支持 <code>{'{z}'}</code>（缩放级）、<code>{'{x}'}</code>、<code>{'{y}'}</code>、
+                  <code>{'{-y}'}</code>（TMS 纵向翻转）与 <code>{'{s}'}</code>（子域轮询）占位符；仅允许安全{' '}
+                  <code>http(s)://</code> 或站内相对路径。
+                </p>
+              }
+            >
               <input
+                id={`${idPrefix}-basemap-url`}
                 key={`gis-basemap-url-${gis.basemap.urlTemplate}`}
                 type="text"
                 placeholder="https://.../{z}/{x}/{y}.png 或 /tiles/{z}/{x}/{y}.png"
@@ -858,12 +1136,16 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
                 disabled={disabled}
                 onBlur={(e) => commitBasemap({ urlTemplate: e.currentTarget.value.trim(), presetId: 'custom' })}
               />
-            </label>
+            </GisFieldRow>
           )}
 
-          <label className="inspector-row">
-            <span>底图坐标系</span>
+          <GisFieldRow
+            htmlFor={`${idPrefix}-basemap-crs`}
+            label="底图坐标系"
+            tip="声明瓦片底图自身采用的坐标系。若与场景锚点坐标系不同，引擎会自动做 WGS-84 ↔ GCJ-02 双向纠偏对齐。"
+          >
             <select
+              id={`${idPrefix}-basemap-crs`}
               aria-label="底图坐标系"
               disabled={disabled}
               value={gis.basemap.crs}
@@ -872,11 +1154,15 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
               <option value="WGS84">WGS-84</option>
               <option value="GCJ02">GCJ-02（自动双向纠偏）</option>
             </select>
-          </label>
+          </GisFieldRow>
 
-          <label className="inspector-row">
-            <span>工业色调滤镜</span>
+          <GisFieldRow
+            htmlFor={`${idPrefix}-basemap-filter`}
+            label="工业色调滤镜"
+            tip="实时着色器调色，无需重新切图即可将普通彩色卫星/街道底图转为暗夜、科技深蓝或工业灰阶，更好地衬托厂房与设备高亮。"
+          >
             <select
+              id={`${idPrefix}-basemap-filter`}
               aria-label="工业色调滤镜"
               disabled={disabled}
               value={gis.basemap.filterPreset ?? 'original'}
@@ -893,7 +1179,7 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
               <option value="tech-blue">科技深蓝（Tech Blue）</option>
               <option value="grayscale">工业灰阶（Grayscale）</option>
             </select>
-          </label>
+          </GisFieldRow>
 
           {renderNumberField({
             keyId: 'gis-basemap-brightness',
@@ -921,6 +1207,7 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
             min: -500,
             max: 500,
             step: 0.05,
+            tip: '调节瓦片底图平面相对场景地坪 Y = 0 的高度偏移（米）。稍微下沉（如 -0.05 m）可避免与厂房地面闪烁重影。',
             onCommit: (elevationOffsetMeters) => commitBasemap({ elevationOffsetMeters }),
           })}
           {renderNumberField({
@@ -939,6 +1226,7 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
             min: 200,
             max: 50000,
             step: 200,
+            tip: '以地理锚点为圆心铺设瓦片底图的半径（米），同时联动放宽大视距相机远裁剪距离（上限 50 km）。',
             onCommit: (radiusMeters) => commitBasemap({ radiusMeters }),
           })}
           {renderNumberField({
@@ -948,13 +1236,21 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
             min: 0,
             max: 0.6,
             step: 0.05,
+            tip: '底图最外圈柔和渐隐融入背景的比例（0 为硬切边，建议 0.2 ~ 0.35 过渡更自然）。',
             onCommit: (fadeEdgeRatio) => commitBasemap({ fadeEdgeRatio }),
           })}
 
           <div className="scene-settings-button-row">
-            <button type="button" disabled={disabled} onClick={handleGenerateEnvironmentCutout}>
-              按环境包围盒地基挖洞 ({gis.basemap.cutoutPolygons?.length ?? 0})
-            </button>
+            <div className="gis-inline-action-group">
+              <button type="button" disabled={disabled} onClick={handleGenerateEnvironmentCutout}>
+                按环境包围盒地基挖洞 ({gis.basemap.cutoutPolygons?.length ?? 0})
+              </button>
+              <HelpTip label="底图地基挖洞说明" title="按环境包围盒地基挖洞">
+                <p>
+                  按当前已加载环境模型的占地范围，在底图着色器中精准“抠掉”厂房地基区域，彻底解决地图底图穿透厂房室内地板或地坑的问题。
+                </p>
+              </HelpTip>
+            </div>
             {(gis.basemap.cutoutPolygons?.length ?? 0) > 0 ? (
               <button
                 type="button"
@@ -966,9 +1262,23 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
             ) : null}
           </div>
 
-          <span className="scene-effect-title">
-            3. 倾斜摄影 / 3D Tiles 图层 ({gis.tilesetLayers.length})
-          </span>
+          <GisSectionHeading
+            icon={
+              <svg className="gis-section-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                <path d="M8 1.8 14 5v6l-6 3.2L2 11V5l6-3.2Z" />
+                <path d="M2 5l6 3.2L14 5M8 8.2v6" />
+              </svg>
+            }
+            title={`3. 倾斜摄影 / 3D Tiles 图层 (${gis.tilesetLayers.length})`}
+            tipLabel="3D Tiles 倾斜摄影说明"
+            tipTitle="3. OGC 3D Tiles 倾斜摄影图层"
+            tip={
+              <p>
+                支持最多 16 个 OGC 3D Tiles 1.0 / 1.1 流式图层（兼容 <code>.glb</code>、<code>.gltf</code> 与{' '}
+                <code>.b3dm</code>），按屏幕误差自动逐级细化，可叠放周边航拍实景并针对厂房地基压平。
+              </p>
+            }
+          />
           <div className="scene-settings-button-row">
             <button type="button" disabled={disabled} onClick={handleAddTilesetUrl}>
               + 添加 URL 图层
@@ -1065,9 +1375,13 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
                 </label>
 
                 {layer.sourceKind === 'local-file' ? (
-                  <label className="inspector-row" title="发布 Web 时替换本地 tileset.json 的托管 URL">
-                    <span>发布态 URL</span>
+                  <GisFieldRow
+                    htmlFor={`${idPrefix}-ts-pub-${layer.id}`}
+                    label="发布态 URL"
+                    tip="本地 tileset.json 体积较大不会打进发布包，请填写发布后可访问的中台或内网托管 tileset.json 地址。"
+                  >
                     <input
+                      id={`${idPrefix}-ts-pub-${layer.id}`}
                       key={`ts-pub-${layer.id}-${layer.publishedUrl ?? ''}`}
                       type="text"
                       placeholder="/tilesets/park/tileset.json"
@@ -1075,12 +1389,25 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
                       disabled={disabled}
                       onBlur={(e) => updateLayer({ publishedUrl: e.currentTarget.value.trim() || undefined })}
                     />
-                  </label>
+                  </GisFieldRow>
                 ) : null}
 
-                <label className="inspector-row">
-                  <span>对齐模式</span>
+                <GisFieldRow
+                  htmlFor={`${idPrefix}-ts-align-${layer.id}`}
+                  label="对齐模式"
+                  tip={
+                    <ul>
+                      <li>
+                        <strong>按锚点地理配准（ECEF）</strong>：适合带真实经纬度/地球大坐标的倾斜摄影，自动按锚点归零消除抖动。
+                      </li>
+                      <li>
+                        <strong>局部原点放置</strong>：适合已归零的局部坐标系模型，直接放在场景原点再微调位置。
+                      </li>
+                    </ul>
+                  }
+                >
                   <select
+                    id={`${idPrefix}-ts-align-${layer.id}`}
                     disabled={disabled}
                     value={layer.geoAlignMode}
                     onChange={(e) => updateLayer({ geoAlignMode: e.target.value as 'auto-anchor' | 'local-origin' })}
@@ -1088,11 +1415,15 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
                     <option value="auto-anchor">按锚点地理配准（ECEF）</option>
                     <option value="local-origin">局部原点放置</option>
                   </select>
-                </label>
+                </GisFieldRow>
 
-                <label className="inspector-row">
-                  <span>源坐标系上轴</span>
+                <GisFieldRow
+                  htmlFor={`${idPrefix}-ts-up-${layer.id}`}
+                  label="源坐标系上轴"
+                  tip="标准 OGC 航拍倾斜摄影通常为 Z-Up；如果加载后模型侧躺或翻转 90°，可切换为 Y-Up。"
+                >
                   <select
+                    id={`${idPrefix}-ts-up-${layer.id}`}
                     disabled={disabled}
                     value={layer.sourceUpAxis}
                     onChange={(e) => updateLayer({ sourceUpAxis: e.target.value as 'z-up' | 'y-up' })}
@@ -1100,7 +1431,7 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
                     <option value="z-up">Z-Up（标准 OGC 倾斜摄影）</option>
                     <option value="y-up">Y-Up（glTF 局部直出）</option>
                   </select>
-                </label>
+                </GisFieldRow>
 
                 {renderNumberField({
                   keyId: `ts-opacity-${layer.id}`,
@@ -1163,6 +1494,7 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
                   min: 1,
                   max: 256,
                   step: 2,
+                  tip: '屏幕空间误差（像素）阈值：数值越小画面越精细、显存开销越高；数值越大越流畅。建议保持在 8 ~ 32 之间。',
                   onCommit: (maxScreenSpaceError) => updateLayer({ maxScreenSpaceError }),
                 })}
                 {renderNumberField({
@@ -1172,33 +1504,41 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
                   min: 32,
                   max: 2048,
                   step: 32,
+                  tip: '该倾斜摄影图层允许常驻 GPU 的显存预算上限，超限时自动按 LRU 淘汰视野外瓦片，支持即时生效无需重下。',
                   onCommit: (maxCacheMiB) => updateLayer({ maxCacheMiB }),
                 })}
 
                 <div className="scene-settings-button-row">
-                  <button
-                    type="button"
-                    disabled={disabled || !envSnapshot.bounds}
-                    onClick={() => {
-                      const b = envSnapshot.bounds;
-                      if (!b) return;
-                      updateLayer({
-                        flattenPolygons: [
-                          {
-                            targetElevationMeters: -0.1,
-                            points: [
-                              { x: b.minimum.x - 0.5, z: b.minimum.z - 0.5 },
-                              { x: b.maximum.x + 0.5, z: b.minimum.z - 0.5 },
-                              { x: b.maximum.x + 0.5, z: b.maximum.z + 0.5 },
-                              { x: b.minimum.x - 0.5, z: b.maximum.z + 0.5 },
-                            ],
-                          },
-                        ],
-                      });
-                    }}
-                  >
-                    按环境包围盒压平 ({layer.flattenPolygons?.length ?? 0})
-                  </button>
+                  <div className="gis-inline-action-group">
+                    <button
+                      type="button"
+                      disabled={disabled || !envSnapshot.bounds}
+                      onClick={() => {
+                        const b = envSnapshot.bounds;
+                        if (!b) return;
+                        updateLayer({
+                          flattenPolygons: [
+                            {
+                              targetElevationMeters: -0.1,
+                              points: [
+                                { x: b.minimum.x - 0.5, z: b.minimum.z - 0.5 },
+                                { x: b.maximum.x + 0.5, z: b.minimum.z - 0.5 },
+                                { x: b.maximum.x + 0.5, z: b.maximum.z + 0.5 },
+                                { x: b.minimum.x - 0.5, z: b.maximum.z + 0.5 },
+                              ],
+                            },
+                          ],
+                        });
+                      }}
+                    >
+                      按环境包围盒压平 ({layer.flattenPolygons?.length ?? 0})
+                    </button>
+                    <HelpTip label="倾斜摄影地基压平说明" title="按环境包围盒压平">
+                      <p>
+                        将厂房环境模型占地范围内的粗糙倾斜摄影顶点压平到地坪下方（-0.1 m），避免航拍杂物、旧屋顶顶穿精细建模厂房。
+                      </p>
+                    </HelpTip>
+                  </div>
                   {(layer.flattenPolygons?.length ?? 0) > 0 ? (
                     <button
                       type="button"
@@ -1213,9 +1553,24 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
             );
           })}
 
-          <span className="scene-effect-title">
-            4. GeoJSON 矢量图层 ({gis.vectorLayers.length})
-          </span>
+          <GisSectionHeading
+            icon={
+              <svg className="gis-section-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                <path d="M3 4.5 9.5 2.5 13.5 7l-3 6.5-7-2L3 4.5Z" />
+                <circle cx="3" cy="4.5" r="1.2" fill="currentColor" />
+                <circle cx="13.5" cy="7" r="1.2" fill="currentColor" />
+              </svg>
+            }
+            title={`4. GeoJSON 矢量图层 (${gis.vectorLayers.length})`}
+            tipLabel="GeoJSON 矢量图层说明"
+            tipTitle="4. GeoJSON 矢量图层"
+            tip={
+              <p>
+                支持最多 32 层点/线/面矢量数据（本地导入上限 16 MiB 并随发布包自动打包）。面要素可渲染为贴地区域、3D
+                建筑白模或动态光墙围栏，并自动参与室外 GPS 电子围栏越界检测。
+              </p>
+            }
+          />
           <div className="scene-settings-button-row">
             <button
               type="button"
@@ -1376,20 +1731,40 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
                   onCommit: (elevationOffsetMeters) => updateLayer({ elevationOffsetMeters }),
                 })}
 
-                <label className="inspector-row">
-                  <span>允许点击查属性</span>
+                <GisFieldRow
+                  htmlFor={`${idPrefix}-vec-pick-${layer.id}`}
+                  label="允许点击查属性"
+                  tip="开启后，在视口点击该图层的点/线/面要素会弹出只读属性卡片；关闭则保持穿透，不干扰 3D 业务模型选择。"
+                >
                   <input
+                    id={`${idPrefix}-vec-pick-${layer.id}`}
                     aria-label="允许点击查属性"
                     type="checkbox"
                     disabled={disabled}
                     checked={layer.pickable === true}
                     onChange={(e) => updateLayer({ pickable: e.target.checked ? true : undefined })}
                   />
-                </label>
+                </GisFieldRow>
 
-                <label className="inspector-row">
-                  <span>面渲染模式</span>
+                <GisFieldRow
+                  htmlFor={`${idPrefix}-vec-mode-${layer.id}`}
+                  label="面渲染模式"
+                  tip={
+                    <ul>
+                      <li>
+                        <strong>贴地着色多边形</strong>：划分园区/库区/禁区等平面区域。
+                      </li>
+                      <li>
+                        <strong>3D 建筑白模挤出</strong>：按高度属性或默认高度拉起周边建筑体块。
+                      </li>
+                      <li>
+                        <strong>动态光墙围栏</strong>：用流光围栏着色器渲染园区或安全电子围栏边界。
+                      </li>
+                    </ul>
+                  }
+                >
                   <select
+                    id={`${idPrefix}-vec-mode-${layer.id}`}
                     disabled={disabled}
                     value={layer.style.polygonMode}
                     onChange={(e) => updateStyle({ polygonMode: e.target.value as GisVectorPolygonMode })}
@@ -1398,7 +1773,7 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
                     <option value="extrude">3D 建筑白模挤出</option>
                     <option value="light-wall-fence">动态光墙围栏</option>
                   </select>
-                </label>
+                </GisFieldRow>
 
                 <label className="inspector-row">
                   <span>面颜色</span>
@@ -1420,9 +1795,13 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
                   onCommit: (polygonOpacity) => updateStyle({ polygonOpacity }),
                 })}
 
-                <label className="inspector-row">
-                  <span>高度属性字段</span>
+                <GisFieldRow
+                  htmlFor={`${idPrefix}-vec-hprop-${layer.id}`}
+                  label="高度属性字段"
+                  tip="填写 GeoJSON 要素 properties 中表示建筑高度（米）的属性键名（如 height）；要素缺少该字段时回退下方的默认挤出/光墙高。"
+                >
                   <input
+                    id={`${idPrefix}-vec-hprop-${layer.id}`}
                     key={`vec-hprop-${layer.id}-${layer.style.extrudeHeightProperty ?? ''}`}
                     type="text"
                     placeholder="默认 height"
@@ -1430,7 +1809,7 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
                     disabled={disabled}
                     onBlur={(e) => updateStyle({ extrudeHeightProperty: e.currentTarget.value.trim() || undefined })}
                   />
-                </label>
+                </GisFieldRow>
 
                 {renderNumberField({
                   keyId: `vec-height-${layer.id}`,
@@ -1469,9 +1848,13 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
                     onChange={(e) => updateStyle({ showPointLabel: e.target.checked })}
                   />
                 </label>
-                <label className="inspector-row">
-                  <span>标签属性字段</span>
+                <GisFieldRow
+                  htmlFor={`${idPrefix}-vec-lprop-${layer.id}`}
+                  label="标签属性字段"
+                  tip="填写 GeoJSON 点要素 properties 中用于画面文字标牌的属性键名（默认读取 name）。"
+                >
                   <input
+                    id={`${idPrefix}-vec-lprop-${layer.id}`}
                     key={`vec-lprop-${layer.id}-${layer.style.labelProperty ?? ''}`}
                     type="text"
                     placeholder="默认 name"
@@ -1479,7 +1862,7 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
                     disabled={disabled}
                     onBlur={(e) => updateStyle({ labelProperty: e.currentTarget.value.trim() || undefined })}
                   />
-                </label>
+                </GisFieldRow>
 
                 <label className="inspector-row">
                   <span>线颜色</span>
@@ -1510,14 +1893,22 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
                 })}
 
                 <div className="scene-settings-button-row">
-                  <button
-                    type="button"
-                    disabled={disabled || busyAction === `convert-${layer.id}`}
-                    onClick={() => void handleConvertLayerToLightWallFences(layer)}
-                    title="将该 GeoJSON 中的闭合面要素提取并生成独立的 LightWallFence 可编辑实体"
-                  >
-                    {busyAction === `convert-${layer.id}` ? '转换中…' : '一键转为独立光墙围栏实体'}
-                  </button>
+                  <div className="gis-inline-action-group">
+                    <button
+                      type="button"
+                      disabled={disabled || busyAction === `convert-${layer.id}`}
+                      onClick={() => void handleConvertLayerToLightWallFences(layer)}
+                      title="将该 GeoJSON 中的闭合面要素提取并生成独立的 LightWallFence 可编辑实体"
+                    >
+                      {busyAction === `convert-${layer.id}` ? '转换中…' : '一键转为独立光墙围栏实体'}
+                    </button>
+                    <HelpTip label="转为独立光墙围栏说明" title="一键转为独立光墙围栏实体">
+                      <p>
+                        把该 GeoJSON 中的闭合多边形提取为独立的 <code>LightWallFence</code>{' '}
+                        特效实体，方便在层级树中单独选中调整高度、流光颜色与电子围栏范围（支持单步撤销）。
+                      </p>
+                    </HelpTip>
+                  </div>
                 </div>
               </div>
             );
