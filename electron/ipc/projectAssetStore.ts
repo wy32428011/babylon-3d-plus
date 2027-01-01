@@ -1270,6 +1270,205 @@ export async function importEnvironmentModelFileIntoProject(
   }
 }
 
+export type ImportGisBlenderEnvironmentPackageOptions = {
+  primaryGlbPath: string;
+  nightGlbPath?: string | null;
+  thumbnailPath?: string | null;
+  displayName: string;
+  slug: string;
+  /** 仅用于测试或显式指定项目目录；默认使用当前打开的工程目录。 */
+  projectRoot?: string;
+  governanceOptions?: ModelImportDensityGovernanceOptions;
+};
+
+/**
+ * 将 GIS + Blender 1:1 真实地理环境建模生成的米制 GLB（含可选蓝调夜景变体与缩略图）
+ * 导入工程环境分库，强制登记为 `lengthUnit: 'meter'`、`unitScaleToMeters: 1`。
+ * 绝不改变原有 `importEnvironmentModelFileIntoProject` 的厘米默认契约。
+ */
+export async function importGisBlenderEnvironmentPackageIntoProject(
+  options: ImportGisBlenderEnvironmentPackageOptions,
+): Promise<{
+  importedAsset: ProjectModelAssetEntry;
+  projectAssets: ProjectModelAssetEntry[];
+  densityGovernance: ModelImportDensityGovernanceReport;
+}> {
+  const projectRoot = options.projectRoot
+    ? normalizeFilePath(options.projectRoot)
+    : await loadRecentProjectRoot();
+  if (!projectRoot) {
+    throw new Error('导入 GIS 1:1 环境模型前需要先打开或选择项目目录。');
+  }
+
+  const primaryPath = normalizeFilePath(options.primaryGlbPath);
+  if (path.extname(primaryPath).toLowerCase() !== '.glb' || !(await isFilePath(primaryPath))) {
+    throw new Error('GIS 环境主模型必须是有效的 .glb 文件。');
+  }
+  if (!(await validateEnvironmentGlbFile(primaryPath))) {
+    throw new Error('GIS 环境主 GLB 文件校验失败或已损坏。');
+  }
+
+  const nightPath = options.nightGlbPath ? normalizeFilePath(options.nightGlbPath) : null;
+  if (nightPath) {
+    if (path.extname(nightPath).toLowerCase() !== '.glb' || !(await isFilePath(nightPath))) {
+      throw new Error('GIS 蓝调夜景变体模型必须是有效的 .glb 文件。');
+    }
+    if (!(await validateEnvironmentGlbFile(nightPath))) {
+      throw new Error('GIS 蓝调夜景变体 GLB 文件校验失败或已损坏。');
+    }
+  }
+
+  const thumbPath = options.thumbnailPath ? normalizeFilePath(options.thumbnailPath) : null;
+  const validThumb = thumbPath && (await isFilePath(thumbPath)) ? thumbPath : null;
+
+  await ensureProjectDirectories(projectRoot);
+  authorizeProjectAssetRoots(projectRoot);
+
+  const safeSlug = toSafePackageDirectoryName(`gis_${options.slug || path.parse(primaryPath).name}`);
+  const targetPackagePath = path.join(getProjectEnvironmentsRoot(projectRoot), safeSlug);
+  const stagingRootPath = `${targetPackagePath}.import-${randomUUID()}`;
+  const stagingPackagePath = path.join(stagingRootPath, safeSlug);
+  const backupPackagePath = `${targetPackagePath}.backup-${randomUUID()}`;
+  const currentIndex = await readProjectAssetIndex(projectRoot);
+
+  let previousPackageMoved = false;
+  let stagedPackagePromoted = false;
+  let indexWriteStarted = false;
+  let importCommitted = false;
+
+  try {
+    await fs.rm(stagingRootPath, { recursive: true, force: true });
+    await fs.mkdir(stagingPackagePath, { recursive: true });
+
+    const primaryFileName = `${safeSlug}.glb`;
+    await fs.copyFile(primaryPath, path.join(stagingPackagePath, primaryFileName));
+
+    let nightFileName: string | null = null;
+    if (nightPath) {
+      nightFileName = `${safeSlug}_night.glb`;
+      await fs.copyFile(nightPath, path.join(stagingPackagePath, nightFileName));
+    }
+
+    let thumbFileName: string | null = null;
+    if (validThumb) {
+      const thumbExt = path.extname(validThumb).toLowerCase() || '.png';
+      thumbFileName = `thumbnail${thumbExt}`;
+      await fs.copyFile(validThumb, path.join(stagingPackagePath, thumbFileName));
+    }
+
+    // 显式写入符合 modelPackageScanner 契约的 meta.json，保证缩略图、米制比例与重扫完全一致。
+    await fs.writeFile(
+      path.join(stagingPackagePath, 'meta.json'),
+      `${JSON.stringify(
+        {
+          displayName: options.displayName.trim() || safeSlug,
+          lengthUnit: 'meter',
+          unitScaleToMeters: 1,
+          source: 'gis-blender-1to1-modeling',
+          ...(thumbFileName ? { thumbnail: thumbFileName } : {}),
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    );
+
+    const stagedPackage = await scanModelPackage(stagingPackagePath);
+    if (!stagedPackage.asset) {
+      throw new Error(stagedPackage.skipped?.reason ?? 'GIS 1:1 环境包暂存扫描失败。');
+    }
+
+    await fs.rm(backupPackagePath, { recursive: true, force: true });
+    if (await pathExists(targetPackagePath)) {
+      await fs.rename(targetPackagePath, backupPackagePath);
+      previousPackageMoved = true;
+    }
+
+    await fs.rename(stagingPackagePath, targetPackagePath);
+    stagedPackagePromoted = true;
+
+    const copiedPackage = await scanModelPackage(targetPackagePath);
+    if (!copiedPackage.asset) {
+      throw new Error(copiedPackage.skipped?.reason ?? 'GIS 1:1 环境包扫描失败。');
+    }
+
+    const importedAsset: ProjectModelAssetEntry = {
+      ...copiedPackage.asset,
+      assetRevision: createProjectAssetRevision(),
+      kind: 'model',
+      libraryKind: 'environment',
+      displayName: options.displayName.trim() || copiedPackage.asset.displayName || safeSlug,
+      lengthUnit: 'meter',
+      unitScaleToMeters: 1,
+    };
+
+    const { sourceModelDensity, governance: densityGovernance } =
+      await inspectSourceModelDensityWithGovernance(
+        importedAsset.path,
+        1,
+        Boolean(importedAsset.scriptPaths?.length || importedAsset.scriptAssets?.length),
+        { ...options.governanceOptions, libraryKind: 'environment' },
+      );
+    importedAsset.sourceModelDensity = sourceModelDensity;
+
+    if (densityGovernance.blocked) {
+      const recommendationsText = densityGovernance.recommendations.length > 0
+        ? `建议：${densityGovernance.recommendations.join('；')}`
+        : '';
+      throw new Error(
+        [densityGovernance.blockReason ?? 'GIS 环境模型超过严格高模密度治理阈值，已阻止导入。', recommendationsText]
+          .filter(Boolean)
+          .join(' '),
+      );
+    }
+
+    authorizeAssetFile(importedAsset.path);
+    if (nightFileName) {
+      authorizeAssetFile(path.join(targetPackagePath, nightFileName));
+    }
+    if (importedAsset.thumbnailPath) {
+      authorizeAssetFile(importedAsset.thumbnailPath);
+    }
+
+    const projectAssets = [
+      ...currentIndex.assets.filter(
+        (asset) => asset.libraryKind !== 'environment'
+          || (asset.id !== importedAsset.id && asset.packagePath !== importedAsset.packagePath),
+      ),
+      importedAsset,
+    ];
+
+    indexWriteStarted = true;
+    await writeProjectAssetIndex(projectRoot, {
+      version: 2,
+      assets: projectAssets,
+    });
+    importCommitted = true;
+
+    if (previousPackageMoved) {
+      await fs.rm(backupPackagePath, { recursive: true, force: true }).catch(() => undefined);
+    }
+
+    return { importedAsset, projectAssets, densityGovernance };
+  } catch (error) {
+    if (stagedPackagePromoted && (await pathExists(targetPackagePath))) {
+      await fs.rm(targetPackagePath, { recursive: true, force: true }).catch(() => undefined);
+    }
+    if (previousPackageMoved && (await pathExists(backupPackagePath))) {
+      await fs.rename(backupPackagePath, targetPackagePath).catch(() => undefined);
+    }
+    if (indexWriteStarted) {
+      await writeProjectAssetIndex(projectRoot, currentIndex).catch(() => undefined);
+    }
+    throw error;
+  } finally {
+    await fs.rm(stagingRootPath, { recursive: true, force: true }).catch(() => undefined);
+    if (importCommitted) {
+      await fs.rm(backupPackagePath, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+}
+
 /** 将扫描到的模型包复制进指定项目资产库，并只替换目标库中的同名记录。 */
 export async function importModelPackagesIntoProject(
   scannedAssets: AssetEntry[],

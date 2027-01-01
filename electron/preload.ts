@@ -77,7 +77,25 @@ import type {
   ReadGisGeoJsonTextsResult,
   StatGisLocalGeoJsonFilesRequest,
   StatGisLocalGeoJsonFilesResult,
+  StartGisBlenderModelingRequest,
+  RunGisOrthoCheckRequest,
+  ImportGisModelingGlbRequest,
+  ImportGisModelingGlbResult,
+  ExportGisModelingWorkspaceRequest,
+  ExportGisModelingWorkspaceResult,
+  SearchGisModelingSiteResult,
+  PickLocalOvertureGeoJsonResult,
 } from './types.js';
+import type {
+  GisBlenderDroneVideoRequest,
+  GisBlenderDroneVideoResult,
+  GisBlenderModelingConfig,
+  GisBlenderModelingProgress,
+  GisBlenderModelingRunResult,
+  GisBlenderOrthoCheckResult,
+  GisBlenderPreviewFeedResult,
+  GisBlenderToolchainStatus,
+} from './shared/gisBlenderModelingContract.js';
 import type {
   DataPlatformChartLibrarySnapshot,
   DataPlatformChartSyncProgress,
@@ -526,4 +544,48 @@ if (isTrustedPreloadPage()) contextBridge.exposeInMainWorld('editorApi', {
     request: ReadGisGeoJsonTextsRequest,
   ): Promise<ReadGisGeoJsonTextsResult> =>
     ipcRenderer.invoke('gis:readGeoJsonTexts', request),
+  inspectGisBlenderToolchain: (): Promise<GisBlenderToolchainStatus> =>
+    ipcRenderer.invoke('gis-modeling:inspectToolchain'),
+  searchGisModelingSite: (query: string): Promise<SearchGisModelingSiteResult> =>
+    ipcRenderer.invoke('gis-modeling:searchSite', query),
+  pickLocalOvertureGeoJson: (): Promise<PickLocalOvertureGeoJsonResult> =>
+    ipcRenderer.invoke('gis-modeling:pickLocalGeoJson'),
+  readGisModelingWorkspaceImageDataUrl: (imagePath: string): Promise<string | null> =>
+    ipcRenderer.invoke('gis-modeling:readWorkspaceImageDataUrl', imagePath),
+  previewGisBlenderSiteFeed: (
+    config: GisBlenderModelingConfig,
+  ): Promise<GisBlenderPreviewFeedResult> =>
+    ipcRenderer.invoke('gis-modeling:previewSiteFeed', config),
+  startGisBlenderModeling: (
+    request: StartGisBlenderModelingRequest,
+  ): Promise<GisBlenderModelingRunResult> =>
+    ipcRenderer.invoke('gis-modeling:startBuild', request),
+  cancelGisBlenderModeling: (jobId: string): Promise<boolean> =>
+    ipcRenderer.invoke('gis-modeling:cancel', jobId),
+  runGisOrthoZeroShiftCheck: (
+    request: RunGisOrthoCheckRequest,
+  ): Promise<GisBlenderOrthoCheckResult> =>
+    ipcRenderer.invoke('gis-modeling:runOrthoCheck', request),
+  runGisBlenderDroneVideo: (
+    request: GisBlenderDroneVideoRequest,
+  ): Promise<GisBlenderDroneVideoResult> =>
+    ipcRenderer.invoke('gis-modeling:runDroneVideo', request),
+  importGisBlenderGlbToEnvironment: (
+    request: ImportGisModelingGlbRequest,
+  ): Promise<ImportGisModelingGlbResult> =>
+    ipcRenderer.invoke('gis-modeling:importGlbToEnvironment', request),
+  exportGisModelingWorkspace: (
+    request: ExportGisModelingWorkspaceRequest,
+  ): Promise<ExportGisModelingWorkspaceResult> =>
+    ipcRenderer.invoke('gis-modeling:exportWorkspace', request),
+  openGisModelingWorkspaceFolder: (workspaceDir: string): Promise<boolean> =>
+    ipcRenderer.invoke('gis-modeling:openWorkspaceFolder', workspaceDir),
+  onGisBlenderModelingProgress: (
+    handler: (progress: GisBlenderModelingProgress) => void,
+  ): (() => void) => {
+    const listener = (_event: IpcRendererEvent, payload: GisBlenderModelingProgress) =>
+      handler(payload);
+    ipcRenderer.on('gis-modeling:progress', listener);
+    return () => ipcRenderer.removeListener('gis-modeling:progress', listener);
+  },
 });

@@ -67,7 +67,7 @@ export function createLightingBakeEngineConfigurationService(options: Configurat
   const configPath = path.join(options.userDataDirectory, CONFIGURATION_FILE_NAME);
   const getEnvironmentPath = options.getEnvironmentPath ?? (() => process.env.BABYLON_BLENDER_PATH);
   const getInstallationCandidates = options.installationCandidates ?? installationCandidates;
-  let saving = false, activeJobs = 0;
+  let saving = false, activeJobs = 0, exclusiveJobs = 0, activeExclusiveLabel: string | null = null;
   const busy = () => saving || activeJobs > 0;
 
   async function getConfiguration(): Promise<LightingBakeEngineConfiguration> {
@@ -132,16 +132,43 @@ export function createLightingBakeEngineConfigurationService(options: Configurat
     } finally { saving = false; }
   }
 
-  function acquireBakeLease(): () => void {
+  function acquireBakeLease(leaseOptions?: { exclusive?: boolean; label?: string }): () => void {
     if (saving) throw new Error('正在保存本机引擎配置，请保存完成后重试烘焙。');
+    const isExclusive = Boolean(leaseOptions?.exclusive);
+    if (exclusiveJobs > 0) {
+      throw new Error(
+        `当前有「${activeExclusiveLabel ?? '本机 Blender 建模/航拍'}」任务正在占用本机 Blender，请等待完成或取消后再试。`,
+      );
+    }
+    if (isExclusive && activeJobs > 0) {
+      throw new Error('已有本机 Blender 任务（光照烘焙或建模/航拍）正在运行，请等待完成或取消后再试。');
+    }
     activeJobs++;
+    if (isExclusive) {
+      exclusiveJobs++;
+      activeExclusiveLabel = leaseOptions?.label ?? 'GIS + Blender 建模/航拍';
+    }
     let released = false;
-    return () => { if (!released) { released = true; activeJobs--; } };
+    return () => {
+      if (!released) {
+        released = true;
+        activeJobs--;
+        if (isExclusive) {
+          exclusiveJobs = Math.max(0, exclusiveJobs - 1);
+          if (exclusiveJobs === 0) activeExclusiveLabel = null;
+        }
+      }
+    };
   }
-  async function withBakeJob<T>(run: () => Promise<T>): Promise<T> {
-    const release = acquireBakeLease();
+  async function withBakeJob<T>(
+    run: () => Promise<T>,
+    leaseOptions?: { exclusive?: boolean; label?: string },
+  ): Promise<T> {
+    const release = acquireBakeLease(leaseOptions);
     try { return await run(); } finally { release(); }
   }
 
   return { getConfiguration, saveConfiguration, withBakeJob, acquireBakeLease, detectPath: (candidate: unknown) => options.detectEnginePath(validateLightingBakeEnginePath(candidate), true) };
 }
+
+export type LightingBakeEngineConfigurationService = ReturnType<typeof createLightingBakeEngineConfigurationService>;

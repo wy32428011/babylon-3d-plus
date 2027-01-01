@@ -93,11 +93,13 @@ export function runTypeScript({ root = workspaceRoot, mode = 'root', stdio = 'in
   }
   // Blender 外部进程不能读取 asar；随 Electron 构建复制受控脚本，运行时再展开到任务目录。
   if (status === 0) {
-    const source = path.join(root, 'electron', 'lighting-bake');
-    if (existsSync(source)) {
-      const output = path.join(root, 'dist-electron', 'lighting-bake');
-      mkdirSync(output, { recursive: true });
-      for (const name of readdirSync(source)) if (name.endsWith('.py')) copyFileSync(path.join(source, name), path.join(output, name));
+    for (const dirName of ['lighting-bake', 'gis-modeling']) {
+      const source = path.join(root, 'electron', dirName);
+      if (existsSync(source)) {
+        const output = path.join(root, 'dist-electron', dirName);
+        mkdirSync(output, { recursive: true });
+        for (const name of readdirSync(source)) if (name.endsWith('.py')) copyFileSync(path.join(source, name), path.join(output, name));
+      }
     }
 
     // 复制离线授权内置 Ed25519 公钥至 dist-electron/license/；仅允许构建期通过环境变量指定正式公钥文件。

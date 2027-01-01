@@ -35,34 +35,41 @@ type PopoverElement = HTMLDivElement & {
 const HOVER_OPEN_DELAY_MS = 120;
 const HOVER_CLOSE_DELAY_MS = 160;
 
-let cachedSupportsNativePopoverHint: boolean | null = null;
-let cachedSupportsInterestInvokers: boolean | null = null;
+let lastInteractionWasKeyboard = false;
+let inputModalityListenersBound = false;
 
-function supportsNativePopoverHint(): boolean {
-  if (cachedSupportsNativePopoverHint !== null) return cachedSupportsNativePopoverHint;
-  if (typeof document === 'undefined') return false;
-  try {
-    const probe = document.createElement('div');
-    probe.setAttribute('popover', 'hint');
-    cachedSupportsNativePopoverHint =
-      'popover' in probe && (probe as HTMLElement & { popover?: string }).popover === 'hint';
-  } catch {
-    cachedSupportsNativePopoverHint = false;
-  }
-  return cachedSupportsNativePopoverHint;
-}
-
-function supportsInterestInvokers(): boolean {
-  if (cachedSupportsInterestInvokers !== null) return cachedSupportsInterestInvokers;
-  if (typeof HTMLButtonElement === 'undefined') return false;
-  cachedSupportsInterestInvokers = 'interestForElement' in HTMLButtonElement.prototype;
-  return cachedSupportsInterestInvokers;
+function ensureInputModalityListeners(): void {
+  if (inputModalityListenersBound || typeof document === 'undefined') return;
+  inputModalityListenersBound = true;
+  document.addEventListener(
+    'keydown',
+    (event) => {
+      if (
+        event.key === 'Tab' ||
+        event.key === 'ArrowUp' ||
+        event.key === 'ArrowDown' ||
+        event.key === 'ArrowLeft' ||
+        event.key === 'ArrowRight'
+      ) {
+        lastInteractionWasKeyboard = true;
+      }
+    },
+    true,
+  );
+  document.addEventListener(
+    'pointerdown',
+    () => {
+      lastInteractionWasKeyboard = false;
+    },
+    true,
+  );
 }
 
 /**
  * 通用轻量图标 Toggletip 说明组件：
- * - 基于原生 Popover API + CSS Anchor Positioning（支持 Top-Layer 防裁剪与边缘自动翻转）；
+ * - 基于原生 Popover API（popover="auto"）+ CSS Anchor Positioning（Top-Layer 防裁剪与边缘自动翻转）；
  * - 同时支持悬停、键盘聚焦与点击锁定，满足 WCAG 1.4.13（可悬停、可按 Esc 关闭、持续可见）；
+ * - 在 <dialog> 模态框内按 Esc 仅关闭当前提示框，绝不误关外层模态框，且鼠标停留在触发图标上时不会自动弹回；
  * - 永不修改业务状态，在只读或运行预览态下依然可正常查看说明。
  */
 export function HelpTip({
@@ -77,8 +84,13 @@ export function HelpTip({
   const tipId = `help-tip-${safeToken}`;
   const anchorToken = `--help-tip-anchor-${safeToken}`;
 
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<PopoverElement | null>(null);
+  const openRef = useRef(false);
   const pinnedRef = useRef(false);
+  const pointerOverTriggerRef = useRef(false);
+  const suppressHoverUntilLeaveRef = useRef(false);
+  const suppressFocusUntilBlurRef = useRef(false);
   const openTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
 
@@ -103,18 +115,23 @@ export function HelpTip({
         if (!el.matches(':popover-open')) {
           el.showPopover();
         }
+        openRef.current = true;
       } catch {
+        openRef.current = true;
         setOpen(true);
       }
       return;
     }
+    openRef.current = true;
     setOpen(true);
   }, []);
 
   const hideTip = useCallback(() => {
+    clearTimers();
     pinnedRef.current = false;
     const el = popoverRef.current;
     if (!el) {
+      openRef.current = false;
       setOpen(false);
       return;
     }
@@ -123,29 +140,34 @@ export function HelpTip({
         if (el.matches(':popover-open')) {
           el.hidePopover();
         }
+        openRef.current = false;
       } catch {
+        openRef.current = false;
         setOpen(false);
       }
       return;
     }
+    openRef.current = false;
     setOpen(false);
-  }, []);
+  }, [clearTimers]);
 
   const scheduleHoverOpen = useCallback(() => {
-    if (supportsInterestInvokers()) return;
+    if (suppressHoverUntilLeaveRef.current) return;
     if (closeTimerRef.current !== null) {
       window.clearTimeout(closeTimerRef.current);
       closeTimerRef.current = null;
     }
-    if (openTimerRef.current !== null) return;
+    if (openRef.current || openTimerRef.current !== null) return;
     openTimerRef.current = window.setTimeout(() => {
       openTimerRef.current = null;
-      showTip();
+      if (!suppressHoverUntilLeaveRef.current) {
+        showTip();
+      }
     }, HOVER_OPEN_DELAY_MS);
   }, [showTip]);
 
   const scheduleHoverClose = useCallback(() => {
-    if (supportsInterestInvokers() || pinnedRef.current) return;
+    if (pinnedRef.current) return;
     if (openTimerRef.current !== null) {
       window.clearTimeout(openTimerRef.current);
       openTimerRef.current = null;
@@ -176,6 +198,7 @@ export function HelpTip({
       const nextOpen =
         toggleEvent.newState === 'open' ||
         (toggleEvent.newState === undefined && el.matches(':popover-open'));
+      openRef.current = nextOpen;
       setOpen(nextOpen);
       if (!nextOpen) {
         pinnedRef.current = false;
@@ -187,20 +210,41 @@ export function HelpTip({
     };
   }, []);
 
+  const dismissByEscape = useCallback(() => {
+    suppressHoverUntilLeaveRef.current = pointerOverTriggerRef.current;
+    suppressFocusUntilBlurRef.current =
+      typeof document !== 'undefined' && document.activeElement === triggerRef.current;
+    hideTip();
+  }, [hideTip]);
+
   useEffect(() => {
+    if (!open) return undefined;
+    const handleDocumentKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || !openRef.current) return;
+      event.preventDefault();
+      event.stopPropagation();
+      dismissByEscape();
+    };
+    document.addEventListener('keydown', handleDocumentKeyDown, true);
+    return () => {
+      document.removeEventListener('keydown', handleDocumentKeyDown, true);
+    };
+  }, [open, dismissByEscape]);
+
+  useEffect(() => {
+    ensureInputModalityListeners();
     return () => {
       clearTimers();
     };
   }, [clearTimers]);
 
-  const popoverMode: 'hint' | 'auto' = supportsNativePopoverHint() ? 'hint' : 'auto';
   const triggerStyle: AnchorCssProperties = { anchorName: anchorToken };
   const popoverStyle: AnchorCssProperties = { positionAnchor: anchorToken };
-  const interestProps = { interestfor: tipId } as Record<string, string>;
 
   return (
     <span className={['help-tip', className].filter(Boolean).join(' ')}>
       <button
+        ref={triggerRef}
         type="button"
         className={`help-tip-trigger${open ? ' is-open' : ''}`}
         aria-label={label}
@@ -209,45 +253,55 @@ export function HelpTip({
         popoverTarget={tipId}
         popoverTargetAction="show"
         style={triggerStyle}
-        {...interestProps}
         onClick={(event) => {
           event.stopPropagation();
           clearTimers();
-          if (pinnedRef.current && open) {
+          if (pinnedRef.current && openRef.current) {
             event.preventDefault();
+            suppressHoverUntilLeaveRef.current = pointerOverTriggerRef.current;
+            suppressFocusUntilBlurRef.current =
+              typeof document !== 'undefined' && document.activeElement === triggerRef.current;
             hideTip();
             return;
           }
+          suppressHoverUntilLeaveRef.current = false;
+          suppressFocusUntilBlurRef.current = false;
           pinnedRef.current = true;
-          if (!open) {
+          if (!openRef.current) {
             showTip();
           }
         }}
         onPointerEnter={(event) => {
           if (event.pointerType === 'mouse' || event.pointerType === 'pen') {
+            pointerOverTriggerRef.current = true;
             scheduleHoverOpen();
           }
         }}
         onPointerLeave={(event) => {
           if (event.pointerType === 'mouse' || event.pointerType === 'pen') {
+            pointerOverTriggerRef.current = false;
+            suppressHoverUntilLeaveRef.current = false;
             scheduleHoverClose();
           }
         }}
-        onFocus={() => {
-          if (!supportsInterestInvokers()) {
+        onFocus={(event) => {
+          if (suppressFocusUntilBlurRef.current) return;
+          if (lastInteractionWasKeyboard && event.currentTarget.matches(':focus-visible')) {
             cancelHoverClose();
             showTip();
           }
         }}
         onBlur={() => {
-          if (!supportsInterestInvokers() && !pinnedRef.current) {
+          suppressFocusUntilBlurRef.current = false;
+          if (!pinnedRef.current) {
             scheduleHoverClose();
           }
         }}
         onKeyDown={(event) => {
-          if (event.key === 'Escape' && open) {
+          if (event.key === 'Escape' && openRef.current) {
+            event.preventDefault();
             event.stopPropagation();
-            hideTip();
+            dismissByEscape();
           }
         }}
       >
@@ -282,9 +336,10 @@ export function HelpTip({
         ref={popoverRef}
         id={tipId}
         role="tooltip"
-        popover={popoverMode}
+        popover="auto"
         className={`help-tip-popover${open ? ' is-open-fallback' : ''}`}
         style={popoverStyle}
+        onClick={(event) => event.stopPropagation()}
         onPointerEnter={cancelHoverClose}
         onPointerLeave={scheduleHoverClose}
       >

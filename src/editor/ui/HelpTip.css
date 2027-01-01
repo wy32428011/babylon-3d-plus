@@ -76,13 +76,6 @@
   stroke-linejoin: round;
 }
 
-.help-tip-trigger[interestfor] {
-  --interest-delay-start: 0.12s;
-  --interest-delay-end: 0.14s;
-  interest-delay-start: var(--interest-delay-start);
-  interest-delay-end: var(--interest-delay-end);
-}
-
 /* Popover 容器：默认隐藏；原生支持 :popover-open 时进入 Top-Layer 避开侧栏裁切 */
 .help-tip-popover {
   max-width: min(296px, calc(100vw - 24px));
@@ -95,6 +88,10 @@
   font-weight: 400;
   white-space: normal;
   word-break: break-word;
+}
+
+.help-tip.help-tip-wide .help-tip-popover {
+  max-width: min(430px, calc(100vw - 32px));
 }
 
 @supports not selector(:popover-open) {
@@ -112,6 +109,9 @@
 
 .help-tip-card {
   position: relative;
+  max-height: min(70vh, 480px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 8px 10px;
   border: 1px solid var(--prism-border-strong, rgb(148 179 219 / 34%));
   border-radius: var(--prism-radius-md, 8px);
@@ -146,13 +146,19 @@
   margin-top: 4px;
 }
 
-.help-tip-body ul {
+.help-tip-body ul,
+.help-tip-body ol {
   margin: 4px 0 0;
-  padding-left: 16px;
+  padding-left: 18px;
 }
 
 .help-tip-body li + li {
-  margin-top: 2px;
+  margin-top: 3px;
+}
+
+.help-tip-body strong {
+  color: #f1f5f9;
+  font-weight: 600;
 }
 
 .help-tip-body code {
@@ -163,14 +169,31 @@
   font-size: 11px;
 }
 
-/* CSS Anchor Positioning（渐进增强：仅在支持时覆盖 UA 居中并自动翻转） */
+/* CSS Anchor Positioning（渐进增强：仅在支持时覆盖 UA 居中并自动翻转；上下空间均不足时回退至左右侧边避免盖住触发按钮） */
+@position-try --help-tip-inline-start {
+  position-area: inline-start span-all;
+  align-self: anchor-center;
+  margin: 0 8px;
+}
+
+@position-try --help-tip-inline-end {
+  position-area: inline-end span-all;
+  align-self: anchor-center;
+  margin: 0 8px;
+}
+
 @supports (position-area: block-start) and (anchor-name: --a) {
   .help-tip-popover {
     position: fixed;
     inset: auto;
     margin: 6px 0;
     position-area: block-start span-inline-start;
-    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    position-try-fallbacks:
+      flip-block,
+      flip-inline,
+      flip-block flip-inline,
+      --help-tip-inline-start,
+      --help-tip-inline-end;
   }
 }
 

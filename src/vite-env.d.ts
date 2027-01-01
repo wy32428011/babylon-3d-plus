@@ -756,5 +756,34 @@ interface Window {
     readGisGeoJsonTexts?: (
       request: import('../electron/types').ReadGisGeoJsonTextsRequest,
     ) => Promise<import('../electron/types').ReadGisGeoJsonTextsResult>;
+    inspectGisBlenderToolchain?: () => Promise<import('../electron/shared/gisBlenderModelingContract').GisBlenderToolchainStatus>;
+    searchGisModelingSite?: (
+      query: string,
+    ) => Promise<import('../electron/types').SearchGisModelingSiteResult>;
+    pickLocalOvertureGeoJson?: () => Promise<import('../electron/types').PickLocalOvertureGeoJsonResult>;
+    readGisModelingWorkspaceImageDataUrl?: (imagePath: string) => Promise<string | null>;
+    previewGisBlenderSiteFeed?: (
+      config: import('../electron/shared/gisBlenderModelingContract').GisBlenderModelingConfig,
+    ) => Promise<import('../electron/shared/gisBlenderModelingContract').GisBlenderPreviewFeedResult>;
+    startGisBlenderModeling?: (
+      request: import('../electron/types').StartGisBlenderModelingRequest,
+    ) => Promise<import('../electron/shared/gisBlenderModelingContract').GisBlenderModelingRunResult>;
+    cancelGisBlenderModeling?: (jobId: string) => Promise<boolean>;
+    runGisOrthoZeroShiftCheck?: (
+      request: import('../electron/types').RunGisOrthoCheckRequest,
+    ) => Promise<import('../electron/shared/gisBlenderModelingContract').GisBlenderOrthoCheckResult>;
+    runGisBlenderDroneVideo?: (
+      request: import('../electron/shared/gisBlenderModelingContract').GisBlenderDroneVideoRequest,
+    ) => Promise<import('../electron/shared/gisBlenderModelingContract').GisBlenderDroneVideoResult>;
+    importGisBlenderGlbToEnvironment?: (
+      request: import('../electron/types').ImportGisModelingGlbRequest,
+    ) => Promise<import('../electron/types').ImportGisModelingGlbResult>;
+    exportGisModelingWorkspace?: (
+      request: import('../electron/types').ExportGisModelingWorkspaceRequest,
+    ) => Promise<import('../electron/types').ExportGisModelingWorkspaceResult>;
+    openGisModelingWorkspaceFolder?: (workspaceDir: string) => Promise<boolean>;
+    onGisBlenderModelingProgress?: (
+      handler: (progress: import('../electron/shared/gisBlenderModelingContract').GisBlenderModelingProgress) => void,
+    ) => () => void;
   };
 }

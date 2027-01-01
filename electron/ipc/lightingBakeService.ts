@@ -13,7 +13,11 @@ import { validateLightingProbes, validateLightingPng } from '../shared/sceneLigh
 import { encodeLightingBakeTransport, type LightingBakeBinaryMesh } from '../shared/sceneLightingBakeBinary.ts';
 import type { LightingBakeDevice, LightingBakeDeviceSelection } from '../shared/sceneLightingBakeDevices.ts';
 import { createLightingBakeTask } from './lightingBakeTaskHistory.ts';
-import { createLightingBakeEngineConfigurationService, validateLightingBakeEnginePath } from './lightingBakeEngineConfiguration.ts';
+import {
+  createLightingBakeEngineConfigurationService,
+  validateLightingBakeEnginePath,
+  type LightingBakeEngineConfigurationService,
+} from './lightingBakeEngineConfiguration.ts';
 import { getRequestedLightingLightmapEncoding, getRequestedLightingLightmapMipLevels, getLightingLightmapBaseEncoding,
   getLightingLightmapTextureBytes, LIGHTING_LIGHTMAP_MIP_RECIPE, LIGHTING_LIGHTMAP_MIP_WORKING_BYTES_LIMIT } from '../shared/sceneLightingTextureCodec.ts';
 import { isLightingLightmapMipEncoding, validateLightingLightmapMipAsset } from '../shared/sceneLightingLightmapMips.ts';
@@ -103,9 +107,30 @@ export async function detectLightingBakeEnginePath(raw: unknown, options: Engine
   }
 }
 
+const sharedEngineConfigurationServices = new Map<string, LightingBakeEngineConfigurationService>();
+
+/**
+ * 按 userDataDirectory 共享唯一 Blender 引擎配置与并发租约单例，
+ * 使光照烘焙（lightingBakeIpc）与 GIS + Blender 1:1 建模/航拍共用同一套 `busy` / `withBakeJob` 锁。
+ */
+export function getSharedLightingBakeEngineConfigurationService(
+  userDataDirectory: string,
+): LightingBakeEngineConfigurationService {
+  const key = path.resolve(userDataDirectory);
+  let existing = sharedEngineConfigurationServices.get(key);
+  if (!existing) {
+    existing = createLightingBakeEngineConfigurationService({
+      userDataDirectory: key,
+      detectEnginePath: (candidate, refresh) => detectLightingBakeEnginePath(candidate, { refresh }),
+    });
+    sharedEngineConfigurationServices.set(key, existing);
+  }
+  return existing;
+}
+
 /** 路径由本机配置或安装目录发现，场景文档不能提供可执行文件。 */
 export async function findLightingBakeEngine(userDataDirectory: string): Promise<LightingBakeEngineStatus> {
-  return (await createLightingBakeEngineConfigurationService({ userDataDirectory, detectEnginePath: (candidate, refresh) => detectLightingBakeEnginePath(candidate, { refresh }) }).getConfiguration()).engine;
+  return (await getSharedLightingBakeEngineConfigurationService(userDataDirectory).getConfiguration()).engine;
 }
 
 /** 能力探测在独立进程内执行，绝不保存 Blender 用户偏好。 */

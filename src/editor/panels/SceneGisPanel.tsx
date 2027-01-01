@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import {
   DEFAULT_GIS_VECTOR_LAYER_STYLE,
   createDefaultSceneGisConfig,
@@ -44,6 +44,8 @@ import {
   subscribeGisRuntimeMetrics,
   subscribeGisViewportTool,
 } from './gisViewportToolState';
+
+const GisBlenderModelingDialog = lazy(() => import('./GisBlenderModelingDialog'));
 
 type SceneGisPanelProps = {
   readOnly?: boolean;
@@ -201,6 +203,11 @@ function GisUsageGuide() {
             <li>
               <strong>中台图层与 AI 快捷配准</strong>：可在数据中台「GIS 图层」统一上传托管离线瓦片/3D Tiles/GeoJSON；若已授权内置智能体，可点「🌍 GIS 实景配准」自动完成全套配置。
             </li>
+            <li>
+              <strong>GIS + Blender 1:1 环境建模</strong>：点击下方「GIS + Blender 1:1 环境建模工作台…」打开工作台（先配置本机
+              Blender 引擎，按页签 1→4 选址清洗、精修光照、一键构建并可做 360°/FPV 航拍；入口及工作台各步骤均提供{' '}
+              <code>?</code> 图标详细用法）。
+            </li>
           </ul>
         </div>
 
@@ -241,6 +248,7 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
   const [platformLayersLoaded, setPlatformLayersLoaded] = useState(false);
   const [inlineDrafts, setInlineDrafts] = useState<Record<string, string>>({});
   const [simStatus, setSimStatus] = useState<GisGeoSimulatorStatus | null>(null);
+  const [blenderModelingOpen, setBlenderModelingOpen] = useState(false);
   const simulatorRef = useRef<GisGeoTelemetrySimulator | null>(null);
 
   const gis = resolveSceneGisConfig(configured);
@@ -774,6 +782,60 @@ export function SceneGisPanel({ readOnly = false }: SceneGisPanelProps) {
       </div>
 
       {statusMessage ? <p className="muted">{statusMessage}</p> : null}
+
+      <div className="gis-toolbar-header">
+        <span>GIS + Blender 1:1 环境建模</span>
+        <HelpTip
+          variant="help"
+          className="help-tip-wide"
+          label="GIS + Blender 1:1 环境建模说明"
+          title="GIS + Blender 1:1 环境建模使用方法"
+        >
+          <ol>
+            <li>
+              <strong>前置准备（桌面端）</strong>：打开下方工作台后，确认顶部 <code>Blender</code> 为绿色已就绪；未配置时先点「配置本机
+              Blender 引擎」指定 <code>blender.exe</code>（4.0+ / 推荐 5.2+；无 Blender 也可先「仅生成标准技能工作区」）。
+            </li>
+            <li>
+              <strong>页签 1（选址与清洗）</strong>：搜索地名或粘贴经纬度定原点，可点「同步锚点到场景
+              GIS」；选择矢量/卫星底图源，点「预演采集与清洗统计」预览轮廓，并在 2D ENU 地图拉框排除拆迁旧房。
+            </li>
+            <li>
+              <strong>页签 2（核心建筑与光照）</strong>：按需在地图点选添加核心精细建筑（Hero）和 3D
+              立体招牌，选白天 / 蓝调夜景 / 昼夜双版与渲染预设。
+            </li>
+            <li>
+              <strong>页签 3（一键建模与校核）</strong>：点底部「开始 GIS + Blender 1:1 建模」，查看{' '}
+              <code>top_ortho.png</code> 零位移校核（<code>dx=0, dy=0 px</code>），完成后自动 1:1
+              米制应用到场景并支持随时切换白天/蓝调夜景变体（<code>Ctrl+Z</code> 可撤销）。
+            </li>
+            <li>
+              <strong>页签 4（无人机航拍）</strong>：生成 <code>.blend</code> 后选 360° 环绕或低空 FPV；FPV 务必先跑「14
+              向净空碰撞预检（<code>--dry-check</code>）」通过后再渲染视频。
+            </li>
+          </ol>
+        </HelpTip>
+      </div>
+      <div className="scene-settings-button-row">
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => setBlenderModelingOpen(true)}
+          title="基于当前 GIS 锚点与 Blender 4+/5.2+ 执行 1:1 米制真实地理环境建模"
+        >
+          GIS + Blender 1:1 环境建模工作台…
+        </button>
+      </div>
+      {blenderModelingOpen ? (
+        <Suspense fallback={null}>
+          <GisBlenderModelingDialog
+            open={blenderModelingOpen}
+            gis={gis}
+            readOnly={disabled}
+            onClose={() => setBlenderModelingOpen(false)}
+          />
+        </Suspense>
+      ) : null}
 
       {gis.enabled ? (
         <>

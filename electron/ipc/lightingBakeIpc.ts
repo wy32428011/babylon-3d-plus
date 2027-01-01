@@ -4,8 +4,11 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { authorizeAssetFile, decodeAssetUrl, encodeAssetUrl, isAuthorizedAssetFile } from './assetRegistry.js';
 import { getCurrentProjectRoot, getProjectSessionGeneration } from './projectAssetStore.js';
-import { detectLightingBakeEnginePath, runLightingBakeJob, inspectLightingBakeRequest } from './lightingBakeService.js';
-import { createLightingBakeEngineConfigurationService } from './lightingBakeEngineConfiguration.ts';
+import {
+  getSharedLightingBakeEngineConfigurationService,
+  runLightingBakeJob,
+  inspectLightingBakeRequest,
+} from './lightingBakeService.js';
 import { getLightingBakeTaskHistory, cleanupLightingBakeTasks, readLightingBakeTaskLog } from './lightingBakeTaskHistory.ts';
 import { LightingBakeJobs, validateLightingBakeInput } from './lightingBakeValidation.js';
 import type { LightingBakeBinaryInput } from '../shared/sceneLightingBakeBinary.ts';
@@ -24,10 +27,7 @@ export function disposeLightingBakeJobs(): void { jobs.cancelAll(); }
 export function registerLightingBakeIpc(): void {
   if (registered) return;
   registered = true;
-  const engineConfiguration = createLightingBakeEngineConfigurationService({
-    userDataDirectory: app.getPath('userData'),
-    detectEnginePath: (candidate, refresh) => detectLightingBakeEnginePath(candidate, { refresh }),
-  });
+  const engineConfiguration = getSharedLightingBakeEngineConfigurationService(app.getPath('userData'));
   const requireEditorWindow = (event: IpcMainInvokeEvent) => {
     const window = BrowserWindow.fromWebContents(event.sender);
     if (!window || window.isDestroyed() || event.sender.isDestroyed() || !event.senderFrame || event.senderFrame !== event.sender.mainFrame) throw new Error('本机烘焙引擎配置只能由编辑器主窗口发起。');

@@ -953,3 +953,47 @@ export type ReadGisGeoJsonTextsRequest = {
 export type ReadGisGeoJsonTextsResult = {
   texts: Record<string, string>;
 };
+
+export type StartGisBlenderModelingRequest = {
+  jobId: string;
+  config: import('./shared/gisBlenderModelingContract.js').GisBlenderModelingConfig;
+  scaffoldOnly?: boolean;
+};
+
+export type RunGisOrthoCheckRequest = {
+  renderPath: string;
+  groundMetaPath: string;
+};
+
+export type ImportGisModelingGlbRequest = {
+  primaryGlbPath: string;
+  nightGlbPath?: string | null;
+  thumbnailPath?: string | null;
+  displayName: string;
+  slug: string;
+};
+
+export type ImportGisModelingGlbResult = {
+  importedAsset: ProjectModelAssetEntry;
+  projectAssets: ProjectModelAssetEntry[];
+};
+
+export type ExportGisModelingWorkspaceRequest = {
+  workspaceDir: string;
+  slug: string;
+};
+
+export type ExportGisModelingWorkspaceResult = {
+  canceled: boolean;
+  exportedPath: string | null;
+};
+
+export type SearchGisModelingSiteResult = {
+  candidates: import('./shared/gisBlenderModelingContract.js').GisBlenderSiteSearchCandidate[];
+  warnings: string[];
+};
+
+export type PickLocalOvertureGeoJsonResult = {
+  canceled: boolean;
+  input: import('./shared/gisBlenderModelingContract.js').GisBlenderSceneVectorInput | null;
+};

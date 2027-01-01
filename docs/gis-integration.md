@@ -154,13 +154,32 @@ ZENDING 3D EDITOR 支持在工业厂房/仓储数字孪生场景中融合真实�
 
 - **面板内置使用说明与全流程图标 Tip**：`SceneGisPanel` 顶部内置可折叠「GIS 使用说明」速查卡片（涵盖 4 步快速上手、视口测量、室外 GPS / 电子围栏、地理飞行开场、中台图层/AI 配准与发布防踩坑），并在地理锚点、中台图层、瓦片底图、3D Tiles、GeoJSON、`TelemetryGeoFieldsEditor`（室外 GPS / 北斗）及 `SceneOpeningAnimationPanel`（`gis-fly-in`）等关键分区与参数旁接入通用轻量 `HelpTip`（`src/editor/ui/HelpTip.tsx`）图标提示，支持悬停、聚焦与点击锁定，且在只读/运行预览态下保持可随时查阅。
 
+## GIS + Blender 1:1 真实地理环境建模与航拍漫游
+
+在「场景设置 → 地理与 GIS（实景融合）」面板中新增按需 `React.lazy` 懒加载的 **「GIS + Blender 1:1 环境建模工作台」**（`GisBlenderModelingDialog.tsx`），完整内置 `gis-blender-1to1-modeling` 七步闭环管线与九大实战避坑守卫（Web Viewer 零额外包体污染）：
+
+- **全流程 `?` 图标内置使用指南**：`SceneGisPanel` 的建模入口及 `GisBlenderModelingDialog` 顶栏、工具链栏、Step 1–7 各分区卡片、2D ENU 交互地图（`GisBlenderEnuMapPreview`）与底部构建操作栏均内置 `HelpTip`（`variant="help"` `?` 图标，见 `src/editor/panels/gisBlenderHelpTips.tsx`），悬停/聚焦/点击锁定即可查阅每一步的具体操作方法与避坑提示，在只读/运行预览及构建进行中均保持可查阅。
+- **Step 1–3（选址原点、多源采集与确定性清洗）**：
+  - 共享模块 `electron/shared/gisBlenderModelingContract.ts` 与 `electron/shared/gisBlenderSiteFeedBuilder.ts` 支持工作台内检索地名/园区/直接粘贴经纬度、可编辑 WGS-84/GCJ-02 地理锚点并一键同步写回场景 `sceneSettings.gis`（单步 `Ctrl+Z` 可撤），锁定唯一局部 ENU 原点（`1 Blender unit = 1 m`）输出 `gis/processed/site_origin.json`。
+  - 主进程 `electron/ipc/gisBlenderTileFetcher.ts` 融合当前场景 GeoJSON 图层、在线 OSM Overpass、可选 Overture Maps STAC（系统 Python 具备 `duckdb` 时自动按 BBOX 检索建筑/水体分片，亦支持导入本地 Overture/外部 GeoJSON）、OpenTopoData SRTM 30m 9×9 高程基线采样（报告地形起伏与平原 `z=0` 适配）及高分正射卫星底图（Esri / Google WGS-84、高德卫星/标注自动 GCJ-02 纠偏或复用场景本地离线瓦片目录），利用 Electron 原生 `nativeImage` 并发拼接最高 4096 px 正射底图并反算精确 ENU 边界 `ground_base_z19.json`（杜绝缩放微差）。
+  - 执行确定性脏数据清洗：拆迁空地 `excludeBoxes` 幽灵旧房框剔除、Hero 核心建筑重叠旧框去重、多源重叠碎片合并（优先级：场景矢量 > Overture > OSM）、退化多边形过滤、平面 `flat` 非建筑红线保护、OSM `relation` multipolygon（带中庭建筑与河湖/河心岛）及线状 `waterway` 解析、跨界水体 Sutherland-Hodgman 矩形裁切与精确 2D 多边形相交判定地表挖孔，以及建筑/Hero/道路/水体安全排除掩膜外的零穿模乔木采样；同步生成 50m/100m 坐标网格审计图 `gis/processed/audit_feed_complete.png` 并在工作台内提供交互式 2D ENU 预览图（`GisBlenderEnuMapPreview.tsx`），支持点击拾取或拉框定位拆迁区、核心建筑、3D 招牌及航拍轨迹。
+- **Step 4–5（程序化昼夜贴图与无头 Blender 合批总装）**：
+  - 受控脚本套件位于 `electron/gis-modeling/`（由 `scripts/build-typescript.mjs` 自动复制至 `dist-electron/gis-modeling/`，运行时展开到 `<projectRoot>/.babylon-editor/gis-modeling/<slug>/` 标准目录，并已从工程冲突副本备份排除，完全兼容 asar 打包）：`coord_transform.py`、`mesh_builder_lib.py`、`texgen_procedural.py`、`build_gis_environment.py`、`inspect_render.py`、`render_drone_video.py`、`fetch_overture_template.py`。
+  - 与光照烘焙共用全进程唯一的本机 Blender 引擎配置单例（`getSharedLightingBakeEngineConfigurationService`）及 `withBakeJob` 并发租约锁，确保建模、航拍与引擎路径保存严格互斥；支持无 Blender 情况下「仅生成标准技能工作区」导出全套脚本与清洗数据。
+  - 严格落实全部避坑规范：Blender 脚本零 `PIL`/`shapely`/`duckdb` 顶层依赖；水体、道路与夜景正射底图均产出独立压暗图片文件，导出 `.glb` 前自动将 Cycles `Gamma`/`HueSaturation` 调色节点切换为 **100% 直连的 `ShaderNodeTexImage -> Principled BSDF.Base Color`**（彻底移除 `ShaderNodeMix` 防止贴图丢白），导出后恢复 Cycles 精调链路；立面同步生成 1:1 像素对齐 `*_emit.png` 夜景灯火；普通平顶建筑女儿墙（`solid_parapet_ring`）与围墙（`solid_wall_polyline`）均建有真实厚度的 3D 实心几何消除 Cycles 共面 Z-fighting；跨河桥梁（`add_bridge_3d`）构建含引桥坡道、梁腹板与梁底、双侧实心护栏及直达河床双排桥墩的完整 3D 实心结构；高空正射中文标注 `Label_*` 强制 `visible_shadow = False` 且导出 `.glb` 时排除；蓝调夜景补光 `POINT` 强制 `visible_glossy = False`、配置场景跨度适配的 `world.mist_settings` 且合成器强制 `Fog Glow`（兼容 Blender 5.2+ 与 4.x）。
+- **Step 6（正射零位移量化校核、8–10 透视机位与昼夜变体自由切换）**：
+  - `top_ortho.png` 正射相机显式设 `sensor_fit = "HORIZONTAL"` 并按精确 ENU 比例计算分辨率（渲染时临时关闭 Mist 合成器防止高空雾霾偏色）；`full-portfolio` 预设渲染 8–10 个覆盖全景/中空立面/Hero 特写/滨水桥梁的 1600×900 透视机位，并通过 `scene.ray_cast` 自动避让前景树冠与建筑遮挡；内置纯 Node 像素滑窗相关系数校核模块 `electron/shared/gisBlenderOrthoImage.ts` 自动核验 `dx = 0, dy = 0 px` 零偏移并生成多机位看板 `renders/contact_sheet.png`。
+  - 新增 `importGisBlenderEnvironmentPackageIntoProject`（`electron/ipc/projectAssetStore.ts`），写入标准 `meta.json` 将产出 `.glb`（支持白天 + 蓝调夜景 `_night.glb` 双变体与封面缩略图）强制以 `lengthUnit: 'meter'`、`unitScaleToMeters: 1` 导入工程环境库（绝不改变传统单文件环境 GLB 的厘米默认契约），工作台支持自由选择/一键切换激活白天或蓝调夜景变体，按 `autoAlign: false` 与 `computeGisEnvironmentModelYawRadians(anchor.northYawDegrees)` 在 Babylon 左手系实现与地理锚点、瓦片底图亚毫米级 1:1 重合（支持单步撤销并同步刷新项目资产库）。
+- **Step 7（无人机航拍漫游视频与 14 向净空碰撞预检）**：
+  - `render_drone_video.py` 支持 360° 首尾无缝闭合呼吸环绕（`R0 - dR·cos(2πt)`）与低空 FPV Catmull-Rom 穿梭（支持航点自定义 `lookAtX/Y/Z`），使用独立 `Target` 空物体 + `TRACK_TO` 约束，隐藏高空 `Label_*` 并回存 `.blend`；FPV 模式提供 `--dry-check` 14 向球形净空 + 段间连通 `scene.ray_cast` 预检（要求 `segment_collisions == 0` 且 `min_clearance >= 2.0 m`，未通过时完整回传问题帧详情），支持 `--resume` 断点续渲、零三方依赖 8 帧时间轴画质巡检图 `renders/timeline_qa_*.png` 与 `ffmpeg` 自动压制 H.264 MP4。
+
 ## 验证入口与限制说明
 
 - **领域单元测试**（已纳入 `npm test` core 组）：
   ```bash
   npm run test:gis
   ```
-  覆盖 `tests/gis/geoTransform.test.ts`、`tests/gis/b3dmParser.test.ts`、`tests/gis/sceneGisDocument.test.ts`、`tests/gis/gisRuntime.test.ts`、`tests/gis/gisPhase3Capabilities.test.ts` 与 `tests/gis/gisRefinement.test.ts`（含坐标数学与天文太阳角、B3DM 解析、序列化/安全清洗/命令撤销、四叉树底图/LRU/VRAM 账本/退避重试/工业滤镜、带洞耳切与内洞法线/内洞光墙/轮廓描边/大顶点数抽稀/缓存热更新/点击拾取、ECEF 配准/延迟加载/热更新/压平、SOURCE/DIST 导出与重定位、大视距相机与纯 3D Tiles 包围球适配、反代子路径与桌面双态 URL 适配、3D 视口测距测面覆盖层、性能 HUD 与复制报告、室外 GPS/北斗遥测驱动/嵌套父节点/基线保护/自动航向/试跑器、电子围栏初始越界与全链路清理/胶囊/高亮/大屏事件上报、时光回溯 GPS 快照还原、`gis-fly-in` 动态飞行开场与 2D 标签避让、`focusGeoPoint` ACK/暂存/脉冲信标及中台 GIS 图层校验）；GIS × 智能体融合回归覆盖于 `npm run test:editor-agent`（`tests/editor-agent/gisAgentIntegration.test.ts`）。
+  覆盖 `tests/gis/geoTransform.test.ts`、`tests/gis/b3dmParser.test.ts`、`tests/gis/sceneGisDocument.test.ts`、`tests/gis/gisRuntime.test.ts`、`tests/gis/gisPhase3Capabilities.test.ts`、`tests/gis/gisRefinement.test.ts` 与 `tests/gis/gisBlenderModeling.test.ts`（含坐标数学与天文太阳角、B3DM 解析、序列化/安全清洗/命令撤销、四叉树底图/LRU/VRAM 账本/退避重试/工业滤镜、带洞耳切与内洞法线/内洞光墙/轮廓描边/大顶点数抽稀/缓存热更新/点击拾取、ECEF 配准/延迟加载/热更新/压平、SOURCE/DIST 导出与重定位、大视距相机与纯 3D Tiles 包围球适配、反代子路径与桌面双态 URL 适配、3D 视口测距测面覆盖层、性能 HUD 与复制报告、室外 GPS/北斗遥测驱动/嵌套父节点/基线保护/自动航向/试跑器、电子围栏初始越界与全链路清理/胶囊/高亮/大屏事件上报、时光回溯 GPS 快照还原、`gis-fly-in` 动态飞行开场与 2D 标签避让、`focusGeoPoint` ACK/暂存/脉冲信标、中台 GIS 图层校验以及 **GIS + Blender 1:1 真实地理环境建模全流程契约/坐标对齐/清洗与防穿模树木/正射零位移相关校核/Python 脚本真实验证/1:1 米制双变体导入**）；GIS × 智能体融合回归覆盖于 `npm run test:editor-agent`（`tests/editor-agent/gisAgentIntegration.test.ts`）。
 - **联动回归入口**：
   ```bash
   npm run test:p2-optimization

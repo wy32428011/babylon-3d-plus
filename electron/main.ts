@@ -23,6 +23,10 @@ import { createEditorAgentRuntime, registerEditorAgentIpc } from './ipc/editorAg
 import { guardEditorWindowClose, registerWindowCloseIpc } from './windowCloseGuard.js';
 import { registerAssetIpc } from './ipc/assetIpc.js';
 import { registerGisAssetIpc } from './ipc/gisAssetIpc.js';
+import {
+  disposeGisBlenderModelingJobs,
+  registerGisBlenderModelingIpc,
+} from './ipc/gisBlenderModelingIpc.js';
 import { registerPaintingLineMapIpc } from './ipc/paintingLineMapIpc.js';
 import { decodeAssetUrl, openAuthorizedAssetFile } from './ipc/assetRegistry.js';
 import { registerEffectDataIpc } from './ipc/effectDataIpc.js';
@@ -447,6 +451,7 @@ if (instanceMode !== 'quit-for-deep-link') app.whenReady().then(() => {
   registerInspectionModelIpc();
   registerAssetIpc();
   registerGisAssetIpc();
+  registerGisBlenderModelingIpc();
   registerPaintingLineMapIpc();
   registerMqttIpc();
   registerDeploymentExportIpc();
@@ -494,6 +499,7 @@ app.on('before-quit', (event) => {
   disposeAppUpdateIpc();
   disposeAllDeploymentExportTasks();
   disposeLightingBakeJobs();
+  disposeGisBlenderModelingJobs();
   disposeAllMqttIpcClients();
   void Promise.allSettled([
     disposeAllDigitalTwinPublishTasks(),

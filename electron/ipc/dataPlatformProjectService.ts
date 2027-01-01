@@ -1221,6 +1221,15 @@ async function openDataPlatformProjectInternal(
     throw error;
   }
 }
+/** 判断项目内某相对路径是否应纳入本地冲突备份（排除暂存下载、发布临时目录及 GIS+Blender 建模工作区缓存）。 */
+export function shouldIncludeInLocalConflictCopy(relativePath: string): boolean {
+  const normalized = relativePath.replace(/\\/g, '/');
+  return !normalized.startsWith('.babylon-editor/data-platform-open-')
+    && !normalized.startsWith('.babylon-editor/digital-twin-publish-')
+    && normalized !== '.babylon-editor/gis-modeling'
+    && !normalized.startsWith('.babylon-editor/gis-modeling/');
+}
+
 /** 恢复远端前保留不同的本地内容，不尝试自动合并。 */
 async function createLocalConflictCopy(
   workspaceRoot: string,
@@ -1242,11 +1251,7 @@ async function createLocalConflictCopy(
         errorOnExist: true,
         force: false,
         verbatimSymlinks: true,
-        filter: (sourcePath) => {
-          const relative = path.relative(projectRoot, sourcePath).replace(/\\/g, '/');
-          return !relative.startsWith('.babylon-editor/data-platform-open-')
-            && !relative.startsWith('.babylon-editor/digital-twin-publish-');
-        },
+        filter: (sourcePath) => shouldIncludeInLocalConflictCopy(path.relative(projectRoot, sourcePath)),
       });
       return conflictRoot;
     } catch (error) {
