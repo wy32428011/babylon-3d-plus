@@ -32,6 +32,7 @@ const {
 const { exportUe5SceneBundle } = await import('../../electron/ipc/ue5BundleExportService.ts');
 const { createUe5EngineConfigurationService } = await import('../../electron/ipc/ue5EngineConfiguration.ts');
 const { POI_EFFECT_KINDS } = await import('../../src/editor/model/poiEffect.ts');
+const { parseUe5PlayerRuntimeConfig } = await import('../../src/ue5-player/ue5RuntimeConfig.ts');
 tsResolveHooks.deregister();
 
 function sha256(bytes: Uint8Array): string {
@@ -201,6 +202,15 @@ test('UE5 Scene Bundle 零引擎导出支持目录/ZIP、资源按 SHA-256 去�
     // MQTT 凭据与 query 必须被剥离
     assert.equal(dirRes.manifest.telemetry.mqttWsAddress, 'wss://broker.local:8084/mqtt');
     assert.equal(dirRes.manifest.telemetry.historyReplayEnabled, true);
+
+    // 校验同步生成的 ue5-runtime-config.json 结构完整且通过解析器严格校验
+    const runtimeCfgRaw = JSON.parse(await readFile(path.join(dirOut, 'ue5-runtime-config.json'), 'utf8')) as Record<string, unknown>;
+    const parsedRuntimeCfg = parseUe5PlayerRuntimeConfig(runtimeCfgRaw);
+    assert.equal(parsedRuntimeCfg.signalingUrl, 'ws://127.0.0.1:8888/');
+    assert.equal(parsedRuntimeCfg.streamId, 'factory-01');
+    assert.equal(parsedRuntimeCfg.fallbackBabylonUrl, './index.html');
+    assert.equal(parsedRuntimeCfg.fallbackTimeoutMs, 6000);
+    assert.equal(parsedRuntimeCfg.showEngineSwitcher, true);
 
     // 校验 asset-hashes.json 内每个文件真实 SHA-256 一致
     const hashesDoc = JSON.parse(await readFile(path.join(dirOut, 'asset-hashes.json'), 'utf8')) as {

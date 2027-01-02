@@ -6,7 +6,10 @@ import {
   DIGITAL_TWIN_FOCUS_GEO_POINT_COMMAND_TYPE,
   DIGITAL_TWIN_GEOFENCE_TRANSITION_EVENT_TYPE,
 } from '../../src/player/digitalTwinInteractionProtocol.ts';
-import { parseUe5PlayerRuntimeConfig } from '../../src/ue5-player/ue5RuntimeConfig.ts';
+import {
+  mergeUe5PlayerConfigWithSearchParams,
+  parseUe5PlayerRuntimeConfig,
+} from '../../src/ue5-player/ue5RuntimeConfig.ts';
 import {
   Ue5DigitalTwinBridgeAdapter,
   Ue5FallbackStateMachine,
@@ -56,6 +59,41 @@ test('parseUe5PlayerRuntimeConfig 严格校验信令地址、回退地址、Orig
     signalingUrl: 'ws://127.0.0.1:8888',
     fallbackBabylonUrl: 'javascript:alert(1)',
   }));
+});
+
+test('mergeUe5PlayerConfigWithSearchParams 支持无静态配置纯 URL Query 启动、参数覆盖与安全隔离', () => {
+  // 1. 静态配置缺失（null）时直接由中台 decorateUe5EntryUrl 附加的 query 启动
+  const fromQueryOnly = mergeUe5PlayerConfigWithSearchParams(
+    null,
+    '?signalingUrl=ws%3A%2F%2F127.0.0.1%3A8888&streamId=gpu-node-01&fallbackBabylonUrl=%2Fdigital-twin%2F123%2F&fallbackTimeoutMs=4500&leaseId=ue5-abc',
+  );
+  assert.equal(fromQueryOnly.signalingUrl, 'ws://127.0.0.1:8888/');
+  assert.equal(fromQueryOnly.streamId, 'gpu-node-01');
+  assert.equal(fromQueryOnly.fallbackBabylonUrl, '/digital-twin/123/');
+  assert.equal(fromQueryOnly.fallbackTimeoutMs, 4500);
+  assert.equal(fromQueryOnly.showEngineSwitcher, true);
+  assert.deepEqual(fromQueryOnly.allowedParentOrigins, []);
+
+  // 2. 支持 fallbackUrl 别名并在已有静态配置上按需覆写，同时忽略 query 对 allowedParentOrigins 的篡改
+  const merged = mergeUe5PlayerConfigWithSearchParams(
+    {
+      version: 1,
+      title: '默认工厂',
+      signalingUrl: 'ws://old-host:8888',
+      streamId: 'old-stream',
+      fallbackBabylonUrl: './old.html',
+      allowedParentOrigins: ['https://screen.example.com'],
+    },
+    '?signalingUrl=ws%3A%2F%2F127.0.0.1%3A9999&fallbackUrl=http%3A%2F%2F127.0.0.1%3A8000%2Fviewer%2F&allowedParentOrigins=*&autoFallbackOnCapacityFull=false',
+  );
+  assert.equal(merged.signalingUrl, 'ws://127.0.0.1:9999/');
+  assert.equal(merged.fallbackBabylonUrl, 'http://127.0.0.1:8000/viewer/');
+  assert.equal(merged.autoFallbackOnCapacityFull, false);
+  assert.deepEqual(merged.allowedParentOrigins, ['https://screen.example.com']);
+
+  // 3. 拒绝非法协议 query 参数
+  assert.throws(() => mergeUe5PlayerConfigWithSearchParams(null, '?signalingUrl=http://127.0.0.1:8888'));
+  assert.throws(() => mergeUe5PlayerConfigWithSearchParams(null, '?signalingUrl=ws://127.0.0.1:8888&fallbackUrl=javascript:alert(1)'));
 });
 
 test('Ue5DigitalTwinBridgeAdapter 100% 兼容 zending.digital-twin.bridge v1 握手、指令透传、事件回发与 Origin 守卫', () => {

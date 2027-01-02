@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { parseUe5PlayerRuntimeConfig, type Ue5PlayerRuntimeConfig } from './ue5RuntimeConfig';
+import {
+  mergeUe5PlayerConfigWithSearchParams,
+  type Ue5PlayerRuntimeConfig,
+} from './ue5RuntimeConfig';
 import {
   Ue5DigitalTwinBridgeAdapter,
   Ue5FallbackStateMachine,
@@ -25,6 +28,7 @@ export function Ue5PlayerApp() {
   const [configError, setConfigError] = useState<string | null>(null);
   const [trackState, setTrackState] = useState<Ue5FallbackStateSnapshot | null>(null);
   const [stats, setStats] = useState<PixelStreamingStats | null>(null);
+  const [bannerDismissed, setBannerDismissed] = useState(false);
   const showHud = new URLSearchParams(window.location.search).get('performance') === '1';
 
   const clearReconnectTimer = () => {
@@ -49,9 +53,36 @@ export function Ue5PlayerApp() {
 
     const start = async () => {
       try {
-        const res = await fetch('./ue5-runtime-config.json', { cache: 'no-store', signal: abort.signal });
-        if (!res.ok) throw new Error(`读取 ue5-runtime-config.json 失败：HTTP ${res.status}`);
-        const parsed = parseUe5PlayerRuntimeConfig(await res.json());
+        let baseConfig: unknown = null;
+        let fetchFailureDetail: string | null = null;
+        try {
+          const res = await fetch('./ue5-runtime-config.json', { cache: 'no-store', signal: abort.signal });
+          if (res.ok) {
+            const contentType = res.headers.get('content-type') ?? '';
+            const rawText = await res.text();
+            if (rawText.trim() && (contentType.includes('json') || rawText.trim().startsWith('{'))) {
+              baseConfig = JSON.parse(rawText) as unknown;
+            }
+          } else {
+            fetchFailureDetail = `HTTP ${res.status}`;
+          }
+        } catch (fetchErr) {
+          if (abort.signal.aborted) return;
+          fetchFailureDetail = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
+        }
+
+        let parsed: Ue5PlayerRuntimeConfig;
+        try {
+          parsed = mergeUe5PlayerConfigWithSearchParams(baseConfig, window.location.search);
+        } catch (parseErr) {
+          const detail = parseErr instanceof Error ? parseErr.message : String(parseErr);
+          throw new Error(
+            baseConfig === null && fetchFailureDetail
+              ? `未找到有效的 ue5-runtime-config.json（${fetchFailureDetail}），且 URL 参数不足：${detail}`
+              : detail,
+            { cause: parseErr },
+          );
+        }
         if (disposed) return;
         document.title = parsed.title;
         setConfig(parsed);
@@ -66,6 +97,7 @@ export function Ue5PlayerApp() {
             if (next.mode === 'degraded-to-babylon' || next.mode === 'manual-babylon') {
               bridge?.enterFallbackMode();
             }
+            setBannerDismissed(false);
             setTrackState(next);
           },
         });
@@ -225,21 +257,47 @@ export function Ue5PlayerApp() {
 
       {trackState && trackState.mode !== 'streaming' && !useBabylonFallback ? (
         <div className="ue5-player-overlay" role="status">
-          <p>{trackState.detail}</p>
-          {trackState.mode === 'error' ? (
-            <button
-              className="ue5-player-btn"
-              onClick={() => {
-                clearReconnectTimer();
-                bridgeRef.current?.detachFallbackTarget();
-                stateMachineRef.current?.retryUe5Streaming();
-                clientRef.current?.connect();
-              }}
-              type="button"
-            >
-              重试连接 UE5
-            </button>
-          ) : null}
+          <div className="ue5-player-status-card">
+            <span className="ue5-player-status-badge">UE5 Pixel Streaming 2</span>
+            <h2>{trackState.mode === 'error' ? 'UE5 像素流连接异常' : '正在建立 UE5 旗舰渲染连接'}</h2>
+            <p>{trackState.detail}</p>
+            {config ? (
+              <div className="ue5-player-status-meta">
+                <span>信令地址：{config.signalingUrl}</span>
+                <span>流标识：{config.streamId}</span>
+                <span>超时回退：{(config.fallbackTimeoutMs / 1000).toFixed(1)}s</span>
+              </div>
+            ) : null}
+            {trackState.mode === 'error' ? (
+              <button
+                className="ue5-player-btn ue5-player-btn-primary"
+                onClick={() => {
+                  clearReconnectTimer();
+                  bridgeRef.current?.detachFallbackTarget();
+                  stateMachineRef.current?.retryUe5Streaming();
+                  clientRef.current?.connect();
+                }}
+                type="button"
+              >
+                重试连接 UE5
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {useBabylonFallback && trackState && !bannerDismissed ? (
+        <div className="ue5-player-fallback-banner" role="status">
+          <span className="ue5-player-dot ue5-player-dot-babylon" aria-hidden="true" />
+          <span className="ue5-player-fallback-text">{trackState.detail}</span>
+          <button
+            aria-label="关闭状态提示"
+            className="ue5-player-banner-close"
+            onClick={() => setBannerDismissed(true)}
+            type="button"
+          >
+            ×
+          </button>
         </div>
       ) : null}
 

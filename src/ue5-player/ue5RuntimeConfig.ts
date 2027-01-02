@@ -160,3 +160,81 @@ export function parseUe5PlayerRuntimeConfig(value: unknown): Ue5PlayerRuntimeCon
     showEngineSwitcher: value.showEngineSwitcher !== false,
   };
 }
+
+function parseOptionalBooleanParam(raw: string | null): boolean | undefined {
+  if (raw === null) return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === '1' || normalized === 'true') return true;
+  if (normalized === '0' || normalized === 'false') return false;
+  return undefined;
+}
+
+function parseOptionalNumberParam(raw: string | null): number | undefined {
+  if (raw === null || !raw.trim()) return undefined;
+  const num = Number(raw.trim());
+  return Number.isFinite(num) ? num : undefined;
+}
+
+/**
+ * 将静态 `ue5-runtime-config.json`（可选）与中台双轨调度附加的 URL 查询参数合并并严格校验：
+ * - 支持覆盖 `signalingUrl`、`streamId`、`fallbackBabylonUrl`（兼容别名 `fallbackUrl`）、
+ *   `fallbackTimeoutMs`、`autoFallbackOnCapacityFull`、`maxReconnectAttempts`、
+ *   `showEngineSwitcher`、`title`、`projectId`、`dataChannelProtocol`；
+ * - 静态配置文件不存在（404）但查询参数提供有效 `signalingUrl` 时可直接启动；
+ * - 出于安全边界，严禁通过 URL 查询参数覆写 `allowedParentOrigins`。
+ */
+export function mergeUe5PlayerConfigWithSearchParams(
+  baseConfig: unknown,
+  search: string,
+): Ue5PlayerRuntimeConfig {
+  const merged: Record<string, unknown> = isPlainObject(baseConfig)
+    ? { ...baseConfig }
+    : { version: 1 };
+  if (merged.version === undefined) {
+    merged.version = 1;
+  }
+
+  const params = new URLSearchParams(search);
+  const signalingUrl = params.get('signalingUrl');
+  if (signalingUrl !== null && signalingUrl.trim()) {
+    merged.signalingUrl = signalingUrl.trim();
+  }
+  const streamId = params.get('streamId');
+  if (streamId !== null && streamId.trim()) {
+    merged.streamId = streamId.trim();
+  }
+  const fallbackBabylonUrl = params.get('fallbackBabylonUrl') ?? params.get('fallbackUrl');
+  if (fallbackBabylonUrl !== null && fallbackBabylonUrl.trim()) {
+    merged.fallbackBabylonUrl = fallbackBabylonUrl.trim();
+  }
+  const fallbackTimeoutMs = parseOptionalNumberParam(params.get('fallbackTimeoutMs'));
+  if (fallbackTimeoutMs !== undefined) {
+    merged.fallbackTimeoutMs = fallbackTimeoutMs;
+  }
+  const maxReconnectAttempts = parseOptionalNumberParam(params.get('maxReconnectAttempts'));
+  if (maxReconnectAttempts !== undefined) {
+    merged.maxReconnectAttempts = maxReconnectAttempts;
+  }
+  const autoFallback = parseOptionalBooleanParam(params.get('autoFallbackOnCapacityFull'));
+  if (autoFallback !== undefined) {
+    merged.autoFallbackOnCapacityFull = autoFallback;
+  }
+  const showSwitcher = parseOptionalBooleanParam(params.get('showEngineSwitcher'));
+  if (showSwitcher !== undefined) {
+    merged.showEngineSwitcher = showSwitcher;
+  }
+  const title = params.get('title');
+  if (title !== null && title.trim()) {
+    merged.title = title.trim();
+  }
+  const projectId = params.get('projectId');
+  if (projectId !== null && projectId.trim()) {
+    merged.projectId = projectId.trim();
+  }
+  const dataChannelProtocol = params.get('dataChannelProtocol');
+  if (dataChannelProtocol !== null && dataChannelProtocol.trim()) {
+    merged.dataChannelProtocol = dataChannelProtocol.trim();
+  }
+
+  return parseUe5PlayerRuntimeConfig(merged);
+}

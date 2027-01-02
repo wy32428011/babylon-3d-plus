@@ -272,6 +272,31 @@ export async function exportUe5SceneBundle(
     });
 
     const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
+    const defaultStreamId = sanitizeAssetFileName(options.pixelStreaming?.streamId || options.bundleName || 'default')
+      .replace(/[^a-zA-Z0-9._-]+/g, '-')
+      .slice(0, 128) || 'default';
+    const rawSignalingUrl = options.pixelStreaming?.signalingUrl?.trim();
+    const safeSignalingUrl = rawSignalingUrl && (/^(?:wss?:\/\/|\/(?!\/))/.test(rawSignalingUrl))
+      ? rawSignalingUrl
+      : 'ws://127.0.0.1:8888';
+    const rawFallbackUrl = options.pixelStreaming?.fallbackBabylonUrl?.trim();
+    const safeFallbackUrl = rawFallbackUrl && (/^(?:https?:\/\/|\.\.?\/|\/(?!\/))/.test(rawFallbackUrl))
+      ? rawFallbackUrl
+      : './index.html';
+    const runtimeConfig = {
+      version: 1,
+      title: manifest.sceneName || options.bundleName || 'ZENDING UE5 Pixel Streaming',
+      signalingUrl: safeSignalingUrl,
+      streamId: defaultStreamId,
+      dataChannelProtocol: 'ue5-binary',
+      fallbackBabylonUrl: safeFallbackUrl,
+      fallbackTimeoutMs: options.pixelStreaming?.fallbackTimeoutMs ?? 6000,
+      autoFallbackOnCapacityFull: options.pixelStreaming?.autoFallbackOnCapacityFull !== false,
+      maxReconnectAttempts: 2,
+      allowedParentOrigins: [],
+      showEngineSwitcher: true,
+    };
+    const runtimeConfigJson = `${JSON.stringify(runtimeConfig, null, 2)}\n`;
     const assetHashesJson = `${JSON.stringify({
       schemaVersion: manifest.schemaVersion,
       algorithm: 'sha256',
@@ -280,11 +305,16 @@ export async function exportUe5SceneBundle(
     const readmeText = [
       `# ${options.bundleName} (UE5 Scene Bundle)`,
       '',
-      '本资源包由 ZENDING 3D EDITOR 自动导出，遵循 `ue5-scene-manifest.json` v1 契约。',
+      '本资源包由 ZENDING 3D EDITOR 自动导出，遵循 `ue5-scene-manifest.json` v1 与 `ue5-runtime-config.json` v1 契约。',
       '',
       '## 坐标系说明',
       '- 位置已从 Babylon.js（左手 Y-up 米）无损转换为 UE5（左手 Z-up 厘米）。',
       '- 旋转已通过偶置换相似变换转为 UE5 `FRotator (Pitch, Yaw, Roll)` 与 `FQuat`。',
+      '',
+      '## 产物文件',
+      '- `ue5-scene-manifest.json`：完整场景层级、实体、灯光、相机、GIS 与脱敏遥测清单。',
+      '- `ue5-runtime-config.json`：供 `dist-ue5-player` 直接消费的 Pixel Streaming 2 运行配置与 Babylon 回退默认参数。',
+      '- `asset-hashes.json`：去重资源 SHA-256 校验索引。',
       '',
       '## 导入方式',
       '使用仓库内 `ue5-runtime/Scripts/import_zending_bundle.py` 一键无头导入 UE 5.4/5.5 模板工程。',
@@ -292,9 +322,11 @@ export async function exportUe5SceneBundle(
     ].join('\n');
 
     await fs.writeFile(path.join(stagingDir, 'ue5-scene-manifest.json'), manifestJson, { encoding: 'utf8', flag: 'wx' });
+    await fs.writeFile(path.join(stagingDir, 'ue5-runtime-config.json'), runtimeConfigJson, { encoding: 'utf8', flag: 'wx' });
     await fs.writeFile(path.join(stagingDir, 'asset-hashes.json'), assetHashesJson, { encoding: 'utf8', flag: 'wx' });
     await fs.writeFile(path.join(stagingDir, 'README-UE5.md'), readmeText, { encoding: 'utf8', flag: 'wx' });
     totalBytes += Buffer.byteLength(manifestJson, 'utf8')
+      + Buffer.byteLength(runtimeConfigJson, 'utf8')
       + Buffer.byteLength(assetHashesJson, 'utf8')
       + Buffer.byteLength(readmeText, 'utf8');
 

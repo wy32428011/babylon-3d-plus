@@ -453,8 +453,30 @@ export function applyExhibitionLightingPreset(
   delete commonShadows.mobileBlobShadows;
   delete commonShadows.color;
   delete commonShadows.softShadowMode;
+  delete commonShadows.excludeEnvironmentShellCasters;
 
   if (presetId === 'exhibition-precision-bright') {
+    const brightAppearance: SceneAppearanceConfig = {
+      ...appearance,
+      backgroundColor: '#dde5ee',
+      skyboxVisible: false,
+      exposure: 1.05,
+      contrast: 1.07,
+      toneMappingEnabled: true,
+      toneMappingType: 'pbr-neutral',
+      ditheringEnabled: true,
+      sharpenAmount: 0.22,
+      vignetteWeight: 0,
+      saturation: 4,
+      glowIntensity: 0.45,
+      bloomEnabled: false,
+      bloomMsaaEnabled: true,
+      ssaoMode: 'balanced',
+      ssrMode: 'balanced',
+      fogEnabled: false,
+    };
+    delete brightAppearance.bloomThreshold;
+
     return {
       lighting: normalizeSceneLightingConfig({
         ...lighting,
@@ -470,29 +492,36 @@ export function applyExhibitionLightingPreset(
         },
         bake: { ...lighting.bake, enabled: false },
       }),
-      appearance: normalizeSceneAppearanceConfig({
-        ...appearance,
-        backgroundColor: '#dde5ee',
-        skyboxVisible: false,
-        exposure: 1.05,
-        contrast: 1.07,
-        toneMappingEnabled: true,
-        toneMappingType: 'pbr-neutral',
-        ditheringEnabled: true,
-        sharpenAmount: 0.22,
-        vignetteWeight: 0,
-        saturation: 4,
-        glowIntensity: 0.45,
-        bloomEnabled: false,
-        bloomMsaaEnabled: true,
-        ssaoMode: 'balanced',
-        ssrMode: 'balanced',
-        fogEnabled: false,
-      }),
+      appearance: normalizeSceneAppearanceConfig(brightAppearance),
     };
   }
 
   if (presetId === 'exhibition-command-dark') {
+    const darkAppearance: SceneAppearanceConfig = {
+      ...appearance,
+      backgroundColor: '#0a1322',
+      skyboxVisible: false,
+      exposure: 1.08,
+      contrast: 1.13,
+      toneMappingEnabled: true,
+      ditheringEnabled: true,
+      sharpenAmount: 0.18,
+      vignetteWeight: 1.2,
+      saturation: 6,
+      glowIntensity: 0.72,
+      bloomEnabled: true,
+      bloomWeight: 0.16,
+      bloomThreshold: 0.92,
+      bloomMsaaEnabled: true,
+      ssaoMode: 'balanced',
+      ssrMode: 'balanced',
+      fogEnabled: true,
+      fogColor: '#0f1f36',
+      fogStart: 160,
+      fogEnd: 680,
+    };
+    delete darkAppearance.toneMappingType;
+
     return {
       lighting: normalizeSceneLightingConfig({
         ...lighting,
@@ -509,29 +538,7 @@ export function applyExhibitionLightingPreset(
         },
         bake: { ...lighting.bake, enabled: false },
       }),
-      appearance: normalizeSceneAppearanceConfig({
-        ...appearance,
-        backgroundColor: '#0a1322',
-        skyboxVisible: false,
-        exposure: 1.08,
-        contrast: 1.13,
-        toneMappingEnabled: true,
-        ditheringEnabled: true,
-        sharpenAmount: 0.18,
-        vignetteWeight: 1.2,
-        saturation: 6,
-        glowIntensity: 0.72,
-        bloomEnabled: true,
-        bloomWeight: 0.16,
-        bloomThreshold: 0.92,
-        bloomMsaaEnabled: true,
-        ssaoMode: 'balanced',
-        ssrMode: 'balanced',
-        fogEnabled: true,
-        fogColor: '#0f1f36',
-        fogStart: 160,
-        fogEnd: 680,
-      }),
+      appearance: normalizeSceneAppearanceConfig(darkAppearance),
     };
   }
 
@@ -555,6 +562,8 @@ export function applyExhibitionLightingPreset(
     fogStart: 320,
     fogEnd: 2400,
   };
+  delete outdoorAppearance.toneMappingType;
+  delete outdoorAppearance.bloomThreshold;
   delete outdoorAppearance.ssrMode;
 
   return {

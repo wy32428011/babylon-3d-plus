@@ -57,6 +57,17 @@ test('3 套工业展厅精修预设正确配置色调映射/SSAO/SSR/锐化/抗�
   const sigB = getSceneLightingBakeSignature({ sceneSettings: { lighting: bright.lighting, appearance: baseAppearance } });
   assert.equal(sigA, sigB);
 
+  // 连续切换 3 套展厅预设时，前一套的 toneMappingType / bloomThreshold / excludeEnvironmentShellCasters 不得泄漏到下一套
+  const brightToDark = applyExhibitionLightingPreset(bright.lighting, bright.appearance, 'exhibition-command-dark');
+  assert.equal(brightToDark.appearance.toneMappingType, undefined, '亮景切暗景必须清除 pbr-neutral 以恢复 ACES');
+  const darkToOutdoor = applyExhibitionLightingPreset(brightToDark.lighting, brightToDark.appearance, 'exhibition-daylight-gis');
+  assert.equal(darkToOutdoor.appearance.toneMappingType, undefined, '暗景切日光园区必须保持默认 ACES');
+  assert.equal(Object.hasOwn(darkToOutdoor.appearance, 'bloomThreshold'), false, '切日光园区不得残留暗景 bloomThreshold');
+  assert.equal(Object.hasOwn(darkToOutdoor.lighting.shadows, 'excludeEnvironmentShellCasters'), false, '室外日光园区不应残留室内排除建筑投影');
+  const darkToBright = applyExhibitionLightingPreset(brightToDark.lighting, brightToDark.appearance, 'exhibition-precision-bright');
+  assert.equal(darkToBright.appearance.toneMappingType, 'pbr-neutral');
+  assert.equal(Object.hasOwn(darkToBright.appearance, 'bloomThreshold'), false);
+
   // 一键还原 Babylon 默认彻底清除展厅外观附加字段
   const restored = applyWarehouseLightingPreset(dark.lighting, dark.appearance, 'babylon-default');
   assert.equal(Object.hasOwn(restored.appearance, 'bloomMsaaEnabled'), false);
