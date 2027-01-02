@@ -1,3 +1,5 @@
+import { resolvePixelBudgetScalingLevel } from '../runtime/babylon/largeScenePerformanceProfile.ts';
+
 export const DIGITAL_TWIN_DISPLAY_CHANNEL = 'zending.digital-twin.display' as const;
 export const DIGITAL_TWIN_DISPLAY_VERSION = 1 as const;
 export const MAX_DIGITAL_TWIN_RENDER_PIXEL_RATIO = 2;
@@ -23,6 +25,10 @@ type DigitalTwinViewerRenderSizeTarget = {
 type DigitalTwinViewerRenderResolution = {
   devicePixelRatio?: number;
   hostRenderPixelRatio?: number;
+  cssWidth?: number;
+  cssHeight?: number;
+  maxRenderPixelRatio?: number;
+  maxBackbufferPixels?: number;
 };
 
 const HARDWARE_SCALING_LEVEL_EPSILON = 0.001;
@@ -59,16 +65,50 @@ export function parseDigitalTwinHostRenderPixelRatioState(
   return renderPixelRatio === null ? null : { renderPixelRatio };
 }
 
-/** Babylon hardware scaling level 是目标渲染像素比的倒数。 */
+/** Babylon hardware scaling level 是目标渲染像素比的倒数，支持可选 4K 像素预算封顶。 */
 export function getDigitalTwinViewerHardwareScalingLevel(
   resolution: DigitalTwinViewerRenderResolution,
 ): number {
   const hostRenderPixelRatio = normalizeRenderPixelRatio(resolution.hostRenderPixelRatio);
+  const maxDpr = typeof resolution.maxRenderPixelRatio === 'number'
+    && Number.isFinite(resolution.maxRenderPixelRatio)
+    && resolution.maxRenderPixelRatio >= 1
+    ? Math.min(resolution.maxRenderPixelRatio, MAX_DIGITAL_TWIN_RENDER_PIXEL_RATIO)
+    : MAX_DIGITAL_TWIN_RENDER_PIXEL_RATIO;
   const devicePixelRatio = Number(resolution.devicePixelRatio);
-  const fallbackRenderPixelRatio = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0
-    ? Math.min(Math.max(devicePixelRatio, MIN_DIGITAL_TWIN_RENDER_PIXEL_RATIO), MAX_DIGITAL_TWIN_RENDER_PIXEL_RATIO)
-    : 1;
-  return 1 / (hostRenderPixelRatio ?? fallbackRenderPixelRatio);
+  const effectiveRatio = hostRenderPixelRatio ?? (
+    Number.isFinite(devicePixelRatio) && devicePixelRatio > 0
+      ? Math.min(Math.max(devicePixelRatio, MIN_DIGITAL_TWIN_RENDER_PIXEL_RATIO), maxDpr)
+      : 1
+  );
+  const clampedRatio = Math.min(effectiveRatio, maxDpr);
+  const maxPixels = typeof resolution.maxBackbufferPixels === 'number'
+    && Number.isFinite(resolution.maxBackbufferPixels)
+    && resolution.maxBackbufferPixels > 0
+    ? resolution.maxBackbufferPixels
+    : 0;
+  if (
+    maxPixels > 0
+    && typeof resolution.cssWidth === 'number'
+    && typeof resolution.cssHeight === 'number'
+    && Number.isFinite(resolution.cssWidth)
+    && Number.isFinite(resolution.cssHeight)
+    && resolution.cssWidth > 0
+    && resolution.cssHeight > 0
+  ) {
+    if (clampedRatio < 1) {
+      const rawPixels = Math.max(1, resolution.cssWidth * clampedRatio) * Math.max(1, resolution.cssHeight * clampedRatio);
+      const budgetScale = rawPixels > maxPixels ? Math.sqrt(rawPixels / maxPixels) : 1;
+      return budgetScale / clampedRatio;
+    }
+    return resolvePixelBudgetScalingLevel(
+      resolution.cssWidth,
+      resolution.cssHeight,
+      clampedRatio,
+      { maxRenderPixelRatio: maxDpr, maxBackbufferPixels: maxPixels },
+    );
+  }
+  return 1 / clampedRatio;
 }
 
 /** 同步发布 Viewer 的 WebGL 缓冲尺寸；独立打开和嵌入大屏共用该入口。 */

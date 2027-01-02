@@ -23,6 +23,7 @@
     "wait:renderer": "node scripts/wait-for-vite-renderer.mjs",
     "build": "node scripts/build-typescript.mjs && vite build && npm run build:viewer",
     "build:viewer": "vite build --config vite.viewer.config.ts",
+    "build:ue5-player": "vite build --config vite.ue5-player.config.ts",
     "build:electron": "node scripts/build-typescript.mjs --electron",
     "build:yzj:visual": "node scripts/build-yzj-direction-arrow-visual.mjs",
     "typecheck": "node scripts/build-typescript.mjs",
@@ -217,7 +218,9 @@
     "test:gis": "node --experimental-transform-types --test --test-concurrency=1 tests/gis/geoTransform.test.ts tests/gis/b3dmParser.test.ts tests/gis/sceneGisDocument.test.ts tests/gis/gisRuntime.test.ts tests/gis/gisPhase3Capabilities.test.ts tests/gis/gisRefinement.test.ts tests/gis/gisBlenderModeling.test.ts",
     "test:license": "node --experimental-strip-types --test --test-concurrency=1 tests/license/editorLicenseVerifier.test.ts tests/license/editorLicenseService.test.ts tests/license/editorLicenseIpcGuard.test.ts",
     "test:editor-agent": "node --experimental-strip-types --test --test-concurrency=1 tests/editor-agent/editorAgentLicenseAndRuntime.test.ts tests/editor-agent/cadEnvironmentBuilder.test.ts tests/editor-agent/cadSceneConstruction.test.ts tests/editor-agent/cadWarehouseWorkflow.test.ts tests/editor-agent/cadCalibrationAndRecognition.test.ts tests/editor-agent/optimizationAndParametric.test.ts tests/editor-agent/agentUiAndRegistry.test.ts tests/editor-agent/editorAgentV2FullSuite.test.ts tests/editor-agent/gisAgentIntegration.test.ts",
-    "test:editor-agent:browser": "node --test tests/editor-agent/cadRegionModelPicker.browser.test.mjs"
+    "test:editor-agent:browser": "node --test tests/editor-agent/cadRegionModelPicker.browser.test.mjs",
+    "test:4k-quality": "node --experimental-transform-types --test --test-concurrency=1 tests/runtime/pixelBudget4kScaling.test.ts tests/runtime/exhibitionAppearancePresets.test.ts tests/digitalTwin/distAssetOptimizationPipeline.test.ts",
+    "test:ue5": "node --experimental-transform-types --test --test-concurrency=1 tests/ue5/ue5CoordinateTransform.test.ts tests/ue5/ue5SceneBundleExport.test.ts tests/ue5/ue5PlayerBridgeProtocol.test.ts"
   },
   "engines": {
     "node": "^22.15.0 || >=24.0.0"

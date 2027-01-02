@@ -1,6 +1,7 @@
 import { containsAsciiControlCharacters, replaceAsciiControlCharacters } from '../shared/asciiControlCharacters.ts';
 import { ZipArchive } from 'archiver';
 import {
+  app,
   dialog,
   shell,
   type BrowserWindow,
@@ -39,7 +40,11 @@ import {
   createViewerTemplateCopyPlan,
   resolveViewerTemplateRoot,
 } from './deploymentSharedIpc.ts';
-import { isPlainRecord as isPlainObject } from './ipcSharedUtils.ts';
+import { isPlainRecord as isPlainObject, pathExists, sha256File } from './ipcSharedUtils.ts';
+import {
+  formatDistAssetOptimizationSummary,
+  optimizeDistAssetsInDirectory,
+} from './distAssetOptimizationService.ts';
 import {
   createAssetManifestContent,
   prepareDeploymentExport,
@@ -201,7 +206,10 @@ async function runDeploymentExport(
       forbiddenOutputPaths,
       signal,
       (message) => emitProgress('preflight', message, 8),
-      { validateOpeningViewer: content => assertViewerTemplateSupportsScene(content, templateFiles, signal) },
+      {
+        validateOpeningViewer: content => assertViewerTemplateSupportsScene(content, templateFiles, signal),
+        ...(request.viewerPerformanceProfile ? { viewerPerformanceProfile: request.viewerPerformanceProfile } : {}),
+      },
     );
     templateFiles = await selectRuntimeTemplateFiles(templateFiles, signal);
     assertNoCopyPlanCollisions(templateFiles, prepared.assetFiles, '导出文件目标冲突');
@@ -244,6 +252,58 @@ async function runDeploymentExport(
 
     copiedAssets.push(...await writePrecompiledDeploymentScripts(destination.stagingPath, prepared.precompiledScripts, copiedAssets, signal));
     copiedAssets.push(...await writeGeneratedDeploymentCompositions(destination.stagingPath, prepared.generatedCompositions, copiedAssets, signal));
+    let optimizationSummary: string | undefined;
+    if (request.optimizeEnvironmentAssets !== false) {
+      const distAssetsRoot = path.join(destination.stagingPath, 'project', 'assets');
+      if (await pathExists(distAssetsRoot)) {
+        emitProgress('copy-assets', '正在执行导出期静态环境与无损资产优化…', 79, totalFiles, totalFiles, totalBytes, totalBytes);
+        try {
+          const cacheRootDir = path.join(app.getPath('userData'), 'dist-asset-optimization-cache');
+          const optSummary = await optimizeDistAssetsInDirectory(distAssetsRoot, {
+            cacheRootDir,
+            enableEnvironmentSpatialChunking: true,
+          });
+          throwIfDeploymentExportAborted(signal);
+          const modifiedReports = optSummary.files.filter(
+            (report) => report.status === 'optimized' || report.status === 'cache-hit',
+          );
+          if (modifiedReports.length > 0) {
+            const copiedByRelativeLower = new Map<string, DeploymentCopiedFile[]>();
+            for (const asset of copiedAssets) {
+              const key = asset.destinationRelativePath.replace(/\\/g, '/').toLowerCase();
+              const bucket = copiedByRelativeLower.get(key);
+              if (bucket) bucket.push(asset);
+              else copiedByRelativeLower.set(key, [asset]);
+            }
+            for (const report of modifiedReports) {
+              throwIfDeploymentExportAborted(signal);
+              const stagedRelative = `project/assets/${report.relativePath.replace(/\\/g, '/')}`;
+              const matched = copiedByRelativeLower.get(stagedRelative.toLowerCase());
+              if (!matched?.length) continue;
+              const filePath = resolveDeploymentDestination(destination.stagingPath, stagedRelative);
+              const [fileStat, updatedSha256] = await Promise.all([
+                fs.lstat(filePath),
+                sha256File(filePath, signal, throwIfDeploymentExportAborted),
+              ]);
+              for (const asset of matched) {
+                asset.size = fileStat.size;
+                asset.sha256 = updatedSha256;
+              }
+            }
+          }
+          const formattedOptSummary = formatDistAssetOptimizationSummary(optSummary);
+          if (formattedOptSummary) {
+            optimizationSummary = formattedOptSummary;
+            console.info(`[deployment-export] ${formattedOptSummary}`);
+            emitProgress('copy-assets', formattedOptSummary, 79, totalFiles, totalFiles, totalBytes, totalBytes);
+          }
+        } catch (error) {
+          throwIfDeploymentExportAborted(signal);
+          if (error instanceof Error && error.name === 'AbortError') throw error;
+          prepared.warnings.push(`导出期 DIST 资产优化已安全回退原始文件：${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    }
     totalFiles = templateFiles.length + copiedAssets.length;
     totalBytes = sumFileBytes([...templateFiles, ...copiedAssets]);
     emitProgress('write-metadata', '正在生成场景、运行配置和资产清单…', 80, totalFiles, totalFiles, totalBytes, totalBytes);
@@ -293,6 +353,7 @@ async function runDeploymentExport(
       totalBytes: calculatePublishedByteCount(templateFiles, prepared, copiedAssets),
       externalAssetCount: prepared.externalAssetCount,
       warnings: prepared.warnings,
+      ...(optimizationSummary ? { optimizationSummary } : {}),
     };
   } catch (error) {
     if (isDeploymentExportAbortError(error) || signal.aborted) return createCanceledResult(request);
@@ -339,7 +400,23 @@ function validateDeploymentExportRequest(request: DeploymentExportRequest): Depl
   if (Buffer.byteLength(request.sceneContent, 'utf8') > MAX_REQUEST_CONTENT_BYTES) {
     throw new Error(`导出场景内容超过 ${MAX_REQUEST_CONTENT_BYTES / 1024 / 1024} MiB 安全上限。`);
   }
-  return { requestId, suggestedName: name, format: request.format, sceneContent: request.sceneContent };
+  const viewerPerformanceProfile =
+    request.viewerPerformanceProfile === 'fidelity'
+    || request.viewerPerformanceProfile === 'balanced'
+    || request.viewerPerformanceProfile === 'performance'
+      ? request.viewerPerformanceProfile
+      : undefined;
+  const optimizeEnvironmentAssets = typeof request.optimizeEnvironmentAssets === 'boolean'
+    ? request.optimizeEnvironmentAssets
+    : undefined;
+  return {
+    requestId,
+    suggestedName: name,
+    format: request.format,
+    sceneContent: request.sceneContent,
+    ...(viewerPerformanceProfile ? { viewerPerformanceProfile } : {}),
+    ...(optimizeEnvironmentAssets !== undefined ? { optimizeEnvironmentAssets } : {}),
+  };
 }
 
 /** 校验只包含 requestId 的取消或定位请求。 */

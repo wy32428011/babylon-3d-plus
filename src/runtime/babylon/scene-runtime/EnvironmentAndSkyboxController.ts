@@ -411,8 +411,8 @@ export class EnvironmentAndSkyboxController {
   getSsrState() {
     return this.appearanceRuntime?.getSsrState() ?? null;
   }
-  setAppearancePerformanceTier(tier: LargeScenePerformanceProfileId): void {
-    this.appearanceRuntime?.setPerformanceTier(tier);
+  setAppearancePerformanceTier(tier: LargeScenePerformanceProfileId, lowPowerGpu?: boolean): void {
+    this.appearanceRuntime?.setPerformanceTier(tier, lowPowerGpu);
   }
   setEnvironmentMaterialAnisotropyLevel(level: number): void {
     this.environmentRuntime?.setMaterialAnisotropyLevel(level);

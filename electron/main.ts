@@ -38,6 +38,7 @@ import { disposeDataPlatformChartSync } from './ipc/dataPlatformChartSync.js';
 import { findDataPlatformDeepLink, parseDataPlatformDeepLink, type DataPlatformDeepLink } from './deepLink.js';
 import { disposeDataPlatformProjectTasks } from './ipc/dataPlatformProjectService.js';
 import { disposeAllDeploymentExportTasks, registerDeploymentExportIpc } from './ipc/deploymentExportIpc.js';
+import { disposeAllUe5ExportTasks, registerUe5ExportIpc } from './ipc/ue5ExportIpc.js';
 import { disposeAllDigitalTwinPublishTasks, registerDigitalTwinPublishIpc } from './ipc/digitalTwinPublishIpc.js';
 import { disposeAllMqttIpcClients, registerMqttIpc } from './ipc/mqttIpc.js';
 import { registerProjectIpc } from './ipc/projectIpc.js';
@@ -455,6 +456,7 @@ if (instanceMode !== 'quit-for-deep-link') app.whenReady().then(() => {
   registerPaintingLineMapIpc();
   registerMqttIpc();
   registerDeploymentExportIpc();
+  registerUe5ExportIpc();
   registerDigitalTwinPublishIpc();
   registerAppUpdateIpc({
     getMainWindow: () => mainWindowReference,
@@ -498,6 +500,7 @@ app.on('before-quit', (event) => {
   disposeLicenseIpc = null;
   disposeAppUpdateIpc();
   disposeAllDeploymentExportTasks();
+  disposeAllUe5ExportTasks();
   disposeLightingBakeJobs();
   disposeGisBlenderModelingJobs();
   disposeAllMqttIpcClients();

@@ -4,10 +4,10 @@
 
 ## 统计与证据边界
 
-- 候选文件总数：1084；测试/runner/smoke 候选：958；fixture/helper/治理工具：126。
-- npm 测试/smoke 入口：178；有静态入口的候选：792；无静态 npm 入口：166（已登记定向命令与条件）；未分类：0。
+- 候选文件总数：1090；测试/runner/smoke 候选：964；fixture/helper/治理工具：126。
+- npm 测试/smoke 入口：180；有静态入口的候选：798；无静态 npm 入口：166（已登记定向命令与条件）；未分类：0。
 - P4 逐文件复核原始 301 项，分类注册表保留源码摘要、用途、执行命令、前置与证据行；完整性/摘要/证据漂移即失败。登记表示已识别如何运行，不等于运行成功。新增无静态入口的候选必须补分类。
-- CI 静态可达候选：216。这些数字不是测试执行数、断言数或通过数，不能宣称全仓单测已覆盖。
+- CI 静态可达候选：222。这些数字不是测试执行数、断言数或通过数，不能宣称全仓单测已覆盖。
 - 范围为 tests/ 的全部文件及 scripts/ 中 含 test/smoke 分隔词或 run-*integration 命名的文件（排除清单生成器）；其他目录/自定义命名测试不在自动发现范围。
 - 解析 package.json 名称含 test/smoke 的入口（排除 test:inventory 工具）、npm run 递归、node/electron 的显式文件与 * / ** glob。构建/打包只记录前置，不运行。动态编译与 Electron runner 使用已核对的限定适配；其他动态调用保守标记待复核。
 - CI 只读取 workflow 单行 run；可达表示配置选中，不代表远端执行成功。平台为源码线索，未标 Windows 的文件也未证明跨平台。
@@ -340,6 +340,7 @@
 | tests/digitalTwin/digitalTwinSlotCodes.test.ts | Node 测试候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types；含服务/端口；复核端口与关闭流程 | .github/workflows/ci.yml: windows-latest |
 | tests/digitalTwin/digitalTwinSourcePackage.test.ts | 包含文件/源码断言候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离 | .github/workflows/ci.yml: windows-latest |
 | tests/digitalTwin/distAssetOptimization.test.ts | 包含文件/源码断言候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types | .github/workflows/ci.yml: windows-latest |
+| tests/digitalTwin/distAssetOptimizationPipeline.test.ts | 包含文件/源码断言候选 | test、test:4k-quality、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/digitalTwin/editorAssetCacheHeaders.test.ts | Node 测试候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types | .github/workflows/ci.yml: windows-latest |
 | tests/digitalTwin/effectDeploymentReferences.test.ts | Node 测试候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types | .github/workflows/ci.yml: windows-latest |
 | tests/digitalTwin/externalAssetHighlight.test.ts | Node 测试候选 | test、test:ci、test:digital-twin、test:digital-twin:unit | 未证明跨平台 | Node 原生 transform-types | .github/workflows/ci.yml: windows-latest |
@@ -694,6 +695,7 @@
 | tests/runtime/environmentCloneMemory.test.mjs | NullEngine；包含文件/源码断言候选 | test:glb-standard-preview | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/environmentRenderReadiness.test.ts | NullEngine；node-contract/resources | test:contracts、test:contracts:resources | 未证明跨平台 | NullEngine 仅验证 CPU/几何/状态契约，不证明 GPU 像素或 FPS；P4 SSR helper一次预构建本文件全部真实入口模块图，共享Store/依赖单例；Babylon维持本项目外置原生Node单例，无watcher/transport/HMR，保留t.after/after/finally清理与原断言/阈值；前置 npm run build:electron；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/runtime/environmentTransformPreparation.test.ts | NullEngine | test:scene-loading | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
+| tests/runtime/exhibitionAppearancePresets.test.ts | Node 测试候选 | test、test:4k-quality、test:ci | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/runtime/externalModelScriptLoad.test.ts | 包含文件/源码断言候选 | test:babylon-optimization、test:optimization-p1、test:scene-loading | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/extremeSceneBaab.test.mjs | Node 测试候选；node-contract/observability | test:contracts、test:contracts:observability | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立 Node 进程；使用隔离夹具，无需真实 GPU | 否 / 未确认 |
 | tests/runtime/frameTimingWindow.test.ts | Node 测试候选；node-contract/observability | test:contracts、test:contracts:observability、test:optimization-p2-r0 | 未证明跨平台 | Node 原生 transform-types；安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
@@ -860,6 +862,7 @@
 | tests/runtime/phase2QualityContracts.test.mjs | Node 测试候选 | test:optimization-phase2 | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/phase2ShadowCacheAudit.test.mjs | 包含文件/源码断言候选 | test:optimization-phase2 | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/runtime/phase2TextureTiering.test.mjs | 包含文件/源码断言候选 | test、test:ci、test:model-optimization-tiering | 未证明跨平台 | 该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
+| tests/runtime/pixelBudget4kScaling.test.ts | NullEngine；包含文件/源码断言候选 | test、test:4k-quality、test:ci | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/runtime/prismaticOpeningMath.test.ts | Node 测试候选；node-contract/opening | test:contracts、test:contracts:opening | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
 | tests/runtime/realisticEnvironmentAndFpsOptimization.test.ts | NullEngine；包含文件/源码断言候选 | test、test:ci、test:realistic-fps | 未证明跨平台 | Node 原生 transform-types；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/runtime/referenceOpeningTimeline.test.ts | Node 测试候选；node-contract/opening | test:contracts、test:contracts:opening | 未证明跨平台 | 安装 package-lock.json 对应依赖；独立进程；记录真实 exit code，不把清单登记当作通过 | 否 / 未确认 |
@@ -981,6 +984,9 @@
 | tests/telemetry/virtualConveyorRecognition.test.ts | Node 测试候选 | test、test:agv-drive、test:ci、test:led-telemetry、test:lift-motion-arrows、test:optimization-p1、test:telemetry | 未证明跨平台；junction/symlink 权限 | Node 原生 transform-types；runner 临时 tsc 编译；junction；清理临时输出；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 | tests/telemetryTestRunner.test.mjs | Node 测试候选 | test:optimization-p1 | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | 否 / 未确认 |
 | tests/testGroups.test.mjs | 包含文件/源码断言候选 | test、test:ci、test:groups | 未证明跨平台 | 未静态确认；保留当前运行方式 | .github/workflows/ci.yml: windows-latest |
+| tests/ue5/ue5CoordinateTransform.test.ts | Node 测试候选 | test、test:ci、test:ue5 | 未证明跨平台 | Node 原生 transform-types；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
+| tests/ue5/ue5PlayerBridgeProtocol.test.ts | Node 测试候选 | test、test:ci、test:ue5 | 未证明跨平台 | Node 原生 transform-types；含全局状态/环境变量；保留独立进程；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
+| tests/ue5/ue5SceneBundleExport.test.ts | 包含文件/源码断言候选 | test、test:ci、test:ue5 | 含 Windows 路径/命令，需 Windows 复核 | Node 原生 transform-types；模块加载 hook；保留进程隔离；该 node 命令 --test-concurrency=1 | .github/workflows/ci.yml: windows-latest |
 
 ## Fixture、helper 与治理工具（不计独立测试覆盖）
 

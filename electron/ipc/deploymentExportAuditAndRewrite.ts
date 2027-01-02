@@ -504,8 +504,32 @@ export function createDisabledSceneMqttConfig(): PlainObject {
   };
 }
 
-/** 生成 Viewer 根目录 runtime-config.json。 */
-export function createRuntimeConfig(exportName: string, mqtt: PlainObject): PlainObject {
+export type RuntimeConfigViewerPerformanceProfile = 'fidelity' | 'balanced' | 'performance';
+
+export type CreateRuntimeConfigOptions = {
+  performanceProfile?: RuntimeConfigViewerPerformanceProfile;
+};
+
+/** 生成 Viewer 根目录 runtime-config.json；未显式传入 performanceProfile 时保持历史精简结构。 */
+export function createRuntimeConfig(
+  exportName: string,
+  mqtt: PlainObject,
+  options?: CreateRuntimeConfigOptions,
+): PlainObject {
+  const profile = options?.performanceProfile;
+  const isValidProfile = profile === 'fidelity' || profile === 'balanced' || profile === 'performance';
+  const viewer: PlainObject = {
+    showGrid: false,
+    allowCameraControl: true,
+    showStatusOverlay: true,
+  };
+  if (isValidProfile) {
+    viewer.performanceProfile = profile;
+    if (profile === 'balanced' || profile === 'performance') {
+      viewer.opaqueCanvas = true;
+      viewer.adaptiveResolution = true;
+    }
+  }
   return {
     version: 1,
     // 每次生成发布包更新；页面刷新只读取这个小配置以确认缓存版本。
@@ -520,11 +544,7 @@ export function createRuntimeConfig(exportName: string, mqtt: PlainObject): Plai
       assetManifest: './project/asset-manifest.json',
       assetBase: './project/assets/',
     },
-    viewer: {
-      showGrid: false,
-      allowCameraControl: true,
-      showStatusOverlay: true,
-    },
+    viewer,
     mqtt,
   };
 }

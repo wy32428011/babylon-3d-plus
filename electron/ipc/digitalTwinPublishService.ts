@@ -1,3 +1,4 @@
+import { formatDistAssetOptimizationSummary } from './distAssetOptimizationService.ts';
 import { replaceAsciiControlCharacters } from '../shared/asciiControlCharacters.ts';
 import { isSupportedSceneFileVersion } from '../shared/sceneFileVersion.js';
 import { decodeUtf8Text } from '../shared/strictUtf8.js';
@@ -782,8 +783,14 @@ export async function publishDigitalTwin(
       signal,
       skyboxCacheContext,
       skyboxValidationCache,
+      ...(validated.viewerPerformanceProfile
+        ? { viewerPerformanceProfile: validated.viewerPerformanceProfile }
+        : {}),
       assetOptimization: {
         cacheRootDir: distAssetOptimizationCacheDir,
+        ...(validated.optimizeEnvironmentAssets === false
+          ? { enabled: false, enableEnvironmentSpatialChunking: false }
+          : { enableEnvironmentSpatialChunking: true }),
       },
       onProgress: (detail, percent) => emit(
         onProgress,
@@ -794,6 +801,10 @@ export async function publishDigitalTwin(
       ),
     });
     appendUniqueWarnings(warnings, distPackage.warnings);
+    const distOptimizationSummary = formatDistAssetOptimizationSummary(distPackage.assetOptimization);
+    if (distOptimizationSummary) {
+      console.info(`[digital-twin-publish] ${distOptimizationSummary}`);
+    }
     await assertPublishResourceIdentities(sourcePackage.sceneContents, current.metadata.baseUrl, signal);
     const resourceIds = await resolvePublishDigitalTwinResourceIds(
       sourcePackage.sceneContents,
@@ -947,6 +958,7 @@ export async function publishDigitalTwin(
       stableUrl: completed.stableUrl ?? latestStatus?.stableUrl ?? null,
       releaseUrl: completed.releaseUrl ?? latestStatus?.releaseUrl ?? null,
       warnings,
+      ...(distOptimizationSummary ? { optimizationSummary: distOptimizationSummary } : {}),
     });
   } catch (error) {
     if (signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
@@ -1170,6 +1182,15 @@ function validatePublishRequest(request: DigitalTwinPublishRequest): DigitalTwin
   }
   if (typeof request.remark !== 'string' || request.remark.trim().length > 512) throw new Error('发布备注不能超过 512 个字符。');
   if (typeof request.sceneContent !== 'string' || !request.sceneContent) throw new Error('当前场景内容不能为空。');
+  const viewerPerformanceProfile =
+    request.viewerPerformanceProfile === 'fidelity'
+    || request.viewerPerformanceProfile === 'balanced'
+    || request.viewerPerformanceProfile === 'performance'
+      ? request.viewerPerformanceProfile
+      : undefined;
+  const optimizeEnvironmentAssets = typeof request.optimizeEnvironmentAssets === 'boolean'
+    ? request.optimizeEnvironmentAssets
+    : undefined;
   return {
     targetToken: request.targetToken,
     preparationId: request.preparationId,
@@ -1183,6 +1204,8 @@ function validatePublishRequest(request: DigitalTwinPublishRequest): DigitalTwin
     forceOverwrite: request.forceOverwrite === true,
     confirmResourceBindings: request.confirmResourceBindings === true,
     allowedParentOrigins: normalizeDigitalTwinAllowedParentOrigins(request.allowedParentOrigins),
+    ...(viewerPerformanceProfile ? { viewerPerformanceProfile } : {}),
+    ...(optimizeEnvironmentAssets !== undefined ? { optimizeEnvironmentAssets } : {}),
   };
 }
 

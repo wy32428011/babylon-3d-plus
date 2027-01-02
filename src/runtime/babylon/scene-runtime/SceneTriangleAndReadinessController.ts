@@ -12,7 +12,7 @@ import { resolveModelGeneratorTargetFromSnapshot } from '../modelGeneratorRuntim
 import { getExternalModelScriptLoadDiagnostics } from '../ExternalModelScriptRuntime';
 import { waitForSceneRenderReady } from '../sceneRenderReadiness';
 import { SceneLoadDiagnostics } from '../SceneLoadDiagnostics';
-import { prepareGpuCapabilityProfile } from '../gpuCapabilityProfile';
+import { prepareGpuCapabilityProfile, type GpuCapabilityProfile } from '../gpuCapabilityProfile';
 import type { Engine } from '@babylonjs/core/Engines/engine.js';
 import { EntityArrayThinInstanceBatch } from '../EntityArrayThinInstanceBatch';
 import type { SceneRuntimeContext } from './SceneRuntimeContext';
@@ -49,6 +49,7 @@ type Dependencies = {
   readonly transforms: Pick<SceneTransformPreviewController, 'refreshGroupTransformPreviewTargets'>;
   readonly telemetry: Pick<SceneTelemetryController, 'motionStaticBatchRuntime'>;
   readonly getGisMetrics?: () => import('../gis/SceneGisRuntime').SceneGisRuntimeMetrics | null;
+  readonly onGpuCapabilityProfileReady?: (profile: GpuCapabilityProfile) => void;
 };
 
 
@@ -98,7 +99,12 @@ export class SceneTriangleAndReadinessController {
     if (this.updatesStopped || this.dependencies.document.disposed || this.idleGpuProbeTimer !== null) return;
     const runProbe = () => {
       if (this.updatesStopped || this.dependencies.document.disposed || this.lifetime.signal.aborted) return;
-      void prepareGpuCapabilityProfile(this.context.scene.getEngine() as Engine, this.lifetime.signal).catch(() => {});
+      void prepareGpuCapabilityProfile(this.context.scene.getEngine() as Engine, this.lifetime.signal)
+        .then((profile) => {
+          if (this.updatesStopped || this.dependencies.document.disposed || this.lifetime.signal.aborted) return;
+          this.dependencies.onGpuCapabilityProfileReady?.(profile);
+        })
+        .catch(() => {});
     };
     this.idleGpuProbeTimer = setTimeout(() => {
       this.idleGpuProbeTimer = null;
@@ -156,7 +162,10 @@ export class SceneTriangleAndReadinessController {
         if ((this.updatesStopped || this.dependencies.document.disposed)) throw new DOMException('场景准备已取消。', 'AbortError');
       }
       if (!deferGpuCapabilityProbe) {
-        await this.loadDiagnostics.measureAsync('gpuCapabilityProbe', () => prepareGpuCapabilityProfile(this.context.scene.getEngine() as Engine, signal), undefined, traceScope);
+        const measuredProfile = await this.loadDiagnostics.measureAsync('gpuCapabilityProbe', () => prepareGpuCapabilityProfile(this.context.scene.getEngine() as Engine, signal), undefined, traceScope);
+        if (!this.updatesStopped && !this.dependencies.document.disposed && measuredProfile) {
+          this.dependencies.onGpuCapabilityProfileReady?.(measuredProfile);
+        }
       }
       if (this.dependencies.assets.shaderWarmup.getMetrics().enabled) {
         await this.loadDiagnostics.measureAsync('shaderWarmup', () => this.dependencies.assets.shaderWarmup.prepare(signal), undefined, traceScope);

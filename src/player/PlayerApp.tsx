@@ -41,8 +41,12 @@ import {
 } from '../runtime/babylon/viewportBackend';
 import {
   readRequestedPerformanceProfile,
+  resolveEffectivePerformancePresetForGpu,
   resolveLargeScenePerformancePreset,
+  resolveLowPowerGpuForStartup,
 } from '../runtime/babylon/largeScenePerformanceProfile';
+import { getGpuCapabilityProfile } from '../runtime/babylon/gpuCapabilityProfile';
+import { resolveLowPowerGpuFromProfile } from '../runtime/babylon/SceneSsaoRuntime';
 import { useViewportCanvas } from '../runtime/babylon/useViewportCanvas';
 import { applySavedSceneCameraView } from '../runtime/babylon/sceneCameraView';
 import { DIGITAL_TWIN_CAMERA_CONTROL_STANDARD } from '../runtime/babylon/cameraControlStandard';
@@ -775,6 +779,8 @@ export function PlayerApp() {
       setInitialLoadCompleted(true);
       if (runtime) {
         const vramBudget = runtime.syncVramBudgetFromScene();
+        void runtime.syncStaticDeviceDtxCandidates().catch(() => undefined);
+        void runtime.syncSpatialGridPvsIfEligible().catch(() => undefined);
         console.info('[Viewer loading] 场景首帧诊断', {
           ...runtime.getPerformanceMetrics().loading,
           vramBudget,
@@ -849,13 +855,23 @@ export function PlayerApp() {
     let canvasResizeObserver: ResizeObserver | null = null;
     let localHighlightedEntityIds: string[] = [];
     let hostRenderPixelRatio: number | undefined;
+    let activeResizePreset: ReturnType<typeof resolveLargeScenePerformancePreset> | null = null;
 
     resize = () => {
       if (!viewport) return;
       syncDigitalTwinViewerRenderSize(viewport, {
         devicePixelRatio: window.devicePixelRatio || 1,
         hostRenderPixelRatio,
+        ...(activeResizePreset
+          ? {
+              cssWidth: viewport.canvas.clientWidth,
+              cssHeight: viewport.canvas.clientHeight,
+              maxRenderPixelRatio: activeResizePreset.maxRenderPixelRatio,
+              maxBackbufferPixels: activeResizePreset.maxBackbufferPixels,
+            }
+          : {}),
       });
+      runtime?.setViewportRenderHeight(viewport.engine.getRenderHeight(true));
     };
     const handleHostDisplayMessage = (event: MessageEvent<unknown>): void => {
       if (window.parent === window || event.source !== window.parent) return;
@@ -1064,10 +1080,13 @@ export function PlayerApp() {
         if (disposed || initialLoadFailed) return;
         setStartupPercent(30);
 
-        const activePerformanceProfile = readRequestedPerformanceProfile() ?? parsedConfig.viewer.performanceProfile ?? undefined;
-        const activePerformancePreset = activePerformanceProfile
+        const requestedUrlPerformanceProfile = readRequestedPerformanceProfile();
+        const explicitPerformanceUrlOverride = requestedUrlPerformanceProfile !== null;
+        const activePerformanceProfile = requestedUrlPerformanceProfile ?? parsedConfig.viewer.performanceProfile ?? undefined;
+        let activePerformancePreset = activePerformanceProfile
           ? resolveLargeScenePerformancePreset(activePerformanceProfile)
           : null;
+        activeResizePreset = activePerformancePreset;
         viewport = await createBabylonViewportAsync(canvas, handleRuntimeStatus, {
           backendDecision: resolveViewportBackend(sceneDocument),
           signal: abortController.signal,
@@ -1101,7 +1120,6 @@ export function PlayerApp() {
           animate: false,
           lockStandardOrientation: false,
         });
-        resize();
 
         runtime = new SceneRuntime(
           viewport.scene,
@@ -1169,26 +1187,64 @@ export function PlayerApp() {
         runtime.setDeferCargoPreloadInInitialLoad(true);
         runtime.setPreparationClassificationGate(() => !initialLoadCompletedForSession);
         runtime.setPreparationClassificationEnabled(true);
-        if (activePerformancePreset) {
-          if (activePerformancePreset.maxRenderPixelRatio < 2) {
-            const minLevel = 1 / activePerformancePreset.maxRenderPixelRatio;
-            if (viewport.engine.getHardwareScalingLevel() < minLevel) {
-              viewport.setBaseHardwareScalingLevel(minLevel);
-            }
-          }
-          runtime.applyLargeScenePerformanceProfile(activePerformancePreset.id);
-          if (activePerformancePreset.fpsGovernorTargetFps !== null) {
+        const getGlInfo: unknown = Reflect.get(viewport.engine, 'getGlInfo');
+        const glInfo: unknown = typeof getGlInfo === 'function' ? getGlInfo.call(viewport.engine) : null;
+        const glRenderer = glInfo && typeof glInfo === 'object' && typeof Reflect.get(glInfo, 'renderer') === 'string'
+          ? (Reflect.get(glInfo, 'renderer') as string)
+          : null;
+        const startupLowPowerGpu = resolveLowPowerGpuForStartup(
+          getGpuCapabilityProfile(viewport.engine),
+          glRenderer,
+        );
+        let appliedLowPowerGpu = startupLowPowerGpu;
+        const applyEffectiveRuntimePerformancePreset = (lowPowerGpu: boolean): void => {
+          if (!activePerformanceProfile || !viewport || !runtime) return;
+          const nextPreset = resolveEffectivePerformancePresetForGpu(
+            activePerformanceProfile,
+            lowPowerGpu,
+            explicitPerformanceUrlOverride,
+          );
+          activePerformancePreset = nextPreset;
+          activeResizePreset = nextPreset;
+          resize?.();
+          runtime.applyLargeScenePerformanceProfile(nextPreset.id, {
+            lowPowerGpu: explicitPerformanceUrlOverride ? false : lowPowerGpu,
+            renderHeight: viewport.engine.getRenderHeight(true),
+            explicitUrlOverride: explicitPerformanceUrlOverride,
+          });
+          if (nextPreset.fpsGovernorTargetFps !== null) {
             viewport.setFpsGovernor({
-              targetFps: activePerformancePreset.fpsGovernorTargetFps,
-              maxScaleMultiplier: activePerformancePreset.fpsGovernorMaxScale,
-              motionScale: activePerformancePreset.adaptiveMotionScale,
-              baseShadowRefreshInterval: activePerformancePreset.dynamicShadowRefreshInterval,
-              maxShadowRefreshInterval: Math.max(activePerformancePreset.dynamicShadowRefreshInterval, 3),
+              targetFps: nextPreset.fpsGovernorTargetFps,
+              maxScaleMultiplier: nextPreset.fpsGovernorMaxScale,
+              motionScale: nextPreset.adaptiveMotionScale,
+              baseShadowRefreshInterval: nextPreset.dynamicShadowRefreshInterval,
+              maxShadowRefreshInterval: Math.max(nextPreset.dynamicShadowRefreshInterval, 3),
               onShadowRefreshIntervalChange: (interval) => {
                 runtimeRef.current?.setDynamicShadowRefreshInterval(interval);
               },
+              onPostProcessTierDegrade: (level) => {
+                runtimeRef.current?.setGovernorPostProcessDegradeLevel(level);
+              },
             });
+          } else {
+            viewport.setFpsGovernor(null);
           }
+        };
+
+        if (activePerformancePreset) {
+          applyEffectiveRuntimePerformancePreset(startupLowPowerGpu);
+          if (!explicitPerformanceUrlOverride) {
+            runtime.onGpuCapabilityProfileReady = (profile) => {
+              if (disposed || profile.status !== 'measured') return;
+              const measuredLowPower = resolveLowPowerGpuFromProfile(profile);
+              if (measuredLowPower !== appliedLowPowerGpu) {
+                appliedLowPowerGpu = measuredLowPower;
+                applyEffectiveRuntimePerformancePreset(measuredLowPower);
+              }
+            };
+          }
+        } else {
+          resize();
         }
         const requestedSnapshotMode = readRequestedWebGpuSnapshotMode();
         if (requestedSnapshotMode !== 'off' && viewport.backend === 'webgpu') {

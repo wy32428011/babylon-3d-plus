@@ -19,6 +19,12 @@ export type SceneSsaoState = {
 export type SceneSsaoQualityBudget = {
   readonly lowPowerGpu?: boolean;
   readonly performanceTier?: LargeScenePerformanceProfileId;
+  /** 当前主画布物理高度（像素）；4K 视口（>=1800）时自动钳制离屏采样高度避免像素爆炸。 */
+  readonly renderHeight?: number;
+  /** 允许的离屏最大等效物理高度（像素，默认 1080）。 */
+  readonly postProcessMaxHeight?: number;
+  /** 闭环保帧调速器触发的后处理降档级别（0=正常，1=轻度降载，2=深度降载）。 */
+  readonly governorDegradeLevel?: 0 | 1 | 2;
 };
 
 export type EffectiveSsaoProfile = {
@@ -120,20 +126,40 @@ function normalizeQualityBudget(budget: SceneSsaoQualityBudget | null | undefine
     || budget.performanceTier === 'fidelity'
       ? budget.performanceTier
       : undefined;
+  const renderHeight =
+    typeof budget.renderHeight === 'number' && Number.isFinite(budget.renderHeight) && budget.renderHeight > 0
+      ? Math.round(budget.renderHeight)
+      : undefined;
+  const postProcessMaxHeight =
+    typeof budget.postProcessMaxHeight === 'number'
+    && Number.isFinite(budget.postProcessMaxHeight)
+    && budget.postProcessMaxHeight >= 360
+      ? Math.round(budget.postProcessMaxHeight)
+      : undefined;
+  const governorDegradeLevel =
+    budget.governorDegradeLevel === 1 || budget.governorDegradeLevel === 2
+      ? budget.governorDegradeLevel
+      : undefined;
   return {
     ...(lowPowerGpu ? { lowPowerGpu: true } : {}),
     ...(performanceTier ? { performanceTier } : {}),
+    ...(renderHeight !== undefined ? { renderHeight } : {}),
+    ...(postProcessMaxHeight !== undefined ? { postProcessMaxHeight } : {}),
+    ...(governorDegradeLevel !== undefined ? { governorDegradeLevel } : {}),
   };
 }
 
 function sameQualityBudget(left: SceneSsaoQualityBudget, right: SceneSsaoQualityBudget): boolean {
   return Boolean(left.lowPowerGpu) === Boolean(right.lowPowerGpu)
-    && (left.performanceTier ?? 'fidelity') === (right.performanceTier ?? 'fidelity');
+    && (left.performanceTier ?? 'fidelity') === (right.performanceTier ?? 'fidelity')
+    && (left.renderHeight ?? 0) === (right.renderHeight ?? 0)
+    && (left.postProcessMaxHeight ?? 0) === (right.postProcessMaxHeight ?? 0)
+    && (left.governorDegradeLevel ?? 0) === (right.governorDegradeLevel ?? 0);
 }
 
 /**
- * 按场景 SSAO 档位与可选核显/性能预算计算最终生效的原生 SSAO2 参数。
- * 默认（无预算覆盖或 fidelity + 非核显）100% 保持原配置不变。
+ * 按场景 SSAO 档位、当前物理高度（4K 像素封顶）与可选核显/性能预算计算最终生效的原生 SSAO2 参数。
+ * 默认（无预算覆盖或 fidelity + 非核显 + 非 4K 高度）100% 保持原配置不变。
  */
 export function resolveEffectiveSsaoProfile(
   mode: Exclude<SceneSsaoMode, 'off'>,
@@ -142,34 +168,74 @@ export function resolveEffectiveSsaoProfile(
   const base = SSAO_PROFILES[mode];
   const lowPower = budget?.lowPowerGpu === true;
   const tier = budget?.performanceTier ?? 'fidelity';
+  const degradeLevel = budget?.governorDegradeLevel ?? 0;
+
+  let ssaoRatio = base.ssaoRatio;
+  let blurRatio = base.blurRatio;
+  let samples = base.samples;
+  let expensiveBlur = base.expensiveBlur;
+  let bilateralSamples = base.bilateralSamples;
+  let maxTextureSamples: 1 | 2 | 4 | null = null;
 
   if (lowPower || tier === 'performance') {
-    return Object.freeze({
-      ...base,
-      ssaoRatio: mode === 'high' ? 0.45 : 0.35,
-      blurRatio: mode === 'high' ? 0.5 : 0.35,
-      samples: mode === 'high' ? 12 : 8,
-      expensiveBlur: false,
-      bilateralSamples: 8,
-      maxTextureSamples: 1,
-    });
+    ssaoRatio = mode === 'high' ? 0.45 : 0.35;
+    blurRatio = mode === 'high' ? 0.5 : 0.35;
+    samples = mode === 'high' ? 12 : 8;
+    expensiveBlur = false;
+    bilateralSamples = 8;
+    maxTextureSamples = 1;
+  } else if (tier === 'balanced') {
+    ssaoRatio = Math.min(base.ssaoRatio, 0.5);
+    blurRatio = Math.min(base.blurRatio, 0.5);
+    samples = mode === 'high' ? 16 : 12;
+    expensiveBlur = false;
+    bilateralSamples = 10;
+    maxTextureSamples = 2;
   }
 
-  if (tier === 'balanced') {
-    return Object.freeze({
-      ...base,
-      ssaoRatio: Math.min(base.ssaoRatio, 0.5),
-      blurRatio: Math.min(base.blurRatio, 0.5),
-      samples: mode === 'high' ? 16 : 12,
-      expensiveBlur: false,
-      bilateralSamples: 10,
-      maxTextureSamples: 2,
-    });
+  // 物理高度封顶：SSAO 经过双边模糊，将离屏高度钳制在等效 1080p/900p/720p 内可大幅削减像素着色开销且画质几乎无损。
+  // 当 4K 屏已被像素预算收紧至 1080p 且核显/流畅档要求 postProcessMaxHeight=720 时同样生效；1080p fidelity（1080）保持零变化。
+  const renderHeight = typeof budget?.renderHeight === 'number' && Number.isFinite(budget.renderHeight)
+    ? budget.renderHeight
+    : 0;
+  const targetMaxHeight = budget?.postProcessMaxHeight
+    ?? (tier === 'performance' ? 720 : tier === 'balanced' ? 900 : 1080);
+  const shouldCapByHeight =
+    renderHeight >= 1800
+    || (renderHeight > 0 && budget?.postProcessMaxHeight !== undefined && targetMaxHeight < renderHeight)
+    || (renderHeight >= 1440 && targetMaxHeight < renderHeight);
+  if (shouldCapByHeight) {
+    const maxSsaoRatioForHeight = Math.max(0.25, Math.min(1, Math.round(((targetMaxHeight * ssaoRatio) / renderHeight) * 100) / 100));
+    const maxBlurRatioForHeight = Math.max(0.25, Math.min(1, Math.round(((targetMaxHeight * blurRatio) / renderHeight) * 100) / 100));
+    ssaoRatio = Math.min(ssaoRatio, maxSsaoRatioForHeight);
+    blurRatio = Math.min(blurRatio, maxBlurRatioForHeight);
+  }
+
+  // 闭环保帧调速器触发后处理降档时平滑收紧采样率与核点数，帧率充裕后自动恢复。
+  if (degradeLevel >= 1) {
+    ssaoRatio = Math.max(0.25, Math.round(Math.min(ssaoRatio, 0.35) * 100) / 100);
+    blurRatio = Math.max(0.25, Math.round(Math.min(blurRatio, 0.4) * 100) / 100);
+    samples = Math.min(samples, 10);
+    expensiveBlur = false;
+    bilateralSamples = Math.min(bilateralSamples, 8);
+    maxTextureSamples = maxTextureSamples === null ? 2 : (Math.min(maxTextureSamples, 2) as 1 | 2);
+  }
+  if (degradeLevel >= 2) {
+    ssaoRatio = Math.max(0.25, Math.round(Math.min(ssaoRatio, 0.25) * 100) / 100);
+    blurRatio = Math.max(0.25, Math.round(Math.min(blurRatio, 0.3) * 100) / 100);
+    samples = Math.min(samples, 8);
+    bilateralSamples = Math.min(bilateralSamples, 6);
+    maxTextureSamples = 1;
   }
 
   return Object.freeze({
     ...base,
-    maxTextureSamples: null,
+    ssaoRatio,
+    blurRatio,
+    samples,
+    expensiveBlur,
+    bilateralSamples,
+    maxTextureSamples,
   });
 }
 

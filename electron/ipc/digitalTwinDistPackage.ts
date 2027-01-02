@@ -20,6 +20,7 @@ import {
   sha256File,
 } from './ipcSharedUtils.ts';
 import {
+  formatDistAssetOptimizationSummary,
   optimizeDistAssetsInDirectory,
   type DistAssetOptimizationOptions,
   type DistAssetOptimizationSummary,
@@ -64,6 +65,8 @@ export type BuildDigitalTwinDistPackageOptions = {
   maxPackageBytes?: number;
   /** DIST 场景资产无损优化配置（P0-1）；仅作用于临时 DIST 目录，默认优雅开启并支持显式关闭。 */
   assetOptimization?: DistAssetOptimizationOptions;
+  /** 可选 Viewer 默认运行性能档位，写入 runtime-config.json 的 viewer.performanceProfile。 */
+  viewerPerformanceProfile?: 'fidelity' | 'balanced' | 'performance';
   onProgress?: (detail: string, percent: number) => void;
 };
 
@@ -120,6 +123,7 @@ export async function buildDigitalTwinDistPackage(
         validateOpeningViewer: content => assertViewerTemplateSupportsScene(content, templateFiles, options.signal),
         skyboxCacheContext: options.skyboxCacheContext,
         skyboxValidationCache: options.skyboxValidationCache,
+        ...(options.viewerPerformanceProfile ? { viewerPerformanceProfile: options.viewerPerformanceProfile } : {}),
       },
     );
     templateFiles = await selectRuntimeTemplateFiles(templateFiles, options.signal, {
@@ -335,12 +339,10 @@ async function runDistStagingAssetOptimization(
       }
     }
   }
-  if (summary.enabled && (summary.optimizedCount > 0 || summary.cacheHitCount > 0)) {
-    const savedMiB = (summary.savedBytes / (1024 * 1024)).toFixed(2);
-    onProgress?.(
-      `dist 资产优化完成：优化 ${summary.optimizedCount} 项（缓存命中 ${summary.cacheHitCount} 项，节省 ${savedMiB} MiB）。`,
-      79,
-    );
+  const summaryText = formatDistAssetOptimizationSummary(summary);
+  if (summaryText) {
+    console.info(`[digital-twin-dist] ${summaryText}`);
+    onProgress?.(summaryText, 79);
   }
   return summary;
 }

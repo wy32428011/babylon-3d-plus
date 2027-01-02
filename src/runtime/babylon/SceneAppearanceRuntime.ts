@@ -39,6 +39,26 @@ export function resolveBloomMsaaSamples(enabled: boolean, supportMSAA: boolean, 
   return maxSamples >= 4 ? 4 : maxSamples >= 2 ? 2 : 1;
 }
 
+/**
+ * 结合性能档位与核显状态计算 DefaultRenderingPipeline 实际 MSAA 采样数：
+ * - 独显 fidelity 档允许最高 4x MSAA 消除 4K 细密货架/钢构闪烁；
+ * - 独显 balanced 档封顶 2x MSAA 兼顾抗锯齿与 4K 帧率；
+ * - 核显（T0）或 performance 档自动收敛至 1x + FXAA 保帧，释放多采样带宽压力。
+ */
+export function resolveTieredPipelineMsaaSamples(
+  enabled: boolean,
+  supportMSAA: boolean,
+  maxSamples: number,
+  performanceTier: LargeScenePerformanceProfileId,
+  lowPowerGpu: boolean,
+): 1 | 2 | 4 {
+  const hardwareTarget = resolveBloomMsaaSamples(enabled, supportMSAA, maxSamples);
+  if (hardwareTarget <= 1) return 1;
+  if (lowPowerGpu || performanceTier === 'performance') return 1;
+  if (performanceTier === 'balanced') return Math.min(hardwareTarget, 2) as 1 | 2;
+  return hardwareTarget;
+}
+
 /** 外观只调整显示与后处理，不创建光源，也不改写物理照明。 */
 export class SceneAppearanceRuntime {
   private pipeline: DefaultRenderingPipeline | null = null;
@@ -53,6 +73,7 @@ export class SceneAppearanceRuntime {
   private bloomMsaaRequested = false;
   private bloomMsaaReason: 'inactive' | 'disabled' | 'configured' | 'unsupported-hardware' = 'inactive';
   private performanceTier: LargeScenePerformanceProfileId = 'fidelity';
+  private lowPowerGpu = false;
   private ssrRuntime: SceneSsrCollaborator | null = null;
   private readonly ssaoRuntime: SceneSsaoRuntime;
   constructor(private readonly scene: Scene, ssrRuntime: SceneSsrCollaborator | null = null) {
@@ -65,12 +86,17 @@ export class SceneAppearanceRuntime {
     this.ssrRuntime = ssrRuntime;
   }
 
-  /** 按会话性能档调整 Bloom 缩放比例，不写入场景文件。 */
-  setPerformanceTier(tier: LargeScenePerformanceProfileId): void {
-    if (this.performanceTier === tier) return;
+  /** 按会话性能档调整 Bloom 缩放比例与 MSAA 上限，不写入场景文件。 */
+  setPerformanceTier(tier: LargeScenePerformanceProfileId, lowPowerGpu?: boolean): void {
+    const nextLowPower = lowPowerGpu ?? this.lowPowerGpu;
+    if (this.performanceTier === tier && this.lowPowerGpu === nextLowPower) return;
     this.performanceTier = tier;
+    this.lowPowerGpu = nextLowPower;
     if (this.pipeline && 'bloomScale' in this.pipeline) {
       this.pipeline.bloomScale = resolveBloomScaleForTier(tier);
+    }
+    if (this.pipeline && this.bloomMsaaRequested) {
+      this.syncBloomMsaa(true);
     }
   }
 
@@ -172,7 +198,7 @@ export class SceneAppearanceRuntime {
         }
       }
       this.syncCamera();
-      this.syncBloomMsaa(appearance.bloomEnabled && appearance.bloomMsaaEnabled === true);
+      this.syncBloomMsaa((appearance.bloomEnabled || sharpenAmount > 0) && appearance.bloomMsaaEnabled === true);
     } else {
       this.disposePipeline();
       this.syncSsaoFxaa(upstreamRecreated);
@@ -196,7 +222,13 @@ export class SceneAppearanceRuntime {
     this.bloomMsaaContextObserver ??= engine.onContextRestoredObservable.add(() => {
       if (this.pipeline && this.bloomMsaaRequested) this.syncBloomMsaa(true);
     });
-    const samples = resolveBloomMsaaSamples(true, engine._features.supportMSAA === true, engine.getCaps().maxMSAASamples);
+    const samples = resolveTieredPipelineMsaaSamples(
+      true,
+      engine._features.supportMSAA === true,
+      engine.getCaps().maxMSAASamples,
+      this.performanceTier,
+      this.lowPowerGpu,
+    );
     if (this.pipeline.samples !== samples) this.pipeline.samples = samples;
     this.ssaoRuntime.setTextureSamples(samples);
     this.bloomMsaaOwnedSamples = samples;

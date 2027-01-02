@@ -23,6 +23,8 @@ export type DeploymentExportState = {
 export type StartDeploymentExportOptions = {
   projectName: string;
   outputType: DeploymentExportOutputType;
+  viewerPerformanceProfile?: 'fidelity' | 'balanced' | 'performance';
+  optimizeEnvironmentAssets?: boolean;
 };
 
 export type DeploymentExportController = {
@@ -99,6 +101,7 @@ function normalizeExportResult(payload: DeploymentExportResult): DeploymentExpor
   const source = payload as unknown as Record<string, unknown>;
   const outputPath = readString(source, ['outputPath', 'resultPath', 'filePath', 'path']);
   if (!outputPath) return null;
+  const optimizationSummary = readString(source, ['optimizationSummary']);
 
   return {
     outputPath,
@@ -106,6 +109,7 @@ function normalizeExportResult(payload: DeploymentExportResult): DeploymentExpor
     totalBytes: readNonNegativeNumber(source, ['totalBytes', 'copiedBytes', 'completedBytes', 'bytesWritten']),
     externalAssetCount: readNonNegativeNumber(source, ['externalAssetCount']),
     warnings: readWarnings(source),
+    ...(optimizationSummary ? { optimizationSummary } : {}),
   };
 }
 
@@ -195,6 +199,9 @@ export function useDeploymentExport(): DeploymentExportController {
         ? { ...current.progress, stage: 'completed', percent: 100, message: '部署工程导出完成。' }
         : current.progress,
     }));
+    if (result.optimizationSummary) {
+      useEditorStore.getState().pushLog(result.optimizationSummary);
+    }
     pushTerminalLog('success', `部署工程已导出：${result.outputPath}`);
   }, [pushTerminalLog, updateState]);
 
@@ -289,6 +296,8 @@ export function useDeploymentExport(): DeploymentExportController {
         suggestedName: snapshot.projectName,
         format: snapshot.outputType,
         sceneContent,
+        ...(options.viewerPerformanceProfile ? { viewerPerformanceProfile: options.viewerPerformanceProfile } : {}),
+        ...(options.optimizeEnvironmentAssets !== undefined ? { optimizeEnvironmentAssets: options.optimizeEnvironmentAssets } : {}),
       });
 
       if (attemptId !== attemptIdRef.current) return;

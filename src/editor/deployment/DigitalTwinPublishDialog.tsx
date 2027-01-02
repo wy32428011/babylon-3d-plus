@@ -4,6 +4,8 @@ import { analyzeDigitalTwinAssetCodes } from '../../shared/digitalTwinAssetCodes
 import { createDigitalTwinPublishAssetWarningView } from './digitalTwinPublishAssetWarnings';
 import { validateDigitalTwinForceOverwrite } from './digitalTwinForceOverwrite';
 import type { DigitalTwinPublishController } from './useDigitalTwinPublish';
+import type { LargeScenePerformanceProfileId } from '../../runtime/babylon/largeScenePerformanceProfile';
+import { serializeScene } from '../project/SceneSerializer';
 import { useEditorStore } from '../store/editorStore';
 import { normalizeDigitalTwinAllowedParentOrigins } from '../../../electron/shared/digitalTwinRuntimeConfig';
 import { LightingBakePublishEngineCheck } from './LightingBakePublishEngineCheck';
@@ -32,6 +34,13 @@ export function DigitalTwinPublishDialog(props: DigitalTwinPublishDialogProps) {
   const [forceOverwrite, setForceOverwrite] = useState(false);
   const [confirmResourceBindings, setConfirmResourceBindings] = useState(false);
   const [confirmAssetWarnings, setConfirmAssetWarnings] = useState(false);
+  const [viewerPerformanceProfile, setViewerPerformanceProfile] = useState<LargeScenePerformanceProfileId>('balanced');
+  const [optimizeEnvironmentAssets, setOptimizeEnvironmentAssets] = useState(true);
+  const [publishMode, setPublishMode] = useState<'babylon' | 'dual-track'>('babylon');
+  const [ue5SignalingUrl, setUe5SignalingUrl] = useState('');
+  const [ue5DualTrackExporting, setUe5DualTrackExporting] = useState(false);
+  const [ue5DualTrackResult, setUe5DualTrackResult] = useState<{ requestId: string; outputPath: string; assetCount: number } | null>(null);
+  const [ue5DualTrackError, setUe5DualTrackError] = useState<string | null>(null);
   const [allowedParentOrigins, setAllowedParentOrigins] = useState<string[]>([]);
   const [requiresProjectSelection, setRequiresProjectSelection] = useState(false);
   const [projects, setProjects] = useState<DataPlatformProjectEntry[]>([]);
@@ -41,7 +50,8 @@ export function DigitalTwinPublishDialog(props: DigitalTwinPublishDialogProps) {
   const projectListRequestRef = useRef(0);
   const [validationError, setValidationError] = useState<string | null>(null);
   const containsWildcard = allowedParentOrigins.some((value) => value.trim() === '*');
-  const { state, isBusy, loadContext, reset } = props.controller;
+  const { state, isBusy: controllerBusy, loadContext, reset } = props.controller;
+  const isBusy = controllerBusy || ue5DualTrackExporting;
   const context = state.context;
   const missingBindings = useMemo(() => readMissingBindings(state.result?.errorData), [state.result?.errorData]);
   const requiresOverwriteConfirmation = Boolean(
@@ -61,6 +71,13 @@ export function DigitalTwinPublishDialog(props: DigitalTwinPublishDialogProps) {
     setForceOverwrite(false);
     setConfirmResourceBindings(false);
     setConfirmAssetWarnings(false);
+    setViewerPerformanceProfile('balanced');
+    setOptimizeEnvironmentAssets(true);
+    setPublishMode('babylon');
+    setUe5SignalingUrl('');
+    setUe5DualTrackExporting(false);
+    setUe5DualTrackResult(null);
+    setUe5DualTrackError(null);
     setValidationError(null);
     setRequiresProjectSelection(false);
     setProjects([]);
@@ -175,7 +192,9 @@ export function DigitalTwinPublishDialog(props: DigitalTwinPublishDialogProps) {
       return;
     }
     setValidationError(null);
-    await props.controller.start({
+    setUe5DualTrackResult(null);
+    setUe5DualTrackError(null);
+    const publishResult = await props.controller.start({
       projectId: requiresProjectSelection ? selectedProjectId : null,
       publishName: normalizedName,
       remark,
@@ -183,7 +202,34 @@ export function DigitalTwinPublishDialog(props: DigitalTwinPublishDialogProps) {
       forceOverwrite,
       confirmResourceBindings,
       allowedParentOrigins: normalizedParentOrigins,
+      viewerPerformanceProfile,
+      optimizeEnvironmentAssets,
     });
+    if (publishResult?.status === 'completed' && publishMode === 'dual-track' && window.editorApi?.exportUe5SceneBundle) {
+      const ue5RequestId = crypto.randomUUID();
+      setUe5DualTrackExporting(true);
+      try {
+        const fallbackBabylonUrl = publishResult.stableUrl ?? publishResult.releaseUrl ?? undefined;
+        const res = await window.editorApi.exportUe5SceneBundle({
+          requestId: ue5RequestId,
+          suggestedName: normalizedName,
+          format: 'zip',
+          sceneContent: serializeScene(useEditorStore.getState().scene),
+          ...(ue5SignalingUrl.trim() ? { signalingUrl: ue5SignalingUrl.trim() } : {}),
+          ...(fallbackBabylonUrl ? { fallbackBabylonUrl } : {}),
+        });
+        if (!res.canceled && res.outputPath) {
+          setUe5DualTrackResult({ requestId: ue5RequestId, outputPath: res.outputPath, assetCount: res.assetCount });
+          useEditorStore.getState().pushLog(`双轨发布已同步导出 UE5 Scene Bundle：${res.outputPath}`);
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        setUe5DualTrackError(`双轨导出 UE5 场景包失败（Babylon 发布已成功）：${errMsg}`);
+        useEditorStore.getState().pushLog(`双轨导出 UE5 场景包失败（Babylon 发布不受影响）：${errMsg}`);
+      } finally {
+        setUe5DualTrackExporting(false);
+      }
+    }
   }
 
   function handleClose(): void {
@@ -473,6 +519,60 @@ export function DigitalTwinPublishDialog(props: DigitalTwinPublishDialogProps) {
             <span>备注</span>
             <input disabled={isBusy} maxLength={512} onChange={(event) => setRemark(event.target.value)} value={remark} />
           </label>
+          <details className="deployment-export-resource-detail" open>
+            <summary>性能与 4K 优化选项</summary>
+            <label className="deployment-export-dialog-field">
+              <span>Viewer 默认运行档位</span>
+              <select
+                aria-label="发布 Viewer 默认运行档位"
+                disabled={isBusy}
+                onChange={(event) => setViewerPerformanceProfile(event.target.value as LargeScenePerformanceProfileId)}
+                value={viewerPerformanceProfile}
+              >
+                <option value="balanced">平衡（默认 · 4K 像素预算封顶 + 不透明画布 + 智能保帧）</option>
+                <option value="performance">流畅（核显大屏机优先 · 4K 1080p 封顶 + 强力保帧）</option>
+                <option value="fidelity">高保真（原透明画布 + 2x DPR，适合独显展厅）</option>
+              </select>
+            </label>
+            <label className="digital-twin-publish-confirmation">
+              <input
+                checked={optimizeEnvironmentAssets}
+                disabled={isBusy}
+                onChange={(event) => setOptimizeEnvironmentAssets(event.target.checked)}
+                type="checkbox"
+              />
+              <span>
+                <strong>启用 DIST 静态环境自动合批优化</strong>
+                <small>仅作用于 DIST 包（等价材质去重 + 20m 空间切块 + 可选 KTX2/Meshopt），SOURCE 源工程 100% 保持原样。</small>
+              </span>
+            </label>
+          </details>
+          <details className="deployment-export-resource-detail">
+            <summary>双轨发布与 UE5 像素流（可选）</summary>
+            <label className="deployment-export-dialog-field">
+              <span>发布模式</span>
+              <select
+                aria-label="数字孪生发布模式"
+                disabled={isBusy}
+                onChange={(event) => setPublishMode(event.target.value as 'babylon' | 'dual-track')}
+                value={publishMode}
+              >
+                <option value="babylon">标准 Web（Babylon）</option>
+                <option value="dual-track">双轨发布（Babylon + 同步导出 UE5 Scene Bundle ZIP）</option>
+              </select>
+            </label>
+            {publishMode === 'dual-track' ? (
+              <label className="deployment-export-dialog-field">
+                <span>UE5 Pixel Streaming 2 信令地址（可选）</span>
+                <input
+                  disabled={isBusy}
+                  onChange={(event) => setUe5SignalingUrl(event.target.value)}
+                  placeholder="例如：ws://127.0.0.1:8888"
+                  value={ue5SignalingUrl}
+                />
+              </label>
+            ) : null}
+          </details>
           {requiresOverwriteConfirmation ? (
             <label className="digital-twin-publish-confirmation">
               <input
@@ -555,6 +655,22 @@ export function DigitalTwinPublishDialog(props: DigitalTwinPublishDialogProps) {
             <p>工程版本：{state.result?.editorProjectVersionNumber ? `v${state.result.editorProjectVersionNumber}` : state.result?.editorProjectVersionId}</p>
             <p>稳定地址：{state.result?.stableUrl ?? '-'}</p>
             <p>历史地址：{state.result?.releaseUrl ?? '-'}</p>
+            {state.result?.optimizationSummary ? (
+              <p className="deployment-export-resource-detail">{state.result.optimizationSummary}</p>
+            ) : null}
+            {ue5DualTrackExporting ? <p>正在同步导出 UE5 Scene Bundle ZIP…</p> : null}
+            {ue5DualTrackResult ? (
+              <div>
+                <p>UE5 场景包：{ue5DualTrackResult.outputPath}（{ue5DualTrackResult.assetCount} 个去重资源）</p>
+                <button
+                  onClick={() => void window.editorApi?.revealUe5SceneBundleExport?.({ requestId: ue5DualTrackResult.requestId })}
+                  type="button"
+                >
+                  打开 UE5 场景包位置
+                </button>
+              </div>
+            ) : null}
+            {ue5DualTrackError ? <p className="deployment-export-error" role="alert">{ue5DualTrackError}</p> : null}
           </section>
         ) : null}
 
@@ -562,7 +678,7 @@ export function DigitalTwinPublishDialog(props: DigitalTwinPublishDialogProps) {
           {state.status === 'publishing' ? (
             <button className="deployment-export-danger-button" onClick={() => void props.controller.cancel()} type="button">取消发布</button>
           ) : (
-            <button onClick={handleClose} type="button">{completed ? '关闭' : '取消'}</button>
+            <button disabled={isBusy} onClick={handleClose} type="button">{completed ? '关闭' : '取消'}</button>
           )}
           {!completed ? (
             <button

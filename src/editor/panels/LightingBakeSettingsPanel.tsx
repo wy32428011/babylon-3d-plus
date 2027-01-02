@@ -2,11 +2,13 @@ import { useMemo } from 'react';
 import { getSceneLightingBakeSignatureCached, requiresSceneLightingBake } from '../../../electron/shared/sceneLightingBakeContract';
 import { getSceneAppearanceConfig, getSceneLightingConfig } from '../../../electron/shared/sceneLightingConfig';
 import {
+  applyExhibitionLightingPreset,
   applyRealisticLightingPreset,
   applyShadowDepthPercent,
   applyWarehouseLightingPreset,
   applyWarehouseQualityTier,
   detectWarehouseQualityTier,
+  EXHIBITION_LIGHTING_PRESETS,
   getShadowDepthPercent,
   REALISTIC_LIGHTING_PRESETS,
   WAREHOUSE_LIGHTING_PRESETS,
@@ -74,6 +76,30 @@ export function LightingBakeSettingsPanel({ readOnly = false }: { readOnly?: boo
               onClick={() => applyQuickLightingUpdate(
                 `应用氛围预设：${preset.name}`,
                 ({ lighting: currentLighting, appearance: currentAppearance }) => applyWarehouseLightingPreset(currentLighting, currentAppearance, preset.id),
+              )}
+            >
+              {preset.name}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="lighting-quick-section">
+        <div className="lighting-quick-header">
+          <span>工业展厅精修预设</span>
+          <small className="lighting-quick-muted">4K封顶 · 抗闪烁</small>
+        </div>
+        <div className="lighting-quick-preset-grid">
+          {EXHIBITION_LIGHTING_PRESETS.map(preset => (
+            <button
+              key={preset.id}
+              type="button"
+              title={preset.subtitle}
+              disabled={disabled}
+              className="lighting-quick-preset-btn"
+              onClick={() => applyQuickLightingUpdate(
+                `应用展厅预设：${preset.name}`,
+                ({ lighting: currentLighting, appearance: currentAppearance }) => applyExhibitionLightingPreset(currentLighting, currentAppearance, preset.id),
               )}
             >
               {preset.name}

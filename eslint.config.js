@@ -13,6 +13,8 @@ export default tseslint.config(
       'dist/**',
       'dist-electron/**',
       'dist-viewer-template/**',
+      'dist-ue5-player/**',
+      'ue5-runtime/**',
       'release/**',
       'output/**',
       'artifacts/**',

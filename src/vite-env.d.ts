@@ -226,6 +226,7 @@ type DigitalTwinPublishResult = {
   stableUrl: string | null;
   releaseUrl: string | null;
   warnings: string[];
+  optimizationSummary?: string;
 };
 
 type DigitalTwinPublishCancelRequest = {
@@ -585,6 +586,8 @@ type DeploymentExportRequest = {
   suggestedName: string;
   format: DeploymentExportFormat;
   sceneContent: string;
+  viewerPerformanceProfile?: 'fidelity' | 'balanced' | 'performance';
+  optimizeEnvironmentAssets?: boolean;
 };
 
 /** 主进程向当前 renderer 广播的 Web 部署工程导出进度。 */
@@ -609,6 +612,7 @@ type DeploymentExportResult = {
   totalBytes: number;
   externalAssetCount: number;
   warnings: string[];
+  optimizationSummary?: string;
 };
 
 /** 取消当前 Web 部署工程导出的请求。 */
@@ -720,6 +724,14 @@ interface Window {
     cancelWebProjectExport: (request: DeploymentExportCancelRequest) => Promise<boolean>;
     onWebProjectExportProgress: (handler: (progress: DeploymentExportProgress) => void) => () => void;
     revealWebProjectExport: (request: DeploymentExportRevealRequest) => Promise<void>;
+    exportUe5SceneBundle?: (request: import('../electron/shared/ue5SceneBundleContract').Ue5BundleExportRequest) => Promise<import('../electron/shared/ue5SceneBundleContract').Ue5BundleExportResult>;
+    cancelUe5SceneBundleExport?: (request: { requestId: string }) => Promise<boolean>;
+    revealUe5SceneBundleExport?: (request: { requestId: string }) => Promise<void>;
+    onUe5SceneBundleExportProgress?: (handler: (progress: { requestId: string; detail: string; percent: number }) => void) => () => void;
+    getUe5EngineConfiguration?: () => Promise<import('../electron/shared/ue5SceneBundleContract').Ue5EngineConfiguration>;
+    saveUe5EngineConfiguration?: (candidate: string | null) => Promise<import('../electron/shared/ue5SceneBundleContract').Ue5EngineConfiguration>;
+    chooseUe5EnginePath?: () => Promise<string | null>;
+    detectUe5EnginePath?: (candidate: string) => Promise<import('../electron/shared/ue5SceneBundleContract').Ue5EngineStatus>;
     mqttTestConnection?: (request: MqttConnectionTestRequest) => Promise<MqttConnectionTestResult>;
     mqttCancelConnectionTest?: (request: MqttConnectionTestCancelRequest) => Promise<boolean>;
     mqttConfigure?: (request: MqttIpcConfigureRequest) => Promise<MqttIpcStatus>;
