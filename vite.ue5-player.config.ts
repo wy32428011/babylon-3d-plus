@@ -14,5 +14,12 @@ export default defineConfig({
   build: {
     outDir: path.join(workspaceRoot, 'dist-ue5-player'),
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        entryFileNames: 'assets/ue5-player.js',
+        chunkFileNames: 'assets/[name].js',
+        assetFileNames: 'assets/ue5-player.[ext]',
+      },
+    },
   },
 });

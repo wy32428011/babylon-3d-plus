@@ -354,12 +354,14 @@ ZENDING 场景使用 **Babylon.js（左手系、Y-up、单位：米）**，UE5 �
 `babylon-3d-plus/src/ue5-player/` 是一个**零重依赖、独立构建**的 Web 像素流壳页（打包产物约 `~72 kB gzip`），负责连接 Pixel Streaming 2 信令、渲染 WebRTC 视频流、与大屏做 `postMessage` 桥接，以及在异常时自动回退至 Babylon Web Viewer。
 
 #### 构建与托管步骤
+> **开箱即用提示**：数据中台后端 JAR 与受管 Nginx 模板现已**内置打包并自动释放**最新 `ue5-player` 静态产物，启动后端服务后无需额外部署即可直接通过站内 **`/digital-twin/ue5/`** 或 **`/ue5-player/`** 访问（缺失静态 `ue5-runtime-config.json` 时精准返回 HTTP 404，自动消费双轨调度动态拼接的 URL Query 参数）。如需升级或单独部署到独立静态站点：
+
 1. 在 `babylon-3d-plus` 根目录执行：
    ```powershell
    npm run build:ue5-player
    ```
-   构建产物输出到 `dist-ue5-player/`。
-2. 将 `dist-ue5-player/` 部署到静态站点或数据中台 Nginx（例如 `/digital-twin/ue5/`），并在同目录放置配置文件 `ue5-runtime-config.json`：
+   构建产物（稳定文件名 `index.html`、`assets/ue5-player.js`、`assets/ue5-player.css`）输出到 `dist-ue5-player/`（同步拷贝至 `central-data-platform/deploy/nginx/ue5-player/` 即可随中台 JAR 自动分发）。
+2. 若独立静态站点不使用数据中台动态 Query 参数注入，可在同目录放置静态配置文件 `ue5-runtime-config.json`：
 
 ```json
 {
@@ -433,6 +435,7 @@ ZENDING 场景使用 **Babylon.js（左手系、Y-up、单位：米）**，UE5 �
 | **管理端** | `/api/v1/digital-twin/ue5/nodes/list` | `POST` | `@RequirePermission("project:view")` | 查询 GPU 渲染节点池（默认包含项目专属与全局共享节点） |
 | **管理端** | `/api/v1/digital-twin/ue5/nodes/save` | `POST` | `@RequirePermission("project:runtime-config:edit")` | 新增或更新 GPU 渲染节点（全局节点额外校验 `hasAllProjectAccess()`） |
 | **管理端** | `/api/v1/digital-twin/ue5/nodes/status` | `POST` | `@RequirePermission("project:runtime-config:edit")` | 一键切换节点健康态（`HEALTHY` / `DEGRADED` / `OFFLINE`） |
+| **管理端** | `/api/v1/digital-twin/ue5/nodes/probe` | `POST` | `@RequirePermission("project:runtime-config:edit")` | 立即对项目或指定 GPU 节点发起 TCP 连通性探活并自动刷新健康态 |
 | **管理端** | `/api/v1/digital-twin/ue5/nodes/delete` | `POST` | `@RequirePermission("project:runtime-config:edit")` | 删除节点并立即释放其上的活跃并发租约 |
 | **公开运行态** | `/api/v1/digital-twin/ue5/public/dispatch` | `POST` | **`@PublicAccess`**（永久免登录） | 发布态/预览态大屏双轨核心调度：发放 UE5 席位租约或返回降级 Babylon 入口 |
 | **公开运行态** | `/api/v1/digital-twin/ue5/public/leases/heartbeat` | `POST` | **`@PublicAccess`**（永久免登录） | 续期活跃 UE5 席位租约（每次续期重置 90s TTL） |
@@ -460,7 +463,7 @@ ZENDING 场景使用 **Babylon.js（左手系、Y-up、单位：米）**，UE5 �
 | **满载自动降级 Babylon** | `autoFallbackOnCapacityFull` | `true`（开） | **强烈建议保持开启**；当 GPU 席位占满或无健康节点时自动落回 Babylon 网页版 |
 | **允许大屏观演一键切换** | `allowViewerSwitch` | `true`（开） | 开启后大屏运行态右上角显示毛玻璃切换浮窗，观演人员可随时手动切换 |
 | **项目默认渲染轨道** | `renderTrack` | `BABYLON` | 3 选 1：<br>- `BABYLON`（仅 Babylon Web · 默认推荐日常高并发）<br>- `UE5_AUTO_FALLBACK`（优先 UE5，满载/超时自动降级 Babylon · 推荐展厅主屏）<br>- `UE5_ONLY`（仅 UE5，不自动降级 · 仅用于严格要求全 UE5 验收场景） |
-| **直连 UE5 像素流壳页地址** | `ue5PlayerUrl` | 空 | **仅在未配置任何 GPU 节点池时生效**的快速直连入口，例如 `/digital-twin/ue5/` 或 `https://ue5.example.com/` |
+| **直连 UE5 像素流壳页地址** | `ue5PlayerUrl` | 空（有信令地址时默认 `/digital-twin/ue5/`） | **仅在未配置任何 GPU 节点池时生效**的快速直连入口；留空且已填信令地址时自动走中台内置 `/digital-twin/ue5/`（亦兼容 `/ue5-player/` 或外部 `https://...`） |
 | **默认 Pixel Streaming 2 信令地址** | `signalingUrl` | 空 | 项目级默认 `ws(s)://...` 或站内路径（如 `/ue5-signaling`）；节点池单节点配置了信令地址时会覆盖本项 |
 | **默认 Stream ID** | `streamId` | `default` | 像素流标识，保持 `default` 可自动匹配信令服务器首个可用流 |
 | **超时降级(ms)** | `fallbackTimeoutMs` | `6000` | 范围 `1000`～`60000` ms；局域网展厅建议 `6000`，跨公网/VPN 可适当放宽至 `10000`～`15000` |
@@ -488,7 +491,11 @@ ZENDING 场景使用 **Babylon.js（左手系、Y-up、单位：米）**，UE5 �
    - **`HEALTHY`（在线健康）**：优先参与负载均衡调度；
    - **`DEGRADED`（亚健康降权）**：仅在所有 `HEALTHY` 节点席位占满时作为备用接收流量；
    - **`OFFLINE`（离线停用）**：立刻移出候选池，**并同步清空该节点上已有的活跃席位租约**，适合服务器停机维护或发版更新。
-3. **编辑与删除**：点击操作列铅笔图标修改配置，点击垃圾桶图标二次确认后删除（删除时同样立即释放该节点遗留租约）。
+3. **后台无人值守自动探活与一键手动探活**：
+   - 后端 `DigitalTwinUe5NodeHealthScheduler` 默认每 **15 秒**（`digital-twin.ue5.health-check.interval-ms`，可通过 `DIGITAL_TWIN_UE5_HEALTH_CHECK_ENABLED=false` 关闭）自动探测启用节点的远端信令/壳页端口连通性（强制经过 `EgressNetworkPolicy` 硬拦截云元数据地址防 SSRF）；
+   - 连续 **2 次**（`failure-threshold`）探测失败自动标记 `[自动探活]` `OFFLINE` 并立即释放残留租约，恢复连通后自动切回 `HEALTHY`；管理员手动下拉选为 `OFFLINE` 维护的节点**不会被定时任务擅自恢复上线**；
+   - 点击节点池右上角 **「立即探活」** 按钮可即时按当前真实连通性刷新节点状态与毫秒延迟。
+4. **编辑与删除**：点击操作列铅笔图标修改配置，点击垃圾桶图标二次确认后删除（删除时同样立即释放该节点遗留租约）。
 
 #### 调度算法与 90s 并发席位租约生命周期
 
