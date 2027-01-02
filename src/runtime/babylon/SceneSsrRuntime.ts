@@ -41,6 +41,12 @@ export type SceneSsrState = {
 export type SceneSsrQualityBudget = {
   readonly lowPowerGpu?: boolean;
   readonly performanceTier?: LargeScenePerformanceProfileId;
+  /** 当前主画布物理高度（像素）；4K 视口（>=1800）时自动抬升降采样倍率以控制离屏像素预算。 */
+  readonly renderHeight?: number;
+  /** 允许的离屏最大等效物理高度（像素，默认 1080）。 */
+  readonly postProcessMaxHeight?: number;
+  /** 闭环保帧调速器触发的后处理降档级别（0=正常，1=降采样，2=临时暂停 SSR 保帧）。 */
+  readonly governorDegradeLevel?: 0 | 1 | 2;
 };
 
 export type EffectiveSsrProfile = {
@@ -113,22 +119,43 @@ function normalizeBudget(budget: SceneSsrQualityBudget | null | undefined): Scen
     || budget.performanceTier === 'fidelity'
       ? budget.performanceTier
       : undefined;
+  const renderHeight =
+    typeof budget.renderHeight === 'number' && Number.isFinite(budget.renderHeight) && budget.renderHeight > 0
+      ? Math.round(budget.renderHeight)
+      : undefined;
+  const postProcessMaxHeight =
+    typeof budget.postProcessMaxHeight === 'number'
+    && Number.isFinite(budget.postProcessMaxHeight)
+    && budget.postProcessMaxHeight >= 360
+      ? Math.round(budget.postProcessMaxHeight)
+      : undefined;
+  const governorDegradeLevel =
+    budget.governorDegradeLevel === 1 || budget.governorDegradeLevel === 2
+      ? budget.governorDegradeLevel
+      : undefined;
   return {
     ...(lowPowerGpu ? { lowPowerGpu: true } : {}),
     ...(performanceTier ? { performanceTier } : {}),
+    ...(renderHeight !== undefined ? { renderHeight } : {}),
+    ...(postProcessMaxHeight !== undefined ? { postProcessMaxHeight } : {}),
+    ...(governorDegradeLevel !== undefined ? { governorDegradeLevel } : {}),
   };
 }
 
 function sameBudget(left: SceneSsrQualityBudget, right: SceneSsrQualityBudget): boolean {
   return Boolean(left.lowPowerGpu) === Boolean(right.lowPowerGpu)
-    && (left.performanceTier ?? 'fidelity') === (right.performanceTier ?? 'fidelity');
+    && (left.performanceTier ?? 'fidelity') === (right.performanceTier ?? 'fidelity')
+    && (left.renderHeight ?? 0) === (right.renderHeight ?? 0)
+    && (left.postProcessMaxHeight ?? 0) === (right.postProcessMaxHeight ?? 0)
+    && (left.governorDegradeLevel ?? 0) === (right.governorDegradeLevel ?? 0);
 }
 
 /**
- * 按场景 SSR 档位与可选核显/性能预算解析最终生效的 Babylon 原生 SSR 参数：
- * - fidelity + 非核显保持完整画质；
+ * 按场景 SSR 档位、4K 高度预算与可选核显/性能预算解析最终生效的 Babylon 原生 SSR 参数：
+ * - fidelity + 非核显 + 非 4K 高度保持完整画质；
+ * - 4K 视口（renderHeight >= 1800）自动抬升 ssrDownsample / blurDownsample 至等效 <=1080p 预算；
  * - balanced 档自动降采样与收敛步数以兼顾反射与流畅度；
- * - performance 档或 T0 核显自动临时暂停 SSR 以释放全部光线步进 GPU 开销，切回高档即恢复。
+ * - performance 档、T0 核显或保帧调速器 2 级降载自动临时暂停 SSR 以释放全部光线步进 GPU 开销，切回高档即恢复。
  */
 export function resolveEffectiveSsrProfile(
   mode: Exclude<SceneSsrMode, 'off'>,
@@ -137,8 +164,9 @@ export function resolveEffectiveSsrProfile(
   const base = SSR_PROFILES[mode];
   const lowPower = budget?.lowPowerGpu === true;
   const tier = budget?.performanceTier ?? 'fidelity';
+  const degradeLevel = budget?.governorDegradeLevel ?? 0;
 
-  if (lowPower || tier === 'performance') {
+  if (lowPower || tier === 'performance' || degradeLevel >= 2) {
     return Object.freeze({
       ...base,
       suspended: true,
@@ -152,23 +180,54 @@ export function resolveEffectiveSsrProfile(
     });
   }
 
+  let ssrDownsample = base.ssrDownsample;
+  let blurDownsample = base.blurDownsample;
+  let step = base.step;
+  let maxSteps = base.maxSteps;
+  let enableSmoothReflections = base.enableSmoothReflections;
+  let useFresnel = base.useFresnel;
+
   if (tier === 'balanced') {
-    return Object.freeze({
-      ...base,
-      suspended: false,
-      ssrDownsample: Math.max(base.ssrDownsample, 1),
-      blurDownsample: Math.max(base.blurDownsample, 1),
-      step: Math.max(base.step, 2),
-      maxSteps: Math.min(base.maxSteps, 64),
-      enableSmoothReflections: false,
-      useFresnel: false,
-      maxSamples: 1,
-    });
+    ssrDownsample = Math.max(ssrDownsample, 1);
+    blurDownsample = Math.max(blurDownsample, 1);
+    step = Math.max(step, 2);
+    maxSteps = Math.min(maxSteps, 64);
+    enableSmoothReflections = false;
+    useFresnel = false;
+  }
+
+  // 4K 视口自动抬升 SSR 降采样倍率，将像素步进工作量收敛到等效 1080p/900p 预算，立降 ~75% 片段着色压力。
+  const renderHeight = typeof budget?.renderHeight === 'number' && Number.isFinite(budget.renderHeight)
+    ? budget.renderHeight
+    : 0;
+  if (renderHeight >= 1800) {
+    const targetMaxHeight = budget?.postProcessMaxHeight ?? (tier === 'balanced' ? 900 : 1080);
+    const extraDownsample = Math.max(1, Math.min(2, Math.ceil(Math.log2(renderHeight / Math.max(360, targetMaxHeight)))));
+    ssrDownsample = Math.min(2, Math.max(ssrDownsample, extraDownsample));
+    blurDownsample = Math.min(2, Math.max(blurDownsample, extraDownsample));
+    if (tier === 'balanced') {
+      maxSteps = Math.min(maxSteps, 56);
+    }
+  }
+
+  if (degradeLevel >= 1) {
+    ssrDownsample = Math.min(2, Math.max(ssrDownsample + 1, 1));
+    blurDownsample = Math.min(2, Math.max(blurDownsample + 1, 1));
+    step = Math.max(step, 2);
+    maxSteps = Math.min(maxSteps, 48);
+    enableSmoothReflections = false;
+    useFresnel = false;
   }
 
   return Object.freeze({
     ...base,
     suspended: false,
+    ssrDownsample,
+    blurDownsample,
+    step,
+    maxSteps,
+    enableSmoothReflections,
+    useFresnel,
     maxSamples: 1,
   });
 }

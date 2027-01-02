@@ -25,6 +25,8 @@ export interface DistAssetCacheRecipeParams {
   preserveMaterialsStrictly: boolean;
   matchedProtectedNodeNames: readonly string[];
   toolchainFingerprint: string;
+  enableEnvironmentSpatialChunking?: boolean;
+  spatialChunkSizeMeters?: number;
 }
 
 export interface DistAssetCacheEntryMeta {
@@ -35,6 +37,8 @@ export interface DistAssetCacheEntryMeta {
   outputBytes: number;
   appliedSteps: string[];
   createdAt: string;
+  drawCallsBefore?: number;
+  drawCallsAfter?: number;
 }
 
 export interface DistAssetCacheReadResult {
@@ -59,6 +63,12 @@ export function computeDistOptimizationRecipeSignature(params: DistAssetCacheRec
     preserveMaterialsStrictly: params.preserveMaterialsStrictly,
     matchedProtectedNodeNames: [...params.matchedProtectedNodeNames].sort(),
     toolchainFingerprint: params.toolchainFingerprint,
+    ...(params.enableEnvironmentSpatialChunking
+      ? {
+          enableEnvironmentSpatialChunking: true,
+          spatialChunkSizeMeters: params.spatialChunkSizeMeters ?? 20,
+        }
+      : {}),
   });
   return sha256Hex(payload);
 }
@@ -189,6 +199,7 @@ export class DistAssetOptimizationCache {
     recipeSignature: string,
     outputBytes: Buffer,
     appliedSteps: readonly string[],
+    metrics?: { drawCallsBefore?: number; drawCallsAfter?: number },
   ): Promise<boolean> {
     if (
       this.maxEntries <= 0
@@ -206,6 +217,14 @@ export class DistAssetOptimizationCache {
     const tmpGlbPath = path.join(this.rootDir, `${cacheKey}.${token}.glb.tmp`);
     const tmpMetaPath = path.join(this.rootDir, `${cacheKey}.${token}.meta.json.tmp`);
 
+    const hasValidDrawCallMetrics =
+      typeof metrics?.drawCallsBefore === 'number'
+      && typeof metrics?.drawCallsAfter === 'number'
+      && Number.isSafeInteger(metrics.drawCallsBefore)
+      && Number.isSafeInteger(metrics.drawCallsAfter)
+      && metrics.drawCallsBefore > 0
+      && metrics.drawCallsAfter >= 0;
+
     const meta: DistAssetCacheEntryMeta = {
       version: DIST_ASSET_OPTIMIZATION_RECIPE_VERSION,
       sourceSha256,
@@ -214,6 +233,9 @@ export class DistAssetOptimizationCache {
       outputBytes: outputBytes.length,
       appliedSteps: [...appliedSteps],
       createdAt: new Date(this.now()).toISOString(),
+      ...(hasValidDrawCallMetrics
+        ? { drawCallsBefore: metrics!.drawCallsBefore, drawCallsAfter: metrics!.drawCallsAfter }
+        : {}),
     };
 
     try {
@@ -333,10 +355,12 @@ export class DistAssetOptimizationCache {
       && typeof record.outputBytes === 'number'
       && Number.isSafeInteger(record.outputBytes)
       && record.outputBytes > 0
-      && record.outputBytes < sourceBytesLength
       && Array.isArray(record.appliedSteps)
       && record.appliedSteps.length > 0
       && record.appliedSteps.every((step) => typeof step === 'string' && step.length > 0)
+      && (record.appliedSteps.includes('environment-spatial-chunking')
+        ? record.outputBytes <= Math.ceil(sourceBytesLength * 1.15)
+        : record.outputBytes < sourceBytesLength)
     );
   }
 }

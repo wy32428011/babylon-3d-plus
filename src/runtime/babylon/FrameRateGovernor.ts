@@ -28,6 +28,8 @@ export type FrameRateGovernorOptions = {
   baseShadowRefreshInterval?: number;
   /** 重载时允许提升到的最大阴影分频（默认 3）。 */
   maxShadowRefreshInterval?: number;
+  /** 4K 重载且缩放/阴影触顶时，联动降载 SSAO2/SSR 采样倍率（0=正常，1=轻度降载，2=深度降载/暂停 SSR）。 */
+  onPostProcessTierDegrade?: (level: 0 | 1 | 2) => void;
   onError?: (error: unknown) => void;
 };
 
@@ -51,6 +53,7 @@ export type FrameRateGovernorSnapshot = {
   steadyScaleMultiplier: number;
   motionReduced: boolean;
   shadowRefreshInterval: number;
+  postProcessDegradeLevel: 0 | 1 | 2;
   status: 'idle' | 'holding' | 'degraded' | 'yielded' | 'disposed';
   adjustmentCount: number;
 };
@@ -81,6 +84,7 @@ export class FrameRateGovernor {
   private readonly onShadowRefreshIntervalChange?: (interval: number) => void;
   private readonly baseShadowRefreshInterval: number;
   private readonly maxShadowRefreshInterval: number;
+  private readonly onPostProcessTierDegrade?: (level: 0 | 1 | 2) => void;
   private readonly onError?: (error: unknown) => void;
 
   private baselineLevel: number;
@@ -90,6 +94,7 @@ export class FrameRateGovernor {
   private motionReduced = false;
   private lastMotionAtMs: number | null = null;
   private currentShadowInterval: number;
+  private currentPostProcessDegradeLevel: 0 | 1 | 2 = 0;
   private smoothedFrameMs: number;
   private enabled = false;
   private yielded = false;
@@ -145,6 +150,7 @@ export class FrameRateGovernor {
     this.onShadowRefreshIntervalChange = options.onShadowRefreshIntervalChange;
     this.baseShadowRefreshInterval = baseShadowInterval;
     this.maxShadowRefreshInterval = maxShadowInterval;
+    this.onPostProcessTierDegrade = options.onPostProcessTierDegrade;
     this.onError = options.onError;
 
     this.baselineLevel = this.readValidLevel();
@@ -167,7 +173,15 @@ export class FrameRateGovernor {
     this.yielded = false;
     this.overBudgetSinceMs = null;
     this.underBudgetSinceMs = null;
-    this.status = this.enabled ? 'holding' : 'idle';
+    if (this.currentShadowInterval !== this.baseShadowRefreshInterval) {
+      this.currentShadowInterval = this.baseShadowRefreshInterval;
+      this.onShadowRefreshIntervalChange?.(this.baseShadowRefreshInterval);
+    }
+    if (this.currentPostProcessDegradeLevel !== 0) {
+      this.currentPostProcessDegradeLevel = 0;
+      this.onPostProcessTierDegrade?.(0);
+    }
+    this.refreshStatus();
     this.cachedSnapshot = null;
   }
 
@@ -327,6 +341,7 @@ export class FrameRateGovernor {
       steadyScaleMultiplier: Math.round(this.steadyScaleMultiplier * 1000) / 1000,
       motionReduced: this.motionReduced,
       shadowRefreshInterval: this.currentShadowInterval,
+      postProcessDegradeLevel: this.currentPostProcessDegradeLevel,
       status: this.status,
       adjustmentCount: this.adjustmentCount,
     });
@@ -347,7 +362,9 @@ export class FrameRateGovernor {
       return;
     }
     this.status =
-      this.currentScaleMultiplier > 1.001 || this.currentShadowInterval > this.baseShadowRefreshInterval
+      this.currentScaleMultiplier > 1.001
+      || this.currentShadowInterval > this.baseShadowRefreshInterval
+      || this.currentPostProcessDegradeLevel > 0
         ? 'degraded'
         : 'holding';
   }
@@ -385,6 +402,16 @@ export class FrameRateGovernor {
       this.onShadowRefreshIntervalChange(this.currentShadowInterval);
       changed = true;
     }
+    // 4K 重载且单纯降分辨率/阴影分频仍未达标时，平滑下调 SSAO2/SSR 后处理采样倍率
+    if (
+      !changed
+      && this.onPostProcessTierDegrade
+      && this.currentPostProcessDegradeLevel < 2
+    ) {
+      this.currentPostProcessDegradeLevel = (this.currentPostProcessDegradeLevel + 1) as 0 | 1 | 2;
+      this.onPostProcessTierDegrade(this.currentPostProcessDegradeLevel);
+      changed = true;
+    }
     if (changed) {
       this.lastAdjustAtMs = now;
       this.overBudgetSinceMs = null;
@@ -395,7 +422,11 @@ export class FrameRateGovernor {
 
   private stepUpgrade(now: number): void {
     let changed = false;
-    if (this.currentShadowInterval > this.baseShadowRefreshInterval) {
+    if (this.currentPostProcessDegradeLevel > 0) {
+      this.currentPostProcessDegradeLevel = (this.currentPostProcessDegradeLevel - 1) as 0 | 1 | 2;
+      this.onPostProcessTierDegrade?.(this.currentPostProcessDegradeLevel);
+      changed = true;
+    } else if (this.currentShadowInterval > this.baseShadowRefreshInterval) {
       this.currentShadowInterval -= 1;
       this.onShadowRefreshIntervalChange?.(this.currentShadowInterval);
       changed = true;
@@ -450,6 +481,10 @@ export class FrameRateGovernor {
       if (this.currentShadowInterval !== this.baseShadowRefreshInterval) {
         this.currentShadowInterval = this.baseShadowRefreshInterval;
         this.onShadowRefreshIntervalChange?.(this.baseShadowRefreshInterval);
+      }
+      if (this.currentPostProcessDegradeLevel !== 0) {
+        this.currentPostProcessDegradeLevel = 0;
+        this.onPostProcessTierDegrade?.(0);
       }
     } catch (error) {
       this.onError?.(error);

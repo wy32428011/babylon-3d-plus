@@ -517,6 +517,9 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
           onShadowRefreshIntervalChange: (interval) => {
             runtimeRef.current?.setDynamicShadowRefreshInterval(interval);
           },
+          onPostProcessTierDegrade: (level) => {
+            runtimeRef.current?.setGovernorPostProcessDegradeLevel(level);
+          },
         });
       } else {
         activeViewport?.setFpsGovernor(null);
@@ -540,9 +543,13 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
         // 先停止旧的分辨率调度器再更新基础 DPR，避免 setBaseHardwareScalingLevel 触发旧控制器重复销毁重建。
         activeViewport.setFpsGovernor(null);
         activeViewport.setAdaptiveResolution(false, preset.adaptiveMotionScale);
-        syncEditorViewportRenderSize(activeViewport, window.devicePixelRatio, preset.maxRenderPixelRatio);
+        syncEditorViewportRenderSize(activeViewport, window.devicePixelRatio, preset.maxRenderPixelRatio, {
+          maxBackbufferPixels: preset.maxBackbufferPixels,
+        });
       }
-      activeRuntime?.applyLargeScenePerformanceProfile(nextProfile);
+      activeRuntime?.applyLargeScenePerformanceProfile(nextProfile, {
+        renderHeight: activeViewport?.engine.getRenderHeight(true),
+      });
       if (activeViewport) {
         if (preset.fpsGovernorTargetFps !== null) {
           activeViewport.setFpsGovernor({
@@ -554,6 +561,9 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
             onShadowRefreshIntervalChange: (interval) => {
               runtimeRef.current?.setDynamicShadowRefreshInterval(interval);
             },
+            onPostProcessTierDegrade: (level) => {
+              runtimeRef.current?.setGovernorPostProcessDegradeLevel(level);
+            },
           });
         } else {
           activeViewport.setAdaptiveResolution(preset.adaptiveResolution, preset.adaptiveMotionScale);
@@ -564,6 +574,28 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
       pushLog(`无法切换大场景性能档位：${getErrorMessage(error)}`);
     }
   }, [pushLog]);
+  const webGpuDiagnosticCheck = useMemo(
+    () => resolveViewportBackend(sceneDocument, 'webgpu', { webgpuViewerShowcaseMode: true }),
+    [sceneDocument],
+  );
+  const readViewportDiagnostics = useCallback(() => {
+    const activeViewport = viewportRef.current;
+    const activeRuntime = runtimeRef.current;
+    const optMetrics = activeRuntime?.getLargeSceneOptimizationMetrics();
+    const governor = activeViewport?.getFpsGovernorState() ?? null;
+    return {
+      cssWidth: activeViewport?.canvas.clientWidth ?? 0,
+      cssHeight: activeViewport?.canvas.clientHeight ?? 0,
+      backend: activeViewport?.backend ?? 'webgl',
+      governor,
+      ssaoBudget: optMetrics?.ssaoQualityBudget ?? null,
+      ssrState: optMetrics?.ssrState ?? null,
+      staticDeviceDtxManagedCount: optMetrics?.staticDeviceDtx.managedDeviceCount ?? 0,
+      webGpuSnapshotEligible: Boolean(webGpuDiagnosticCheck.compatibilityReport?.snapshotRenderingEligible),
+      webGpuShowcaseEligible: Boolean(webGpuDiagnosticCheck.compatibilityReport?.showcaseModeEligible),
+      webGpuBlockers: webGpuDiagnosticCheck.compatibilityReport?.hardBlockers ?? webGpuDiagnosticCheck.reasons,
+    };
+  }, [webGpuDiagnosticCheck]);
   const handleClosePreviewSceneUrl = useCallback(() => {
     setPreviewSceneUrl('');
   }, []);
@@ -1099,10 +1131,12 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
         adaptiveResolution: adaptiveResolutionEnabledRef.current,
       });
       if (disposed || abortController.signal.aborted) { viewport.dispose(); return; }
+      const initialPresetForSize = resolveLargeScenePerformancePreset(performanceProfileRef.current);
       syncEditorViewportRenderSize(
         viewport,
         window.devicePixelRatio,
-        resolveLargeScenePerformancePreset(performanceProfileRef.current).maxRenderPixelRatio,
+        initialPresetForSize.maxRenderPixelRatio,
+        { maxBackbufferPixels: initialPresetForSize.maxBackbufferPixels },
       );
       const initialState = useEditorStore.getState();
       initialSceneSessionId = initialState.sceneSessionId;
@@ -1133,7 +1167,9 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
       runtime.setPreparationClassificationGate(() => isScenePreparationActive() && useEditorStore.getState().runtimeMode === 'edit');
       runtime.setPreparationClassificationEnabled(true);
       const initialPreset = resolveLargeScenePerformancePreset(performanceProfileRef.current);
-      runtime.applyLargeScenePerformanceProfile(initialPreset.id);
+      runtime.applyLargeScenePerformanceProfile(initialPreset.id, {
+        renderHeight: viewport.engine.getRenderHeight(true),
+      });
       if (initialPreset.fpsGovernorTargetFps !== null) {
         viewport.setFpsGovernor({
           targetFps: initialPreset.fpsGovernorTargetFps,
@@ -1143,6 +1179,9 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
           maxShadowRefreshInterval: Math.max(initialPreset.dynamicShadowRefreshInterval, 3),
           onShadowRefreshIntervalChange: (interval) => {
             runtimeRef.current?.setDynamicShadowRefreshInterval(interval);
+          },
+          onPostProcessTierDegrade: (level) => {
+            runtimeRef.current?.setGovernorPostProcessDegradeLevel(level);
           },
         });
       }
@@ -1886,11 +1925,16 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
     const canvas = canvasRef.current;
     // Project 内容会改变中列 auto 行高；元素自身尺寸变化不会触发 window.resize。
     // 同步编辑器主视口基础 DPR（钳制至 [1, 2]），并监听跨屏拖动引起的 devicePixelRatio 变化。
-    const resize = () => syncEditorViewportRenderSize(
-      initializedViewport,
-      window.devicePixelRatio,
-      resolveLargeScenePerformancePreset(performanceProfileRef.current).maxRenderPixelRatio,
-    );
+    const resize = () => {
+      const preset = resolveLargeScenePerformancePreset(performanceProfileRef.current);
+      syncEditorViewportRenderSize(
+        initializedViewport,
+        window.devicePixelRatio,
+        preset.maxRenderPixelRatio,
+        { maxBackbufferPixels: preset.maxBackbufferPixels },
+      );
+      runtimeRef.current?.setViewportRenderHeight(initializedViewport.engine.getRenderHeight(true));
+    };
     syncViewportRenderSize = resize;
     const resizeObserver = typeof ResizeObserver === 'undefined'
       ? null
@@ -3206,6 +3250,7 @@ export function SceneViewPanel(props: SceneViewPanelProps) {
           onAdaptiveResolutionChange={handleAdaptiveResolutionChange}
           performanceProfile={performanceProfile}
           onPerformanceProfileChange={handlePerformanceProfileChange}
+          readViewportDiagnostics={readViewportDiagnostics}
         />} />
         {isRuntimePreview && previewSceneUrl ? (
           <ChartMarkerScenePreviewDialog

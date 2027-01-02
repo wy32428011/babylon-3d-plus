@@ -1,7 +1,10 @@
 import './babylonSideEffects.js';
 import './babylonGltfLoader.js';
 import { setSparseMatrixUploadsEnabled } from './thinInstanceSparseUpdates';
-import { getGpuCapabilityProfile as readGpuCapabilityProfile } from './gpuCapabilityProfile';
+import {
+  getGpuCapabilityProfile as readGpuCapabilityProfile,
+  type GpuCapabilityProfile,
+} from './gpuCapabilityProfile';
 import { SceneDocumentController } from './scene-runtime/SceneDocumentController';
 import { ModelAssetRuntimeController } from './scene-runtime/ModelAssetRuntimeController';
 import { ModelParameterBindingController } from './scene-runtime/ModelParameterBindingController';
@@ -43,6 +46,8 @@ import { type GroupSpatialInfoResult } from '../../editor/model/groupSpatialInfo
 import type { FetchContainerRecord } from './LocatorFetchRuntime';
 import type { RuntimeClock } from '../clock/RuntimeClock';
 import { type FetchConfig, type SceneDocument, type SceneEnvironmentSettings } from '../../editor/model/SceneDocument';
+import { collectAlarmIndependentEntityIds } from '../../editor/model/alarmManager';
+import { collectDigitalTwinEffectTargetIds } from '../../editor/model/digitalTwinEffect';
 import { type AutoPatrolMarkerPick } from './EditorAutoPatrolRuntime';
 import { type SceneEnvironmentApplyOptions } from './SceneEnvironmentRuntime';
 import type { EnvironmentApplyResult, EnvironmentRuntimeSnapshot, EnvironmentWorldBounds } from '../../editor/model/environmentRuntime';
@@ -92,7 +97,8 @@ import type { SceneMaterialsWarmupOptions, SceneMaterialsWarmupResult } from './
 import { resolveLowPowerGpuFromProfile, type SceneSsaoQualityBudget } from './SceneSsaoRuntime';
 import type { SceneSsrQualityBudget } from './SceneSsrRuntime';
 import {
-  resolveLargeScenePerformancePreset,
+  readRequestedStaticDtxBatch,
+  resolveEffectivePerformancePresetForGpu,
   type LargeScenePerformanceProfileId,
 } from './largeScenePerformanceProfile';
 import type {
@@ -160,8 +166,14 @@ export class SceneRuntime {
   private frameGraphLoadPromise: Promise<SceneFrameGraphController | null> | null = null;
   private staticDeviceDtxEnabled = false;
   private activePerformanceProfile: LargeScenePerformanceProfileId = 'fidelity';
+  private activeLowPowerGpuOverride: boolean | undefined = undefined;
+  private activePerformanceExplicitUrlOverride = false;
+  private viewportRenderHeight = 0;
+  private governorPostProcessDegradeLevel: 0 | 1 | 2 = 0;
+  private spatialGridPvsEnabled = false;
   private staticDeviceDtxController: StaticDeviceDataTextureBatchController | null = null;
   private staticDeviceDtxLoadPromise: Promise<StaticDeviceDataTextureBatchController | null> | null = null;
+  private readonly staticDeviceDtxEntityRefs = new Map<string, unknown>();
   private readonly vramBudgetLedger: VramBudgetLedger;
   private sceneVramEstimator: ((scene: Scene) => AssetContainerVramBreakdown) | null = null;
   private sceneVramEstimatorLoading = false;
@@ -179,6 +191,8 @@ export class SceneRuntime {
   public onGisBoundsChanged: ((extentMeters: number) => void) | null = null;
   /** 可选 GeoJSON 可拾取矢量要素命中/清空回调，供只读属性浮卡展示。 */
   public onGisVectorFeaturePicked: ((feature: GisVectorPickedFeature | null) => void) | null = null;
+  /** 可选 GPU 能力画像探测完成回调，供发布 Viewer 在实测出 T0 核显时闭环收紧预算。 */
+  public onGpuCapabilityProfileReady: ((profile: GpuCapabilityProfile) => void) | null = null;
 
   constructor(
     private readonly scene: Scene,
@@ -401,6 +415,7 @@ export class SceneRuntime {
       get transforms() { return owner().transforms; },
       get telemetry() { return owner().telemetry; },
       getGisMetrics: () => owner().getGisRuntimeMetrics(),
+      onGpuCapabilityProfileReady: (profile) => owner().onGpuCapabilityProfileReady?.(profile),
     });
     this.presentation = new SceneMeshPresentationController(context, {
       get document() { return owner().document; },
@@ -1203,19 +1218,27 @@ export class SceneRuntime {
 
   setLocalHighlightEntityIds(entityIds: readonly string[]): void {
     this.onGisVectorFeaturePicked?.(null);
-    return this.selection.setLocalHighlightEntityIds(entityIds);
+    this.selection.setLocalHighlightEntityIds(entityIds);
+    this.syncStaticDeviceDtxSelectionState();
   }
 
   setClickHighlightTrackExclusion(entityIds: readonly string[]): void { return this.selection.setClickHighlightTrackExclusion(entityIds); }
 
   clearLocalHighlight(): void {
     this.onGisVectorFeaturePicked?.(null);
-    return this.selection.clearLocalHighlight();
+    this.selection.clearLocalHighlight();
+    this.syncStaticDeviceDtxSelectionState();
   }
 
-  setExternalHighlightEntityIds(entityIds: readonly string[]): void { return this.selection.setExternalHighlightEntityIds(entityIds); }
+  setExternalHighlightEntityIds(entityIds: readonly string[]): void {
+    this.selection.setExternalHighlightEntityIds(entityIds);
+    this.syncStaticDeviceDtxSelectionState();
+  }
 
-  clearExternalHighlight(): void { return this.selection.clearExternalHighlight(); }
+  clearExternalHighlight(): void {
+    this.selection.clearExternalHighlight();
+    this.syncStaticDeviceDtxSelectionState();
+  }
 
   setLocalSlotHighlight(
     entityId: string,
@@ -1227,7 +1250,10 @@ export class SceneRuntime {
     coordinate: { row: number; column: number; layer: number } | null,
   ): void { return this.selection.setExternalSlotHighlight(entityId, coordinate); }
 
-  beginSingleTransformPreview(entityId: string, before: TransformComponent, translationOnly = false): boolean { return this.document.beginSingleTransformPreview(entityId, before, translationOnly); }
+  beginSingleTransformPreview(entityId: string, before: TransformComponent, translationOnly = false): boolean {
+    this.releaseEntityFromStaticAccelerators(entityId);
+    return this.document.beginSingleTransformPreview(entityId, before, translationOnly);
+  }
 
   updateSingleTransformPreview(entityId: string, after: TransformComponent): void { return this.document.updateSingleTransformPreview(entityId, after); }
 
@@ -1237,14 +1263,21 @@ export class SceneRuntime {
     document: SceneDocument,
     hierarchySelectionIds?: readonly string[],
     options: SceneRuntimeSyncOptions = {},
-  ): void { return this.document.sync(document, hierarchySelectionIds, options); }
+  ): void {
+    this.document.sync(document, hierarchySelectionIds, options);
+    this.reconcileStaticAcceleratorsAfterDocumentSync(document);
+  }
 
   syncModelParameters(
     document: SceneDocument,
     entityId: string,
     hierarchySelectionIds?: readonly string[],
     options?: SceneRuntimeSyncOptions,
-  ): void { return this.document.syncModelParameters(document, entityId, hierarchySelectionIds, options); }
+  ): void {
+    this.releaseEntityFromStaticAccelerators(entityId);
+    this.document.syncModelParameters(document, entityId, hierarchySelectionIds, options);
+    this.syncStaticDeviceDtxSelectionState();
+  }
 
   /** 局部同步一组实体；返回 false 表示条件不满足且未修改运行时，调用方须改用 sync()。 */
   syncEntitiesLocally(
@@ -1252,9 +1285,21 @@ export class SceneRuntime {
     entityIds: readonly string[],
     hierarchySelectionIds?: readonly string[],
     options?: SceneRuntimeSyncOptions,
-  ): boolean { return this.document.syncEntitiesLocally(document, entityIds, hierarchySelectionIds, options); }
+  ): boolean {
+    for (const entityId of entityIds) {
+      this.releaseEntityFromStaticAccelerators(entityId);
+    }
+    const applied = this.document.syncEntitiesLocally(document, entityIds, hierarchySelectionIds, options);
+    if (applied) {
+      this.syncStaticDeviceDtxSelectionState();
+    }
+    return applied;
+  }
 
-  syncSelection(document: SceneDocument, hierarchySelectionIds?: readonly string[]): void { return this.document.syncSelection(document, hierarchySelectionIds); }
+  syncSelection(document: SceneDocument, hierarchySelectionIds?: readonly string[]): void {
+    this.document.syncSelection(document, hierarchySelectionIds);
+    this.syncStaticDeviceDtxSelectionState();
+  }
 
   getDataPlatformScreenOverlayItems(): DataPlatformScreenOverlayItem[] { return this.effects.getDataPlatformScreenOverlayItems(); }
 
@@ -1561,34 +1606,329 @@ export class SceneRuntime {
     this.assets.setMaterialAnisotropyLevel(level);
   }
 
+  /** 同步当前视口物理绘图高度（像素），在 4K 视口下自动触发 SSAO2/SSR 离屏高度封顶。 */
+  setViewportRenderHeight(renderHeight: number): void {
+    if (this.document.disposed) return;
+    const normalized = Number.isFinite(renderHeight) && renderHeight > 0 ? Math.round(renderHeight) : 0;
+    if (this.viewportRenderHeight === normalized) return;
+    this.viewportRenderHeight = normalized;
+    this.refreshPostProcessQualityBudgets();
+  }
+
+  /** 由 FrameRateGovernor 在 4K 重载/充裕时联动下调或恢复 SSAO2/SSR 后处理降档等级。 */
+  setGovernorPostProcessDegradeLevel(level: 0 | 1 | 2): void {
+    if (this.document.disposed) return;
+    const normalized: 0 | 1 | 2 = level === 2 ? 2 : level === 1 ? 1 : 0;
+    if (this.governorPostProcessDegradeLevel === normalized) return;
+    this.governorPostProcessDegradeLevel = normalized;
+    this.refreshPostProcessQualityBudgets();
+  }
+
+  getGovernorPostProcessDegradeLevel(): 0 | 1 | 2 {
+    return this.governorPostProcessDegradeLevel;
+  }
+
+  private resolveEffectiveLowPowerGpu(
+    override: boolean | undefined,
+    explicitUrlOverride: boolean,
+  ): boolean {
+    if (explicitUrlOverride) return false;
+    return override ?? resolveLowPowerGpuFromProfile(this.getGpuCapabilityProfile());
+  }
+
+  private refreshPostProcessQualityBudgets(): void {
+    const lowPowerGpu = this.resolveEffectiveLowPowerGpu(
+      this.activeLowPowerGpuOverride,
+      this.activePerformanceExplicitUrlOverride,
+    );
+    const preset = resolveEffectivePerformancePresetForGpu(
+      this.activePerformanceProfile,
+      lowPowerGpu,
+      this.activePerformanceExplicitUrlOverride,
+    );
+    const height = this.viewportRenderHeight;
+    const degradeLevel = this.governorPostProcessDegradeLevel;
+    const needsHeightBudget = height > 0 && (height >= 1440 || height > preset.postProcessMaxHeight);
+    const needsBudget =
+      preset.id !== 'fidelity'
+      || lowPowerGpu
+      || height >= 1800
+      || degradeLevel > 0;
+    const qualityBudget = !needsBudget
+      ? null
+      : {
+          ...(preset.id !== 'fidelity' ? { performanceTier: preset.id } : {}),
+          ...(lowPowerGpu ? { lowPowerGpu: true } : {}),
+          ...(needsHeightBudget ? { renderHeight: height, postProcessMaxHeight: preset.postProcessMaxHeight } : {}),
+          ...(degradeLevel > 0 ? { governorDegradeLevel: degradeLevel } : {}),
+        };
+    this.setSsaoQualityBudget(qualityBudget);
+    this.setSsrQualityBudget(qualityBudget);
+    this.environment.setAppearancePerformanceTier(preset.id, lowPowerGpu);
+  }
+
+  /**
+   * 扫描当前场景中满足安全准入条件（纯静态、无脚本、无遥测驱动、无动画、非阵列、非告警/特效绑定目标、不透明）的设备并登记到
+   * StaticDeviceDataTextureBatchController，同步高亮与显隐至 LUT；不修改 SceneDocument，动态设备原样保留。
+   */
+  async syncStaticDeviceDtxCandidates(): Promise<number> {
+    if (this.document.disposed || !this.staticDeviceDtxEnabled) return 0;
+    const controller = await this.ensureStaticDeviceDtxBatchController();
+    if (!controller || this.document.disposed || !this.staticDeviceDtxEnabled) return 0;
+    const shadowDoc = this.document.shadowDocument;
+    const alarmIndependentIds = shadowDoc ? collectAlarmIndependentEntityIds(shadowDoc) : null;
+    const effectTargetIds = shadowDoc ? collectDigitalTwinEffectTargetIds(shadowDoc) : null;
+    const selectedIds = this.getActiveHighlightedEntityIds();
+    const entries: import('./StaticDeviceDataTextureBatchController').StaticDeviceBatchEntry[] = [];
+    const nextEntityRefs = new Map<string, unknown>();
+    for (const [entityId, model] of this.assets.models.entries()) {
+      if (model.telemetryProxySource || model.modelArrayBatch || model.paintingLineStaticBatch) continue;
+      if (!model.meshes.length || !model.measurementReady) continue;
+      if (alarmIndependentIds?.has(entityId) || effectTargetIds?.has(entityId)) continue;
+      const snapshot = model.entitySnapshot;
+      if (snapshot?.components.modelArrayInstance) continue;
+      const modelAsset = snapshot?.components.modelAsset ?? model.resolvedModelAsset;
+      const hasScripts = Boolean(
+        model.externalScriptRuntime
+        || modelAsset?.scriptAssets?.length
+        || modelAsset?.parameterScriptMetadata?.length
+        || modelAsset?.animationScriptMetadata?.length,
+      );
+      const hasMotionOrTelemetry = Boolean(
+        model.telemetryBinding
+        || model.stackerCapable
+        || model.conveyorCapable
+        || model.rgvCapable
+        || model.liftCapable
+        || model.agvMapPlacement
+        || snapshot?.components.telemetryBinding
+        || snapshot?.components.modelGenerator
+        || snapshot?.components.deviceSpawner
+        || snapshot?.components.paintingLineGenerator,
+      );
+      const hasAnimations = Boolean(model.assetHandle?.animationGroups?.length);
+      entries.push({
+        entityId,
+        meshes: model.meshes,
+        visible: this.document.isEntityVisible(entityId),
+        pickable: this.document.isEntityScenePickable(entityId),
+        selected: selectedIds.has(entityId),
+        hasMotion: hasMotionOrTelemetry,
+        isDynamic: hasMotionOrTelemetry,
+        hasUnknownScript: hasScripts,
+        hasAnimations,
+      });
+      nextEntityRefs.set(entityId, shadowDoc?.entities[entityId] ?? snapshot ?? null);
+    }
+    this.staticDeviceDtxEntityRefs.clear();
+    if (entries.length < 2) {
+      controller.clearRegisteredDevices();
+      return 0;
+    }
+    controller.clearRegisteredDevices();
+    const count = controller.registerStaticDevices(entries, { rebuildNow: true });
+    for (const [id, ref] of nextEntityRefs.entries()) {
+      if (controller.hasManagedDevice(id)) {
+        this.staticDeviceDtxEntityRefs.set(id, ref);
+      }
+    }
+    return count;
+  }
+
+  /** 将正在编辑（拖拽、改参数、变更组件）的实体立即安全移出 DTX 静态合批与静态 PVS，恢复源网格可编辑与正确剔除。 */
+  private releaseEntityFromStaticAccelerators(entityId: string): void {
+    const dtx = this.staticDeviceDtxController;
+    if (dtx && dtx.hasManagedDevice(entityId)) {
+      dtx.unregisterDevice(entityId);
+      this.staticDeviceDtxEntityRefs.delete(entityId);
+    }
+    const pvs = this.p2?.getSpatialGridPvs();
+    if (pvs && pvs.isEnabled()) {
+      const model = this.assets.models.get(entityId);
+      if (model) {
+        let unregistered = false;
+        for (const mesh of model.meshes) {
+          if (pvs.unregisterMesh(mesh)) unregistered = true;
+        }
+        if (unregistered) pvs.rebuildIndex();
+      }
+    }
+  }
+
+  /** 文档同步后校正已托管静态设备的删改、显隐与高亮，并避免编辑态变换实体被过期静态载体或旧 PVS 格子卡住。 */
+  private reconcileStaticAcceleratorsAfterDocumentSync(document: SceneDocument): void {
+    const dtx = this.staticDeviceDtxController;
+    let pvsNeedsRebuild = false;
+    const pvs = this.p2?.getSpatialGridPvs();
+    const pvsActive = Boolean(pvs?.isEnabled());
+
+    if (dtx && dtx.isEnabled() && this.staticDeviceDtxEntityRefs.size > 0) {
+      const alarmIndependentIds = collectAlarmIndependentEntityIds(document);
+      const effectTargetIds = collectDigitalTwinEffectTargetIds(document);
+      dtx.batchStateUpdates(() => {
+        for (const [entityId, prevRef] of [...this.staticDeviceDtxEntityRefs.entries()]) {
+          const nextEntity = document.entities[entityId];
+          const model = this.assets.models.get(entityId);
+          if (
+            !nextEntity
+            || !model
+            || alarmIndependentIds.has(entityId)
+            || effectTargetIds.has(entityId)
+            || nextEntity.components.telemetryBinding
+            || nextEntity.components.modelArrayInstance
+          ) {
+            dtx.unregisterDevice(entityId);
+            this.staticDeviceDtxEntityRefs.delete(entityId);
+            if (pvsActive && model) {
+              for (const mesh of model.meshes) {
+                if (pvs!.unregisterMesh(mesh)) pvsNeedsRebuild = true;
+              }
+            }
+            continue;
+          }
+          if (prevRef && prevRef !== nextEntity) {
+            const prev = prevRef as SceneDocument['entities'][string];
+            const onlyVisibilityChanged =
+              prev.components === nextEntity.components
+              && prev.parentId === nextEntity.parentId
+              && prev.visible !== nextEntity.visible;
+            if (onlyVisibilityChanged) {
+              dtx.setEntityVisible(entityId, this.document.isEntityVisible(entityId));
+              dtx.setEntityPickable(entityId, this.document.isEntityScenePickable(entityId));
+              this.staticDeviceDtxEntityRefs.set(entityId, nextEntity);
+            } else {
+              // Transform / 模型 / 参数变更：立即解除托管恢复最新源网格，杜绝原地残留幽灵网格。
+              dtx.unregisterDevice(entityId);
+              this.staticDeviceDtxEntityRefs.delete(entityId);
+              if (pvsActive) {
+                for (const mesh of model.meshes) {
+                  if (pvs!.unregisterMesh(mesh)) pvsNeedsRebuild = true;
+                }
+              }
+            }
+          }
+        }
+      });
+    }
+    if (pvsActive && pvsNeedsRebuild) {
+      pvs!.rebuildIndex();
+    }
+    this.syncStaticDeviceDtxSelectionState();
+  }
+
+  /** 将选中/外部高亮态同步到已托管的静态设备 DTX LUT 槽位，实现零拆批高亮。 */
+  private syncStaticDeviceDtxSelectionState(): void {
+    const controller = this.staticDeviceDtxController;
+    if (!controller || !controller.isEnabled()) return;
+    const selectedIds = this.getActiveHighlightedEntityIds();
+    controller.batchStateUpdates(() => {
+      for (const entityId of this.assets.models.keys()) {
+        if (!controller.hasManagedDevice(entityId)) continue;
+        controller.setEntitySelected(entityId, selectedIds.has(entityId));
+      }
+    });
+  }
+
+  private getActiveHighlightedEntityIds(): Set<string> {
+    const merged = new Set<string>(this.selection.selectedEntityIds);
+    for (const id of this.selection.localHighlightedEntityIds) merged.add(id);
+    for (const id of this.selection.externalHighlightedEntityIds) merged.add(id);
+    return merged;
+  }
+
+  /**
+   * 仅当当前档位启用空间网格加速且场景静态网格数量超过阈值（默认 500 或环境切块完成）时，
+   * 按需动态加载并激活 2D 空间网格与 PVS 快速视锥筛选；停用时 100% 恢复原候选集提供者。
+   */
+  async syncSpatialGridPvsIfEligible(minStaticMeshes = 500): Promise<boolean> {
+    if (this.document.disposed) return false;
+    if (!this.spatialGridPvsEnabled) {
+      this.p2?.getSpatialGridPvs()?.setEnabled(false);
+      return false;
+    }
+    const envMeshes = this.environment.environmentRuntime?.getLightingSurfaces().map(surface => surface.mesh) ?? [];
+    const totalMeshes = this.scene.meshes.length;
+    if (totalMeshes < minStaticMeshes && envMeshes.length < 32) {
+      return false;
+    }
+    const p2 = await this.ensureP2Optimizations();
+    if (!p2 || this.document.disposed || !this.spatialGridPvsEnabled) return false;
+    const controller = await p2.ensureSpatialGridPvs({ cellSizeMeters: 24, trackUntrackedSceneMeshes: true });
+    if (!controller || this.document.disposed || !this.spatialGridPvsEnabled) return false;
+    for (const mesh of envMeshes) {
+      if (!mesh.isDisposed()) controller.registerStaticMesh(mesh);
+    }
+    for (const model of this.assets.models.values()) {
+      const isDynamic = Boolean(
+        model.telemetryBinding
+        || model.stackerCapable
+        || model.conveyorCapable
+        || model.rgvCapable
+        || model.liftCapable
+        || model.externalScriptRuntime,
+      );
+      for (const mesh of model.meshes) {
+        if (mesh.isDisposed()) continue;
+        if (isDynamic) controller.registerDynamicMesh(mesh);
+        else controller.registerStaticMesh(mesh);
+      }
+    }
+    controller.rebuildIndex();
+    controller.setEnabled(true);
+    return true;
+  }
+
   /**
    * 一站式应用大场景会话性能档位（高保真 / 平衡 / 流畅）：
-   * 协调八叉树、硬件遮挡剔除、视锥优先加载、动态阴影分频、SSAO2/SSR 预算、Bloom 缩放、
-   * 贴图各向异性上限、BVH/GPU 拾取及多灯分簇光照；不修改持久化 .scene.json。
+   * 协调八叉树、硬件遮挡剔除、视锥优先加载、动态阴影分频、SSAO2/SSR 4K 高度预算、Bloom 缩放与分级 MSAA、
+   * 贴图各向异性上限、BVH/GPU 拾取、静态设备 DTX 合批、2D 空间网格 PVS 及多灯分簇光照；不修改持久化 .scene.json。
    */
   applyLargeScenePerformanceProfile(
     profileId: LargeScenePerformanceProfileId,
-    options?: { lowPowerGpu?: boolean },
+    options?: { lowPowerGpu?: boolean; renderHeight?: number; explicitUrlOverride?: boolean },
   ): void {
     if (this.document.disposed) return;
-    const preset = resolveLargeScenePerformancePreset(profileId);
+    const explicitUrlOverride = options?.explicitUrlOverride === true;
+    const effectiveLowPowerGpu = this.resolveEffectiveLowPowerGpu(
+      options?.lowPowerGpu,
+      explicitUrlOverride,
+    );
+    const preset = resolveEffectivePerformancePresetForGpu(
+      profileId,
+      effectiveLowPowerGpu,
+      explicitUrlOverride,
+    );
     this.activePerformanceProfile = preset.id;
-    const lowPowerGpu = options?.lowPowerGpu ?? resolveLowPowerGpuFromProfile(this.getGpuCapabilityProfile());
-    const qualityBudget = preset.id === 'fidelity' && !lowPowerGpu
-      ? null
-      : { performanceTier: preset.id, ...(lowPowerGpu ? { lowPowerGpu: true } : {}) };
+    this.activeLowPowerGpuOverride = options?.lowPowerGpu;
+    this.activePerformanceExplicitUrlOverride = explicitUrlOverride;
+    if (typeof options?.renderHeight === 'number' && Number.isFinite(options.renderHeight) && options.renderHeight > 0) {
+      this.viewportRenderHeight = Math.round(options.renderHeight);
+    }
+    this.governorPostProcessDegradeLevel = 0;
 
     this.setEnvironmentSelectionOctreeEnabled(preset.enableEnvironmentOctree);
     this.setOcclusionCullingEnabled(preset.enableOcclusionCulling);
     this.setViewportPriorityLoadingEnabled(preset.enableViewportPriorityLoading);
     this.setDynamicShadowRefreshInterval(preset.dynamicShadowRefreshInterval);
-    this.setSsaoQualityBudget(qualityBudget);
-    this.setSsrQualityBudget(qualityBudget);
-    this.environment.setAppearancePerformanceTier(preset.id);
+    this.refreshPostProcessQualityBudgets();
     this.setMaterialAnisotropyLevel(preset.maxAnisotropyLevel);
     this.setMeshBvhPickingEnabled(preset.enableMeshBvhPicking);
     this.setHybridGpuPickingEnabled(preset.enableHybridGpuPicking);
     void this.setClusteredLightingEnabled(preset.enableClusteredLighting).catch(() => undefined);
+
+    const dtxOverride = readRequestedStaticDtxBatch();
+    const shouldEnableDtx = dtxOverride ?? preset.enableStaticDeviceDtxBatch;
+    this.setStaticDeviceDtxBatchingEnabled(shouldEnableDtx);
+    if (shouldEnableDtx) {
+      void this.syncStaticDeviceDtxCandidates().catch(() => undefined);
+    }
+
+    this.spatialGridPvsEnabled = preset.enableSpatialGridPvs;
+    if (preset.enableSpatialGridPvs) {
+      void this.syncSpatialGridPvsIfEligible().catch(() => undefined);
+    } else {
+      this.p2?.getSpatialGridPvs()?.setEnabled(false);
+    }
   }
 
   getActiveLargeScenePerformanceProfile(): LargeScenePerformanceProfileId {
@@ -1691,6 +2031,7 @@ export class SceneRuntime {
     if (!this.document.beginDisposal()) return;
     this.cancelDecoderWarmup?.();
     this.cancelDecoderWarmup = null;
+    this.onGpuCapabilityProfileReady = null;
     setSceneScriptStartMaterialDirtyGuardEnabled(this.scene, null);
     const cleanup = (resource: string, action: () => void) => runSceneRuntimeCleanup(this.lifecycleContext, resource, action);
     cleanup('场景打开记录', () => this.completeProjectOpenRuntime('cancelled', 'aborted'));
@@ -1714,6 +2055,7 @@ export class SceneRuntime {
     cleanup('静态设备 DTX 合批', () => {
       this.staticDeviceDtxEnabled = false;
       this.staticDeviceDtxLoadPromise = null;
+      this.staticDeviceDtxEntityRefs.clear();
       this.staticDeviceDtxController?.dispose();
       this.staticDeviceDtxController = null;
     });

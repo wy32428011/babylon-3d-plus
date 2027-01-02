@@ -407,6 +407,26 @@ if (isTrustedPreloadPage()) contextBridge.exposeInMainWorld('editorApi', {
   /** 在文件管理器中定位已经成功发布的导出结果。 */
   revealWebProjectExport: (request: DeploymentExportRevealRequest): Promise<void> =>
     ipcRenderer.invoke('deployment-export:reveal', request),
+  /** 导出零引擎依赖的 UE5 Scene Bundle（目录或 ZIP）。 */
+  exportUe5SceneBundle: (request: import('./ipc/ue5ExportIpc.js').Ue5BundleExportRequest): Promise<import('./ipc/ue5ExportIpc.js').Ue5BundleExportResult> =>
+    ipcRenderer.invoke('ue5-export:start', request),
+  cancelUe5SceneBundleExport: (request: { requestId: string }): Promise<boolean> =>
+    ipcRenderer.invoke('ue5-export:cancel', request),
+  revealUe5SceneBundleExport: (request: { requestId: string }): Promise<void> =>
+    ipcRenderer.invoke('ue5-export:reveal', request),
+  onUe5SceneBundleExportProgress: (handler: (progress: { requestId: string; detail: string; percent: number }) => void): (() => void) => {
+    const listener = (_event: IpcRendererEvent, payload: { requestId: string; detail: string; percent: number }) => handler(payload);
+    ipcRenderer.on('ue5-export:progress', listener);
+    return () => ipcRenderer.removeListener('ue5-export:progress', listener);
+  },
+  getUe5EngineConfiguration: (): Promise<import('./shared/ue5SceneBundleContract.js').Ue5EngineConfiguration> =>
+    ipcRenderer.invoke('ue5-engine:configuration'),
+  saveUe5EngineConfiguration: (candidate: string | null): Promise<import('./shared/ue5SceneBundleContract.js').Ue5EngineConfiguration> =>
+    ipcRenderer.invoke('ue5-engine:saveConfiguration', candidate),
+  chooseUe5EnginePath: (): Promise<string | null> =>
+    ipcRenderer.invoke('ue5-engine:choosePath'),
+  detectUe5EnginePath: (candidate: string): Promise<import('./shared/ue5SceneBundleContract.js').Ue5EngineStatus> =>
+    ipcRenderer.invoke('ue5-engine:detectPath', candidate),
   mqttTestConnection: (request: MqttConnectionTestRequest): Promise<MqttConnectionTestResult> =>
     ipcRenderer.invoke('mqtt:testConnection', request),
   mqttCancelConnectionTest: (request: MqttConnectionTestCancelRequest): Promise<boolean> =>

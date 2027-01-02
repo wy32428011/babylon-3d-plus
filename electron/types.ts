@@ -231,6 +231,8 @@ export type DigitalTwinPublishContextRequest = {
   projectId: string | null;
 };
 
+export type DigitalTwinViewerPerformanceProfile = 'fidelity' | 'balanced' | 'performance';
+
 export type DigitalTwinPublishRequest = {
   targetToken?: string;
   preparationId?: string;
@@ -244,6 +246,10 @@ export type DigitalTwinPublishRequest = {
   forceOverwrite: boolean;
   confirmResourceBindings: boolean;
   allowedParentOrigins: string[];
+  /** 可选发布态 Viewer 默认性能档位（新发布默认 balanced）。 */
+  viewerPerformanceProfile?: DigitalTwinViewerPerformanceProfile;
+  /** 可选是否在 DIST 阶段自动优化静态环境与场景资产（默认 true，绝不修改 SOURCE 源工程）。 */
+  optimizeEnvironmentAssets?: boolean;
 };
 
 export type DigitalTwinPreparedScene = { sceneId: string; sceneContent: string };
@@ -291,6 +297,8 @@ export type DigitalTwinPublishResult = {
   stableUrl: string | null;
   releaseUrl: string | null;
   warnings: string[];
+  /** 可选 DIST 资产无损优化与静态环境空间切块摘要（仅在真实优化生效时返回，不污染 warnings）。 */
+  optimizationSummary?: string;
 };
 
 /** 发布前先恢复模型，结果由 renderer 原子回写场景后再提交同一份快照。 */
@@ -735,6 +743,10 @@ export type DeploymentExportRequest = {
   suggestedName: string;
   format: DeploymentExportFormat;
   sceneContent: string;
+  /** 可选 Viewer 默认运行性能档位，写入 runtime-config.json。 */
+  viewerPerformanceProfile?: DigitalTwinViewerPerformanceProfile;
+  /** 可选是否启用导出期 DIST 静态环境合批与无损资产优化（默认 true，不改源工程）。 */
+  optimizeEnvironmentAssets?: boolean;
 };
 
 /** 主进程向当前 renderer 广播的 Web 部署工程导出进度。 */
@@ -759,6 +771,8 @@ export type DeploymentExportResult = {
   totalBytes: number;
   externalAssetCount: number;
   warnings: string[];
+  /** 可选导出期 DIST 资产无损优化与静态环境空间切块摘要（仅在真实优化生效时返回，不污染 warnings）。 */
+  optimizationSummary?: string;
 };
 
 /** 取消当前 Web 部署工程导出的请求。 */

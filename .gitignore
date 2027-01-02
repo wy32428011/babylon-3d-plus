@@ -14,6 +14,7 @@ __pycache__/
 *.py[cod]
 temp.log
 dist-viewer-template/
+dist-ue5-player/
 output/
 .babylon-editor
 /Assets/

@@ -1,5 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useEditorStore } from '../store/editorStore';
+import { serializeScene } from '../project/SceneSerializer';
+import type { LargeScenePerformanceProfileId } from '../../runtime/babylon/largeScenePerformanceProfile';
 import {
   createDefaultDeploymentProjectName,
   createDeploymentSceneSummary,
@@ -55,12 +57,21 @@ export function DeploymentExportDialog(props: DeploymentExportDialogProps) {
   const scene = useEditorStore((state) => state.scene);
   const liveSummary = useMemo(() => createDeploymentSceneSummary(scene), [scene]);
   const [projectName, setProjectName] = useState(() => createDefaultDeploymentProjectName(scene.name));
+  const [exportEngineTarget, setExportEngineTarget] = useState<'babylon' | 'ue5'>('babylon');
   const [outputType, setOutputType] = useState<DeploymentExportOutputType>('directory');
+  const [viewerPerformanceProfile, setViewerPerformanceProfile] = useState<LargeScenePerformanceProfileId>('balanced');
+  const [optimizeEnvironmentAssets, setOptimizeEnvironmentAssets] = useState(true);
+  const [ue5SignalingUrl, setUe5SignalingUrl] = useState('');
+  const [ue5Exporting, setUe5Exporting] = useState(false);
+  const [ue5Progress, setUe5Progress] = useState<{ detail: string; percent: number } | null>(null);
+  const [ue5Result, setUe5Result] = useState<{ requestId: string; outputPath: string; assetCount: number; totalBytes: number; warnings: string[] } | null>(null);
+  const [ue5Error, setUe5Error] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [isCancelPending, setCancelPending] = useState(false);
   const [isRevealPending, setRevealPending] = useState(false);
   const [isEngineConfigurationOpen, setEngineConfigurationOpen] = useState(false);
   const projectNameInputRef = useRef<HTMLInputElement>(null);
+  const activeUe5RequestIdRef = useRef<string | null>(null);
   const wasOpenRef = useRef(false);
   const titleId = useId();
   const descriptionId = useId();
@@ -69,7 +80,7 @@ export function DeploymentExportDialog(props: DeploymentExportDialogProps) {
   const resultTitleId = useId();
   const { controller } = props;
   const { state } = controller;
-  const isBusy = controller.isBusy;
+  const isBusy = controller.isBusy || ue5Exporting;
 
   useEffect(() => {
     const justOpened = props.open && !wasOpenRef.current;
@@ -77,7 +88,15 @@ export function DeploymentExportDialog(props: DeploymentExportDialogProps) {
     if (!justOpened) return;
 
     setProjectName(createDefaultDeploymentProjectName(scene.name));
+    setExportEngineTarget('babylon');
     setOutputType('directory');
+    setViewerPerformanceProfile('balanced');
+    setOptimizeEnvironmentAssets(true);
+    setUe5SignalingUrl('');
+    setUe5Exporting(false);
+    setUe5Progress(null);
+    setUe5Result(null);
+    setUe5Error(null);
     setValidationError(null);
     setCancelPending(false);
     setRevealPending(false);
@@ -114,7 +133,9 @@ export function DeploymentExportDialog(props: DeploymentExportDialogProps) {
   const completedBytes = result?.totalBytes ?? progress?.completedBytes ?? 0;
   const totalBytes = result?.totalBytes ?? progress?.totalBytes ?? null;
   const visibleError = validationError ?? state.error;
-  const submitLabel = state.status === 'idle' ? '开始导出' : state.status === 'success' ? '再次导出' : '重试';
+  const submitLabel = exportEngineTarget === 'ue5'
+    ? (ue5Result ? '再次导出' : ue5Error ? '重试' : '开始导出')
+    : (state.status === 'idle' ? '开始导出' : state.status === 'success' ? '再次导出' : '重试');
 
   /** 校验表单并启动一次全新的当前场景快照导出。 */
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
@@ -130,15 +151,71 @@ export function DeploymentExportDialog(props: DeploymentExportDialogProps) {
 
     setValidationError(null);
     setRevealPending(false);
-    await controller.start({ projectName: projectName.trim(), outputType });
+    if (exportEngineTarget === 'ue5') {
+      if (!window.editorApi?.exportUe5SceneBundle) {
+        setUe5Error('导出 UE5 场景交换包需要 Electron 桌面环境。');
+        return;
+      }
+      const requestId = crypto.randomUUID();
+      activeUe5RequestIdRef.current = requestId;
+      setUe5Exporting(true);
+      setUe5Error(null);
+      setUe5Result(null);
+      setUe5Progress({ detail: '正在导出 UE5 Scene Bundle…', percent: 5 });
+      const unsub = window.editorApi.onUe5SceneBundleExportProgress?.((p) => {
+        if (p.requestId === requestId) setUe5Progress({ detail: p.detail, percent: p.percent });
+      });
+      try {
+        const res = await window.editorApi.exportUe5SceneBundle({
+          requestId,
+          suggestedName: projectName.trim(),
+          format: outputType,
+          sceneContent: serializeScene(useEditorStore.getState().scene),
+          ...(ue5SignalingUrl.trim() ? { signalingUrl: ue5SignalingUrl.trim() } : {}),
+        });
+        if (!res.canceled && res.outputPath) {
+          setUe5Result({
+            requestId,
+            outputPath: res.outputPath,
+            assetCount: res.assetCount,
+            totalBytes: res.totalBytes,
+            warnings: res.warnings,
+          });
+          setUe5Progress({ detail: 'UE5 场景包导出完成。', percent: 100 });
+          useEditorStore.getState().pushLog(`UE5 Scene Bundle 已导出：${res.outputPath}`);
+        } else {
+          setUe5Progress(null);
+        }
+      } catch (err) {
+        setUe5Error(err instanceof Error ? err.message : String(err));
+      } finally {
+        unsub?.();
+        if (activeUe5RequestIdRef.current === requestId) activeUe5RequestIdRef.current = null;
+        setUe5Exporting(false);
+      }
+      return;
+    }
+    await controller.start({
+      projectName: projectName.trim(),
+      outputType,
+      viewerPerformanceProfile,
+      optimizeEnvironmentAssets,
+    });
   }
 
   /** 请求取消活动导出，并在 IPC 返回前锁定重复点击。 */
   async function handleCancel(): Promise<void> {
     if (!isBusy || isCancelPending) return;
     setCancelPending(true);
-    await controller.cancel();
-    setCancelPending(false);
+    try {
+      if (ue5Exporting && activeUe5RequestIdRef.current) {
+        await window.editorApi?.cancelUe5SceneBundleExport?.({ requestId: activeUe5RequestIdRef.current });
+      } else {
+        await controller.cancel();
+      }
+    } finally {
+      setCancelPending(false);
+    }
   }
 
   /** 打开完成结果所在位置，并避免用户重复触发系统文件管理器。 */
@@ -207,6 +284,30 @@ export function DeploymentExportDialog(props: DeploymentExportDialogProps) {
           </label>
 
           <fieldset className="deployment-export-output-options" disabled={isBusy}>
+            <legend>目标渲染引擎</legend>
+            <label className={exportEngineTarget === 'babylon' ? 'deployment-export-output-option selected' : 'deployment-export-output-option'}>
+              <input
+                checked={exportEngineTarget === 'babylon'}
+                name="deployment-engine-target"
+                onChange={() => { setExportEngineTarget('babylon'); setUe5Error(null); }}
+                type="radio"
+                value="babylon"
+              />
+              <span><strong>Web Viewer（Babylon）</strong><small>纯浏览器零 GPU 成本运行，支持 4K 像素预算与核显稳帧</small></span>
+            </label>
+            <label className={exportEngineTarget === 'ue5' ? 'deployment-export-output-option selected' : 'deployment-export-output-option'}>
+              <input
+                checked={exportEngineTarget === 'ue5'}
+                name="deployment-engine-target"
+                onChange={() => { setExportEngineTarget('ue5'); setValidationError(null); }}
+                type="radio"
+                value="ue5"
+              />
+              <span><strong>UE5 场景交换包（UE5 Scene Bundle）</strong><small>零 UE5 环境可导出 Z-up 厘米清单 + 去重资产，供 UE5/像素流消费</small></span>
+            </label>
+          </fieldset>
+
+          <fieldset className="deployment-export-output-options" disabled={isBusy}>
             <legend>输出形式</legend>
             <label className={outputType === 'directory' ? 'deployment-export-output-option selected' : 'deployment-export-output-option'}>
               <input
@@ -229,6 +330,51 @@ export function DeploymentExportDialog(props: DeploymentExportDialogProps) {
               <span><strong>ZIP 压缩包</strong><small>生成便于传输和归档的单个压缩文件</small></span>
             </label>
           </fieldset>
+
+          {exportEngineTarget === 'babylon' ? (
+            <details className="deployment-export-resource-detail" open>
+              <summary>性能与 4K 优化选项</summary>
+              <label className="deployment-export-dialog-field">
+                <span>Viewer 默认运行档位</span>
+                <select
+                  aria-label="Viewer 默认运行档位"
+                  disabled={isBusy}
+                  onChange={(event) => setViewerPerformanceProfile(event.target.value as LargeScenePerformanceProfileId)}
+                  value={viewerPerformanceProfile}
+                >
+                  <option value="balanced">平衡（默认 · 4K 像素预算封顶 + 不透明画布 + 智能保帧）</option>
+                  <option value="performance">流畅（核显大屏机优先 · 4K 1080p 像素封顶 + 强力保帧）</option>
+                  <option value="fidelity">高保真（原透明画布 + 最高 2x DPR，适合独显）</option>
+                </select>
+              </label>
+              <label className="digital-twin-publish-confirmation">
+                <input
+                  checked={optimizeEnvironmentAssets}
+                  disabled={isBusy}
+                  onChange={(event) => setOptimizeEnvironmentAssets(event.target.checked)}
+                  type="checkbox"
+                />
+                <span>
+                  <strong>启用导出期静态环境合批与无损资产优化</strong>
+                  <small>对导出副本执行等价材质合并 + 20m 空间切块 + 可选 KTX2/Meshopt 压缩，不修改源工程。</small>
+                </span>
+              </label>
+            </details>
+          ) : (
+            <details className="deployment-export-resource-detail" open>
+              <summary>UE5 Pixel Streaming 2 预设（可选）</summary>
+              <label className="deployment-export-dialog-field">
+                <span>信令服务器地址（可选）</span>
+                <input
+                  disabled={isBusy}
+                  onChange={(event) => setUe5SignalingUrl(event.target.value)}
+                  placeholder="例如：ws://127.0.0.1:8888"
+                  value={ue5SignalingUrl}
+                />
+              </label>
+              <p>本机无需安装 UE5 引擎即可完整产出 <code>ue5-scene-manifest.json</code> 与去重资源包。</p>
+            </details>
+          )}
         </section>
 
         <LightingBakePublishEngineCheck open={props.open} scene={scene} error={state.error} disabled={isBusy}
@@ -248,50 +394,83 @@ export function DeploymentExportDialog(props: DeploymentExportDialogProps) {
           </p>
         </section>
 
-        <section className={`deployment-export-dialog-section deployment-export-status deployment-export-status-${state.status}`} aria-labelledby={progressLabelId}>
-          <div className="deployment-export-section-heading">
-            <h3 id={progressLabelId}>导出进度</h3>
-            <span aria-live="polite" role="status">{DEPLOYMENT_STATUS_MESSAGES[state.status]}</span>
-          </div>
-          <div className="deployment-export-progress-heading">
-            <strong>{stageLabel}</strong>
-            <span>{percent}%</span>
-          </div>
-          <div
-            aria-label={`部署导出进度：${stageLabel}`}
-            aria-valuemax={100}
-            aria-valuemin={0}
-            aria-valuenow={percent}
-            aria-valuetext={`${stageLabel}，${percent}%`}
-            className="deployment-export-progress-track"
-            role="progressbar"
-          >
-            <div className="deployment-export-progress-fill" style={{ width: `${percent}%` }} />
-          </div>
-          <dl className="deployment-export-progress-metrics">
-            <div><dt>文件</dt><dd>{formatFileProgress(completedFiles, totalFiles)}</dd></div>
-            <div><dt>字节</dt><dd>{formatByteProgress(completedBytes, totalBytes)}</dd></div>
-            {result ? <div><dt>外部资源包</dt><dd>{result.externalAssetCount}</dd></div> : null}
-          </dl>
-          <p className="deployment-export-progress-message">{progress?.message || DEPLOYMENT_STATUS_MESSAGES[state.status]}</p>
-          {progress?.currentFile ? <p className="deployment-export-current-file" title={progress.currentFile}>{progress.currentFile}</p> : null}
-        </section>
+        {exportEngineTarget === 'babylon' ? (
+          <section className={`deployment-export-dialog-section deployment-export-status deployment-export-status-${state.status}`} aria-labelledby={progressLabelId}>
+            <div className="deployment-export-section-heading">
+              <h3 id={progressLabelId}>导出进度</h3>
+              <span aria-live="polite" role="status">{DEPLOYMENT_STATUS_MESSAGES[state.status]}</span>
+            </div>
+            <div className="deployment-export-progress-heading">
+              <strong>{stageLabel}</strong>
+              <span>{percent}%</span>
+            </div>
+            <div
+              aria-label={`部署导出进度：${stageLabel}`}
+              aria-valuemax={100}
+              aria-valuemin={0}
+              aria-valuenow={percent}
+              aria-valuetext={`${stageLabel}，${percent}%`}
+              className="deployment-export-progress-track"
+              role="progressbar"
+            >
+              <div className="deployment-export-progress-fill" style={{ width: `${percent}%` }} />
+            </div>
+            <dl className="deployment-export-progress-metrics">
+              <div><dt>文件</dt><dd>{formatFileProgress(completedFiles, totalFiles)}</dd></div>
+              <div><dt>字节</dt><dd>{formatByteProgress(completedBytes, totalBytes)}</dd></div>
+              {result ? <div><dt>外部资源包</dt><dd>{result.externalAssetCount}</dd></div> : null}
+            </dl>
+            <p className="deployment-export-progress-message">{progress?.message || DEPLOYMENT_STATUS_MESSAGES[state.status]}</p>
+            {progress?.currentFile ? <p className="deployment-export-current-file" title={progress.currentFile}>{progress.currentFile}</p> : null}
+          </section>
+        ) : null}
 
-        {warnings.length > 0 ? (
+        {exportEngineTarget === 'babylon' && warnings.length > 0 ? (
           <section className="deployment-export-dialog-section deployment-export-warnings" aria-labelledby={warningsTitleId}>
             <h3 id={warningsTitleId}>警告（{warnings.length}）</h3>
             <ul>{warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
           </section>
         ) : null}
 
-        {result?.outputPath ? (
+        {exportEngineTarget === 'babylon' && result?.outputPath ? (
           <section className="deployment-export-dialog-section deployment-export-result" aria-labelledby={resultTitleId}>
             <h3 id={resultTitleId}>结果路径</h3>
             <output title={result.outputPath}>{result.outputPath}</output>
+            {result.optimizationSummary ? (
+              <p className="deployment-export-resource-detail">{result.optimizationSummary}</p>
+            ) : null}
           </section>
         ) : null}
 
-        {visibleError ? <p className="deployment-export-error" role="alert">{visibleError}</p> : null}
+        {ue5Progress && exportEngineTarget === 'ue5' ? (
+          <section className="deployment-export-dialog-section deployment-export-status" aria-label="UE5 导出进度">
+            <div className="deployment-export-section-heading">
+              <h3>{ue5Progress.detail}</h3>
+              <span>{Math.round(ue5Progress.percent)}%</span>
+            </div>
+          </section>
+        ) : null}
+
+        {ue5Result && exportEngineTarget === 'ue5' ? (
+          <section className="deployment-export-dialog-section deployment-export-result" aria-label="UE5 导出结果">
+            <h3>UE5 场景交换包已生成</h3>
+            <output title={ue5Result.outputPath}>{ue5Result.outputPath}</output>
+            <p>已去重打包 {ue5Result.assetCount} 个资源，总计 {formatDeploymentByteCount(ue5Result.totalBytes)}。</p>
+            {ue5Result.warnings.length > 0 ? (
+              <ul>{ue5Result.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
+            ) : null}
+            <button
+              onClick={() => void window.editorApi?.revealUe5SceneBundleExport?.({ requestId: ue5Result.requestId })}
+              type="button"
+            >
+              打开位置
+            </button>
+          </section>
+        ) : null}
+
+        {ue5Error && exportEngineTarget === 'ue5' ? <p className="deployment-export-error" role="alert">{ue5Error}</p> : null}
+
+        {visibleError && exportEngineTarget === 'babylon' ? <p className="deployment-export-error" role="alert">{visibleError}</p> : null}
 
         <div className="deployment-export-dialog-actions">
           <button disabled={isBusy} onClick={handleClose} type="button">关闭</button>
@@ -305,7 +484,7 @@ export function DeploymentExportDialog(props: DeploymentExportDialogProps) {
               {isCancelPending ? '正在取消…' : '取消导出'}
             </button>
           ) : null}
-          {state.status === 'success' && result?.outputPath ? (
+          {exportEngineTarget === 'babylon' && state.status === 'success' && result?.outputPath ? (
             <button
               disabled={isRevealPending}
               onClick={() => void handleReveal()}

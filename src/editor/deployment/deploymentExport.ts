@@ -45,6 +45,7 @@ export type DeploymentExportViewResult = {
   totalBytes: number;
   externalAssetCount: number;
   warnings: string[];
+  optimizationSummary?: string;
 };
 
 /** 每次开始导出时保留的轻量上下文，场景正文不会进入 React state。 */

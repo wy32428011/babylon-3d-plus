@@ -198,6 +198,7 @@ export type PrepareDeploymentExportOptions = {
   validateOpeningViewer?: (sceneContent: string) => Promise<void>;
   skyboxCacheContext?: DeploymentSkyboxCacheContext;
   skyboxValidationCache?: DeploymentSkyboxValidationCache;
+  viewerPerformanceProfile?: 'fidelity' | 'balanced' | 'performance';
 };
 
 /** 资产清单的单条稳定记录。 */
@@ -469,7 +470,9 @@ export async function prepareDeploymentExport(
 
   return {
     sceneContent: `${JSON.stringify(sceneFile, null, 2)}\n`,
-    runtimeConfigContent: `${JSON.stringify(createRuntimeConfig(exportName, runtimeMqttConfig), null, 2)}\n`,
+    runtimeConfigContent: `${JSON.stringify(createRuntimeConfig(exportName, runtimeMqttConfig, {
+      ...(options.viewerPerformanceProfile ? { performanceProfile: options.viewerPerformanceProfile } : {}),
+    }), null, 2)}\n`,
     readmeContent: createDeploymentReadme(exportName),
     assetFiles,
     precompiledScripts,

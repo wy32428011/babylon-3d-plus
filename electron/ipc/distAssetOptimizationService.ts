@@ -30,6 +30,12 @@ import {
   type DistAssetToolchainProbeResult,
   type Ktx2TieringExecutionResult,
 } from './distAssetToolchain.ts';
+import {
+  assertSpatialChunkedGlbSafety,
+  DEFAULT_DIST_SPATIAL_CHUNK_SIZE_METERS,
+  normalizeDistSpatialChunkSize,
+  optimizeDistEnvironmentSpatialChunks,
+} from './distEnvironmentSpatialChunk.ts';
 
 export interface DistAssetOptimizationOptions {
   enabled?: boolean;
@@ -37,6 +43,10 @@ export interface DistAssetOptimizationOptions {
   enableMeshoptLossless?: boolean;
   enableTextureTiering?: boolean;
   enableMaterialConsolidation?: boolean;
+  /** 是否对 DIST 临时目录中的静态环境 GLB（environments/）执行 20m 空间切块合批直降 Draw Call（默认开启）。 */
+  enableEnvironmentSpatialChunking?: boolean;
+  /** 静态环境空间切块边长（米，默认 20）。 */
+  spatialChunkSizeMeters?: number;
   textureTier?: 'high' | 'medium' | 'low';
   maxConcurrency?: number;
   protectedNodeNames?: readonly string[];
@@ -50,6 +60,8 @@ export interface DistAssetOptimizationFileReport {
   inputBytes: number;
   outputBytes: number;
   appliedSteps: string[];
+  drawCallsBefore?: number;
+  drawCallsAfter?: number;
 }
 
 export interface DistAssetOptimizationSummary {
@@ -313,6 +325,53 @@ function summarizeReports(
   };
 }
 
+function formatOptimizationBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const kib = bytes / 1024;
+  if (kib < 1024) return `${kib.toFixed(1)} KiB`;
+  const mib = kib / 1024;
+  if (mib < 1024) return `${mib.toFixed(2)} MiB`;
+  return `${(mib / 1024).toFixed(2)} GiB`;
+}
+
+/**
+ * 将 DIST 资产优化统计格式化为面向日志与导出/发布结果反馈的中文摘要（含节省字节数与静态环境 Draw Call 降幅）。
+ * 未启用或未命中/优化任何文件时返回 null，避免无意义噪声。
+ */
+export function formatDistAssetOptimizationSummary(
+  summary: DistAssetOptimizationSummary | null | undefined,
+): string | null {
+  if (!summary?.enabled) return null;
+  const affectedCount = summary.optimizedCount + summary.cacheHitCount;
+  if (affectedCount <= 0) return null;
+
+  let drawCallsBefore = 0;
+  let drawCallsAfter = 0;
+  for (const report of summary.files) {
+    if (
+      (report.status === 'optimized' || report.status === 'cache-hit')
+      && typeof report.drawCallsBefore === 'number'
+      && typeof report.drawCallsAfter === 'number'
+      && report.drawCallsBefore > report.drawCallsAfter
+    ) {
+      drawCallsBefore += report.drawCallsBefore;
+      drawCallsAfter += report.drawCallsAfter;
+    }
+  }
+  const drawCallsReduced = Math.max(0, drawCallsBefore - drawCallsAfter);
+
+  const metrics: string[] = [];
+  if (summary.savedBytes > 0) {
+    metrics.push(`节省 ${formatOptimizationBytes(summary.savedBytes)}`);
+  }
+  if (drawCallsReduced > 0) {
+    metrics.push(`静态环境 Draw Call ${drawCallsBefore} → ${drawCallsAfter}（减少 ${drawCallsReduced}）`);
+  }
+  const metricsSuffix = metrics.length > 0 ? `，${metrics.join('，')}` : '';
+  return `DIST 资产优化完成：优化 ${summary.optimizedCount} 项（缓存命中 ${summary.cacheHitCount} 项）${metricsSuffix}。`;
+}
+
 /**
  * 面向 DIST 发布目录的资产优化引擎（仅作用于 distRootDir 临时产物，绝不改写 SOURCE 源文件）：
  * - 红线 R7：自动跳过 lighting / lightmap / gi / .lighting.mip 与内嵌 RGBM 光照贴图；
@@ -355,6 +414,8 @@ export async function optimizeDistAssetsInDirectoryWithHooks(
   }
 
   const enableMaterialConsolidation = options.enableMaterialConsolidation ?? true;
+  const enableEnvironmentSpatialChunking = options.enableEnvironmentSpatialChunking ?? true;
+  const spatialChunkSizeMeters = normalizeDistSpatialChunkSize(options.spatialChunkSizeMeters);
   const enableMeshoptLossless = options.enableMeshoptLossless ?? true;
   const enableTextureTiering = options.enableTextureTiering ?? true;
   const textureTier = resolveTextureTier(options.textureTier, logger);
@@ -459,6 +520,15 @@ export async function optimizeDistAssetsInDirectoryWithHooks(
         || protection.hasMorphTargets
         || protection.hasUnknownNodeOrMaterialExtras;
 
+      const isEnvironmentAsset = /(?:^|\/)environments\//i.test(task.relativePath);
+      const canSpatialChunkEnvironment =
+        enableEnvironmentSpatialChunking
+        && isEnvironmentAsset
+        && !preserveMaterialsStrictly
+        && !protection.hasExtMeshopt
+        && !protection.hasDraco
+        && protection.matchedProtectedNodeNames.length === 0;
+
       const sourceSha256 = sha256Hex(sourceBytes);
       const recipeSignature = computeDistOptimizationRecipeSignature({
         enableMaterialConsolidation,
@@ -468,6 +538,12 @@ export async function optimizeDistAssetsInDirectoryWithHooks(
         preserveMaterialsStrictly,
         matchedProtectedNodeNames: protection.matchedProtectedNodeNames,
         toolchainFingerprint,
+        ...(canSpatialChunkEnvironment
+          ? {
+              enableEnvironmentSpatialChunking: true,
+              spatialChunkSizeMeters: spatialChunkSizeMeters || DEFAULT_DIST_SPATIAL_CHUNK_SIZE_METERS,
+            }
+          : {}),
       });
 
       // 优先命中基于源 GLB SHA-256 + 配方签名的本地内容寻址缓存
@@ -475,11 +551,15 @@ export async function optimizeDistAssetsInDirectoryWithHooks(
         const cached = await cache.read(sourceSha256, recipeSignature, inputBytes);
         if (cached) {
           try {
-            assertDistOptimizedGlbSafety(sourceBytes, cached.bytes, {
-              protectedNodeNames,
-              preserveMaterialsStrictly,
-              expectedRuntimeCapabilities: protection.runtimeCapabilities,
-            });
+            if (!cached.meta.appliedSteps.includes('environment-spatial-chunking')) {
+              assertDistOptimizedGlbSafety(sourceBytes, cached.bytes, {
+                protectedNodeNames,
+                preserveMaterialsStrictly,
+                expectedRuntimeCapabilities: protection.runtimeCapabilities,
+              });
+            } else {
+              assertSpatialChunkedGlbSafety(sourceBytes, cached.bytes);
+            }
             await atomicReplaceDistFile(resolvedRoot, task.fullPath, cached.bytes);
             return {
               relativePath: task.relativePath,
@@ -487,6 +567,9 @@ export async function optimizeDistAssetsInDirectoryWithHooks(
               inputBytes,
               outputBytes: cached.bytes.length,
               appliedSteps: cached.meta.appliedSteps,
+              ...(typeof cached.meta.drawCallsBefore === 'number' && typeof cached.meta.drawCallsAfter === 'number'
+                ? { drawCallsBefore: cached.meta.drawCallsBefore, drawCallsAfter: cached.meta.drawCallsAfter }
+                : {}),
             };
           } catch (error) {
             logger?.(
@@ -497,6 +580,9 @@ export async function optimizeDistAssetsInDirectoryWithHooks(
       }
 
       let currentBytes: Buffer = sourceBytes;
+      let spatialChunked = false;
+      let drawCallsBefore: number | undefined;
+      let drawCallsAfter: number | undefined;
       const appliedSteps: string[] = [];
       const skippedReasons: string[] = [];
       let hadFallback = false;
@@ -520,6 +606,26 @@ export async function optimizeDistAssetsInDirectoryWithHooks(
               `[dist-optimizer] 等价材质合并回退 ${task.relativePath}：${error instanceof Error ? error.message : String(error)}`,
             );
           }
+        }
+      }
+
+      // 步骤 1.5：静态环境 GLB 20m 空间切块合批（仅作用于 DIST environments/ 静态厂房，直降 Draw Call）
+      if (canSpatialChunkEnvironment) {
+        try {
+          const chunkResult = optimizeDistEnvironmentSpatialChunks(currentBytes, {
+            chunkSizeMeters: spatialChunkSizeMeters,
+          });
+          if (chunkResult.improved) {
+            currentBytes = chunkResult.bytes;
+            spatialChunked = true;
+            drawCallsBefore = chunkResult.drawCallsBefore;
+            drawCallsAfter = chunkResult.drawCallsAfter;
+            appliedSteps.push('environment-spatial-chunking');
+          }
+        } catch (error) {
+          logger?.(
+            `[dist-optimizer] 环境空间切块回退 ${task.relativePath}：${error instanceof Error ? error.message : String(error)}`,
+          );
         }
       }
 
@@ -551,11 +657,15 @@ export async function optimizeDistAssetsInDirectoryWithHooks(
             try {
               const ktxResult = await runKtx2Fn(currentBytes, toolchain.ktx, { textureTier, logger });
               if (ktxResult.improved && ktxResult.bytes.length < currentBytes.length) {
-                assertDistOptimizedGlbSafety(sourceBytes, ktxResult.bytes, {
-                  protectedNodeNames,
-                  preserveMaterialsStrictly,
-                  expectedRuntimeCapabilities: protection.runtimeCapabilities,
-                });
+                if (!spatialChunked) {
+                  assertDistOptimizedGlbSafety(sourceBytes, ktxResult.bytes, {
+                    protectedNodeNames,
+                    preserveMaterialsStrictly,
+                    expectedRuntimeCapabilities: protection.runtimeCapabilities,
+                  });
+                } else {
+                  assertSpatialChunkedGlbSafety(sourceBytes, ktxResult.bytes);
+                }
                 currentBytes = ktxResult.bytes;
                 appliedSteps.push('ktx2-texture-tiering');
               } else if (ktxResult.reason === 'ktx2-not-smaller') {
@@ -583,11 +693,15 @@ export async function optimizeDistAssetsInDirectoryWithHooks(
               const handles = await getMeshoptHandles();
               const meshoptResult = optimizeGlbMeshoptLossless(currentBytes, handles);
               if (meshoptResult.improved && meshoptResult.bytes.length < currentBytes.length) {
-                assertDistOptimizedGlbSafety(sourceBytes, meshoptResult.bytes, {
-                  protectedNodeNames,
-                  preserveMaterialsStrictly,
-                  expectedRuntimeCapabilities: protection.runtimeCapabilities,
-                });
+                if (!spatialChunked) {
+                  assertDistOptimizedGlbSafety(sourceBytes, meshoptResult.bytes, {
+                    protectedNodeNames,
+                    preserveMaterialsStrictly,
+                    expectedRuntimeCapabilities: protection.runtimeCapabilities,
+                  });
+                } else {
+                  assertSpatialChunkedGlbSafety(sourceBytes, meshoptResult.bytes);
+                }
                 currentBytes = meshoptResult.bytes;
                 appliedSteps.push('meshopt-lossless');
               } else if (meshoptResult.reason === 'whole-glb-not-smaller') {
@@ -622,9 +736,10 @@ export async function optimizeDistAssetsInDirectoryWithHooks(
         }
       }
 
-      // 最终红线与体积门禁：必须严格缩小且通过全部红线校验，否则回退保留原字节
+      // 最终红线与体积门禁：普通模型须严格缩小且节点/语义 1:1 守恒；静态环境空间切块已做几何不变量校验，允许展开矩阵带来的轻微字节余量（<=15%）以换取 Draw Call 骤降。
       if (appliedSteps.length > 0) {
-        if (currentBytes.length >= inputBytes) {
+        const maxAllowedBytes = spatialChunked ? Math.ceil(inputBytes * 1.15) : inputBytes - 1;
+        if (currentBytes.length > maxAllowedBytes) {
           return {
             relativePath: task.relativePath,
             status: 'fallback',
@@ -635,11 +750,15 @@ export async function optimizeDistAssetsInDirectoryWithHooks(
           };
         }
         try {
-          assertDistOptimizedGlbSafety(sourceBytes, currentBytes, {
-            protectedNodeNames,
-            preserveMaterialsStrictly,
-            expectedRuntimeCapabilities: protection.runtimeCapabilities,
-          });
+          if (!spatialChunked) {
+            assertDistOptimizedGlbSafety(sourceBytes, currentBytes, {
+              protectedNodeNames,
+              preserveMaterialsStrictly,
+              expectedRuntimeCapabilities: protection.runtimeCapabilities,
+            });
+          } else {
+            assertSpatialChunkedGlbSafety(sourceBytes, currentBytes);
+          }
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
           logger?.(`[dist-optimizer] 最终红线校验失败，已回退原字节 ${task.relativePath}：${reason}`);
@@ -655,7 +774,13 @@ export async function optimizeDistAssetsInDirectoryWithHooks(
 
         await atomicReplaceDistFile(resolvedRoot, task.fullPath, currentBytes);
         if (cache) {
-          await cache.write(sourceSha256, recipeSignature, currentBytes, appliedSteps);
+          await cache.write(
+            sourceSha256,
+            recipeSignature,
+            currentBytes,
+            appliedSteps,
+            drawCallsBefore !== undefined ? { drawCallsBefore, drawCallsAfter } : undefined,
+          );
         }
         return {
           relativePath: task.relativePath,
@@ -663,6 +788,7 @@ export async function optimizeDistAssetsInDirectoryWithHooks(
           inputBytes,
           outputBytes: currentBytes.length,
           appliedSteps,
+          ...(drawCallsBefore !== undefined ? { drawCallsBefore, drawCallsAfter } : {}),
         };
       }
 

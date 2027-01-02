@@ -1,15 +1,32 @@
 import { memo, useCallback, useSyncExternalStore, type Dispatch, type SetStateAction } from 'react';
 import type { ScenePerformanceSnapshot } from '../../../runtime/babylon/ScenePerformanceMonitor';
 import {
+  describeEffectiveBackbuffer,
   LARGE_SCENE_PERFORMANCE_PRESETS,
   recommendPerformanceProfileForGpu,
   type LargeScenePerformanceProfileId,
 } from '../../../runtime/babylon/largeScenePerformanceProfile.ts';
+import type { FrameRateGovernorSnapshot } from '../../../runtime/babylon/FrameRateGovernor.ts';
+import type { SceneSsaoQualityBudget } from '../../../runtime/babylon/SceneSsaoRuntime.ts';
+import type { SceneSsrMode } from '../../../../electron/shared/sceneLightingConfig.ts';
 import type { EditorPerformanceRunSnapshot } from '../../runtime/editorPerformanceRunSession';
 import type {
   ScenePerformanceHudStore,
   ScenePerformanceHudStoreSnapshot,
 } from './scenePerformanceHudStore';
+
+export type ScenePerformanceHudViewportDiagnostics = {
+  cssWidth: number;
+  cssHeight: number;
+  backend: 'webgl' | 'webgpu';
+  governor: Readonly<FrameRateGovernorSnapshot> | null;
+  ssaoBudget: Readonly<SceneSsaoQualityBudget> | null;
+  ssrState: Readonly<{ active: boolean; requested: boolean; mode: SceneSsrMode; reason: string }> | null;
+  staticDeviceDtxManagedCount: number;
+  webGpuSnapshotEligible: boolean;
+  webGpuShowcaseEligible: boolean;
+  webGpuBlockers: readonly string[];
+};
 
 type Props = {
   /** 外部性能监控存储；提供时由本叶组件门控订阅，阻断 1Hz 采样引发 SceneViewPanel 顶层重绘。 */
@@ -30,6 +47,8 @@ type Props = {
   onAdaptiveResolutionChange?: (enabled: boolean) => void;
   performanceProfile?: LargeScenePerformanceProfileId;
   onPerformanceProfileChange?: (profile: LargeScenePerformanceProfileId) => void;
+  /** 仅在展开 HUD 时按需读取当前实际绘图缓冲、保帧调速器、SSAO/SSR 与 WebGPU 体检诊断。 */
+  readViewportDiagnostics?: () => ScenePerformanceHudViewportDiagnostics;
 };
 
 const EMPTY_HUD_STORE_SNAPSHOT: ScenePerformanceHudStoreSnapshot = Object.freeze({
@@ -71,6 +90,7 @@ export const ScenePerformanceHud = memo(function ScenePerformanceHud({
   onAdaptiveResolutionChange,
   performanceProfile = 'fidelity',
   onPerformanceProfileChange,
+  readViewportDiagnostics,
 }: Props) {
   const subscribe = store ? store.subscribe : NOOP_SUBSCRIBE;
   const getEffectiveStoreSnapshot = useCallback((): ScenePerformanceHudStoreSnapshot => {
@@ -113,6 +133,20 @@ export const ScenePerformanceHud = memo(function ScenePerformanceHud({
       + formatSafeCount(activeGisMetrics.vectors?.totalLines)
       + formatSafeCount(activeGisMetrics.vectors?.totalPolygons)
     : 0;
+  const viewportDiagnostics = showPerformanceHud && isPerformanceHudExpanded && readViewportDiagnostics
+    ? readViewportDiagnostics()
+    : null;
+  const activePreset = LARGE_SCENE_PERFORMANCE_PRESETS[performanceProfile];
+  const backbufferSummary = performanceSnapshot?.renderSurface
+    ? describeEffectiveBackbuffer(
+        performanceSnapshot.renderSurface.width,
+        performanceSnapshot.renderSurface.height,
+        viewportDiagnostics?.cssWidth,
+        viewportDiagnostics?.cssHeight,
+        typeof window !== 'undefined' ? window.devicePixelRatio : 1,
+        activePreset,
+      )
+    : null;
 
   return <>
         {showPerformanceHud || hasStoppedPerformanceReport ? (
@@ -165,6 +199,48 @@ export const ScenePerformanceHud = memo(function ScenePerformanceHud({
                   <div><dt>编辑态分组</dt><dd>{formatPerformanceMetric(performanceSnapshot.editThinInstancePlan.lastDurationMs)} ms / {performanceSnapshot.editThinInstancePlan.entityCount.toLocaleString()} 个</dd></div>
                   <div><dt>Long Task</dt><dd>{performanceSnapshot.longTaskCount} / {formatPerformanceMetric(performanceSnapshot.longTaskDurationMs)} ms</dd></div>
                   <div><dt>GPU 档位</dt><dd>{performanceSnapshot.gpuCapabilityProfile?.status === 'measured' && performanceSnapshot.gpuCapabilityProfile.tier ? performanceSnapshot.gpuCapabilityProfile.tier : 'N/A'}</dd></div>
+                  {backbufferSummary ? (
+                    <div><dt>绘图缓冲</dt><dd>{backbufferSummary.label}</dd></div>
+                  ) : null}
+                  {viewportDiagnostics ? <>
+                    <div>
+                      <dt>智能保帧</dt>
+                      <dd>
+                        {viewportDiagnostics.governor
+                          ? `${viewportDiagnostics.governor.status} · ${viewportDiagnostics.governor.scaleMultiplier.toFixed(2)}× · 阴影1/${viewportDiagnostics.governor.shadowRefreshInterval}${viewportDiagnostics.governor.postProcessDegradeLevel > 0 ? ` · 后期降档L${viewportDiagnostics.governor.postProcessDegradeLevel}` : ''}`
+                          : '关闭'}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>SSAO / SSR</dt>
+                      <dd>
+                        {viewportDiagnostics.ssaoBudget?.postProcessMaxHeight
+                          ? `≤${viewportDiagnostics.ssaoBudget.postProcessMaxHeight}p`
+                          : '默认'}
+                        {' / '}
+                        {viewportDiagnostics.ssrState?.active
+                          ? viewportDiagnostics.ssrState.mode
+                          : viewportDiagnostics.ssrState?.reason === 'suspended-by-budget'
+                            ? '预算暂停'
+                            : '关闭'}
+                      </dd>
+                    </div>
+                    {viewportDiagnostics.staticDeviceDtxManagedCount > 0 ? (
+                      <div><dt>静态 DTX 合批</dt><dd>{viewportDiagnostics.staticDeviceDtxManagedCount} 台设备</dd></div>
+                    ) : null}
+                    <div>
+                      <dt>WebGPU 体检</dt>
+                      <dd title={viewportDiagnostics.webGpuBlockers.join('；') || '支持 ?backend=webgpu&snapshotRendering=fast'}>
+                        {viewportDiagnostics.backend === 'webgpu'
+                          ? '已运行 WebGPU'
+                          : viewportDiagnostics.webGpuSnapshotEligible
+                            ? '就绪（支持 Fast 快照）'
+                            : viewportDiagnostics.webGpuShowcaseEligible
+                              ? '展厅模式可启（需允许阴影）'
+                              : `受阻（${viewportDiagnostics.webGpuBlockers[0] ?? '含 WebGL 专属特性'}）`}
+                      </dd>
+                    </div>
+                  </> : null}
                   {activeGisMetrics ? <>
                     <div>
                       <dt>GIS 底图</dt>

@@ -1,0 +1,29 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "1.0.0",
+  "FriendlyName": "Zending Twin Bridge",
+  "Description": "Loads ZENDING UE5 Scene Bundles, consumes MQTT / Twin History v2 telemetry, synchronizes Cesium GIS, and bridges Pixel Streaming 2 DataChannel to zending.digital-twin.bridge v1.",
+  "Category": "DigitalTwin",
+  "CreatedBy": "ZENDING 3D EDITOR",
+  "CanContainContent": true,
+  "IsBetaVersion": false,
+  "Installed": false,
+  "Modules": [
+    {
+      "Name": "ZendingTwinBridge",
+      "Type": "Runtime",
+      "LoadingPhase": "Default"
+    }
+  ],
+  "Plugins": [
+    {
+      "Name": "PixelStreaming2",
+      "Enabled": true
+    },
+    {
+      "Name": "Niagara",
+      "Enabled": true
+    }
+  ]
+}

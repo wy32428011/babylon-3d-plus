@@ -64,6 +64,7 @@ import {
 } from './FrameRateGovernor';
 import {
   resolveLargeScenePerformancePreset,
+  resolvePixelBudgetScalingLevel,
   type LargeScenePerformanceProfileId,
 } from './largeScenePerformanceProfile';
 import type { SceneGisConfig } from '../../../electron/shared/sceneGisContract';
@@ -202,13 +203,28 @@ export function resolveEditorViewportHardwareScalingLevel(
   return 1 / ratio;
 }
 
-/** 同步编辑器主视口基础 DPR 与画布尺寸，保持与 AdaptiveResolutionController 协作而不触发 yieldOwnership。 */
+export type EditorViewportRenderSizeOptions = {
+  cssWidth?: number;
+  cssHeight?: number;
+  maxBackbufferPixels?: number;
+};
+
+/** 同步编辑器主视口基础 DPR 与画布尺寸，支持可选 4K 像素预算封顶并保持与 AdaptiveResolutionController 协作。 */
 export function syncEditorViewportRenderSize(
-  viewport: Pick<BabylonViewport, 'setBaseHardwareScalingLevel' | 'resize'>,
+  viewport: Pick<BabylonViewport, 'setBaseHardwareScalingLevel' | 'resize'> & { canvas?: Pick<HTMLCanvasElement, 'clientWidth' | 'clientHeight'> },
   devicePixelRatio: number | undefined,
   maxRenderPixelRatio: number = MAX_EDITOR_RENDER_PIXEL_RATIO,
+  budgetOptions?: EditorViewportRenderSizeOptions,
 ): number {
-  const level = resolveEditorViewportHardwareScalingLevel(devicePixelRatio, maxRenderPixelRatio);
+  const cssWidth = budgetOptions?.cssWidth ?? viewport.canvas?.clientWidth;
+  const cssHeight = budgetOptions?.cssHeight ?? viewport.canvas?.clientHeight;
+  const maxBackbufferPixels = budgetOptions?.maxBackbufferPixels;
+  const level = typeof maxBackbufferPixels === 'number' && Number.isFinite(maxBackbufferPixels) && maxBackbufferPixels > 0
+    ? resolvePixelBudgetScalingLevel(cssWidth, cssHeight, devicePixelRatio, {
+        maxRenderPixelRatio,
+        maxBackbufferPixels,
+      })
+    : resolveEditorViewportHardwareScalingLevel(devicePixelRatio, maxRenderPixelRatio);
   viewport.setBaseHardwareScalingLevel(level);
   viewport.resize();
   return level;

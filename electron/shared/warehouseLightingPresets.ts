@@ -17,6 +17,10 @@ export type RealisticLightingPresetId =
   | 'photorealistic-daylight'
   | 'photorealistic-showroom'
   | 'photorealistic-night';
+export type ExhibitionLightingPresetId =
+  | 'exhibition-precision-bright'
+  | 'exhibition-command-dark'
+  | 'exhibition-daylight-gis';
 export type WarehouseQualityTier = 'performance' | 'standard' | 'high';
 
 export type WarehouseLightingPresetDefinition = {
@@ -49,6 +53,31 @@ export const REALISTIC_LIGHTING_PRESETS: readonly RealisticLightingPresetDefinit
   Object.freeze({ id: 'photorealistic-daylight', name: '写实日光厂房', subtitle: 'PBR Neutral 真色彩 · PCSS 软影 · 高清 SSAO · 地坪 SSR 反射' }),
   Object.freeze({ id: 'photorealistic-showroom', name: '照片级金属展厅', subtitle: '高动态棚拍 IBL · 高清 SSR 反射 · 锐化微暗角' }),
   Object.freeze({ id: 'photorealistic-night', name: '写实工业夜景', subtitle: '电影级冷暖光比 · 柔和泛光 · 深度大气雾 · 倒影质感' }),
+]);
+
+export type ExhibitionLightingPresetDefinition = {
+  readonly id: ExhibitionLightingPresetId;
+  readonly name: string;
+  readonly subtitle: string;
+};
+
+/** 3 套面向 4K 展厅与指挥中心精修视觉预设（单步应用、可撤销，不污染旧场景，4K 下自动触发 SSAO/SSR 像素封顶与分级 MSAA）。 */
+export const EXHIBITION_LIGHTING_PRESETS: readonly ExhibitionLightingPresetDefinition[] = Object.freeze([
+  Object.freeze({
+    id: 'exhibition-precision-bright',
+    name: '精密工业展厅（亮景）',
+    subtitle: 'PBR Neutral 保真色彩 · 4K 封顶 SSAO2 + 轻量地坪 SSR · 边缘锐化与 8-bit 抖动去条纹',
+  }),
+  Object.freeze({
+    id: 'exhibition-command-dark',
+    name: '科技蓝调指挥中心（暗景）',
+    subtitle: 'ACES 电影色调 · 0.92 精选发光 Bloom · 环氧地坪倒影 · 光学暗角与层次距离雾',
+  }),
+  Object.freeze({
+    id: 'exhibition-daylight-gis',
+    name: '真实自然日光园区（室外/GIS）',
+    subtitle: '自然太阳角 + 160m 级联阴影 CSM · ACES 色调 · 柔和室外大气雾与反光平衡',
+  }),
 ]);
 
 export const WAREHOUSE_QUALITY_TIERS: readonly WarehouseQualityTierDefinition[] = Object.freeze([
@@ -141,6 +170,7 @@ export function applyWarehouseLightingPreset(
     delete nextAppearance.vignetteWeight;
     delete nextAppearance.saturation;
     delete nextAppearance.bloomThreshold;
+    delete nextAppearance.bloomMsaaEnabled;
 
     return {
       lighting: normalizeSceneLightingConfig({
@@ -391,6 +421,160 @@ export function applyRealisticLightingPreset(
       fogStart: 160,
       fogEnd: 680,
     }),
+  };
+}
+
+/**
+ * 应用 3 套工业展厅精修视觉预设（亮景 / 暗景指挥中心 / 室外 GIS 日光园区）：
+ * - 保留既有分类规则、已保存烘焙结果、禁用灯清单与自定义扩展字段；
+ * - 默认配合 4K 后处理高度封顶与分级 MSAA（独显 4x/2x 防细线闪烁，核显/流畅档自动退回 1x + FXAA 保帧）。
+ */
+export function applyExhibitionLightingPreset(
+  currentLighting: SceneLightingConfig | undefined,
+  currentAppearance: SceneAppearanceConfig | undefined,
+  presetId: ExhibitionLightingPresetId,
+): { lighting: SceneLightingConfig; appearance: SceneAppearanceConfig } {
+  const lighting = normalizeSceneLightingConfig(currentLighting);
+  const appearance = normalizeSceneAppearanceConfig(currentAppearance);
+
+  const commonShadows: SceneLightingConfig['shadows'] = {
+    ...lighting.shadows,
+    enabled: true,
+    managementMode: 'automatic',
+    respectEntityShadowOverrides: true,
+    skipGeneratedCargoCasters: true,
+    skipSmallCastersMeters: 0.6,
+    quality: 'balanced',
+    darkness: 0,
+    bias: 0.0006,
+    normalBias: 0.018,
+  };
+  delete commonShadows.receiverScope;
+  delete commonShadows.mobileBlobShadows;
+  delete commonShadows.color;
+  delete commonShadows.softShadowMode;
+
+  if (presetId === 'exhibition-precision-bright') {
+    return {
+      lighting: normalizeSceneLightingConfig({
+        ...lighting,
+        main: { ...lighting.main, source: 'managed', enabled: true, color: '#fffbf4', azimuthDegrees: 322, elevationDegrees: 50, intensity: 2.95 },
+        fill: { ...lighting.fill, intensity: 0.2, color: '#dce8f6', groundColor: '#48515c' },
+        environmentIntensity: 0.62,
+        environment: { ...lighting.environment, source: 'sandbox', preset: 'warehouse-bright', rotationDegrees: 18 },
+        shadows: {
+          ...commonShadows,
+          ambientDarkening: 0.35,
+          distanceMeters: 140,
+          excludeEnvironmentShellCasters: true,
+        },
+        bake: { ...lighting.bake, enabled: false },
+      }),
+      appearance: normalizeSceneAppearanceConfig({
+        ...appearance,
+        backgroundColor: '#dde5ee',
+        skyboxVisible: false,
+        exposure: 1.05,
+        contrast: 1.07,
+        toneMappingEnabled: true,
+        toneMappingType: 'pbr-neutral',
+        ditheringEnabled: true,
+        sharpenAmount: 0.22,
+        vignetteWeight: 0,
+        saturation: 4,
+        glowIntensity: 0.45,
+        bloomEnabled: false,
+        bloomMsaaEnabled: true,
+        ssaoMode: 'balanced',
+        ssrMode: 'balanced',
+        fogEnabled: false,
+      }),
+    };
+  }
+
+  if (presetId === 'exhibition-command-dark') {
+    return {
+      lighting: normalizeSceneLightingConfig({
+        ...lighting,
+        main: { ...lighting.main, source: 'managed', enabled: true, color: '#c4dcff', azimuthDegrees: 314, elevationDegrees: 48, intensity: 2.65 },
+        fill: { ...lighting.fill, intensity: 0.14, color: '#4d6f9e', groundColor: '#0e1726' },
+        environmentIntensity: 0.48,
+        environment: { ...lighting.environment, source: 'sandbox', preset: 'warehouse-dark', rotationDegrees: 12 },
+        shadows: {
+          ...commonShadows,
+          ambientDarkening: 0.48,
+          color: '#060d1a',
+          distanceMeters: 140,
+          excludeEnvironmentShellCasters: true,
+        },
+        bake: { ...lighting.bake, enabled: false },
+      }),
+      appearance: normalizeSceneAppearanceConfig({
+        ...appearance,
+        backgroundColor: '#0a1322',
+        skyboxVisible: false,
+        exposure: 1.08,
+        contrast: 1.13,
+        toneMappingEnabled: true,
+        ditheringEnabled: true,
+        sharpenAmount: 0.18,
+        vignetteWeight: 1.2,
+        saturation: 6,
+        glowIntensity: 0.72,
+        bloomEnabled: true,
+        bloomWeight: 0.16,
+        bloomThreshold: 0.92,
+        bloomMsaaEnabled: true,
+        ssaoMode: 'balanced',
+        ssrMode: 'balanced',
+        fogEnabled: true,
+        fogColor: '#0f1f36',
+        fogStart: 160,
+        fogEnd: 680,
+      }),
+    };
+  }
+
+  const outdoorAppearance: SceneAppearanceConfig = {
+    ...appearance,
+    backgroundColor: '#cfe0f0',
+    skyboxVisible: true,
+    exposure: 1.04,
+    contrast: 1.08,
+    toneMappingEnabled: true,
+    ditheringEnabled: true,
+    sharpenAmount: 0.16,
+    vignetteWeight: 0,
+    saturation: 5,
+    glowIntensity: 0.35,
+    bloomEnabled: false,
+    bloomMsaaEnabled: true,
+    ssaoMode: 'balanced',
+    fogEnabled: true,
+    fogColor: '#d4e2ef',
+    fogStart: 320,
+    fogEnd: 2400,
+  };
+  delete outdoorAppearance.ssrMode;
+
+  return {
+    lighting: normalizeSceneLightingConfig({
+      ...lighting,
+      main: { ...lighting.main, source: 'managed', enabled: true, color: '#fff3de', azimuthDegrees: 48, elevationDegrees: 42, intensity: 3.45 },
+      fill: { ...lighting.fill, intensity: 0.22, color: '#c2dafc', groundColor: '#3d4550' },
+      environmentIntensity: 0.56,
+      environment: { ...lighting.environment, source: 'sandbox', preset: 'warehouse-bright', rotationDegrees: 28 },
+      shadows: {
+        ...commonShadows,
+        quality: 'quality',
+        ambientDarkening: 0.42,
+        distanceMeters: 160,
+        bias: 0.0008,
+        normalBias: 0.02,
+      },
+      bake: { ...lighting.bake, enabled: false },
+    }),
+    appearance: normalizeSceneAppearanceConfig(outdoorAppearance),
   };
 }
 

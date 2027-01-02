@@ -37,6 +37,8 @@ export type StartDigitalTwinPublishOptions = {
   forceOverwrite: boolean;
   confirmResourceBindings: boolean;
   allowedParentOrigins: string[];
+  viewerPerformanceProfile?: 'fidelity' | 'balanced' | 'performance';
+  optimizeEnvironmentAssets?: boolean;
 };
 
 export type DigitalTwinPublishController = {
@@ -242,6 +244,8 @@ export function useDigitalTwinPublish(): DigitalTwinPublishController {
           forceOverwrite: options.forceOverwrite,
           confirmResourceBindings: options.confirmResourceBindings,
           allowedParentOrigins: options.allowedParentOrigins,
+          ...(options.viewerPerformanceProfile ? { viewerPerformanceProfile: options.viewerPerformanceProfile } : {}),
+          ...(options.optimizeEnvironmentAssets !== undefined ? { optimizeEnvironmentAssets: options.optimizeEnvironmentAssets } : {}),
           preparationId,
           preparedScenes,
         }),
@@ -261,6 +265,7 @@ export function useDigitalTwinPublish(): DigitalTwinPublishController {
       if (refreshContext) setIsRefreshingPublishContext(true);
       if (isCurrentContext) setState((current) => ({ ...current, status, result, error: null }));
       for (const warning of result.warnings) pushLog(`数字孪生发布提示：${warning}`);
+      if (result.optimizationSummary) pushLog(result.optimizationSummary);
       if (result.status === 'completed') {
         // 发布返回时用户可能已经切换场景，旧任务不能改变新场景的保存基线。
         if (useEditorStore.getState().sceneSessionId === prepared.sceneSessionId) {
